@@ -14327,6 +14327,25 @@ fn test_xgroup_xinfo_subcommand_stats_e2e() {
     shutdown_and_wait(port, &mut srv);
 }
 
+/// A rejected CONFIG SET value quoted in the error can't break the reply
+/// into several: CR/LF in it become spaces, so the client reads one error
+/// and stays in sync. maxmemory-policy and appendfsync quoted the raw value,
+/// and a value of `x\r\n+injected` added a fake `+injected` reply.
+#[test]
+fn test_config_set_error_quoting_value_is_one_reply_e2e() {
+    let port = 19903u16;
+    let port_s = port.to_string();
+    let mut srv = spawn_rudis_listening(&["--port", &port_s, "--threads", "2", "--no-pin"], port);
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    for name in ["maxmemory-policy", "appendfsync"] {
+        let r = resp_cmd_full(&mut c, &["CONFIG", "SET", name, "x\r\n+injected"]);
+        assert!(r.starts_with("-ERR CONFIG SET failed"), "{name}: {r:?}");
+        assert_eq!(r.matches("\r\n").count(), 1, "{name}: {r:?}");
+    }
+    shutdown_and_wait(port, &mut srv);
+}
+
 /// CONFIG SET is all-or-nothing: a value rejected while applying it (here
 /// a percentile over 100 or not a number) fails the command and leaves
 /// every parameter as it was. It replied +OK and silently kept the old

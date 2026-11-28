@@ -1266,7 +1266,7 @@ pub(super) fn apply_config_set_pairs(router: &Router, pairs: &[(Bytes, Bytes)], 
                 out.extend_from_slice(
                     format!(
                         "-ERR CONFIG SET failed (possibly related to argument 'appendfsync') - {}\r\n",
-                        e
+                        err_arg(&e)
                     )
                     .as_bytes(),
                 );
@@ -1457,7 +1457,7 @@ pub(super) fn apply_config_set_pairs(router: &Router, pairs: &[(Bytes, Bytes)], 
                 out.extend_from_slice(
                     format!(
                         "-ERR CONFIG SET failed (possibly related to argument 'maxmemory-policy') - {}\r\n",
-                        e
+                        err_arg(&e)
                     )
                     .as_bytes(),
                 );
