@@ -2729,9 +2729,8 @@ fn lua_val_to_json_str(
             if n.is_nan() || n.is_infinite() {
                 if !cfg.encode_invalid_numbers {
                     return Err("Cannot serialise number: must not be NaN or Inf".to_string());
-                } else {
-                    return Ok("null".to_string());
                 }
+                return Ok("null".to_string());
             }
             if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
                 Ok((*n as i64).to_string())
@@ -3262,9 +3261,8 @@ fn register_redis_module(
                     return Err(mlua::Error::RuntimeError(
                         "ERR Wrong number of args calling Redis command from script".to_string(),
                     ));
-                } else {
-                    return Err(mlua::Error::RuntimeError(format!("ERR {}", e)));
                 }
+                return Err(mlua::Error::RuntimeError(format!("ERR {}", e)));
             }
         };
         if let Command::Unknown(_) = &cmd {
@@ -3389,9 +3387,8 @@ fn register_redis_module(
                 return Err(mlua::Error::RuntimeError(
                     "ERR Wrong number of args calling Redis command from script".to_string(),
                 ));
-            } else {
-                return Err(mlua::Error::RuntimeError(err_line.to_string()));
             }
+            return Err(mlua::Error::RuntimeError(err_line.to_string()));
         }
 
         if *srv_call.borrow() == 3 {

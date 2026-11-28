@@ -644,10 +644,9 @@ impl BlockHub {
                             // goes to the next waiter in line.
                             dest_to_notify.push(dest_clone);
                             continue;
-                        } else {
-                            waiters.push_front(waiter);
-                            break;
                         }
+                        waiters.push_front(waiter);
+                        break;
                     }
                     WaiterOp::Movem {
                         where_from,

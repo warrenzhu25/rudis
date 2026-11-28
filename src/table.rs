@@ -13056,13 +13056,11 @@ impl RudisTable {
                         if s_idx <= e_idx {
                             let count = count_ones_in_slice(&b[s_idx..=e_idx]);
                             return Ok(count);
-                        } else {
-                            return Ok(0);
                         }
+                        return Ok(0);
                     }
-                } else {
-                    return Err(errors::WRONGTYPE);
                 }
+                return Err(errors::WRONGTYPE);
             }
         }
         Ok(0)
@@ -13174,9 +13172,8 @@ impl RudisTable {
                         return Ok((b.len() * 8) as i64);
                     }
                     return Ok(-1);
-                } else {
-                    return Err(errors::WRONGTYPE);
                 }
+                return Err(errors::WRONGTYPE);
             }
         }
         Ok(if bit == 0 { 0 } else { -1 })
@@ -14786,11 +14783,10 @@ impl RudisTable {
                 {
                     if *existing_sid == stream_id {
                         return Ok(());
-                    } else {
-                        return Err(
-                            "ERR IID already exists for this producer with a different stream ID",
-                        );
                     }
+                    return Err(
+                        "ERR IID already exists for this producer with a different stream ID",
+                    );
                 }
                 s.record_idmp(pid, iid, stream_id, now_ms);
                 Ok(())
@@ -15666,9 +15662,8 @@ impl RudisTable {
                 // Already expired: not stored, counted as expired (Redis).
                 inc_expired_keys();
                 return Ok(RestoreOutcome::Expired { replaced });
-            } else {
-                Some(crate::clock::now() + (deadline - now_unix))
             }
+            Some(crate::clock::now() + (deadline - now_unix))
         } else {
             Some(crate::clock::now() + Duration::from_millis(ttl_ms))
         };

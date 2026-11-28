@@ -5008,10 +5008,9 @@ pub fn execute_local_command(
                         }
                         write_resp_integer(out, 0);
                         return true;
-                    } else {
-                        out.extend_from_slice(b"*0\r\n");
-                        return false;
                     }
+                    out.extend_from_slice(b"*0\r\n");
+                    return false;
                 }
                 let radius_m = unit.to_meters(*radius);
                 let shape = crate::geo::GeoSearchShape::Radius { radius_m };
@@ -5092,10 +5091,9 @@ pub fn execute_local_command(
                         }
                         write_resp_integer(out, 0);
                         return true;
-                    } else {
-                        out.extend_from_slice(b"*0\r\n");
-                        return false;
                     }
+                    out.extend_from_slice(b"*0\r\n");
+                    return false;
                 }
                 let center = match db.zscore(key, member) {
                     Ok(Some(score)) => crate::geo::decode_geohash(score as u64),
