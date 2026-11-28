@@ -3073,17 +3073,15 @@ fn split_inline_args(line: &[u8]) -> Result<Vec<Bytes>, String> {
                         }
                         p = &p[2..];
                         continue;
-                    } else {
-                        return Err("Protocol error: unbalanced quotes in request".to_string());
                     }
+                    return Err("Protocol error: unbalanced quotes in request".to_string());
                 } else if p[0] == quote_char {
                     p = &p[1..];
                     closed = true;
                     break;
-                } else {
-                    arg.push(p[0]);
-                    p = &p[1..];
                 }
+                arg.push(p[0]);
+                p = &p[1..];
             }
             if !closed {
                 return Err("Protocol error: unbalanced quotes in request".to_string());
@@ -9106,11 +9104,8 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                                 return Err(
                                     "wrong number of arguments for 'xnack' command".to_string()
                                 );
-                            } else {
-                                return Err(
-                                    "ERR Unrecognized XNACK option 'RETRYCOUNT'".to_string()
-                                );
                             }
+                            return Err("ERR Unrecognized XNACK option 'RETRYCOUNT'".to_string());
                         }
                         let s = std::str::from_utf8(&args[i + 1])
                             .map_err(|_| "ERR value is not an integer or out of range")?;
