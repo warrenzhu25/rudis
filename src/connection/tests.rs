@@ -1498,7 +1498,7 @@ async fn commands_publish(cases: &[(&[&str], &[&str])]) {
     let mut auth_user = String::from("default");
     for (args, events) in cases {
         let mut wire = bytes::BytesMut::from(format!("*{}\r\n", args.len()).as_bytes());
-        for a in args.iter() {
+        for a in *args {
             wire.extend_from_slice(format!("${}\r\n{a}\r\n", a.len()).as_bytes());
         }
         let cmd = crate::resp::parse_command(&mut wire).unwrap().unwrap();
@@ -1705,7 +1705,7 @@ async fn test_flush_remote_batches_waits_for_owner_replies() {
                 ..
             }) = rx1.try_recv()
             {
-                for (idx, _, _) in items.iter() {
+                for (idx, _, _) in &items {
                     responder.write_slot(*idx, CompactResp::from_integer(*idx as i64 + 100));
                 }
                 items.clear();
@@ -1790,7 +1790,7 @@ async fn test_memory_usage_sizes_non_strings_on_their_owner_shard() {
                 ..
             }) = rx1.try_recv()
             {
-                for (idx, _, cmd) in items.iter() {
+                for (idx, _, cmd) in &items {
                     let mut out = Vec::new();
                     execute_local_command(cmd, &mut db, &mut out, None);
                     let n = std::str::from_utf8(&out[1..out.len() - 2])
@@ -1859,7 +1859,7 @@ async fn test_flush_remote_batches_drops_returned_commands_on_owner() {
                 items, responder, ..
             }) = rx1.try_recv()
             {
-                for (idx, _, _) in items.iter() {
+                for (idx, _, _) in &items {
                     responder.write_slot(*idx, CompactResp::OK);
                 }
                 responder.finish(items);

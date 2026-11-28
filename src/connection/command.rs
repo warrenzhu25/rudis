@@ -5049,7 +5049,7 @@ pub(super) async fn execute_command_inner(
                 let hub_arc = crate::block::get_block_hub_for_port(router.port);
                 let mut hub = hub_arc.lock();
                 hub.register_blocked_zset_client(client_id, tx.clone());
-                for k in keys.iter() {
+                for k in &keys {
                     hub.register_zset_waiter(
                         client_id,
                         k.clone(),

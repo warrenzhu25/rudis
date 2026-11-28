@@ -193,14 +193,14 @@ impl CuckooFilter {
         let (i1, i2) = self.indices(item, fp);
 
         // Try insert into i1 or i2
-        for slot in self.buckets[i1].iter_mut() {
+        for slot in &mut self.buckets[i1] {
             if *slot == 0 {
                 *slot = fp;
                 self.count = self.count.saturating_add(1);
                 return Ok(true);
             }
         }
-        for slot in self.buckets[i2].iter_mut() {
+        for slot in &mut self.buckets[i2] {
             if *slot == 0 {
                 *slot = fp;
                 self.count = self.count.saturating_add(1);
@@ -221,7 +221,7 @@ impl CuckooFilter {
             std::mem::swap(&mut self.buckets[cur_i][slot_idx], &mut cur_fp);
             cur_i = self.alt_index(cur_i, cur_fp);
 
-            for slot in self.buckets[cur_i].iter_mut() {
+            for slot in &mut self.buckets[cur_i] {
                 if *slot == 0 {
                     *slot = cur_fp;
                     self.count = self.count.saturating_add(1);
@@ -244,14 +244,14 @@ impl CuckooFilter {
         let fp = Self::fingerprint(item);
         let (i1, i2) = self.indices(item, fp);
 
-        for slot in self.buckets[i1].iter_mut() {
+        for slot in &mut self.buckets[i1] {
             if *slot == fp {
                 *slot = 0;
                 self.count = self.count.saturating_sub(1);
                 return true;
             }
         }
-        for slot in self.buckets[i2].iter_mut() {
+        for slot in &mut self.buckets[i2] {
             if *slot == fp {
                 *slot = 0;
                 self.count = self.count.saturating_sub(1);

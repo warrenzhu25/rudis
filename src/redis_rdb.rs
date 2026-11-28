@@ -1829,13 +1829,13 @@ fn stream_node_listpack(master: StreamId, entries: &[StreamEntryRef<'_>]) -> Vec
         lp.int(id.ms.wrapping_sub(master.ms) as i64);
         lp.int(id.seq.wrapping_sub(master.seq) as i64);
         if same {
-            for (_, v) in fields.iter() {
+            for (_, v) in *fields {
                 lp.bytes(v);
             }
             lp.int(fields.len() as i64 + 3);
         } else {
             lp.int(fields.len() as i64);
-            for (f, v) in fields.iter() {
+            for (f, v) in *fields {
                 lp.bytes(f);
                 lp.bytes(v);
             }
@@ -1849,7 +1849,7 @@ fn write_stream(s: &RudisStream, out: &mut Vec<u8>) {
     let mut nodes: Vec<(StreamId, Vec<u8>)> = Vec::new();
     let mut batch: Vec<StreamEntryRef<'_>> = Vec::with_capacity(STREAM_NODE_MAX_ENTRIES);
     let mut batch_bytes = 0;
-    for entry in s.entries.iter() {
+    for entry in &s.entries {
         batch_bytes += entry
             .1
             .iter()

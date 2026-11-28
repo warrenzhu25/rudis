@@ -245,7 +245,7 @@ fn itoa_buf(n: i64) -> ItoaBuf {
 }
 
 fn set_digest(d: &mut Digest20, set: &RudisSet) {
-    for member in set.iter() {
+    for member in set {
         xor_digest(d, member);
     }
 }

@@ -768,7 +768,7 @@ fn retire_replaced_file(old: Option<std::rc::Rc<monoio::fs::File>>) {
         std::thread::Builder::new()
             .name("aof-close".into())
             .spawn(move || {
-                for fd in rx.iter() {
+                for fd in &rx {
                     release_unlinked(std::fs::File::from(fd));
                 }
             })
@@ -1068,7 +1068,7 @@ fn spawn_image_writer(
         .spawn(move || {
             let res = (|| {
                 let mut w = ImageFileWriter::create(&tmp)?;
-                for piece in rx.iter() {
+                for piece in &rx {
                     w.write(&piece)?;
                 }
                 w.finish()
@@ -4415,7 +4415,7 @@ fn split_rewritten_aof_to_shards(
         // Every shard needs the index definitions (they lead the rewrite,
         // in DB 0, before any SELECT).
         if matches!(cmd, Command::FtCreate { .. }) {
-            for out in outputs.iter_mut() {
+            for out in &mut outputs {
                 out.extend_from_slice(raw);
             }
             continue;

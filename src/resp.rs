@@ -2733,7 +2733,7 @@ fn parse_resp_array(
                             ])));
                         }
                         let mut keys = SmallVec::with_capacity(num_args - 1);
-                        for &(k_s, k_l) in offsets[1..num_args].iter() {
+                        for &(k_s, k_l) in &offsets[1..num_args] {
                             keys.push(frame.slice(k_s..k_s + k_l));
                         }
                         return Ok(Some(Command::Del(keys)));
@@ -2800,7 +2800,7 @@ fn parse_resp_array(
                     if cmd_bytes.eq_ignore_ascii_case(b"HDEL") && num_args >= 3 {
                         let (k_start, k_len) = offsets[1];
                         let mut items = SmallVec::with_capacity(num_args - 2);
-                        for &(s, l) in offsets[2..num_args].iter() {
+                        for &(s, l) in &offsets[2..num_args] {
                             items.push(frame.slice(s..s + l));
                         }
                         return Ok(Some(Command::Hdel {
@@ -2811,7 +2811,7 @@ fn parse_resp_array(
                     if cmd_bytes.eq_ignore_ascii_case(b"SREM") && num_args >= 3 {
                         let (k_start, k_len) = offsets[1];
                         let mut items = SmallVec::with_capacity(num_args - 2);
-                        for &(s, l) in offsets[2..num_args].iter() {
+                        for &(s, l) in &offsets[2..num_args] {
                             items.push(frame.slice(s..s + l));
                         }
                         return Ok(Some(Command::Srem {
@@ -2822,7 +2822,7 @@ fn parse_resp_array(
                     if cmd_bytes.eq_ignore_ascii_case(b"ZREM") && num_args >= 3 {
                         let (k_start, k_len) = offsets[1];
                         let mut items = SmallVec::with_capacity(num_args - 2);
-                        for &(s, l) in offsets[2..num_args].iter() {
+                        for &(s, l) in &offsets[2..num_args] {
                             items.push(frame.slice(s..s + l));
                         }
                         return Ok(Some(Command::Zrem {
@@ -2849,7 +2849,7 @@ fn parse_resp_array(
                     }
                     if cmd_bytes.eq_ignore_ascii_case(b"MGET") && num_args >= 2 {
                         let mut keys = Vec::with_capacity(num_args - 1);
-                        for &(k_s, k_l) in offsets[1..num_args].iter() {
+                        for &(k_s, k_l) in &offsets[1..num_args] {
                             keys.push(frame.slice(k_s..k_s + k_l));
                         }
                         return Ok(Some(Command::Mget(keys)));
@@ -2874,7 +2874,7 @@ fn parse_resp_array(
                 5 => {
                     if cmd_bytes.eq_ignore_ascii_case(b"TOUCH") && num_args >= 2 {
                         let mut keys = SmallVec::with_capacity(num_args - 1);
-                        for &(k_s, k_l) in offsets[1..num_args].iter() {
+                        for &(k_s, k_l) in &offsets[1..num_args] {
                             keys.push(frame.slice(k_s..k_s + k_l));
                         }
                         return Ok(Some(Command::Touch(keys)));
@@ -2882,7 +2882,7 @@ fn parse_resp_array(
                     if cmd_bytes.eq_ignore_ascii_case(b"RPUSH") && num_args >= 3 {
                         let (k_start, k_len) = offsets[1];
                         let mut values = SmallVec::with_capacity(num_args - 2);
-                        for &(v_s, v_l) in offsets[2..num_args].iter() {
+                        for &(v_s, v_l) in &offsets[2..num_args] {
                             values.push(frame.slice(v_s..v_s + v_l));
                         }
                         return Ok(Some(Command::Rpush {
@@ -2908,7 +2908,7 @@ fn parse_resp_array(
                             ])));
                         }
                         let mut keys = SmallVec::with_capacity(num_args - 1);
-                        for &(k_s, k_l) in offsets[1..num_args].iter() {
+                        for &(k_s, k_l) in &offsets[1..num_args] {
                             keys.push(frame.slice(k_s..k_s + k_l));
                         }
                         return Ok(Some(Command::Exists(keys)));
@@ -2960,7 +2960,7 @@ fn parse_resp_array(
                             ])));
                         }
                         let mut keys = SmallVec::with_capacity(num_args - 1);
-                        for &(k_s, k_l) in offsets[1..num_args].iter() {
+                        for &(k_s, k_l) in &offsets[1..num_args] {
                             keys.push(frame.slice(k_s..k_s + k_l));
                         }
                         return Ok(Some(Command::Unlink(keys)));
