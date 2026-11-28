@@ -634,7 +634,7 @@ fn encode_register(buf: &mut Vec<u8>, key: &[u8], r: &LwwRegister) {
     put_bytes(buf, key);
     put_bytes(buf, &r.value);
     put_ts(buf, &r.timestamp);
-    buf.push(if r.tombstone { 1 } else { 0 });
+    buf.push(u8::from(r.tombstone));
 }
 
 fn encode_counter(buf: &mut Vec<u8>, key: &[u8], c: &PnCounter) {

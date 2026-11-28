@@ -3842,7 +3842,7 @@ pub fn execute_local_command(
                     Ok(bools) => {
                         out.extend_from_slice(format!("*{}\r\n", bools.len()).as_bytes());
                         for b in bools {
-                            write_resp_integer(out, if b { 1 } else { 0 });
+                            write_resp_integer(out, i64::from(b));
                         }
                     }
                     Err(err) => {
@@ -3910,7 +3910,7 @@ pub fn execute_local_command(
                                 }
                             }
                         }
-                        write_resp_integer(out, if res.moved { 1 } else { 0 });
+                        write_resp_integer(out, i64::from(res.moved));
                     }
                     Err(err) => {
                         write_resp_err(out, err);
@@ -5845,7 +5845,7 @@ pub fn execute_local_command(
                 // Even a re-add changes the set: it adds another tag.
                 let added = db.crdt_sadd(key.clone(), member.clone());
                 record_crdt_effect!(db.crdt_store.set_member_payload(key, member));
-                write_resp_integer(out, if added { 1 } else { 0 });
+                write_resp_integer(out, i64::from(added));
                 false
             }
             Command::CrdtSmembers(key) => {

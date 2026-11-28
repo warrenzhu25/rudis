@@ -884,7 +884,7 @@ pub(super) async fn execute_command_inner(
             }
             let count = if keys.len() == 1 {
                 let deleted = router.del(keys[0].clone()).await;
-                if deleted { 1 } else { 0 }
+                usize::from(deleted)
             } else {
                 router.del_keys(keys.to_vec()).await
             };
@@ -937,7 +937,7 @@ pub(super) async fn execute_command_inner(
                 };
                 crate::server_stats::note_key_lookup(exists);
                 record_client_read(router.port, client_id, keys[0].as_ref());
-                write_resp_integer(out, if exists { 1 } else { 0 });
+                write_resp_integer(out, i64::from(exists));
                 return false;
             }
             let (local, remote) = router.group_keys_by_shard(&keys);
@@ -7802,7 +7802,7 @@ pub(super) async fn execute_command_inner(
         }
         Command::Sticky(key) => {
             let sticky = router.is_sticky(&key).await;
-            write_resp_integer(out, if sticky { 1 } else { 0 });
+            write_resp_integer(out, i64::from(sticky));
             false
         }
         Command::MemcachedSet {

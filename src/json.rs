@@ -538,13 +538,7 @@ impl JsonStore {
     pub fn json_del(&mut self, key: &[u8], path: Option<&str>) -> usize {
         let key_bytes = Bytes::copy_from_slice(key);
         match path {
-            None | Some("$") | Some(".") => {
-                if self.docs.remove(&key_bytes).is_some() {
-                    1
-                } else {
-                    0
-                }
-            }
+            None | Some("$") | Some(".") => usize::from(self.docs.remove(&key_bytes).is_some()),
             Some(p) => {
                 if let Some(doc) = self.docs.get_mut(&key_bytes) {
                     delete_json_path(doc, p)

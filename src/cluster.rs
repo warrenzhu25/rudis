@@ -2725,8 +2725,8 @@ impl ClusterHub {
         }
 
         let nodes = self.nodes.read();
-        let mut masters_count = if is_master { 1 } else { 0 };
-        let mut replicas_count = if is_master { 0 } else { 1 };
+        let mut masters_count = usize::from(is_master);
+        let mut replicas_count = usize::from(!is_master);
 
         if is_cluster && nodes.is_empty() && num_shards > 1 {
             masters_count = num_shards;

@@ -7004,7 +7004,7 @@ impl RudisTable {
         let (delta_ms, at) = if is_at {
             let at = (expire_ms > 0).then(|| unix_ms_to_instant(expire_ms as u64, now, now_unix));
             let past = at.is_none_or(|at| at <= now);
-            (if past { 0 } else { 1 }, at)
+            (i64::from(!past), at)
         } else {
             (expire_ms, None)
         };
@@ -10037,7 +10037,7 @@ impl RudisTable {
                             return Ok(1);
                         }
                         set => {
-                            let added = if set.insert_slice(member) { 1 } else { 0 };
+                            let added = usize::from(set.insert_slice(member));
                             if added > 0 {
                                 self.data_bytes += 32;
                             }
@@ -10097,7 +10097,7 @@ impl RudisTable {
                 match &mut entry.val {
                     RudisValue::Set(set) => {
                         if members.len() == 1 {
-                            let added = if set.insert_slice(&members[0]) { 1 } else { 0 };
+                            let added = usize::from(set.insert_slice(&members[0]));
                             if added > 0 {
                                 self.data_bytes += 32;
                             }
@@ -13800,7 +13800,7 @@ impl RudisTable {
                 }
                 if stream.last_id == StreamId::default() && stream.entries.is_empty() {
                     let ms = now_ms;
-                    let seq = if ms == 0 { 1 } else { 0 };
+                    let seq = u64::from(ms == 0);
                     StreamId::new(ms, seq)
                 } else if now_ms > stream.last_id.ms {
                     StreamId::new(now_ms, 0)
@@ -13825,7 +13825,7 @@ impl RudisTable {
                 }
                 let seq = if ms == stream.last_id.ms {
                     if stream.last_id == StreamId::default() && stream.entries.is_empty() {
-                        if ms == 0 { 1 } else { 0 }
+                        u64::from(ms == 0)
                     } else {
                         if stream.last_id.seq == u64::MAX {
                             return Err(
@@ -13835,7 +13835,7 @@ impl RudisTable {
                         stream.last_id.seq + 1
                     }
                 } else {
-                    if ms == 0 { 1 } else { 0 }
+                    u64::from(ms == 0)
                 };
                 StreamId::new(ms, seq)
             }
