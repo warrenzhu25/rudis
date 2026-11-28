@@ -1211,7 +1211,7 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                             let mut cold_gets: smallvec::SmallVec<[(usize, bytes::Bytes); 8]> =
                                 smallvec::SmallVec::new();
                             let slow_threshold = crate::connection::batch_slow_threshold();
-                            for item in items.iter() {
+                            for item in &items {
                                 // Iterated in place: the owner drops the commands when it takes the
                                 // batch back, so their keys' refcounts (shared with its read buffer)
                                 // never bounce to this core.

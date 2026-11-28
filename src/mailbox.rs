@@ -371,7 +371,7 @@ impl ScatterMgetDescriptor {
     pub fn into_results_prefix(&self, total_keys: usize) -> Vec<Option<Bytes>> {
         let n = total_keys.min(self.results.len());
         let mut out = Vec::with_capacity(n);
-        for cell in self.results[..n].iter() {
+        for cell in &self.results[..n] {
             // SAFETY: Called by the coordinator after `wait_completed`, so every remote
             // write happened-before this read and no shard touches the slots anymore.
             out.push(unsafe { (*cell.get()).take() });
@@ -382,7 +382,7 @@ impl ScatterMgetDescriptor {
     #[inline(always)]
     pub fn take_recycled_keys(&self) -> Vec<Vec<(usize, Bytes)>> {
         let mut out = Vec::with_capacity(self.recycled_keys.len());
-        for cell in self.recycled_keys.iter() {
+        for cell in &self.recycled_keys {
             // SAFETY: Called by the coordinator after `wait_completed`; no remote shard
             // writes `recycled_keys` anymore.
             out.push(unsafe { std::mem::take(&mut *cell.get()) });
@@ -498,7 +498,7 @@ impl ScatterMsetDescriptor {
     #[inline(always)]
     pub fn take_recycled_pairs(&self) -> Vec<Vec<(Bytes, Bytes)>> {
         let mut out = Vec::with_capacity(self.recycled_pairs.len());
-        for cell in self.recycled_pairs.iter() {
+        for cell in &self.recycled_pairs {
             // SAFETY: Called by the coordinator after `wait_completed`; no remote shard
             // writes `recycled_pairs` anymore.
             out.push(unsafe { std::mem::take(&mut *cell.get()) });

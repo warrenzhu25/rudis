@@ -315,7 +315,7 @@ pub fn hll_compute_card(regs: &[u8; 16384]) -> u64 {
     const Q: usize = 64 - 14;
     const ALPHA_INF: f64 = 0.721_347_520_444_481_7;
     let mut histo = [0u32; 64];
-    for &val in regs.iter() {
+    for &val in regs {
         histo[(val & 63) as usize] += 1;
     }
     let mut z = M * hll_tau((M - histo[Q + 1] as f64) / M);

@@ -2562,7 +2562,7 @@ pub fn touch_watched_key_in_db(port: u16, db: usize, key: &[u8]) {
     let map = WATCHED_KEYS.read();
     if let Some(port_map) = map.get(&port) {
         let mut tainted = None;
-        for ((w_db, w_key), clients) in port_map.iter() {
+        for ((w_db, w_key), clients) in port_map {
             if *w_db == db && w_key.as_ref() == key {
                 let t = tainted.get_or_insert_with(|| CLIENT_WATCH_TAINTED.write());
                 for &cid in clients {
@@ -2699,7 +2699,7 @@ pub fn touch_watched_keys_on_swapdb(port: u16, db1: usize, db2: usize) {
     let map = WATCHED_KEYS.read();
     if let Some(port_map) = map.get(&port) {
         let mut tainted = CLIENT_WATCH_TAINTED.write();
-        for ((w_db, _), clients) in port_map.iter() {
+        for ((w_db, _), clients) in port_map {
             if *w_db == db1 || *w_db == db2 {
                 for &cid in clients {
                     tainted.insert((port, cid), true);
@@ -2717,7 +2717,7 @@ pub fn touch_watched_keys_on_flushdb(port: u16, db: usize) {
     let map = WATCHED_KEYS.read();
     if let Some(port_map) = map.get(&port) {
         let mut tainted = CLIENT_WATCH_TAINTED.write();
-        for ((w_db, _), clients) in port_map.iter() {
+        for ((w_db, _), clients) in port_map {
             if *w_db == db {
                 for &cid in clients {
                     tainted.insert((port, cid), true);
@@ -2735,7 +2735,7 @@ pub fn touch_watched_keys_on_flushall(port: u16) {
     let map = WATCHED_KEYS.read();
     if let Some(port_map) = map.get(&port) {
         let mut tainted = CLIENT_WATCH_TAINTED.write();
-        for (_, clients) in port_map.iter() {
+        for (_, clients) in port_map {
             for &cid in clients {
                 tainted.insert((port, cid), true);
             }
@@ -2752,7 +2752,7 @@ pub fn touch_watched_key_any_port(key: &[u8]) {
     let map = WATCHED_KEYS.read();
     let mut tainted = CLIENT_WATCH_TAINTED.write();
     for (&port, port_map) in map.iter() {
-        for ((w_db, w_key), clients) in port_map.iter() {
+        for ((w_db, w_key), clients) in port_map {
             if *w_db == cur_db && w_key.as_ref() == key {
                 for &cid in clients {
                     tainted.insert((port, cid), true);
@@ -2885,7 +2885,7 @@ pub fn broadcast_monitor(port: u16, source_addr: &str, argv: &[Bytes]) {
     );
     for arg in argv {
         line.push_str(" \"");
-        for &b in arg.iter() {
+        for &b in arg {
             match b {
                 b'\\' => line.push_str("\\\\"),
                 b'"' => line.push_str("\\\""),
@@ -9950,7 +9950,7 @@ async fn handle_bzpop(
         let hub_arc = crate::block::get_block_hub_for_port(router.port);
         let mut hub = hub_arc.lock();
         hub.register_blocked_zset_client(client_id, tx.clone());
-        for k in keys.iter() {
+        for k in &keys {
             hub.register_zset_waiter(client_id, k.clone(), pop_type, 1, false, tx.clone());
         }
     }

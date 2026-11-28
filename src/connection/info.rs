@@ -435,7 +435,7 @@ pub(crate) async fn info_reply(router: &Router, section: Option<Bytes>, out: &mu
                     // Only fan out when the section is requested.
                     let stats_by_db = router.keyspace_stats_by_db().await;
                     acc.push_str("# Keyspace\r\n");
-                    for (&db_idx, &(keys, expires, subexpiry)) in stats_by_db.iter() {
+                    for (&db_idx, &(keys, expires, subexpiry)) in &stats_by_db {
                         if keys > 0 {
                             acc.push_str(&format!(
                                 "db{}:keys={},expires={},avg_ttl=0,subexpiry={}\r\n",

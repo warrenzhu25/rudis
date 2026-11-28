@@ -867,7 +867,7 @@ impl PartialEq for RudisSet {
                 .all(|m| b.iter().any(|x| x.hash == m.hash && x.member == m.member)),
             (RudisSet::Full(a), RudisSet::Full(b)) => a == b,
             _ => {
-                for m in self.iter() {
+                for m in self {
                     if !other.contains(m) {
                         return false;
                     }
@@ -3218,7 +3218,7 @@ impl RudisFlatTable {
             let mut single = RawSegment::new(target_cap, 0);
             single.data_est = self.segments.iter().map(|s| s.data_est).sum();
             single.reserve_entries_exact(self.items);
-            for seg in self.segments.iter_mut() {
+            for seg in &mut self.segments {
                 for (entry, access) in seg.drain_entries() {
                     let h = mix_hash(hash_key(&entry.key));
                     single.insert_migrated(entry, h, access);
@@ -3235,7 +3235,7 @@ impl RudisFlatTable {
             self.recompute_seg_heap_bytes();
             before_cap.saturating_sub(self.capacity)
         } else if has_del {
-            for seg in self.segments.iter_mut() {
+            for seg in &mut self.segments {
                 if seg.ctrl.contains(&DELETED) {
                     let cap = seg.capacity;
                     seg.rebuild(cap);
@@ -3369,7 +3369,7 @@ impl RudisFlatTable {
         }
         kept.shrink_to_fit();
         self.segments = kept;
-        for slot in self.directory.iter_mut() {
+        for slot in &mut self.directory {
             *slot = remap[*slot as usize];
         }
         self.layout_epoch += 1;
@@ -10473,7 +10473,7 @@ impl RudisTable {
         sets.sort_by_key(|s| s.len());
         let first = &sets[0];
         let mut result = Vec::new();
-        for m in first.iter() {
+        for m in first {
             if sets[1..].iter().all(|s| s.contains(m.as_ref())) {
                 result.push(Bytes::copy_from_slice(m));
             }
@@ -10547,7 +10547,7 @@ impl RudisTable {
         }
         let first = first_set.unwrap();
         let mut diff = Vec::new();
-        for m in first.iter() {
+        for m in &first {
             if !other_sets.iter().any(|s| s.contains(m.as_ref())) {
                 diff.push(Bytes::copy_from_slice(m));
             }
@@ -10634,7 +10634,7 @@ impl RudisTable {
             return Ok(if limit > 0 { len.min(limit) } else { len });
         }
         let mut count = 0;
-        for m in first.iter() {
+        for m in first {
             let mh = hash64(m);
             if rest.iter().all(|s| s.contains_with_hash(m.as_ref(), mh)) {
                 count += 1;
@@ -10681,7 +10681,7 @@ impl RudisTable {
         }
         let mut union_set: hashbrown::HashSet<&[u8]> = hashbrown::HashSet::new();
         for s in sets {
-            for m in s.iter() {
+            for m in s {
                 union_set.insert(m.as_ref());
                 if limit > 0 && union_set.len() >= limit {
                     return Ok(limit);
@@ -11364,7 +11364,7 @@ impl RudisTable {
         let mut count = 0;
         match collections[0] {
             SetOrZSetRef::Set(s) => {
-                for m in s.iter() {
+                for m in s {
                     let mh = hash64(m);
                     if rest.iter().all(|c| c.contains_with_hash(m.as_ref(), mh)) {
                         count += 1;

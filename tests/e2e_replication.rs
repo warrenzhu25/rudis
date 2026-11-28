@@ -5895,7 +5895,7 @@ fn test_streamed_full_sync_e2e() {
             .collect();
         let mut i = 0u64;
         while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
-            for p in probes.iter_mut() {
+            for p in &mut probes {
                 let t = std::time::Instant::now();
                 assert_eq!(send_and_read_reply(p, b"PING\r\n"), "+PONG\r\n");
                 let dt = t.elapsed();
@@ -6787,7 +6787,7 @@ fn test_failover_command_switches_master_and_replica_e2e() {
     // SAFETY: as above.
     unsafe { libc::kill(nodes[0].id() as libc::pid_t, libc::SIGCONT) };
 
-    for n in nodes.iter_mut() {
+    for n in &mut nodes {
         let _ = n.kill();
         let _ = n.wait();
     }
