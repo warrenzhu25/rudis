@@ -1,3 +1,4 @@
+use crate::errors;
 use bytes::Bytes;
 use fxhash::hash64;
 use hashbrown::HashMap;
@@ -4391,7 +4392,7 @@ impl RudisTable {
                 RudisValue::String(b) => Ok(Some(b.to_bytes())),
                 RudisValue::Int(n) => Ok(Some(Self::format_i64(*n))),
                 RudisValue::HyperLogLog(regs) => Ok(Some(Bytes::copy_from_slice(&regs[..]))),
-                _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                _ => Err(errors::WRONGTYPE),
             };
             if !crate::connection::CLIENT_NO_TOUCH.get() {
                 self.table.touch_slot(idx);
@@ -4458,7 +4459,7 @@ impl RudisTable {
                 // reads (strings and ints, HyperLogLogs) are; any other is a
                 // wrong type, as in RAM.
                 RudisValue::Tiered(ptr) if matches!(ptr.value_type, 0 | 5) => Ok(None),
-                _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                _ => Err(errors::WRONGTYPE),
             };
             if !crate::connection::CLIENT_NO_TOUCH.get() {
                 self.table.touch_slot(idx);
@@ -4502,7 +4503,7 @@ impl RudisTable {
                     crate::connection::write_resp_bulk(out, &regs[..]);
                     Ok(true)
                 }
-                _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                _ => Err(errors::WRONGTYPE),
             };
             if !crate::connection::CLIENT_NO_TOUCH.get() {
                 self.table.touch_slot(idx);
@@ -4849,8 +4850,8 @@ impl RudisTable {
                         return Ok(nv);
                     }
                     RudisValue::String(b) => {
-                        let current = Self::parse_i64_bytes(&b.view())
-                            .ok_or("value is not an integer or out of range")?;
+                        let current =
+                            Self::parse_i64_bytes(&b.view()).ok_or(errors::NOT_INTEGER)?;
                         let nv = current
                             .checked_add(delta)
                             .ok_or("increment or decrement would overflow")?;
@@ -4858,9 +4859,7 @@ impl RudisTable {
                         return Ok(nv);
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             }
@@ -5811,7 +5810,7 @@ impl RudisTable {
                             self.data_bytes.saturating_sub(old_key) + new_val + new_key;
                         Ok(Some(prev))
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(None)
@@ -5833,9 +5832,7 @@ impl RudisTable {
                     RudisValue::String(s) => s.to_bytes(),
                     RudisValue::Int(n) => Self::format_i64(*n),
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 };
                 self.del_with_hash(key, h);
@@ -5883,7 +5880,7 @@ impl RudisTable {
                         entry.val = RudisValue::String(CompactStr::from(combined));
                         Ok(len)
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 let new_val = Bytes::copy_from_slice(val_to_append);
@@ -5913,7 +5910,7 @@ impl RudisTable {
                         let hll_bytes = crate::hll::hll_create_from_regs(regs, None);
                         Ok(hll_bytes.len())
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(0)
@@ -5976,9 +5973,7 @@ impl RudisTable {
                         return Self::slice_range(&hll_bytes, start, end);
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 };
                 return Self::slice_range(slice, start, end);
@@ -6007,9 +6002,7 @@ impl RudisTable {
                 RudisValue::Int(n) => Self::format_i64(*n).to_vec(),
                 RudisValue::HyperLogLog(regs) => crate::hll::hll_create_from_regs(regs, None),
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             };
             if offset > bytes.len() {
@@ -6056,9 +6049,7 @@ impl RudisTable {
                 }
                 RudisValue::Int(n) => *n as f64,
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             };
             let new_val = curr + delta;
@@ -6108,9 +6099,7 @@ impl RudisTable {
                         (true, entry.expire_at(), Some(idx))
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -6690,9 +6679,7 @@ impl RudisTable {
                         return Ok(map.insert(field, val) as usize);
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             }
@@ -6784,9 +6771,7 @@ impl RudisTable {
                         return Ok(added);
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             }
@@ -6872,9 +6857,7 @@ impl RudisTable {
                     return Ok(1);
                 }
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             }
         }
@@ -7011,7 +6994,7 @@ impl RudisTable {
         };
         match &entry.val {
             RudisValue::SmallHash(_) | RudisValue::Hash(_) => {}
-            _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => return Err(errors::WRONGTYPE),
         }
 
         let (now, now_unix) = crate::clock::now_pair();
@@ -7129,7 +7112,7 @@ impl RudisTable {
         };
         match &entry.val {
             RudisValue::SmallHash(_) | RudisValue::Hash(_) => {}
-            _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => return Err(errors::WRONGTYPE),
         }
 
         let (now, now_unix) = crate::clock::now_pair();
@@ -7180,7 +7163,7 @@ impl RudisTable {
         };
         match &entry.val {
             RudisValue::SmallHash(_) | RudisValue::Hash(_) => {}
-            _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => return Err(errors::WRONGTYPE),
         }
 
         let mut results = Vec::with_capacity(fields.len());
@@ -7248,7 +7231,7 @@ impl RudisTable {
                     }
                 }
             }
-            _ => return Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => return Err(errors::WRONGTYPE),
         }
 
         if existing_fields.is_empty() {
@@ -7361,9 +7344,7 @@ impl RudisTable {
                         }
                     },
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else if condition == crate::resp::HsetexCondition::Fxx {
@@ -7453,9 +7434,7 @@ impl RudisTable {
             return Err("NOGROUP No such key or consumer group".to_string());
         };
         let RudisValue::Stream(stream) = &mut entry.val else {
-            return Err(
-                "WRONGTYPE Operation against a key holding the wrong kind of value".to_string(),
-            );
+            return Err(errors::WRONGTYPE.to_string());
         };
         let Some(grp) = stream.groups.get_mut(group) else {
             return Err("NOGROUP No such key or consumer group".to_string());
@@ -7588,9 +7567,7 @@ impl RudisTable {
             return Err("NOGROUP No such key or consumer group".to_string());
         };
         let RudisValue::Stream(stream) = &mut entry.val else {
-            return Err(
-                "WRONGTYPE Operation against a key holding the wrong kind of value".to_string(),
-            );
+            return Err(errors::WRONGTYPE.to_string());
         };
         let Some(grp) = stream.groups.get_mut(group) else {
             return Err("NOGROUP No such key or consumer group".to_string());
@@ -7775,7 +7752,7 @@ impl RudisTable {
             match &entry.val {
                 RudisValue::SmallHash(pairs) => Ok(pairs.get(field).map(Bytes::copy_from_slice)),
                 RudisValue::Hash(map) => Ok(map.get(field).map(Bytes::copy_from_slice)),
-                _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                _ => Err(errors::WRONGTYPE),
             }
         } else {
             Ok(None)
@@ -7827,7 +7804,7 @@ impl RudisTable {
                     }
                     Ok(crate::shard::CompactResp::NULL)
                 }
-                _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                _ => Err(errors::WRONGTYPE),
             }
         } else {
             crate::server_stats::note_key_lookup(false);
@@ -7876,7 +7853,7 @@ impl RudisTable {
                     }
                     Ok(())
                 }
-                _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                _ => Err(errors::WRONGTYPE),
             }
         } else {
             crate::connection::write_resp_null(out);
@@ -7918,7 +7895,7 @@ impl RudisTable {
                                 .map(Bytes::copy_from_slice)
                         })
                         .collect()),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(vec![None; fields.len()])
@@ -7985,7 +7962,7 @@ impl RudisTable {
                     }
                     Ok(crate::shard::CompactResp::from_vec(std::mem::take(out)))
                 }
-                _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                _ => Err(errors::WRONGTYPE),
             }
         } else {
             crate::server_stats::note_key_lookup(false);
@@ -8038,9 +8015,7 @@ impl RudisTable {
                         (c, map.is_empty())
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -8130,7 +8105,7 @@ impl RudisTable {
                 match &entry.val {
                     RudisValue::SmallHash(pairs) => Ok(pairs.iter().any(|(k, _)| k == field)),
                     RudisValue::Hash(map) => Ok(map.contains_key(field)),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(false)
@@ -8153,7 +8128,7 @@ impl RudisTable {
                 match &entry.val {
                     RudisValue::SmallHash(pairs) => Ok(pairs.len()),
                     RudisValue::Hash(map) => Ok(map.len()),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(0)
@@ -8186,7 +8161,7 @@ impl RudisTable {
                         .filter(|(k, _)| !hidden.hides(k))
                         .map(|(k, v)| (Bytes::copy_from_slice(k), Bytes::copy_from_slice(v)))
                         .collect()),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(Vec::new())
@@ -8219,7 +8194,7 @@ impl RudisTable {
                         .filter(|k| !hidden.hides(k))
                         .map(Bytes::copy_from_slice)
                         .collect()),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(Vec::new())
@@ -8252,7 +8227,7 @@ impl RudisTable {
                         .filter(|(k, _)| !hidden.hides(k))
                         .map(|(_, v)| Bytes::copy_from_slice(v))
                         .collect()),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(Vec::new())
@@ -8284,7 +8259,7 @@ impl RudisTable {
                             Ok(0)
                         }
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(0)
@@ -8335,9 +8310,7 @@ impl RudisTable {
                             (results, deleted_fields, map.is_empty())
                         }
                         _ => {
-                            return Err(
-                                "WRONGTYPE Operation against a key holding the wrong kind of value",
-                            );
+                            return Err(errors::WRONGTYPE);
                         }
                     }
                 } else {
@@ -8449,9 +8422,7 @@ impl RudisTable {
                     return Ok(new_val);
                 }
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             }
         }
@@ -8530,9 +8501,7 @@ impl RudisTable {
                     return Ok(new_val);
                 }
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             }
         }
@@ -8572,9 +8541,7 @@ impl RudisTable {
                         .map(|(k, v)| (Bytes::copy_from_slice(k), Bytes::copy_from_slice(v)))
                         .collect(),
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -8648,9 +8615,7 @@ impl RudisTable {
                         .map(|(k, v)| (Bytes::copy_from_slice(k), Bytes::copy_from_slice(v)))
                         .collect(),
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -8751,9 +8716,7 @@ impl RudisTable {
                         return Ok(deque.len());
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             }
@@ -8842,9 +8805,7 @@ impl RudisTable {
                         return Ok(deque.len());
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             }
@@ -8891,9 +8852,7 @@ impl RudisTable {
                         return Ok(deque.len());
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             }
@@ -8922,9 +8881,7 @@ impl RudisTable {
                         return Ok(deque.len());
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             }
@@ -8995,9 +8952,7 @@ impl RudisTable {
                     deque.is_empty()
                 }
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             };
 
@@ -9088,9 +9043,7 @@ impl RudisTable {
                     deque.is_empty()
                 }
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             };
 
@@ -9164,9 +9117,7 @@ impl RudisTable {
                     (val, empty)
                 }
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             };
 
@@ -9224,9 +9175,7 @@ impl RudisTable {
                     (val, empty)
                 }
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             };
 
@@ -9264,9 +9213,7 @@ impl RudisTable {
                         (res, empty)
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -9303,9 +9250,7 @@ impl RudisTable {
                         (res, empty)
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -9330,7 +9275,7 @@ impl RudisTable {
             if let Some(entry) = self.table.get_slot(idx) {
                 match &entry.val {
                     RudisValue::List(deque) => Ok(deque.len()),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(0)
@@ -9357,7 +9302,7 @@ impl RudisTable {
                             Ok(None)
                         }
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(None)
@@ -9403,7 +9348,7 @@ impl RudisTable {
                             .collect();
                         Ok(res)
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(Vec::new())
@@ -9464,9 +9409,7 @@ impl RudisTable {
                     return Ok(crate::shard::CompactResp::from_vec(std::mem::take(out)));
                 }
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             }
         }
@@ -9518,9 +9461,7 @@ impl RudisTable {
                     return Ok(());
                 }
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             }
         }
@@ -9559,9 +9500,7 @@ impl RudisTable {
                         }
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -9591,7 +9530,7 @@ impl RudisTable {
                         deque.set(actual as usize, &element);
                         Ok(())
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Err("ERR no such key")
@@ -9648,9 +9587,7 @@ impl RudisTable {
                         (removed, deque.is_empty())
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -9732,7 +9669,7 @@ impl RudisTable {
                         }
                         Ok(matches)
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(Vec::new())
@@ -9766,7 +9703,7 @@ impl RudisTable {
                             Ok(-1)
                         }
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(0)
@@ -9800,7 +9737,7 @@ impl RudisTable {
             && let Some(entry) = self.table.get_slot(dst_idx)
             && !matches!(entry.val, RudisValue::List(_))
         {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
+            return Err(errors::WRONGTYPE);
         }
 
         let (popped, is_empty) = match self.get_slot_mut_warm(src_idx) {
@@ -9813,9 +9750,7 @@ impl RudisTable {
                     (elem, deque.is_empty())
                 }
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             },
             None => return Ok(None),
@@ -9845,9 +9780,7 @@ impl RudisTable {
                     return Ok(Some(val));
                 }
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             }
         }
@@ -9884,7 +9817,7 @@ impl RudisTable {
             && let Some(entry) = self.table.get_slot(dst_idx)
             && !matches!(entry.val, RudisValue::List(_))
         {
-            return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
+            return Err(errors::WRONGTYPE);
         }
 
         // 2. Source lookup
@@ -9903,9 +9836,7 @@ impl RudisTable {
             Some(entry) => match &entry.val {
                 RudisValue::List(deque) => deque.len(),
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             },
             None => return Ok(None),
@@ -10020,9 +9951,7 @@ impl RudisTable {
                     return Ok(Some(vals));
                 }
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             }
         }
@@ -10116,9 +10045,7 @@ impl RudisTable {
                         }
                     },
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             }
@@ -10188,9 +10115,7 @@ impl RudisTable {
                         return Ok(added);
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             }
@@ -10274,9 +10199,7 @@ impl RudisTable {
                         (c, empty)
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -10306,7 +10229,7 @@ impl RudisTable {
             if let Some(entry) = self.table.get_slot(idx) {
                 match &entry.val {
                     RudisValue::Set(set) => Ok(set.to_vec()),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(Vec::new())
@@ -10332,7 +10255,7 @@ impl RudisTable {
                     let m_hash = hash64(member);
                     Ok(set.contains_with_hash(member, m_hash))
                 }
-                _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                _ => Err(errors::WRONGTYPE),
             }
         } else {
             Ok(false)
@@ -10376,7 +10299,7 @@ impl RudisTable {
                         Ok(crate::shard::CompactResp::INT_0)
                     }
                 }
-                _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                _ => Err(errors::WRONGTYPE),
             }
         } else {
             crate::server_stats::note_key_lookup(false);
@@ -10411,7 +10334,7 @@ impl RudisTable {
                     }
                     Ok(())
                 }
-                _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                _ => Err(errors::WRONGTYPE),
             }
         } else {
             out.extend_from_slice(b":0\r\n");
@@ -10428,7 +10351,7 @@ impl RudisTable {
             if let Some(entry) = self.table.get_slot(idx) {
                 match &entry.val {
                     RudisValue::Set(set) => Ok(set.len()),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(0)
@@ -10461,9 +10384,7 @@ impl RudisTable {
                         (elem, set.is_empty())
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -10503,9 +10424,7 @@ impl RudisTable {
                         (res, empty)
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -10538,9 +10457,7 @@ impl RudisTable {
                     match &entry.val {
                         RudisValue::Set(s) => sets.push((**s).clone()),
                         _ => {
-                            return Err(
-                                "WRONGTYPE Operation against a key holding the wrong kind of value",
-                            );
+                            return Err(errors::WRONGTYPE);
                         }
                     }
                 } else {
@@ -10580,9 +10497,7 @@ impl RudisTable {
                             }
                         }
                         _ => {
-                            return Err(
-                                "WRONGTYPE Operation against a key holding the wrong kind of value",
-                            );
+                            return Err(errors::WRONGTYPE);
                         }
                     }
                 }
@@ -10617,9 +10532,7 @@ impl RudisTable {
                             }
                         }
                         _ => {
-                            return Err(
-                                "WRONGTYPE Operation against a key holding the wrong kind of value",
-                            );
+                            return Err(errors::WRONGTYPE);
                         }
                     }
                 } else if i == 0 {
@@ -10688,9 +10601,7 @@ impl RudisTable {
                 }
                 if let Some(entry) = self.table.get_slot(idx) {
                     if !matches!(entry.val, RudisValue::Set(_)) {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                     slot_indices.push(idx);
                 } else {
@@ -10749,9 +10660,7 @@ impl RudisTable {
                 }
                 if let Some(entry) = self.table.get_slot(idx) {
                     if !matches!(entry.val, RudisValue::Set(_)) {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                     slot_indices.push(idx);
                 }
@@ -10796,9 +10705,7 @@ impl RudisTable {
                 }
                 if let Some(entry) = self.table.get_slot(idx) {
                     if !matches!(entry.val, RudisValue::Set(_)) {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                     if i == 0 {
                         first_slot = Some(idx);
@@ -10858,7 +10765,7 @@ impl RudisTable {
                     RudisValue::Set(set) => {
                         Ok(members.iter().map(|m| set.contains(m.as_ref())).collect())
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(vec![false; members.len()])
@@ -10909,7 +10816,7 @@ impl RudisTable {
                     }
                     Ok(crate::shard::CompactResp::from_vec(std::mem::take(out)))
                 }
-                _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                _ => Err(errors::WRONGTYPE),
             }
         } else {
             crate::server_stats::note_key_lookup(false);
@@ -10937,9 +10844,7 @@ impl RudisTable {
                 match &entry.val {
                     RudisValue::Set(set) => set.to_vec(),
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -11005,9 +10910,7 @@ impl RudisTable {
             match &entry.val {
                 RudisValue::Set(_) => {}
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             }
         }
@@ -11020,9 +10923,7 @@ impl RudisTable {
                 match &entry.val {
                     RudisValue::Set(_) => true,
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -11119,7 +11020,7 @@ impl RudisTable {
         let s = match &entry.val {
             RudisValue::Set(s) => s,
             _ => {
-                return Err("WRONGTYPE Operation against a key holding the wrong kind of value");
+                return Err(errors::WRONGTYPE);
             }
         };
 
@@ -11289,9 +11190,7 @@ impl RudisTable {
                             }
                         }
                         _ => {
-                            return Err(
-                                "WRONGTYPE Operation against a key holding the wrong kind of value",
-                            );
+                            return Err(errors::WRONGTYPE);
                         }
                     }
                 }
@@ -11345,9 +11244,7 @@ impl RudisTable {
                             }
                         }
                         _ => {
-                            return Err(
-                                "WRONGTYPE Operation against a key holding the wrong kind of value",
-                            );
+                            return Err(errors::WRONGTYPE);
                         }
                     }
                     key_maps.push(map);
@@ -11410,9 +11307,7 @@ impl RudisTable {
                 }
                 if let Some(entry) = self.table.get_slot(idx) {
                     if !matches!(entry.val, RudisValue::ZSet(_) | RudisValue::Set(_)) {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                     slot_indices.push(idx);
                 } else {
@@ -11545,9 +11440,7 @@ impl RudisTable {
                             }
                         }
                         _ => {
-                            return Err(
-                                "WRONGTYPE Operation against a key holding the wrong kind of value",
-                            );
+                            return Err(errors::WRONGTYPE);
                         }
                     }
                 } else if i == 0 {
@@ -11882,9 +11775,7 @@ impl RudisTable {
                         return Ok((ret_count, changed_count, new_score_incr));
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             }
@@ -11944,7 +11835,7 @@ impl RudisTable {
             if let Some(entry) = self.table.get_slot(idx) {
                 match &entry.val {
                     RudisValue::ZSet(zset) => Ok(zset.get_score(member)),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(None)
@@ -11963,7 +11854,7 @@ impl RudisTable {
             if let Some(entry) = self.table.get_slot(idx) {
                 match &entry.val {
                     RudisValue::ZSet(zset) => Ok(zset.len()),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(0)
@@ -11999,7 +11890,7 @@ impl RudisTable {
                             Ok(None)
                         }
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(None)
@@ -12025,7 +11916,7 @@ impl RudisTable {
             if let Some(entry) = self.table.get_slot(idx) {
                 match &entry.val {
                     RudisValue::ZSet(zset) => Ok(zset.count(min, min_inc, max, max_inc)),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(0)
@@ -12060,9 +11951,7 @@ impl RudisTable {
                         return Ok(new_score);
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             }
@@ -12092,7 +11981,7 @@ impl RudisTable {
             if let Some(entry) = self.table.get_slot(idx) {
                 match &entry.val {
                     RudisValue::ZSet(zset) => Ok(zset.range(opts)),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(Vec::new())
@@ -12203,9 +12092,7 @@ impl RudisTable {
                         }
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -12398,9 +12285,7 @@ impl RudisTable {
                     return Ok(());
                 }
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             }
         }
@@ -12460,9 +12345,7 @@ impl RudisTable {
                         (count, zset.is_empty())
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -12500,9 +12383,7 @@ impl RudisTable {
                         (popped, zset.is_empty())
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -12531,9 +12412,7 @@ impl RudisTable {
                         (popped, zset.is_empty())
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -12564,7 +12443,7 @@ impl RudisTable {
                     RudisValue::ZSet(zset) => {
                         Ok(members.iter().map(|m| zset.get_score(m.as_ref())).collect())
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(vec![None; members.len()])
@@ -12613,7 +12492,7 @@ impl RudisTable {
                     }
                     Ok(crate::shard::CompactResp::from_vec(std::mem::take(out)))
                 }
-                _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                _ => Err(errors::WRONGTYPE),
             }
         } else {
             crate::server_stats::note_key_lookup(false);
@@ -12642,9 +12521,7 @@ impl RudisTable {
                 match &entry.val {
                     RudisValue::ZSet(zset) => zset.to_vec(),
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -12707,7 +12584,7 @@ impl RudisTable {
                         }
                         Ok(removed)
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(0)
@@ -12740,7 +12617,7 @@ impl RudisTable {
                         }
                         Ok(removed)
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(0)
@@ -12771,7 +12648,7 @@ impl RudisTable {
                         }
                         Ok(removed)
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(0)
@@ -12795,7 +12672,7 @@ impl RudisTable {
             if let Some(entry) = self.table.get_slot(idx) {
                 match &entry.val {
                     RudisValue::ZSet(zset) => Ok(zset.lex_count(min, max)),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(0)
@@ -12821,9 +12698,7 @@ impl RudisTable {
                 match &entry.val {
                     RudisValue::ZSet(zset) => zset.to_vec(),
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             } else {
@@ -13028,9 +12903,7 @@ impl RudisTable {
                             return Ok((old_bit, changed));
                         }
                         _ => {
-                            return Err(
-                                "WRONGTYPE Operation against a key holding the wrong kind of value",
-                            );
+                            return Err(errors::WRONGTYPE);
                         }
                     }
                 }
@@ -13082,9 +12955,7 @@ impl RudisTable {
                         return Ok(bit);
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             }
@@ -13190,9 +13061,7 @@ impl RudisTable {
                         }
                     }
                 } else {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             }
         }
@@ -13306,9 +13175,7 @@ impl RudisTable {
                     }
                     return Ok(-1);
                 } else {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             }
         }
@@ -13336,9 +13203,7 @@ impl RudisTable {
                         current_vec = Self::format_i64(*n).to_vec();
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             }
@@ -13510,9 +13375,7 @@ impl RudisTable {
                         RudisValue::String(bytes) => bytes.to_vec(),
                         RudisValue::Int(n) => Self::format_i64(*n).to_vec(),
                         _ => {
-                            return Err(
-                                "WRONGTYPE Operation against a key holding the wrong kind of value",
-                            );
+                            return Err(errors::WRONGTYPE);
                         }
                     }
                 } else {
@@ -13627,7 +13490,7 @@ impl RudisTable {
                     *out = ones & !more_than_one;
                 }
             }
-            _ => return Err("syntax error"),
+            _ => return Err(errors::SYNTAX),
         }
 
         Ok(result)
@@ -13668,7 +13531,7 @@ impl RudisTable {
                         }
                         Ok(updated)
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 let bytes = if elements.is_empty() {
@@ -13716,7 +13579,7 @@ impl RudisTable {
                         Ok(count)
                     }
                     RudisValue::HyperLogLog(regs) => Ok(crate::hll::hll_compute_card(regs)),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(0)
@@ -13749,9 +13612,7 @@ impl RudisTable {
                             }
                         }
                         _ => {
-                            return Err(
-                                "WRONGTYPE Operation against a key holding the wrong kind of value",
-                            );
+                            return Err(errors::WRONGTYPE);
                         }
                     }
                 }
@@ -13776,9 +13637,7 @@ impl RudisTable {
                 }
                 RudisValue::HyperLogLog(_) => {}
                 _ => {
-                    return Err(
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    return Err(errors::WRONGTYPE);
                 }
             }
         }
@@ -13794,9 +13653,7 @@ impl RudisTable {
                     }
                     RudisValue::HyperLogLog(_) => {}
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             }
@@ -14251,9 +14108,7 @@ impl RudisTable {
                         return Ok(StreamAddResult::Added(final_id));
                     }
                     _ => {
-                        return Err(
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        return Err(errors::WRONGTYPE);
                     }
                 }
             }
@@ -14292,7 +14147,7 @@ impl RudisTable {
             if let Some(entry) = self.table.get_slot(idx) {
                 match &entry.val {
                     RudisValue::Stream(stream) => Ok(stream.len()),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(0)
@@ -14333,7 +14188,7 @@ impl RudisTable {
                         }
                         Ok(items)
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(Vec::new())
@@ -14374,7 +14229,7 @@ impl RudisTable {
                         }
                         Ok(items)
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(Vec::new())
@@ -14513,9 +14368,7 @@ impl RudisTable {
                             }
                         }
                         _ => {
-                            return Err(
-                                "WRONGTYPE Operation against a key holding the wrong kind of value",
-                            );
+                            return Err(errors::WRONGTYPE);
                         }
                     }
                 }
@@ -14544,7 +14397,7 @@ impl RudisTable {
                         }
                         Ok(count)
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(0)
@@ -14581,7 +14434,7 @@ impl RudisTable {
                         );
                         Ok(trimmed)
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Ok(0)
@@ -14624,7 +14477,7 @@ impl RudisTable {
                 }
                 Ok(())
             }
-            _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => Err(errors::WRONGTYPE),
         }
     }
 
@@ -14688,7 +14541,7 @@ impl RudisTable {
                 }
                 Ok(())
             }
-            _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => Err(errors::WRONGTYPE),
         }
     }
 
@@ -14942,7 +14795,7 @@ impl RudisTable {
                 s.record_idmp(pid, iid, stream_id, now_ms);
                 Ok(())
             }
-            _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => Err(errors::WRONGTYPE),
         }
     }
 
@@ -16053,7 +15906,7 @@ impl RudisTable {
                 stream.groups.insert(group, grp);
                 Ok(())
             }
-            _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => Err(errors::WRONGTYPE),
         }
     }
 
@@ -16066,7 +15919,7 @@ impl RudisTable {
             if let Some(entry) = self.table.get_slot_mut(idx) {
                 match &mut entry.val {
                     RudisValue::Stream(stream) => Ok(stream.groups.remove(group).is_some()),
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Err("ERR The XGROUP subcommand requires the key to exist")
@@ -16118,7 +15971,7 @@ impl RudisTable {
                         grp.entries_read = entries_read;
                         Ok(())
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Err("ERR The XGROUP subcommand requires the key to exist")
@@ -16165,7 +16018,7 @@ impl RudisTable {
                             Ok(true)
                         }
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Err("ERR The XGROUP subcommand requires the key to exist")
@@ -16203,7 +16056,7 @@ impl RudisTable {
                             Ok(None)
                         }
                     }
-                    _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                    _ => Err(errors::WRONGTYPE),
                 }
             } else {
                 Err("ERR The XGROUP subcommand requires the key to exist")
@@ -16493,7 +16346,7 @@ impl RudisTable {
                     Ok((results, consumer_created))
                 }
             }
-            _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => Err(errors::WRONGTYPE),
         }
     }
 
@@ -16571,7 +16424,7 @@ impl RudisTable {
                 }
                 Ok(count)
             }
-            _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => Err(errors::WRONGTYPE),
         }
     }
 
@@ -16642,7 +16495,7 @@ impl RudisTable {
                 }
                 Ok(acked)
             }
-            _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => Err(errors::WRONGTYPE),
         }
     }
 
@@ -16688,7 +16541,7 @@ impl RudisTable {
                 }
                 Ok((count, min_id, max_id, consumer_counts))
             }
-            _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => Err(errors::WRONGTYPE),
         }
     }
 
@@ -16757,7 +16610,7 @@ impl RudisTable {
                 }
                 Ok(results)
             }
-            _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => Err(errors::WRONGTYPE),
         }
     }
 
@@ -16813,7 +16666,7 @@ impl RudisTable {
                     idmp_maxsize,
                 })
             }
-            _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => Err(errors::WRONGTYPE),
         }
     }
 
@@ -16845,7 +16698,7 @@ impl RudisTable {
                 }
                 Ok(res)
             }
-            _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => Err(errors::WRONGTYPE),
         }
     }
 
@@ -16891,7 +16744,7 @@ impl RudisTable {
                 }
                 Ok(res)
             }
-            _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => Err(errors::WRONGTYPE),
         }
     }
 
@@ -17056,7 +16909,7 @@ impl RudisTable {
                     idmp_maxsize,
                 })
             }
-            _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            _ => Err(errors::WRONGTYPE),
         }
     }
 }

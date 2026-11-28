@@ -27,6 +27,7 @@ pub mod crdt;
 pub mod cycleclock;
 pub mod debug_cmd;
 pub mod digest;
+pub mod errors;
 pub mod geo;
 pub mod hll;
 pub mod hotkeys;

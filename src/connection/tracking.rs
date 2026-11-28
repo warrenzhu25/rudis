@@ -1,4 +1,5 @@
 use super::*;
+use crate::errors;
 
 #[allow(clippy::too_many_arguments)]
 pub fn register_client_tracking(
@@ -127,7 +128,7 @@ pub fn set_client_caching(
         );
     }
     let Some(yes) = yes_opt else {
-        return Err("syntax error");
+        return Err(errors::SYNTAX);
     };
     if yes && !tracker.optin {
         return Err("CLIENT CACHING YES is only valid when OPTIN is enabled");

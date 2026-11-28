@@ -1,3 +1,4 @@
+use crate::errors;
 use bytes::Bytes;
 use std::time::Duration;
 
@@ -4561,9 +4562,7 @@ impl ShardDb {
         is_redis_vset: bool,
     ) -> Result<bool, String> {
         if self.table.exists(index_name.as_bytes()) {
-            return Err(
-                "WRONGTYPE Operation against a key holding the wrong kind of value".to_string(),
-            );
+            return Err(errors::WRONGTYPE.to_string());
         }
         if vector.is_empty() {
             return Err("vector dimension must be greater than 0".to_string());
@@ -4681,9 +4680,7 @@ impl ShardDb {
         truth: bool,
     ) -> Result<Vec<(Bytes, f32, Option<String>)>, String> {
         if self.table.exists(index_name.as_bytes()) {
-            return Err(
-                "WRONGTYPE Operation against a key holding the wrong kind of value".to_string(),
-            );
+            return Err(errors::WRONGTYPE.to_string());
         }
         let Some(idx) = self.vector_indexes.get(index_name) else {
             return Ok(Vec::new());
@@ -4773,9 +4770,7 @@ impl ShardDb {
         attr: String,
     ) -> Result<bool, String> {
         if self.table.exists(index_name.as_bytes()) {
-            return Err(
-                "WRONGTYPE Operation against a key holding the wrong kind of value".to_string(),
-            );
+            return Err(errors::WRONGTYPE.to_string());
         }
         let Some(idx) = self.vector_indexes.get_mut(index_name) else {
             return Ok(false);
@@ -4797,9 +4792,7 @@ impl ShardDb {
         element: &Bytes,
     ) -> Result<Option<String>, String> {
         if self.table.exists(index_name.as_bytes()) {
-            return Err(
-                "WRONGTYPE Operation against a key holding the wrong kind of value".to_string(),
-            );
+            return Err(errors::WRONGTYPE.to_string());
         }
         let Some(idx) = self.vector_indexes.get(index_name) else {
             return Ok(None);

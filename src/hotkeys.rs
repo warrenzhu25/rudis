@@ -8,6 +8,7 @@
 //! command's CPU time and request bytes. While a session runs, commands
 //! take the per-command path (as for CLUSTER SLOT-STATS).
 
+use crate::errors;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -321,7 +322,7 @@ fn parse_start(port: u16, cluster_enabled: bool, args: &[Bytes]) -> Result<Sessi
                 slots = Some(list);
                 i += 2 + n;
             }
-            _ => return Err("syntax error".to_string()),
+            _ => return Err(errors::SYNTAX.to_string()),
         }
     }
     if !metrics {
