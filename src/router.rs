@@ -1,3 +1,4 @@
+use crate::errors;
 use bytes::Bytes;
 use smallvec::{SmallVec, smallvec};
 use std::cell::{Cell, RefCell};
@@ -187,7 +188,7 @@ pub struct MsetInFlight {
     notify_rx: flume::Receiver<()>,
 }
 
-const WRONGTYPE_ERR: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
+const WRONGTYPE_ERR: &str = errors::WRONGTYPE;
 /// Producer-side error when the RDB writer thread hung up; its own error wins.
 /// Removes a SAVE's images from every shard when the save ends early (an
 /// image left installed would keep taking pre-images of every write).
@@ -1923,7 +1924,7 @@ impl Router {
                         .unwrap_or_default();
                     Ok(("zset".to_string(), items))
                 }
-                _ => Err("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                _ => Err(errors::WRONGTYPE),
             }
         } else {
             let type_resp = self
@@ -1964,7 +1965,7 @@ impl Router {
                     .await;
                 Ok(("zset".to_string(), parse_resp_array_to_bytes(&zrange_resp)))
             } else {
-                Err("WRONGTYPE Operation against a key holding the wrong kind of value")
+                Err(errors::WRONGTYPE)
             }
         }
     }
@@ -3655,11 +3656,11 @@ impl Router {
             responder: tx,
         };
         if self.senders[target].send(msg).is_err() {
-            return b"-ERR internal shard routing error\r\n".to_vec();
+            return errors::SHARD_ROUTING_REPLY.to_vec();
         }
         rx.recv_async()
             .await
-            .unwrap_or_else(|_| b"-ERR internal shard routing error\r\n".to_vec())
+            .unwrap_or_else(|_| errors::SHARD_ROUTING_REPLY.to_vec())
     }
 
     pub async fn execute_remote(&self, target: usize, cmd: Command) -> Vec<u8> {
@@ -3709,7 +3710,7 @@ impl Router {
             }
             slot.into_vec()
         } else {
-            b"-ERR internal shard routing error\r\n".to_vec()
+            errors::SHARD_ROUTING_REPLY.to_vec()
         };
         self.remote_responder_pool.borrow_mut().push(responder);
         res
@@ -3807,7 +3808,7 @@ impl Router {
                 if *sent {
                     slot.into_vec()
                 } else {
-                    b"-ERR internal shard routing error\r\n".to_vec()
+                    errors::SHARD_ROUTING_REPLY.to_vec()
                 }
             })
             .collect();

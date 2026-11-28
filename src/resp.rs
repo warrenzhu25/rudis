@@ -1,3 +1,4 @@
+use crate::errors;
 use bytes::{Buf, Bytes, BytesMut};
 use smallvec::{SmallVec, smallvec};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -2513,7 +2514,7 @@ fn parse_failover(args: &[Bytes]) -> Result<Option<Command>, String> {
         std::str::from_utf8(b)
             .ok()
             .and_then(|s| s.parse::<i64>().ok())
-            .ok_or_else(|| "value is not an integer or out of range".to_string())
+            .ok_or_else(|| errors::NOT_INTEGER.to_string())
     };
     let mut request = crate::replication::FailoverRequest::default();
     let mut j = 1;
@@ -2536,7 +2537,7 @@ fn parse_failover(args: &[Bytes]) -> Result<Option<Command>, String> {
             request.force = true;
             j += 1;
         } else {
-            return Err("syntax error".to_string());
+            return Err(errors::SYNTAX.to_string());
         }
     }
     Ok(Some(Command::Failover {
@@ -2553,7 +2554,7 @@ fn parse_wait_timeout(arg: &[u8]) -> Result<u64, String> {
     let ms: i64 = std::str::from_utf8(arg)
         .ok()
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+        .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
     if ms < 0 {
         return Err("timeout is negative".to_string());
     }
@@ -3182,13 +3183,13 @@ fn parse_lmovem_trailer(args: &[Bytes]) -> Result<(LmovemMode, usize, LmovemOrde
         return Ok((LmovemMode::Count, 1, LmovemOrdering::Bulk));
     }
     if args.len() != 3 {
-        return Err("syntax error".to_string());
+        return Err(errors::SYNTAX.to_string());
     }
     let mode_str = String::from_utf8_lossy(&args[0]).to_uppercase();
     let mode = match mode_str.as_str() {
         "COUNT" => LmovemMode::Count,
         "EXACTLY" => LmovemMode::Exactly,
-        _ => return Err("syntax error".to_string()),
+        _ => return Err(errors::SYNTAX.to_string()),
     };
     let count_str =
         std::str::from_utf8(&args[1]).map_err(|_| "count should be greater than 0".to_string())?;
@@ -3202,7 +3203,7 @@ fn parse_lmovem_trailer(args: &[Bytes]) -> Result<(LmovemMode, usize, LmovemOrde
     let ordering = match order_str.as_str() {
         "OBO" => LmovemOrdering::Obo,
         "BULK" => LmovemOrdering::Bulk,
-        _ => return Err("syntax error".to_string()),
+        _ => return Err(errors::SYNTAX.to_string()),
     };
     Ok((mode, count_num as usize, ordering))
 }
@@ -3255,7 +3256,7 @@ fn parse_random_count(arg: &[u8]) -> Result<i64, String> {
     let c: i64 = std::str::from_utf8(arg)
         .ok()
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+        .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
     if c < -MAX_RANDOM_REPEATS {
         return Err("value is out of range".to_string());
     }
@@ -3458,12 +3459,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "EX" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let sec: i64 = std::str::from_utf8(&args[i + 1])
                             .ok()
                             .and_then(|s| s.parse().ok())
-                            .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                            .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                         let now_ms = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
@@ -3482,12 +3483,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "PX" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let ms: i64 = std::str::from_utf8(&args[i + 1])
                             .ok()
                             .and_then(|s| s.parse().ok())
-                            .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                            .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                         let now_ms = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
@@ -3504,12 +3505,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "EXAT" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let ts: i64 = std::str::from_utf8(&args[i + 1])
                             .ok()
                             .and_then(|s| s.parse().ok())
-                            .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                            .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                         if !((i64::MIN / 1000)..=(i64::MAX / 1000)).contains(&ts) {
                             return Err("invalid expire time in 'getex' command".to_string());
                         }
@@ -3527,12 +3528,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "PXAT" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let ts_ms: i64 = std::str::from_utf8(&args[i + 1])
                             .ok()
                             .and_then(|s| s.parse().ok())
-                            .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                            .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                         let now_unix_ms = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_millis() as i64)
@@ -3550,7 +3551,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         i += 1;
                     }
                     _ => {
-                        return Err("syntax error".to_string());
+                        return Err(errors::SYNTAX.to_string());
                     }
                 }
             }
@@ -3577,42 +3578,42 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "NX" => {
                         if condition != SetCondition::None {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         condition = SetCondition::Nx;
                         i += 1;
                     }
                     "XX" => {
                         if condition != SetCondition::None {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         condition = SetCondition::Xx;
                         i += 1;
                     }
                     "IFEQ" => {
                         if condition != SetCondition::None || i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         condition = SetCondition::Ifeq(args[i + 1].clone());
                         i += 2;
                     }
                     "IFNE" => {
                         if condition != SetCondition::None || i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         condition = SetCondition::Ifne(args[i + 1].clone());
                         i += 2;
                     }
                     "IFDEQ" => {
                         if condition != SetCondition::None || i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         condition = SetCondition::Ifdeq(args[i + 1].clone());
                         i += 2;
                     }
                     "IFDNE" => {
                         if condition != SetCondition::None || i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         condition = SetCondition::Ifdne(args[i + 1].clone());
                         i += 2;
@@ -3623,20 +3624,20 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "KEEPTTL" => {
                         if has_expiry || keepttl {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         keepttl = true;
                         i += 1;
                     }
                     "EX" => {
                         if has_expiry || keepttl || i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let secs_str = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         let secs: i64 = secs_str
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         let now_ms = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
@@ -3653,13 +3654,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "PX" => {
                         if has_expiry || keepttl || i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let ms_str = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         let ms: i64 = ms_str
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         if ms <= 0 {
                             return Err("invalid expire time in 'set' command".to_string());
                         }
@@ -3676,13 +3677,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "EXAT" => {
                         if has_expiry || keepttl || i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let ts_str = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         let ts: i64 = ts_str
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         if ts <= 0 || ts > (i64::MAX / 1000) {
                             return Err("invalid expire time in 'set' command".to_string());
                         }
@@ -3700,13 +3701,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "PXAT" => {
                         if has_expiry || keepttl || i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let ts_str = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         let ts: i128 = ts_str
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         if ts <= 0 || ts > (i64::MAX as i128) {
                             return Err("invalid expire time in 'set' command".to_string());
                         }
@@ -3723,7 +3724,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         i += 2;
                     }
                     _ => {
-                        return Err("syntax error".to_string());
+                        return Err(errors::SYNTAX.to_string());
                     }
                 }
             }
@@ -3781,52 +3782,52 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "NX" => {
                         if condition != MsetexCondition::None {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         condition = MsetexCondition::Nx;
                         idx += 1;
                     }
                     "XX" => {
                         if condition != MsetexCondition::None {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         condition = MsetexCondition::Xx;
                         idx += 1;
                     }
                     "KEEPTTL" => {
                         if expiry != MsetexExpiry::None {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         expiry = MsetexExpiry::KeepTtl;
                         idx += 1;
                     }
                     "EX" => {
                         if expiry != MsetexExpiry::None || idx + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let sec_str = std::str::from_utf8(&args[idx + 1])
-                            .map_err(|_| "syntax error".to_string())?;
-                        let sec: u64 = sec_str.parse().map_err(|_| "syntax error".to_string())?;
+                            .map_err(|_| errors::SYNTAX.to_string())?;
+                        let sec: u64 = sec_str.parse().map_err(|_| errors::SYNTAX.to_string())?;
                         expiry = MsetexExpiry::ExpireIn(Duration::from_secs(sec));
                         idx += 2;
                     }
                     "PX" => {
                         if expiry != MsetexExpiry::None || idx + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let ms_str = std::str::from_utf8(&args[idx + 1])
-                            .map_err(|_| "syntax error".to_string())?;
-                        let ms: u64 = ms_str.parse().map_err(|_| "syntax error".to_string())?;
+                            .map_err(|_| errors::SYNTAX.to_string())?;
+                        let ms: u64 = ms_str.parse().map_err(|_| errors::SYNTAX.to_string())?;
                         expiry = MsetexExpiry::ExpireIn(Duration::from_millis(ms));
                         idx += 2;
                     }
                     "EXAT" => {
                         if expiry != MsetexExpiry::None || idx + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let ts_str = std::str::from_utf8(&args[idx + 1])
-                            .map_err(|_| "syntax error".to_string())?;
-                        let ts: u64 = ts_str.parse().map_err(|_| "syntax error".to_string())?;
+                            .map_err(|_| errors::SYNTAX.to_string())?;
+                        let ts: u64 = ts_str.parse().map_err(|_| errors::SYNTAX.to_string())?;
                         let now_epoch = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
@@ -3841,11 +3842,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "PXAT" => {
                         if expiry != MsetexExpiry::None || idx + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let ts_str = std::str::from_utf8(&args[idx + 1])
-                            .map_err(|_| "syntax error".to_string())?;
-                        let ts: u128 = ts_str.parse().map_err(|_| "syntax error".to_string())?;
+                            .map_err(|_| errors::SYNTAX.to_string())?;
+                        let ts: u128 = ts_str.parse().map_err(|_| errors::SYNTAX.to_string())?;
                         let now_epoch = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
@@ -3867,7 +3868,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                             keys_found += 1;
                             idx += 2;
                         } else {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                     }
                 }
@@ -3912,20 +3913,18 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "MINMATCHLEN" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let m_str = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
-                        let m: i64 = m_str
-                            .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
+                        let m: i64 = m_str.parse().map_err(|_| errors::NOT_INTEGER.to_string())?;
                         if m < 0 {
-                            return Err("value is not an integer or out of range".to_string());
+                            return Err(errors::NOT_INTEGER.to_string());
                         }
                         min_match_len = m as usize;
                         i += 2;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
 
@@ -3974,7 +3973,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let numreplicas: usize = std::str::from_utf8(&args[1])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             let timeout = parse_wait_timeout(&args[2])?;
             Ok(Some(Command::Wait {
                 numreplicas,
@@ -3988,11 +3987,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let numlocal: usize = std::str::from_utf8(&args[1])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             let numreplicas: usize = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             let timeout = parse_wait_timeout(&args[3])?;
             Ok(Some(Command::WaitAof {
                 numlocal,
@@ -4100,7 +4099,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let delta = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse::<i64>().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             Ok(Some(Command::IncrBy(
                 args[1].clone(),
                 delta,
@@ -4114,7 +4113,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let delta = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse::<i64>().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             if delta == i64::MIN {
                 return Err("increment or decrement would overflow".to_string());
             }
@@ -4131,7 +4130,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let secs: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -4160,7 +4159,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let ms: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -4250,7 +4249,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     let slot: u16 = std::str::from_utf8(&args[2])
                         .ok()
                         .and_then(|s| s.parse().ok())
-                        .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                        .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                     Ok(Some(Command::Cluster(ClusterSubcommand::CountKeysInSlot(
                         slot,
                     ))))
@@ -4265,11 +4264,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     let slot: u16 = std::str::from_utf8(&args[2])
                         .ok()
                         .and_then(|s| s.parse().ok())
-                        .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                        .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                     let count: usize = std::str::from_utf8(&args[3])
                         .ok()
                         .and_then(|s| s.parse().ok())
-                        .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                        .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                     Ok(Some(Command::Cluster(ClusterSubcommand::GetKeysInSlot(
                         slot, count,
                     ))))
@@ -4283,7 +4282,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     let slot: u16 = std::str::from_utf8(&args[2])
                         .ok()
                         .and_then(|s| s.parse().ok())
-                        .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                        .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                     let action = String::from_utf8_lossy(&args[3]).to_uppercase();
                     match action.as_str() {
                         "MIGRATING" => {
@@ -4413,7 +4412,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     let port: u16 = std::str::from_utf8(&args[3])
                         .ok()
                         .and_then(|s| s.parse().ok())
-                        .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                        .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                     Ok(Some(Command::Cluster(ClusterSubcommand::Meet { ip, port })))
                 }
                 "MIGRATE-SLOT" | "MIGRATESLOT" => {
@@ -4426,12 +4425,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     let slot: u16 = std::str::from_utf8(&args[2])
                         .ok()
                         .and_then(|s| s.parse().ok())
-                        .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                        .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                     let host = String::from_utf8_lossy(&args[3]).to_string();
                     let port: u16 = std::str::from_utf8(&args[4])
                         .ok()
                         .and_then(|s| s.parse().ok())
-                        .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                        .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                     Ok(Some(Command::Cluster(ClusterSubcommand::MigrateSlot {
                         slot,
                         host,
@@ -4510,7 +4509,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     let slots: usize = std::str::from_utf8(&args[4])
                         .ok()
                         .and_then(|s| s.parse().ok())
-                        .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                        .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                     Ok(Some(Command::Cluster(ClusterSubcommand::Reshard {
                         target_node_id,
                         source_node_id,
@@ -4564,7 +4563,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     let epoch: u64 = std::str::from_utf8(&args[2])
                         .ok()
                         .and_then(|s| s.parse().ok())
-                        .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                        .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                     Ok(Some(Command::Cluster(ClusterSubcommand::SetConfigEpoch(
                         epoch,
                     ))))
@@ -4581,7 +4580,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let port: u16 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             let key = if args[3].is_empty() {
                 None
             } else {
@@ -4590,11 +4589,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let destination_db: u32 = std::str::from_utf8(&args[4])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             let timeout_ms: u64 = std::str::from_utf8(&args[5])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
 
             let mut copy = false;
             let mut replace = false;
@@ -4614,14 +4613,14 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "AUTH" => {
                         let Some(pass) = args.get(i + 1) else {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         };
                         auth = Some((None, pass.clone()));
                         i += 2;
                     }
                     "AUTH2" => {
                         let (Some(user), Some(pass)) = (args.get(i + 1), args.get(i + 2)) else {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         };
                         auth = Some((Some(user.clone()), pass.clone()));
                         i += 3;
@@ -4638,7 +4637,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     // Unknown options were skipped: a typo (e.g. REPLCE)
                     // silently changed what MIGRATE did.
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             Ok(Some(Command::Migrate {
@@ -4686,7 +4685,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                             ty = Some(v);
                             i += 2;
                         } else {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                     }
                     Ok(Some(Command::Client(ClientSubcommand::List(ids, ty))))
@@ -4729,7 +4728,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     let enabled = match state.as_str() {
                         "ON" => true,
                         "OFF" => false,
-                        _ => return Err("syntax error".to_string()),
+                        _ => return Err(errors::SYNTAX.to_string()),
                     };
                     let mut redirect = None;
                     let mut bcast = false;
@@ -4743,9 +4742,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         match opt.as_str() {
                             "REDIRECT" if i + 1 < args.len() => {
                                 let id_str = String::from_utf8_lossy(&args[i + 1]);
-                                let id = id_str.parse::<i64>().map_err(|_| {
-                                    "value is not an integer or out of range".to_string()
-                                })?;
+                                let id = id_str
+                                    .parse::<i64>()
+                                    .map_err(|_| errors::NOT_INTEGER.to_string())?;
                                 redirect = Some(id);
                                 i += 2;
                             }
@@ -4770,7 +4769,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                                 i += 1;
                             }
                             _ => {
-                                return Err("syntax error".to_string());
+                                return Err(errors::SYNTAX.to_string());
                             }
                         }
                     }
@@ -4834,15 +4833,15 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         );
                     }
                     let client_id: u64 = std::str::from_utf8(&args[2])
-                        .map_err(|_| "value is not an integer or out of range".to_string())?
+                        .map_err(|_| errors::NOT_INTEGER.to_string())?
                         .parse()
-                        .map_err(|_| "value is not an integer or out of range".to_string())?;
+                        .map_err(|_| errors::NOT_INTEGER.to_string())?;
                     let unblock_type = if args.len() == 4 {
                         let opt = String::from_utf8_lossy(&args[3]).to_uppercase();
                         match opt.as_str() {
                             "TIMEOUT" => crate::block::ClientUnblockType::Timeout,
                             "ERROR" => crate::block::ClientUnblockType::Error,
-                            _ => return Err("syntax error".to_string()),
+                            _ => return Err(errors::SYNTAX.to_string()),
                         }
                     } else {
                         crate::block::ClientUnblockType::Timeout
@@ -4893,7 +4892,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     let enabled = match opt.as_str() {
                         "ON" | "YES" | "1" => true,
                         "OFF" | "NO" | "0" => false,
-                        _ => return Err("syntax error".to_string()),
+                        _ => return Err(errors::SYNTAX.to_string()),
                     };
                     Ok(Some(Command::Client(ClientSubcommand::NoTouch(enabled))))
                 }
@@ -4907,7 +4906,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     let enabled = match opt.as_str() {
                         "ON" => true,
                         "OFF" => false,
-                        _ => return Err("syntax error".to_string()),
+                        _ => return Err(errors::SYNTAX.to_string()),
                     };
                     Ok(Some(Command::Client(ClientSubcommand::NoEvict(enabled))))
                 }
@@ -5106,7 +5105,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 let c = std::str::from_utf8(&args[2])
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
-                    .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                    .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                 Some(c)
             } else {
                 None
@@ -5124,7 +5123,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 let c = std::str::from_utf8(&args[2])
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
-                    .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                    .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                 Some(c)
             } else {
                 None
@@ -5141,11 +5140,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let start: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             let stop: i64 = std::str::from_utf8(&args[3])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             Ok(Some(Command::Lrange {
                 key: args[1].clone(),
                 start,
@@ -5165,7 +5164,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let index: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             Ok(Some(Command::Lindex {
                 key: args[1].clone(),
                 index,
@@ -5244,23 +5243,23 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let numkeys = numkeys as usize;
             if args.len() < 2 + numkeys + 1 {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             let keys = args[2..2 + numkeys].to_vec();
             let dir_str = String::from_utf8_lossy(&args[2 + numkeys]).to_uppercase();
             let where_from = match dir_str.as_str() {
                 "LEFT" => crate::table::ListDirection::Left,
                 "RIGHT" => crate::table::ListDirection::Right,
-                _ => return Err("syntax error".to_string()),
+                _ => return Err(errors::SYNTAX.to_string()),
             };
             let mut count = 1;
             let idx = 2 + numkeys + 1;
             if idx < args.len() {
                 if idx + 2 != args.len() {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 if !String::from_utf8_lossy(&args[idx]).eq_ignore_ascii_case("COUNT") {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 let c: i64 = std::str::from_utf8(&args[idx + 1])
                     .ok()
@@ -5300,23 +5299,23 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let numkeys = numkeys as usize;
             if args.len() < 3 + numkeys + 1 {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             let keys = args[3..3 + numkeys].to_vec();
             let dir_str = String::from_utf8_lossy(&args[3 + numkeys]).to_uppercase();
             let where_from = match dir_str.as_str() {
                 "LEFT" => crate::table::ListDirection::Left,
                 "RIGHT" => crate::table::ListDirection::Right,
-                _ => return Err("syntax error".to_string()),
+                _ => return Err(errors::SYNTAX.to_string()),
             };
             let mut count = 1;
             let idx = 3 + numkeys + 1;
             if idx < args.len() {
                 if idx + 2 != args.len() {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 if !String::from_utf8_lossy(&args[idx]).eq_ignore_ascii_case("COUNT") {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 let c: i64 = std::str::from_utf8(&args[idx + 1])
                     .ok()
@@ -5381,7 +5380,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 let c = std::str::from_utf8(&args[2])
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
-                    .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                    .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                 Some(c)
             } else {
                 None
@@ -5461,7 +5460,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
                 if opt == "LIMIT" {
                     if i + 1 >= args.len() {
-                        return Err("syntax error".to_string());
+                        return Err(errors::SYNTAX.to_string());
                     }
                     let lim: i64 = std::str::from_utf8(&args[i + 1])
                         .ok()
@@ -5475,7 +5474,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 } else if cmd_name == "SUNIONCARD" && opt == "APPROX" {
                     i += 1;
                 } else {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
             }
             match cmd_name {
@@ -5531,7 +5530,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let remaining = &args[i..];
             if remaining.is_empty() || !remaining.len().is_multiple_of(2) {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             if flags.incr && remaining.len() != 2 {
                 return Err("INCR option supports a single increment-element pair".to_string());
@@ -5540,9 +5539,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let mut j = 0;
             while j < remaining.len() {
                 let score_str =
-                    std::str::from_utf8(&remaining[j]).map_err(|_| "value is not a valid float")?;
-                let score = parse_redis_f64(score_str)
-                    .ok_or_else(|| "value is not a valid float".to_string())?;
+                    std::str::from_utf8(&remaining[j]).map_err(|_| errors::NOT_FLOAT)?;
+                let score =
+                    parse_redis_f64(score_str).ok_or_else(|| errors::NOT_FLOAT.to_string())?;
                 let member = remaining[j + 1].clone();
                 elements.push((score, member));
                 j += 2;
@@ -5583,7 +5582,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let with_score = if args.len() == 4 {
                 if !args[3].eq_ignore_ascii_case(b"WITHSCORE") {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 true
             } else {
@@ -5601,7 +5600,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let with_score = if args.len() == 4 {
                 if !args[3].eq_ignore_ascii_case(b"WITHSCORE") {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 true
             } else {
@@ -5631,10 +5630,8 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             if args.len() != 4 {
                 return Err("wrong number of arguments for 'zincrby' command".to_string());
             }
-            let delta_str =
-                std::str::from_utf8(&args[2]).map_err(|_| "value is not a valid float")?;
-            let delta = parse_redis_f64(delta_str)
-                .ok_or_else(|| "value is not a valid float".to_string())?;
+            let delta_str = std::str::from_utf8(&args[2]).map_err(|_| errors::NOT_FLOAT)?;
+            let delta = parse_redis_f64(delta_str).ok_or_else(|| errors::NOT_FLOAT.to_string())?;
             Ok(Some(Command::Zincrby {
                 key: args[1].clone(),
                 delta,
@@ -5676,30 +5673,26 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     "LIMIT" => {
                         has_limit = true;
                         if i + 2 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
-                        let off_str = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range")?;
-                        let cnt_str = std::str::from_utf8(&args[i + 2])
-                            .map_err(|_| "value is not an integer or out of range")?;
-                        let off: i64 = off_str
-                            .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                        let off_str =
+                            std::str::from_utf8(&args[i + 1]).map_err(|_| errors::NOT_INTEGER)?;
+                        let cnt_str =
+                            std::str::from_utf8(&args[i + 2]).map_err(|_| errors::NOT_INTEGER)?;
+                        let off: i64 = off_str.parse().map_err(|_| errors::NOT_INTEGER)?;
                         offset = if off < 0 { usize::MAX } else { off as usize };
-                        let c = cnt_str
-                            .parse::<i64>()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                        let c = cnt_str.parse::<i64>().map_err(|_| errors::NOT_INTEGER)?;
                         count = if c < 0 { None } else { Some(c as usize) };
                         i += 3;
                     }
                     _ => {
-                        return Err("syntax error".to_string());
+                        return Err(errors::SYNTAX.to_string());
                     }
                 }
             }
 
             if by_score && by_lex {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             if has_limit && !by_score && !by_lex {
                 return Err("syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX".to_string());
@@ -5738,13 +5731,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 opts.max_lex = max;
             } else {
                 let start: i64 = std::str::from_utf8(&args[2])
-                    .map_err(|_| "value is not an integer or out of range")?
+                    .map_err(|_| errors::NOT_INTEGER)?
                     .parse()
-                    .map_err(|_| "value is not an integer or out of range")?;
+                    .map_err(|_| errors::NOT_INTEGER)?;
                 let stop: i64 = std::str::from_utf8(&args[3])
-                    .map_err(|_| "value is not an integer or out of range")?
+                    .map_err(|_| errors::NOT_INTEGER)?
                     .parse()
-                    .map_err(|_| "value is not an integer or out of range")?;
+                    .map_err(|_| errors::NOT_INTEGER)?;
                 opts.start = start;
                 opts.stop = stop;
             }
@@ -5759,22 +5752,22 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("wrong number of arguments for 'zrevrange' command".to_string());
             }
             let start: i64 = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not an integer or out of range")?
+                .map_err(|_| errors::NOT_INTEGER)?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range")?;
+                .map_err(|_| errors::NOT_INTEGER)?;
             let stop: i64 = std::str::from_utf8(&args[3])
-                .map_err(|_| "value is not an integer or out of range")?
+                .map_err(|_| errors::NOT_INTEGER)?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range")?;
+                .map_err(|_| errors::NOT_INTEGER)?;
             let mut with_scores = false;
             if args.len() == 5 {
                 if args[4].eq_ignore_ascii_case(b"WITHSCORES") {
                     with_scores = true;
                 } else {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
             } else if args.len() > 5 {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             Ok(Some(Command::Zrange {
                 key: args[1].clone(),
@@ -5806,21 +5799,21 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "LIMIT" => {
                         if i + 2 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let off: i64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         offset = if off < 0 { usize::MAX } else { off as usize };
                         let c: i64 = std::str::from_utf8(&args[i + 2])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         count = if c < 0 { None } else { Some(c as usize) };
                         i += 3;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             Ok(Some(Command::Zrange {
@@ -5858,21 +5851,21 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "LIMIT" => {
                         if i + 2 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let off: i64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         offset = if off < 0 { usize::MAX } else { off as usize };
                         let c: i64 = std::str::from_utf8(&args[i + 2])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         count = if c < 0 { None } else { Some(c as usize) };
                         i += 3;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             Ok(Some(Command::Zrange {
@@ -5902,17 +5895,17 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             if args.len() == 7 {
                 let opt = String::from_utf8_lossy(&args[4]).to_uppercase();
                 if opt != "LIMIT" {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 let off: i64 = std::str::from_utf8(&args[5])
-                    .map_err(|_| "value is not an integer or out of range")?
+                    .map_err(|_| errors::NOT_INTEGER)?
                     .parse()
-                    .map_err(|_| "value is not an integer or out of range")?;
+                    .map_err(|_| errors::NOT_INTEGER)?;
                 offset = if off < 0 { usize::MAX } else { off as usize };
                 let c: i64 = std::str::from_utf8(&args[6])
-                    .map_err(|_| "value is not an integer or out of range")?
+                    .map_err(|_| errors::NOT_INTEGER)?
                     .parse()
-                    .map_err(|_| "value is not an integer or out of range")?;
+                    .map_err(|_| errors::NOT_INTEGER)?;
                 count = if c < 0 { None } else { Some(c as usize) };
             }
             Ok(Some(Command::Zrange {
@@ -5938,17 +5931,17 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             if args.len() == 7 {
                 let opt = String::from_utf8_lossy(&args[4]).to_uppercase();
                 if opt != "LIMIT" {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 let off: i64 = std::str::from_utf8(&args[5])
-                    .map_err(|_| "value is not an integer or out of range")?
+                    .map_err(|_| errors::NOT_INTEGER)?
                     .parse()
-                    .map_err(|_| "value is not an integer or out of range")?;
+                    .map_err(|_| errors::NOT_INTEGER)?;
                 offset = if off < 0 { usize::MAX } else { off as usize };
                 let c: i64 = std::str::from_utf8(&args[6])
-                    .map_err(|_| "value is not an integer or out of range")?
+                    .map_err(|_| errors::NOT_INTEGER)?
                     .parse()
-                    .map_err(|_| "value is not an integer or out of range")?;
+                    .map_err(|_| errors::NOT_INTEGER)?;
                 count = if c < 0 { None } else { Some(c as usize) };
             }
             Ok(Some(Command::Zrange {
@@ -5994,31 +5987,31 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     "LIMIT" => {
                         has_limit = true;
                         if i + 2 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let off: i64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         offset = if off < 0 { usize::MAX } else { off as usize };
                         let c: i64 = std::str::from_utf8(&args[i + 2])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         count = if c < 0 { None } else { Some(c as usize) };
                         i += 3;
                     }
                     _ => {
-                        return Err("syntax error".to_string());
+                        return Err(errors::SYNTAX.to_string());
                     }
                 }
             }
 
             if by_score && by_lex {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             if has_limit && !by_score && !by_lex {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
 
             let mut opts = crate::table::ZRangeOpts {
@@ -6049,13 +6042,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 opts.max_lex = max;
             } else {
                 let start: i64 = std::str::from_utf8(&args[3])
-                    .map_err(|_| "value is not an integer or out of range")?
+                    .map_err(|_| errors::NOT_INTEGER)?
                     .parse()
-                    .map_err(|_| "value is not an integer or out of range")?;
+                    .map_err(|_| errors::NOT_INTEGER)?;
                 let stop: i64 = std::str::from_utf8(&args[4])
-                    .map_err(|_| "value is not an integer or out of range")?
+                    .map_err(|_| errors::NOT_INTEGER)?
                     .parse()
-                    .map_err(|_| "value is not an integer or out of range")?;
+                    .map_err(|_| errors::NOT_INTEGER)?;
                 opts.start = start;
                 opts.stop = stop;
             }
@@ -6076,9 +6069,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let count = if args.len() > 2 {
                 let val = std::str::from_utf8(&args[2])
-                    .map_err(|_| "value is not an integer or out of range")?
+                    .map_err(|_| errors::NOT_INTEGER)?
                     .parse::<i64>()
-                    .map_err(|_| "value is not an integer or out of range")?;
+                    .map_err(|_| errors::NOT_INTEGER)?;
                 if val < 0 {
                     return Err("value is out of range, must be positive".to_string());
                 }
@@ -6136,23 +6129,23 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let numkeys = numkeys as usize;
             if args.len() < 2 + numkeys + 1 {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             let keys = args[2..2 + numkeys].to_vec();
             let where_str = String::from_utf8_lossy(&args[2 + numkeys]).to_uppercase();
             let is_min = match where_str.as_str() {
                 "MIN" => true,
                 "MAX" => false,
-                _ => return Err("syntax error".to_string()),
+                _ => return Err(errors::SYNTAX.to_string()),
             };
             let mut count = 1;
             let idx = 2 + numkeys + 1;
             if idx < args.len() {
                 if idx + 2 != args.len() {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 if !String::from_utf8_lossy(&args[idx]).eq_ignore_ascii_case("COUNT") {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 let c: i64 = std::str::from_utf8(&args[idx + 1])
                     .ok()
@@ -6192,23 +6185,23 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let numkeys = numkeys as usize;
             if args.len() < 3 + numkeys + 1 {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             let keys = args[3..3 + numkeys].to_vec();
             let where_str = String::from_utf8_lossy(&args[3 + numkeys]).to_uppercase();
             let is_min = match where_str.as_str() {
                 "MIN" => true,
                 "MAX" => false,
-                _ => return Err("syntax error".to_string()),
+                _ => return Err(errors::SYNTAX.to_string()),
             };
             let mut count = 1;
             let idx = 3 + numkeys + 1;
             if idx < args.len() {
                 if idx + 2 != args.len() {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 if !String::from_utf8_lossy(&args[idx]).eq_ignore_ascii_case("COUNT") {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 let c: i64 = std::str::from_utf8(&args[idx + 1])
                     .ok()
@@ -6238,7 +6231,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let numkeys: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             if numkeys <= 0 {
                 return Err(format!(
                     "at least 1 input key is needed for '{}' command",
@@ -6247,7 +6240,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let numkeys = numkeys as usize;
             if args.len() < 3 + numkeys {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             let keys = args[3..3 + numkeys].to_vec();
             let mut weights = Vec::new();
@@ -6259,7 +6252,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     i += 1;
                     for _ in 0..numkeys {
                         if i >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let w: f64 = std::str::from_utf8(&args[i])
                             .ok()
@@ -6270,7 +6263,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                 } else if opt == "AGGREGATE" {
                     if i + 1 >= args.len() {
-                        return Err("syntax error".to_string());
+                        return Err(errors::SYNTAX.to_string());
                     }
                     let agg_str = String::from_utf8_lossy(&args[i + 1]).to_uppercase();
                     aggregate = match agg_str.as_str() {
@@ -6278,11 +6271,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         "MIN" => crate::table::Aggregate::Min,
                         "MAX" => crate::table::Aggregate::Max,
                         "COUNT" => crate::table::Aggregate::Count,
-                        _ => return Err("syntax error".to_string()),
+                        _ => return Err(errors::SYNTAX.to_string()),
                     };
                     i += 2;
                 } else {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
             }
             if is_union {
@@ -6309,13 +6302,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let numkeys: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             if numkeys <= 0 {
                 return Err("at least 1 input key is needed for 'zdiffstore' command".to_string());
             }
             let numkeys = numkeys as usize;
             if args.len() != 3 + numkeys {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             let keys = args[3..3 + numkeys].to_vec();
             Ok(Some(Command::Zdiffstore { destination, keys }))
@@ -6327,13 +6320,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let numkeys: i64 = std::str::from_utf8(&args[1])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             if numkeys <= 0 {
                 return Err("at least 1 input key is needed for 'zdiff' command".to_string());
             }
             let numkeys = numkeys as usize;
             if args.len() < 2 + numkeys {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             let keys = args[2..2 + numkeys].to_vec();
             let mut with_scores = false;
@@ -6342,7 +6335,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 if opt == "WITHSCORES" {
                     with_scores = true;
                 } else {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
             }
             Ok(Some(Command::Zdiff { keys, with_scores }))
@@ -6358,7 +6351,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let numkeys: i64 = std::str::from_utf8(&args[1])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             if numkeys <= 0 {
                 return Err(format!(
                     "at least 1 input key is needed for '{}' command",
@@ -6367,7 +6360,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let numkeys = numkeys as usize;
             if args.len() < 2 + numkeys {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             let keys = args[2..2 + numkeys].to_vec();
             let mut weights = Vec::new();
@@ -6380,7 +6373,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     i += 1;
                     for _ in 0..numkeys {
                         if i >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let w: f64 = std::str::from_utf8(&args[i])
                             .ok()
@@ -6391,7 +6384,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                 } else if opt == "AGGREGATE" {
                     if i + 1 >= args.len() {
-                        return Err("syntax error".to_string());
+                        return Err(errors::SYNTAX.to_string());
                     }
                     let agg_str = String::from_utf8_lossy(&args[i + 1]).to_uppercase();
                     aggregate = match agg_str.as_str() {
@@ -6399,14 +6392,14 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         "MIN" => crate::table::Aggregate::Min,
                         "MAX" => crate::table::Aggregate::Max,
                         "COUNT" => crate::table::Aggregate::Count,
-                        _ => return Err("syntax error".to_string()),
+                        _ => return Err(errors::SYNTAX.to_string()),
                     };
                     i += 2;
                 } else if opt == "WITHSCORES" {
                     with_scores = true;
                     i += 1;
                 } else {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
             }
             if is_union {
@@ -6432,7 +6425,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let numkeys: i64 = std::str::from_utf8(&args[1])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             if numkeys <= 0 {
                 return Err("at least 1 input key is needed for 'zintercard' command".to_string());
             }
@@ -6447,7 +6440,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
                 if opt == "LIMIT" {
                     if i + 1 >= args.len() {
-                        return Err("syntax error".to_string());
+                        return Err(errors::SYNTAX.to_string());
                     }
                     let lim: i64 = std::str::from_utf8(&args[i + 1])
                         .ok()
@@ -6459,7 +6452,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     limit = lim as usize;
                     i += 2;
                 } else {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
             }
             Ok(Some(Command::Zintercard { keys, limit }))
@@ -6483,11 +6476,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let idx_i64: i64 = std::str::from_utf8(&args[1])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             if idx_i64 < 0 {
-                return Err("DB index is out of range".to_string());
+                return Err(errors::DB_INDEX_OUT_OF_RANGE.to_string());
             }
-            let idx = u32::try_from(idx_i64).map_err(|_| "DB index is out of range".to_string())?;
+            let idx =
+                u32::try_from(idx_i64).map_err(|_| errors::DB_INDEX_OUT_OF_RANGE.to_string())?;
             Ok(Some(Command::Select(idx)))
         }
         "SLOWLOG" => {
@@ -6560,7 +6554,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let ts: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             if !((i64::MIN / 1000)..=(i64::MAX / 1000)).contains(&ts) {
                 return Err("invalid expire time in 'expireat' command".to_string());
             }
@@ -6587,7 +6581,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let ts_ms: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             let opts = parse_expire_options(&args[3..])?;
             let now_unix_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -6638,7 +6632,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let db: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             Ok(Some(Command::Move {
                 key: args[1].clone(),
                 db,
@@ -6669,7 +6663,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let mut i = 3;
             while i < args.len() {
                 let opt = std::str::from_utf8(&args[i])
-                    .map_err(|_| "syntax error".to_string())?
+                    .map_err(|_| errors::SYNTAX.to_string())?
                     .to_uppercase();
                 match opt.as_str() {
                     "REPLACE" => {
@@ -6678,21 +6672,21 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "DB" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let db_id: i64 = std::str::from_utf8(&args[i + 1])
                             .ok()
                             .and_then(|s| s.parse().ok())
-                            .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                            .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
                         if db_id < 0 || db_id as usize >= crate::config::databases_count() {
-                            return Err("DB index is out of range".to_string());
+                            return Err(errors::DB_INDEX_OUT_OF_RANGE.to_string());
                         }
                         let db_u32 = u32::try_from(db_id)
-                            .map_err(|_| "DB index is out of range".to_string())?;
+                            .map_err(|_| errors::DB_INDEX_OUT_OF_RANGE.to_string())?;
                         destination_db = Some(db_u32);
                         i += 2;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             Ok(Some(Command::Copy {
@@ -6720,7 +6714,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let secs: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -6748,7 +6742,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let ms: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| "value is not an integer or out of range".to_string())?;
+                .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -6814,7 +6808,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             2 if args[1].eq_ignore_ascii_case(b"SCHEDULE") => {
                 Ok(Some(Command::Bgsave { schedule: true }))
             }
-            _ => Err("syntax error".to_string()),
+            _ => Err(errors::SYNTAX.to_string()),
         },
         "BGREWRITEAOF" => Ok(Some(Command::Bgrewriteaof)),
         "LASTSAVE" => Ok(Some(Command::Lastsave)),
@@ -6888,7 +6882,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         } else if args.len() == 5 && args[2].eq_ignore_ascii_case(b"FILTERBY") {
                             let ftype = String::from_utf8_lossy(&args[3]).to_uppercase();
                             if ftype != "MODULE" && ftype != "ACLCAT" && ftype != "PATTERN" {
-                                return Err("syntax error".to_string());
+                                return Err(errors::SYNTAX.to_string());
                             }
                             let fval = String::from_utf8_lossy(&args[4]).to_string();
                             Ok(Some(Command::CommandListFiltered {
@@ -6896,7 +6890,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                                 filter_val: fval,
                             }))
                         } else {
-                            Err("syntax error".to_string())
+                            Err(errors::SYNTAX.to_string())
                         }
                     }
                     "GETKEYS" => {
@@ -7410,12 +7404,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     "NOW" => now = true,
                     "FORCE" => force = true,
                     "ABORT" => abort = true,
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
                 flags += 1;
             }
             if abort && flags > 1 {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             Ok(Some(Command::Shutdown {
                 save,
@@ -7517,9 +7511,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("wrong number of arguments for 'scan' command".to_string());
             }
             let cursor: u64 = std::str::from_utf8(&args[1])
-                .map_err(|_| "value is not an integer or out of range")?
+                .map_err(|_| errors::NOT_INTEGER)?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range")?;
+                .map_err(|_| errors::NOT_INTEGER)?;
             let mut pattern = None;
             let mut count = None;
             let mut key_type = None;
@@ -7529,30 +7523,30 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "MATCH" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         pattern = Some(args[i + 1].clone());
                         i += 2;
                     }
                     "COUNT" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let cnt: usize = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         count = Some(cnt);
                         i += 2;
                     }
                     "TYPE" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         key_type = Some(args[i + 1].clone());
                         i += 2;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             Ok(Some(Command::Scan {
@@ -7659,7 +7653,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 if args.len() < 2 {
                     return Err("wrong number of arguments for 'bitcount' command".to_string());
                 }
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             let mut start = None;
             let mut end = None;
@@ -7667,15 +7661,15 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             if args.len() >= 4 {
                 start = Some(
                     std::str::from_utf8(&args[2])
-                        .map_err(|_| "value is not an integer or out of range")?
+                        .map_err(|_| errors::NOT_INTEGER)?
                         .parse()
-                        .map_err(|_| "value is not an integer or out of range")?,
+                        .map_err(|_| errors::NOT_INTEGER)?,
                 );
                 end = Some(
                     std::str::from_utf8(&args[3])
-                        .map_err(|_| "value is not an integer or out of range")?
+                        .map_err(|_| errors::NOT_INTEGER)?
                         .parse()
-                        .map_err(|_| "value is not an integer or out of range")?,
+                        .map_err(|_| errors::NOT_INTEGER)?,
                 );
             }
             if args.len() == 5 {
@@ -7684,7 +7678,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 } else if args[4].eq_ignore_ascii_case(b"BYTE") {
                     is_bit = false;
                 } else {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
             }
             Ok(Some(Command::Bitcount {
@@ -7699,13 +7693,10 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("wrong number of arguments for 'bitpos' command".to_string());
             }
             if args.len() > 6 {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
-            let bit_str = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not an integer or out of range")?;
-            let bit_val: i64 = bit_str
-                .parse()
-                .map_err(|_| "value is not an integer or out of range")?;
+            let bit_str = std::str::from_utf8(&args[2]).map_err(|_| errors::NOT_INTEGER)?;
+            let bit_val: i64 = bit_str.parse().map_err(|_| errors::NOT_INTEGER)?;
             if bit_val != 0 && bit_val != 1 {
                 return Err("The bit argument must be 1 or 0.".to_string());
             }
@@ -7715,9 +7706,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let start = if args.len() >= 4 {
                 Some(
                     std::str::from_utf8(&args[3])
-                        .map_err(|_| "value is not an integer or out of range")?
+                        .map_err(|_| errors::NOT_INTEGER)?
                         .parse::<i64>()
-                        .map_err(|_| "value is not an integer or out of range")?,
+                        .map_err(|_| errors::NOT_INTEGER)?,
                 )
             } else {
                 None
@@ -7728,15 +7719,15 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 } else if args[5].eq_ignore_ascii_case(b"BYTE") {
                     is_bit = false;
                 } else {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
             }
             let end = if args.len() >= 5 {
                 Some(
                     std::str::from_utf8(&args[4])
-                        .map_err(|_| "value is not an integer or out of range")?
+                        .map_err(|_| errors::NOT_INTEGER)?
                         .parse::<i64>()
-                        .map_err(|_| "value is not an integer or out of range")?,
+                        .map_err(|_| errors::NOT_INTEGER)?,
                 )
             } else {
                 None
@@ -7764,13 +7755,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
 
             while j < args.len() {
                 let subcmd =
-                    std::str::from_utf8(&args[j]).map_err(|_| "syntax error".to_string())?;
+                    std::str::from_utf8(&args[j]).map_err(|_| errors::SYNTAX.to_string())?;
                 if subcmd.eq_ignore_ascii_case("OVERFLOW") {
                     if j + 1 >= args.len() {
-                        return Err("syntax error".to_string());
+                        return Err(errors::SYNTAX.to_string());
                     }
                     let ow_type = std::str::from_utf8(&args[j + 1])
-                        .map_err(|_| "syntax error".to_string())?;
+                        .map_err(|_| errors::SYNTAX.to_string())?;
                     if ow_type.eq_ignore_ascii_case("WRAP") {
                         cur_overflow = BitfieldOverflow::Wrap;
                     } else if ow_type.eq_ignore_ascii_case("SAT") {
@@ -7791,7 +7782,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 } else if subcmd.eq_ignore_ascii_case("INCRBY") {
                     (false, false, true)
                 } else {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 };
 
                 if is_ro && !is_get {
@@ -7800,7 +7791,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
 
                 let required_tokens = if is_get { 3 } else { 4 };
                 if j + required_tokens > args.len() {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
 
                 let type_bytes = &args[j + 1];
@@ -7857,18 +7848,18 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     BitfieldOpType::Get
                 } else if is_set {
                     let val_str = std::str::from_utf8(&args[j + 3])
-                        .map_err(|_| "value is not an integer or out of range".to_string())?;
+                        .map_err(|_| errors::NOT_INTEGER.to_string())?;
                     let val: i64 = val_str
                         .parse()
-                        .map_err(|_| "value is not an integer or out of range".to_string())?;
+                        .map_err(|_| errors::NOT_INTEGER.to_string())?;
                     j += 4;
                     BitfieldOpType::Set(val)
                 } else {
                     let incr_str = std::str::from_utf8(&args[j + 3])
-                        .map_err(|_| "value is not an integer or out of range".to_string())?;
+                        .map_err(|_| errors::NOT_INTEGER.to_string())?;
                     let incr: i64 = incr_str
                         .parse()
-                        .map_err(|_| "value is not an integer or out of range".to_string())?;
+                        .map_err(|_| errors::NOT_INTEGER.to_string())?;
                     j += 4;
                     BitfieldOpType::Incrby(incr)
                 };
@@ -7909,7 +7900,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         srckeys,
                     }))
                 }
-                _ => Err("syntax error".to_string()),
+                _ => Err(errors::SYNTAX.to_string()),
             }
         }
         "PFADD" => {
@@ -7988,9 +7979,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let key = args[1].clone();
             let ttl_ms: u64 = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not an integer or out of range")?
+                .map_err(|_| errors::NOT_INTEGER)?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range")?;
+                .map_err(|_| errors::NOT_INTEGER)?;
             let serialized = args[3].clone();
             let mut replace = false;
             let mut absttl = false;
@@ -8018,7 +8009,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         let v: i64 = std::str::from_utf8(&args[i + 1])
                             .ok()
                             .and_then(|s| s.parse().ok())
-                            .ok_or("value is not an integer or out of range")?;
+                            .ok_or(errors::NOT_INTEGER)?;
                         if v < 0 {
                             return Err("Invalid IDLETIME value, must be >= 0".to_string());
                         }
@@ -8029,14 +8020,14 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         let v: i64 = std::str::from_utf8(&args[i + 1])
                             .ok()
                             .and_then(|s| s.parse().ok())
-                            .ok_or("value is not an integer or out of range")?;
+                            .ok_or(errors::NOT_INTEGER)?;
                         if !(0..=255).contains(&v) {
                             return Err("Invalid FREQ value, must be >= 0 and <= 255".to_string());
                         }
                         freq = Some(v as u8);
                         i += 2;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             Ok(Some(Command::Restore {
@@ -8083,12 +8074,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                             }
                         }
                         if i >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let len: usize = std::str::from_utf8(&args[i])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         maxlen = Some(len);
                         i += 1;
                     }
@@ -8103,7 +8094,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                             }
                         }
                         if i >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let id_str = std::str::from_utf8(&args[i]).map_err(
                             |_| "Invalid stream ID specified as stream command argument",
@@ -8115,13 +8106,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "LIMIT" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
-                        let l_str = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range")?;
-                        let l: i64 = l_str
-                            .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                        let l_str =
+                            std::str::from_utf8(&args[i + 1]).map_err(|_| errors::NOT_INTEGER)?;
+                        let l: i64 = l_str.parse().map_err(|_| errors::NOT_INTEGER)?;
                         if l < 0 {
                             return Err("ERR The LIMIT argument must be >= 0.".to_string());
                         }
@@ -8131,7 +8120,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "ACKED" => {
                         if trim_strategy_seen {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         trim_strategy = crate::table::StreamTrimStrategy::Acked;
                         trim_strategy_seen = true;
@@ -8139,7 +8128,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "DELREF" => {
                         if trim_strategy_seen {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         trim_strategy = crate::table::StreamTrimStrategy::DelRef;
                         trim_strategy_seen = true;
@@ -8147,7 +8136,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "KEEPREF" => {
                         if trim_strategy_seen {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         trim_strategy = crate::table::StreamTrimStrategy::KeepRef;
                         trim_strategy_seen = true;
@@ -8158,7 +8147,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                             return Err("ERR IDMP/IDMPAUTO specified multiple times".to_string());
                         }
                         if i + 2 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let producer = args[i + 1].clone();
                         if producer.is_empty() {
@@ -8176,7 +8165,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                             return Err("ERR IDMP/IDMPAUTO specified multiple times".to_string());
                         }
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let producer = args[i + 1].clone();
                         if producer.is_empty() {
@@ -8250,15 +8239,15 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             if args.len() == 6 {
                 let opt = String::from_utf8_lossy(&args[4]).to_uppercase();
                 if opt != "COUNT" {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 let cnt: usize = std::str::from_utf8(&args[5])
-                    .map_err(|_| "value is not an integer or out of range")?
+                    .map_err(|_| errors::NOT_INTEGER)?
                     .parse()
-                    .map_err(|_| "value is not an integer or out of range")?;
+                    .map_err(|_| errors::NOT_INTEGER)?;
                 count = Some(cnt);
             } else if args.len() == 5 {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             Ok(Some(Command::Xrange {
                 key,
@@ -8278,15 +8267,15 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             if args.len() == 6 {
                 let opt = String::from_utf8_lossy(&args[4]).to_uppercase();
                 if opt != "COUNT" {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 let cnt: usize = std::str::from_utf8(&args[5])
-                    .map_err(|_| "value is not an integer or out of range")?
+                    .map_err(|_| errors::NOT_INTEGER)?
                     .parse()
-                    .map_err(|_| "value is not an integer or out of range")?;
+                    .map_err(|_| errors::NOT_INTEGER)?;
                 count = Some(cnt);
             } else if args.len() == 5 {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             Ok(Some(Command::Xrevrange {
                 key,
@@ -8309,23 +8298,23 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "COUNT" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let cnt: usize = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         count = Some(cnt);
                         i += 2;
                     }
                     "MAXCOUNT" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let mc: i64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         if mc <= 0 {
                             return Err("ERR MAXCOUNT must be a positive integer".to_string());
                         }
@@ -8334,12 +8323,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "MAXSIZE" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let ms: i64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         if ms <= 0 {
                             return Err("ERR MAXSIZE must be a positive integer".to_string());
                         }
@@ -8348,12 +8337,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "BLOCK" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let b: u64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         block_ms = Some(b);
                         i += 2;
                     }
@@ -8366,7 +8355,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                             "ERR The CLAIM option is only supported with XREADGROUP".to_string()
                         );
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             if let (Some(c), Some(mc)) = (count, maxcount)
@@ -8434,12 +8423,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                             }
                         }
                         if i >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let len: usize = std::str::from_utf8(&args[i])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         maxlen = Some(len);
                         i += 1;
                     }
@@ -8454,7 +8443,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                             }
                         }
                         if i >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let id_str = std::str::from_utf8(&args[i]).map_err(
                             |_| "Invalid stream ID specified as stream command argument",
@@ -8466,13 +8455,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "LIMIT" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
-                        let l_str = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range")?;
-                        let l: i64 = l_str
-                            .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                        let l_str =
+                            std::str::from_utf8(&args[i + 1]).map_err(|_| errors::NOT_INTEGER)?;
+                        let l: i64 = l_str.parse().map_err(|_| errors::NOT_INTEGER)?;
                         if l < 0 {
                             return Err("ERR The LIMIT argument must be >= 0.".to_string());
                         }
@@ -8482,7 +8469,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "ACKED" => {
                         if trim_strategy_seen {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         trim_strategy = crate::table::StreamTrimStrategy::Acked;
                         trim_strategy_seen = true;
@@ -8490,7 +8477,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "DELREF" => {
                         if trim_strategy_seen {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         trim_strategy = crate::table::StreamTrimStrategy::DelRef;
                         trim_strategy_seen = true;
@@ -8498,7 +8485,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "KEEPREF" => {
                         if trim_strategy_seen {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         trim_strategy = crate::table::StreamTrimStrategy::KeepRef;
                         trim_strategy_seen = true;
@@ -8545,7 +8532,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "IDMP-DURATION" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let s = std::str::from_utf8(&args[i + 1])
                             .map_err(|_| "ERR value is not an integer or out of range")?;
@@ -8563,7 +8550,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "IDMP-MAXSIZE" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let s = std::str::from_utf8(&args[i + 1])
                             .map_err(|_| "ERR value is not an integer or out of range")?;
@@ -8579,7 +8566,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         maxsize = Some(val as usize);
                         i += 2;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             Ok(Some(Command::Xcfgset {
@@ -8605,11 +8592,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 let moreargs = (args.len() - 1) - i;
                 let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
                 if opt == "ENTRIESADDED" && moreargs > 0 {
-                    let ea_str = std::str::from_utf8(&args[i + 1])
-                        .map_err(|_| "value is not an integer or out of range")?;
-                    let ea_i: i64 = ea_str
-                        .parse()
-                        .map_err(|_| "value is not an integer or out of range")?;
+                    let ea_str =
+                        std::str::from_utf8(&args[i + 1]).map_err(|_| errors::NOT_INTEGER)?;
+                    let ea_i: i64 = ea_str.parse().map_err(|_| errors::NOT_INTEGER)?;
                     if ea_i < 0 {
                         return Err("ERR entries_added must be positive".to_string());
                     }
@@ -8626,7 +8611,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     max_deleted_id = Some(md);
                     i += 2;
                 } else {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
             }
             Ok(Some(Command::Xsetid {
@@ -8649,7 +8634,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "KEEPREF" => {
                         if strategy_seen {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         strategy = crate::table::StreamTrimStrategy::KeepRef;
                         strategy_seen = true;
@@ -8657,7 +8642,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "DELREF" => {
                         if strategy_seen {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         strategy = crate::table::StreamTrimStrategy::DelRef;
                         strategy_seen = true;
@@ -8665,7 +8650,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "ACKED" => {
                         if strategy_seen {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         strategy = crate::table::StreamTrimStrategy::Acked;
                         strategy_seen = true;
@@ -8675,11 +8660,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         i += 1;
                         break;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             if i >= args.len() {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             let numids_i: i64 = std::str::from_utf8(&args[i])
                 .map_err(|_| "ERR Number of IDs must be a positive integer")?
@@ -8697,7 +8682,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 );
             }
             if numids < remaining {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             let mut ids = Vec::with_capacity(numids);
             for arg in &args[i..] {
@@ -8722,7 +8707,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "KEEPREF" => {
                         if strategy_seen {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         strategy = crate::table::StreamTrimStrategy::KeepRef;
                         strategy_seen = true;
@@ -8730,7 +8715,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "DELREF" => {
                         if strategy_seen {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         strategy = crate::table::StreamTrimStrategy::DelRef;
                         strategy_seen = true;
@@ -8738,7 +8723,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "ACKED" => {
                         if strategy_seen {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         strategy = crate::table::StreamTrimStrategy::Acked;
                         strategy_seen = true;
@@ -8748,11 +8733,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         i += 1;
                         break;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             if i >= args.len() {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             let numids_i: i64 = std::str::from_utf8(&args[i])
                 .map_err(|_| "ERR Number of IDs must be a positive integer")?
@@ -8770,7 +8755,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 );
             }
             if numids < remaining {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             let mut ids = Vec::with_capacity(numids);
             for arg in &args[i..] {
@@ -8828,14 +8813,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                             }
                             "ENTRIESREAD" => {
                                 if i + 1 >= args.len() {
-                                    return Err("syntax error".to_string());
+                                    return Err(errors::SYNTAX.to_string());
                                 }
-                                let s = std::str::from_utf8(&args[i + 1]).map_err(|_| {
-                                    "value is not an integer or out of range".to_string()
-                                })?;
-                                let er: i64 = s.parse().map_err(|_| {
-                                    "value is not an integer or out of range".to_string()
-                                })?;
+                                let s = std::str::from_utf8(&args[i + 1])
+                                    .map_err(|_| errors::NOT_INTEGER.to_string())?;
+                                let er: i64 =
+                                    s.parse().map_err(|_| errors::NOT_INTEGER.to_string())?;
                                 if er < -1 {
                                     return Err("ERR value for ENTRIESREAD must be positive or -1"
                                         .to_string());
@@ -8845,7 +8828,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                                 }
                                 i += 2;
                             }
-                            _ => return Err("syntax error".to_string()),
+                            _ => return Err(errors::SYNTAX.to_string()),
                         }
                     }
                     Ok(Some(Command::XgroupCreate {
@@ -8909,12 +8892,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     let mut i = 5;
                     while i < args.len() {
                         if args[i].eq_ignore_ascii_case(b"ENTRIESREAD") && i + 1 < args.len() {
-                            let s = std::str::from_utf8(&args[i + 1]).map_err(|_| {
-                                "value is not an integer or out of range".to_string()
-                            })?;
-                            let er: i64 = s.parse().map_err(|_| {
-                                "value is not an integer or out of range".to_string()
-                            })?;
+                            let s = std::str::from_utf8(&args[i + 1])
+                                .map_err(|_| errors::NOT_INTEGER.to_string())?;
+                            let er: i64 = s.parse().map_err(|_| errors::NOT_INTEGER.to_string())?;
                             if er < -1 {
                                 return Err(
                                     "ERR value for ENTRIESREAD must be positive or -1".to_string()
@@ -8925,7 +8905,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                             }
                             i += 2;
                         } else {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                     }
                     Ok(Some(Command::XgroupSetId {
@@ -8964,7 +8944,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "GROUP" => {
                         if i + 2 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         group = Some(args[i + 1].clone());
                         consumer = Some(args[i + 2].clone());
@@ -8972,7 +8952,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "CLAIM" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let s = std::str::from_utf8(&args[i + 1])
                             .map_err(|_| "ERR min-idle-time is not an integer")?;
@@ -8982,23 +8962,23 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "COUNT" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let c: usize = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         count = Some(c);
                         i += 2;
                     }
                     "MAXCOUNT" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let mc: i64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         if mc <= 0 {
                             return Err("ERR MAXCOUNT must be a positive integer".to_string());
                         }
@@ -9007,12 +8987,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "MAXSIZE" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let ms: i64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         if ms <= 0 {
                             return Err("ERR MAXSIZE must be a positive integer".to_string());
                         }
@@ -9045,12 +9025,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         i += 1;
                         break;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             let (group, consumer) = match (group, consumer) {
                 (Some(g), Some(c)) => (g, c),
-                _ => return Err("syntax error".to_string()),
+                _ => return Err(errors::SYNTAX.to_string()),
             };
             if let (Some(c), Some(mc)) = (count, maxcount)
                 && mc < c
@@ -9248,27 +9228,27 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 let mut min_idle = None;
                 if args[start_idx].eq_ignore_ascii_case(b"IDLE") {
                     if args.len() < start_idx + 2 {
-                        return Err("syntax error".to_string());
+                        return Err(errors::SYNTAX.to_string());
                     }
                     let idle_ms: u64 = std::str::from_utf8(&args[start_idx + 1])
-                        .map_err(|_| "value is not an integer or out of range")?
+                        .map_err(|_| errors::NOT_INTEGER)?
                         .parse()
-                        .map_err(|_| "value is not an integer or out of range")?;
+                        .map_err(|_| errors::NOT_INTEGER)?;
                     min_idle = Some(idle_ms);
                     start_idx += 2;
                 }
                 if args.len() < start_idx + 3 {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
-                let start_s = std::str::from_utf8(&args[start_idx]).map_err(|_| "syntax error")?;
+                let start_s = std::str::from_utf8(&args[start_idx]).map_err(|_| errors::SYNTAX)?;
                 let start = crate::table::parse_range_bound(start_s, true)?;
                 let end_s =
-                    std::str::from_utf8(&args[start_idx + 1]).map_err(|_| "syntax error")?;
+                    std::str::from_utf8(&args[start_idx + 1]).map_err(|_| errors::SYNTAX)?;
                 let end = crate::table::parse_range_bound(end_s, false)?;
                 let count: usize = std::str::from_utf8(&args[start_idx + 2])
-                    .map_err(|_| "value is not an integer or out of range")?
+                    .map_err(|_| errors::NOT_INTEGER)?
                     .parse()
-                    .map_err(|_| "value is not an integer or out of range")?;
+                    .map_err(|_| errors::NOT_INTEGER)?;
                 let consumer = if args.len() > start_idx + 3 {
                     Some(args[start_idx + 3].clone())
                 } else {
@@ -9290,9 +9270,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let key = args[1].clone();
             let raw_time: i64 = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not an integer or out of range")?
+                .map_err(|_| errors::NOT_INTEGER)?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range")?;
+                .map_err(|_| errors::NOT_INTEGER)?;
             // As Redis validates it: never negative, and the absolute
             // deadline at most HFE_MAX_ABS_TIME_MSEC (EB_EXPIRE_TIME_MAX >> 2).
             const HFE_MAX_ABS_TIME_MSEC: i64 = ((1i64 << 48) - 1) >> 2;
@@ -9378,8 +9358,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     cmd_name.to_lowercase()
                 ));
             }
-            let numfields = parse_integer(&args[idx + 1])
-                .map_err(|_| "value is not an integer or out of range")?;
+            let numfields = parse_integer(&args[idx + 1]).map_err(|_| errors::NOT_INTEGER)?;
             if numfields <= 0 {
                 return Err("ERR Parameter `numFields` should be greater than 0".to_string());
             }
@@ -9420,8 +9399,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 ));
             }
             let key = args[1].clone();
-            let numfields =
-                parse_integer(&args[3]).map_err(|_| "value is not an integer or out of range")?;
+            let numfields = parse_integer(&args[3]).map_err(|_| errors::NOT_INTEGER)?;
             if numfields <= 0 {
                 return Err("ERR Parameter `numFields` should be greater than 0".to_string());
             }
@@ -9447,8 +9425,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("wrong number of arguments for 'hpersist' command".to_string());
             }
             let key = args[1].clone();
-            let numfields =
-                parse_integer(&args[3]).map_err(|_| "value is not an integer or out of range")?;
+            let numfields = parse_integer(&args[3]).map_err(|_| errors::NOT_INTEGER)?;
             if numfields <= 0 {
                 return Err("ERR Parameter `numFields` should be greater than 0".to_string());
             }
@@ -9814,9 +9791,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let group = args[2].clone();
             let consumer = args[3].clone();
             let min_idle_time: u64 = std::str::from_utf8(&args[4])
-                .map_err(|_| "value is not an integer or out of range")?
+                .map_err(|_| errors::NOT_INTEGER)?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range")?;
+                .map_err(|_| errors::NOT_INTEGER)?;
             let start = args[5].clone();
             let mut count: usize = 100;
             let mut justid = false;
@@ -9826,7 +9803,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match tok.as_str() {
                     "COUNT" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let s = std::str::from_utf8(&args[i + 1])
                             .map_err(|_| "ERR COUNT must be > 0".to_string())?;
@@ -9842,7 +9819,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         justid = true;
                         i += 1;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             Ok(Some(Command::Xautoclaim {
@@ -9880,10 +9857,10 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         && args[4].eq_ignore_ascii_case(b"COUNT")
                     {
                         let count_str = std::str::from_utf8(&args[5])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         let count: i64 = count_str
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         let count = if count < 0 { 10 } else { count as usize };
                         Ok(Some(Command::Xinfo(XinfoSubcommand::StreamFull {
                             key,
@@ -9946,7 +9923,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "AUTH" => {
                         if i + 2 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let u = String::from_utf8_lossy(&args[i + 1]).to_string();
                         let p = String::from_utf8_lossy(&args[i + 2]).to_string();
@@ -9955,7 +9932,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "SETNAME" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let name = String::from_utf8_lossy(&args[i + 1]).to_string();
                         setname = Some(name);
@@ -9985,9 +9962,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("wrong number of arguments for 'hincrby' command".to_string());
             }
             let increment: i64 = std::str::from_utf8(&args[3])
-                .map_err(|_| "value is not an integer or out of range".to_string())?
+                .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range".to_string())?;
+                .map_err(|_| errors::NOT_INTEGER.to_string())?;
             Ok(Some(Command::Hincrby {
                 key: args[1].clone(),
                 field: args[2].clone(),
@@ -9998,10 +9975,8 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             if args.len() != 4 {
                 return Err("wrong number of arguments for 'hincrbyfloat' command".to_string());
             }
-            let s = std::str::from_utf8(&args[3])
-                .map_err(|_| "value is not a valid float".to_string())?;
-            let increment: f64 =
-                parse_redis_f64(s).ok_or_else(|| "value is not a valid float".to_string())?;
+            let s = std::str::from_utf8(&args[3]).map_err(|_| errors::NOT_FLOAT.to_string())?;
+            let increment: f64 = parse_redis_f64(s).ok_or_else(|| errors::NOT_FLOAT.to_string())?;
             if increment.is_nan() || increment.is_infinite() {
                 return Err("value is NaN or Infinity".to_string());
             }
@@ -10030,7 +10005,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         return Err("value is out of range".to_string());
                     }
                 } else {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
             }
             Ok(Some(Command::Hrandfield {
@@ -10044,9 +10019,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("wrong number of arguments for 'hscan' command".to_string());
             }
             let cursor: usize = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not an integer or out of range".to_string())?
+                .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range".to_string())?;
+                .map_err(|_| errors::NOT_INTEGER.to_string())?;
             let mut pattern = None;
             let mut count = None;
             let mut no_values = false;
@@ -10056,19 +10031,19 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "MATCH" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         pattern = Some(args[i + 1].clone());
                         i += 2;
                     }
                     "COUNT" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let c: usize = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         count = Some(c);
                         i += 2;
                     }
@@ -10076,7 +10051,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         no_values = true;
                         i += 1;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             Ok(Some(Command::Hscan {
@@ -10125,9 +10100,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("wrong number of arguments for 'sscan' command".to_string());
             }
             let cursor: u64 = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not an integer or out of range".to_string())?
+                .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range".to_string())?;
+                .map_err(|_| errors::NOT_INTEGER.to_string())?;
             let mut pattern = None;
             let mut count = None;
             let mut i = 3;
@@ -10136,23 +10111,23 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "MATCH" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         pattern = Some(args[i + 1].clone());
                         i += 2;
                     }
                     "COUNT" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let c: usize = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         count = Some(c);
                         i += 2;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             Ok(Some(Command::Sscan {
@@ -10190,7 +10165,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         return Err("value is out of range".to_string());
                     }
                 } else {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
             }
             Ok(Some(Command::Zrandmember {
@@ -10204,13 +10179,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("wrong number of arguments for 'zremrangebyrank' command".to_string());
             }
             let start: i64 = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not an integer or out of range".to_string())?
+                .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range".to_string())?;
+                .map_err(|_| errors::NOT_INTEGER.to_string())?;
             let stop: i64 = std::str::from_utf8(&args[3])
-                .map_err(|_| "value is not an integer or out of range".to_string())?
+                .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range".to_string())?;
+                .map_err(|_| errors::NOT_INTEGER.to_string())?;
             Ok(Some(Command::Zremrangebyrank {
                 key: args[1].clone(),
                 start,
@@ -10260,9 +10235,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("wrong number of arguments for 'zscan' command".to_string());
             }
             let cursor: usize = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not an integer or out of range".to_string())?
+                .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range".to_string())?;
+                .map_err(|_| errors::NOT_INTEGER.to_string())?;
             let mut pattern = None;
             let mut count = None;
             let mut i = 3;
@@ -10271,23 +10246,23 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "MATCH" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         pattern = Some(args[i + 1].clone());
                         i += 2;
                     }
                     "COUNT" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let c: usize = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         count = Some(c);
                         i += 2;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             Ok(Some(Command::Zscan {
@@ -10302,13 +10277,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("wrong number of arguments for 'ltrim' command".to_string());
             }
             let start: i64 = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not an integer or out of range".to_string())?
+                .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range".to_string())?;
+                .map_err(|_| errors::NOT_INTEGER.to_string())?;
             let stop: i64 = std::str::from_utf8(&args[3])
-                .map_err(|_| "value is not an integer or out of range".to_string())?
+                .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range".to_string())?;
+                .map_err(|_| errors::NOT_INTEGER.to_string())?;
             Ok(Some(Command::Ltrim {
                 key: args[1].clone(),
                 start,
@@ -10320,9 +10295,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("wrong number of arguments for 'lset' command".to_string());
             }
             let index: i64 = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not an integer or out of range".to_string())?
+                .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range".to_string())?;
+                .map_err(|_| errors::NOT_INTEGER.to_string())?;
             Ok(Some(Command::Lset {
                 key: args[1].clone(),
                 index,
@@ -10334,9 +10309,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("wrong number of arguments for 'lrem' command".to_string());
             }
             let count: i64 = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not an integer or out of range".to_string())?
+                .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range".to_string())?;
+                .map_err(|_| errors::NOT_INTEGER.to_string())?;
             Ok(Some(Command::Lrem {
                 key: args[1].clone(),
                 count,
@@ -10356,12 +10331,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "RANK" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let r: i64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         if r == i64::MIN {
                             return Err("value is out of range".to_string());
                         }
@@ -10373,27 +10348,27 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "COUNT" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let c: usize = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         count = Some(c);
                         i += 2;
                     }
                     "MAXLEN" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let m: usize = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         maxlen = Some(m);
                         i += 2;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             Ok(Some(Command::Lpos {
@@ -10412,7 +10387,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let before = match dir_str.as_str() {
                 "BEFORE" => true,
                 "AFTER" => false,
-                _ => return Err("syntax error".to_string()),
+                _ => return Err(errors::SYNTAX.to_string()),
             };
             Ok(Some(Command::Linsert {
                 key: args[1].clone(),
@@ -10429,13 +10404,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let where_from = match from_str.as_str() {
                 "LEFT" => crate::table::ListDirection::Left,
                 "RIGHT" => crate::table::ListDirection::Right,
-                _ => return Err("syntax error".to_string()),
+                _ => return Err(errors::SYNTAX.to_string()),
             };
             let to_str = String::from_utf8_lossy(&args[4]).to_uppercase();
             let where_to = match to_str.as_str() {
                 "LEFT" => crate::table::ListDirection::Left,
                 "RIGHT" => crate::table::ListDirection::Right,
-                _ => return Err("syntax error".to_string()),
+                _ => return Err(errors::SYNTAX.to_string()),
             };
             Ok(Some(Command::Lmove {
                 source: args[1].clone(),
@@ -10453,13 +10428,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let where_from = match from_str.as_str() {
                 "LEFT" => crate::table::ListDirection::Left,
                 "RIGHT" => crate::table::ListDirection::Right,
-                _ => return Err("syntax error".to_string()),
+                _ => return Err(errors::SYNTAX.to_string()),
             };
             let to_str = String::from_utf8_lossy(&args[4]).to_uppercase();
             let where_to = match to_str.as_str() {
                 "LEFT" => crate::table::ListDirection::Left,
                 "RIGHT" => crate::table::ListDirection::Right,
-                _ => return Err("syntax error".to_string()),
+                _ => return Err(errors::SYNTAX.to_string()),
             };
             let timeout: f64 = std::str::from_utf8(&args[5])
                 .map_err(|_| "timeout is not a float or out of range".to_string())?
@@ -10485,19 +10460,19 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("wrong number of arguments for 'lmovem' command".to_string());
             }
             if args.len() != 5 && args.len() != 8 {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             let from_str = String::from_utf8_lossy(&args[3]).to_uppercase();
             let where_from = match from_str.as_str() {
                 "LEFT" => crate::table::ListDirection::Left,
                 "RIGHT" => crate::table::ListDirection::Right,
-                _ => return Err("syntax error".to_string()),
+                _ => return Err(errors::SYNTAX.to_string()),
             };
             let to_str = String::from_utf8_lossy(&args[4]).to_uppercase();
             let where_to = match to_str.as_str() {
                 "LEFT" => crate::table::ListDirection::Left,
                 "RIGHT" => crate::table::ListDirection::Right,
-                _ => return Err("syntax error".to_string()),
+                _ => return Err(errors::SYNTAX.to_string()),
             };
             let (mode, count, ordering) = parse_lmovem_trailer(&args[5..])?;
             let raw_tokens = if args.len() == 8 {
@@ -10531,19 +10506,19 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("wrong number of arguments for 'blmovem' command".to_string());
             }
             if args.len() != 6 && args.len() != 9 {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             let from_str = String::from_utf8_lossy(&args[3]).to_uppercase();
             let where_from = match from_str.as_str() {
                 "LEFT" => crate::table::ListDirection::Left,
                 "RIGHT" => crate::table::ListDirection::Right,
-                _ => return Err("syntax error".to_string()),
+                _ => return Err(errors::SYNTAX.to_string()),
             };
             let to_str = String::from_utf8_lossy(&args[4]).to_uppercase();
             let where_to = match to_str.as_str() {
                 "LEFT" => crate::table::ListDirection::Left,
                 "RIGHT" => crate::table::ListDirection::Right,
-                _ => return Err("syntax error".to_string()),
+                _ => return Err(errors::SYNTAX.to_string()),
             };
             let timeout: f64 = std::str::from_utf8(&args[5])
                 .map_err(|_| "timeout is not a float or out of range".to_string())?
@@ -10600,45 +10575,45 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "LIMIT" => {
                         if i + 2 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let offset: i64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         let count: i64 = std::str::from_utf8(&args[i + 2])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         limit = Some((offset, count));
                         i += 3;
                     }
                     "STORE" => {
                         if readonly {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         store = Some(args[i + 1].clone());
                         i += 2;
                     }
                     "BY" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         by = Some(args[i + 1].clone());
                         i += 2;
                     }
                     "GET" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         get.push(args[i + 1].clone());
                         i += 2;
                     }
                     _ => {
-                        return Err("syntax error".to_string());
+                        return Err(errors::SYNTAX.to_string());
                     }
                 }
             }
@@ -10692,10 +10667,8 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             if args.len() != 3 {
                 return Err("wrong number of arguments for 'incrbyfloat' command".to_string());
             }
-            let s = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not a valid float".to_string())?;
-            let increment: f64 =
-                parse_redis_f64(s).ok_or_else(|| "value is not a valid float".to_string())?;
+            let s = std::str::from_utf8(&args[2]).map_err(|_| errors::NOT_FLOAT.to_string())?;
+            let increment: f64 = parse_redis_f64(s).ok_or_else(|| errors::NOT_FLOAT.to_string())?;
             if increment.is_nan() || increment.is_infinite() {
                 return Err("increment would produce NaN or Infinity".to_string());
             }
@@ -10730,12 +10703,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "BYINT" => {
                         if seen_byint || seen_byfloat {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         seen_byint = true;
                         i += 1;
                         if i >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let s = std::str::from_utf8(&args[i]).map_err(|_| {
                             "Increment is not an integer or out of range".to_string()
@@ -10747,12 +10720,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "BYFLOAT" => {
                         if seen_byint || seen_byfloat {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         seen_byfloat = true;
                         i += 1;
                         if i >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let s = std::str::from_utf8(&args[i])
                             .map_err(|_| "Increment is not a valid float".to_string())?;
@@ -10771,46 +10744,46 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "LBOUND" => {
                         if seen_lbound {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         seen_lbound = true;
                         i += 1;
                         if i >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         lbound_raw = Some(args[i].clone());
                     }
                     "UBOUND" => {
                         if seen_ubound {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         seen_ubound = true;
                         i += 1;
                         if i >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         ubound_raw = Some(args[i].clone());
                     }
                     "SATURATE" => {
                         if seen_saturate {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         seen_saturate = true;
                     }
                     "EX" => {
                         if seen_expire || seen_persist {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         seen_expire = true;
                         i += 1;
                         if i >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let s = std::str::from_utf8(&args[i])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         let val = s
                             .parse::<i64>()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         if val <= 0 {
                             return Err("invalid expire time in 'increx' command".to_string());
                         }
@@ -10818,18 +10791,18 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "PX" => {
                         if seen_expire || seen_persist {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         seen_expire = true;
                         i += 1;
                         if i >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let s = std::str::from_utf8(&args[i])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         let val = s
                             .parse::<i64>()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         if val <= 0 {
                             return Err("invalid expire time in 'increx' command".to_string());
                         }
@@ -10837,18 +10810,18 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "EXAT" => {
                         if seen_expire || seen_persist {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         seen_expire = true;
                         i += 1;
                         if i >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let s = std::str::from_utf8(&args[i])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         let val = s
                             .parse::<i64>()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         if val <= 0 {
                             return Err("invalid expire time in 'increx' command".to_string());
                         }
@@ -10856,18 +10829,18 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "PXAT" => {
                         if seen_expire || seen_persist {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         seen_expire = true;
                         i += 1;
                         if i >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let s = std::str::from_utf8(&args[i])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         let val = s
                             .parse::<i64>()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         if val <= 0 {
                             return Err("invalid expire time in 'increx' command".to_string());
                         }
@@ -10875,18 +10848,18 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "PERSIST" => {
                         if seen_expire || seen_persist || seen_enx {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         seen_persist = true;
                         expire_opt = Some(IncrexExpire::Persist);
                     }
                     "ENX" => {
                         if seen_enx || seen_persist {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         seen_enx = true;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
                 i += 1;
             }
@@ -10940,21 +10913,21 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 let delta = byint_val.unwrap_or(1);
                 let increment = IncrexIncrement::Int(delta);
                 let lbound = if let Some(raw) = lbound_raw {
-                    let s = std::str::from_utf8(&raw)
-                        .map_err(|_| "value is not an integer or out of range".to_string())?;
+                    let s =
+                        std::str::from_utf8(&raw).map_err(|_| errors::NOT_INTEGER.to_string())?;
                     let val = s
                         .parse::<i64>()
-                        .map_err(|_| "value is not an integer or out of range".to_string())?;
+                        .map_err(|_| errors::NOT_INTEGER.to_string())?;
                     Some(IncrexBound::Int(val))
                 } else {
                     None
                 };
                 let ubound = if let Some(raw) = ubound_raw {
-                    let s = std::str::from_utf8(&raw)
-                        .map_err(|_| "value is not an integer or out of range".to_string())?;
+                    let s =
+                        std::str::from_utf8(&raw).map_err(|_| errors::NOT_INTEGER.to_string())?;
                     let val = s
                         .parse::<i64>()
-                        .map_err(|_| "value is not an integer or out of range".to_string())?;
+                        .map_err(|_| errors::NOT_INTEGER.to_string())?;
                     Some(IncrexBound::Int(val))
                 } else {
                     None
@@ -10980,9 +10953,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("wrong number of arguments for 'setrange' command".to_string());
             }
             let offset: usize = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not an integer or out of range".to_string())?
+                .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range".to_string())?;
+                .map_err(|_| errors::NOT_INTEGER.to_string())?;
             Ok(Some(Command::Setrange {
                 key: args[1].clone(),
                 offset,
@@ -10999,13 +10972,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err(format!("wrong number of arguments for '{}' command", name));
             }
             let start: i64 = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not an integer or out of range".to_string())?
+                .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range".to_string())?;
+                .map_err(|_| errors::NOT_INTEGER.to_string())?;
             let end: i64 = std::str::from_utf8(&args[3])
-                .map_err(|_| "value is not an integer or out of range".to_string())?
+                .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range".to_string())?;
+                .map_err(|_| errors::NOT_INTEGER.to_string())?;
             Ok(Some(Command::Getrange {
                 key: args[1].clone(),
                 start,
@@ -11023,12 +10996,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 let mut reduce = None;
                 if String::from_utf8_lossy(&args[i]).eq_ignore_ascii_case("REDUCE") {
                     if i + 1 >= args.len() {
-                        return Err("syntax error".to_string());
+                        return Err(errors::SYNTAX.to_string());
                     }
                     let d: usize = std::str::from_utf8(&args[i + 1])
-                        .map_err(|_| "value is not an integer or out of range")?
+                        .map_err(|_| errors::NOT_INTEGER)?
                         .parse()
-                        .map_err(|_| "value is not an integer or out of range")?;
+                        .map_err(|_| errors::NOT_INTEGER)?;
                     if d == 0 {
                         return Err("Projection dimension must be > 0".to_string());
                     }
@@ -11036,12 +11009,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     i += 2;
                 }
                 if i >= args.len() {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 let fmt = String::from_utf8_lossy(&args[i]).to_ascii_uppercase();
                 let vector = if fmt == "FP32" {
                     if i + 1 >= args.len() {
-                        return Err("syntax error".to_string());
+                        return Err(errors::SYNTAX.to_string());
                     }
                     let blob = &args[i + 1];
                     if blob.is_empty() || !blob.len().is_multiple_of(4) {
@@ -11059,14 +11032,14 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     v
                 } else if fmt == "VALUES" {
                     if i + 1 >= args.len() {
-                        return Err("syntax error".to_string());
+                        return Err(errors::SYNTAX.to_string());
                     }
                     let num: usize = std::str::from_utf8(&args[i + 1])
-                        .map_err(|_| "value is not an integer or out of range")?
+                        .map_err(|_| errors::NOT_INTEGER)?
                         .parse()
-                        .map_err(|_| "value is not an integer or out of range")?;
+                        .map_err(|_| errors::NOT_INTEGER)?;
                     if num == 0 || num > args.len() - (i + 2) {
-                        return Err("syntax error".to_string());
+                        return Err(errors::SYNTAX.to_string());
                     }
                     let mut v = Vec::with_capacity(num);
                     for a in &args[i + 2..i + 2 + num] {
@@ -11082,7 +11055,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     i += 2 + num;
                     v
                 } else {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 };
                 // Same limits as Redis vector sets; REDUCE also bounds the projection
                 // matrix, which is input dim x reduced dim floats.
@@ -11134,12 +11107,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         }
                         "EF" => {
                             if i + 1 >= args.len() {
-                                return Err("syntax error".to_string());
+                                return Err(errors::SYNTAX.to_string());
                             }
                             let val: usize = std::str::from_utf8(&args[i + 1])
-                                .map_err(|_| "value is not an integer or out of range")?
+                                .map_err(|_| errors::NOT_INTEGER)?
                                 .parse()
-                                .map_err(|_| "value is not an integer or out of range")?;
+                                .map_err(|_| errors::NOT_INTEGER)?;
                             if val > crate::vector::MAX_VSET_EF {
                                 return Err("invalid EF".to_string());
                             }
@@ -11148,7 +11121,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         }
                         "SETATTR" => {
                             if i + 1 >= args.len() {
-                                return Err("syntax error".to_string());
+                                return Err(errors::SYNTAX.to_string());
                             }
                             let s = std::str::from_utf8(&args[i + 1])
                                 .map_err(|_| "Invalid JSON attributes")?
@@ -11163,12 +11136,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         }
                         "M" => {
                             if i + 1 >= args.len() {
-                                return Err("syntax error".to_string());
+                                return Err(errors::SYNTAX.to_string());
                             }
                             let val: usize = std::str::from_utf8(&args[i + 1])
-                                .map_err(|_| "value is not an integer or out of range")?
+                                .map_err(|_| errors::NOT_INTEGER)?
                                 .parse()
-                                .map_err(|_| "value is not an integer or out of range")?;
+                                .map_err(|_| errors::NOT_INTEGER)?;
                             if val < 2 {
                                 return Err("M must be >= 2".to_string());
                             }
@@ -11178,7 +11151,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                             m = Some(val);
                             i += 2;
                         }
-                        _ => return Err("syntax error".to_string()),
+                        _ => return Err(errors::SYNTAX.to_string()),
                     }
                 }
                 let quantize =
@@ -11245,9 +11218,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let key = args[1].clone();
             let k: usize = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not an integer or out of range")?
+                .map_err(|_| errors::NOT_INTEGER)?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range")?;
+                .map_err(|_| errors::NOT_INTEGER)?;
             let mut query = Vec::with_capacity(args.len() - 3);
             let mut rerank = false;
             for a in &args[3..] {
@@ -11292,9 +11265,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("wrong number of arguments for 'crdt.incrby' command".to_string());
             }
             let delta: i64 = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not an integer or out of range")?
+                .map_err(|_| errors::NOT_INTEGER)?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range")?;
+                .map_err(|_| errors::NOT_INTEGER)?;
             Ok(Some(Command::CrdtIncrby {
                 key: args[1].clone(),
                 delta,
@@ -11337,7 +11310,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 std::str::from_utf8(arg)
                     .ok()
                     .and_then(|s| s.parse().ok())
-                    .ok_or_else(|| "value is not an integer or out of range".to_string())
+                    .ok_or_else(|| errors::NOT_INTEGER.to_string())
             };
             let horizon = if args.len() == 3 && args[1].eq_ignore_ascii_case(b"BEFORE") {
                 GcHorizon::Before(int(&args[2])?)
@@ -11377,11 +11350,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     VsimTarget::Vector(v)
                 } else {
                     let num: usize = std::str::from_utf8(&args[3])
-                        .map_err(|_| "value is not an integer or out of range")?
+                        .map_err(|_| errors::NOT_INTEGER)?
                         .parse()
-                        .map_err(|_| "value is not an integer or out of range")?;
+                        .map_err(|_| errors::NOT_INTEGER)?;
                     if num == 0 || num > args.len() - (i + 2) {
-                        return Err("syntax error".to_string());
+                        return Err(errors::SYNTAX.to_string());
                     }
                     let mut v = Vec::with_capacity(num);
                     for a in &args[i + 2..i + 2 + num] {
@@ -11419,12 +11392,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         }
                         "COUNT" => {
                             if i + 1 >= args.len() {
-                                return Err("syntax error".to_string());
+                                return Err(errors::SYNTAX.to_string());
                             }
                             let c: usize = std::str::from_utf8(&args[i + 1])
-                                .map_err(|_| "value is not an integer or out of range")?
+                                .map_err(|_| errors::NOT_INTEGER)?
                                 .parse()
-                                .map_err(|_| "value is not an integer or out of range")?;
+                                .map_err(|_| errors::NOT_INTEGER)?;
                             if c == 0 {
                                 return Err("COUNT must be > 0".to_string());
                             }
@@ -11433,7 +11406,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         }
                         "EPSILON" => {
                             if i + 1 >= args.len() {
-                                return Err("syntax error".to_string());
+                                return Err(errors::SYNTAX.to_string());
                             }
                             let ep: f32 = std::str::from_utf8(&args[i + 1])
                                 .map_err(|_| "not a valid float")?
@@ -11447,12 +11420,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         }
                         "EF" => {
                             if i + 1 >= args.len() {
-                                return Err("syntax error".to_string());
+                                return Err(errors::SYNTAX.to_string());
                             }
                             let val: usize = std::str::from_utf8(&args[i + 1])
-                                .map_err(|_| "value is not an integer or out of range")?
+                                .map_err(|_| errors::NOT_INTEGER)?
                                 .parse()
-                                .map_err(|_| "value is not an integer or out of range")?;
+                                .map_err(|_| errors::NOT_INTEGER)?;
                             if val > crate::vector::MAX_VSET_EF {
                                 return Err("invalid EF".to_string());
                             }
@@ -11461,7 +11434,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         }
                         "FILTER" => {
                             if i + 1 >= args.len() {
-                                return Err("syntax error".to_string());
+                                return Err(errors::SYNTAX.to_string());
                             }
                             let expr = std::str::from_utf8(&args[i + 1])
                                 .map_err(|_| "Invalid FILTER expression")?
@@ -11472,12 +11445,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         }
                         "FILTER-EF" => {
                             if i + 1 >= args.len() {
-                                return Err("syntax error".to_string());
+                                return Err(errors::SYNTAX.to_string());
                             }
                             let val: usize = std::str::from_utf8(&args[i + 1])
-                                .map_err(|_| "value is not an integer or out of range")?
+                                .map_err(|_| errors::NOT_INTEGER)?
                                 .parse()
-                                .map_err(|_| "value is not an integer or out of range")?;
+                                .map_err(|_| errors::NOT_INTEGER)?;
                             filter_ef = Some(val.max(1));
                             i += 2;
                         }
@@ -11489,7 +11462,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                             no_thread = true;
                             i += 1;
                         }
-                        _ => return Err("syntax error".to_string()),
+                        _ => return Err(errors::SYNTAX.to_string()),
                     }
                 }
                 Ok(Some(Command::Vsim {
@@ -11555,7 +11528,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let raw = if args.len() == 4 {
                 if !String::from_utf8_lossy(&args[3]).eq_ignore_ascii_case("RAW") {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 true
             } else {
@@ -11573,7 +11546,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let with_scores = if args.len() == 4 {
                 if !String::from_utf8_lossy(&args[3]).eq_ignore_ascii_case("WITHSCORES") {
-                    return Err("syntax error".to_string());
+                    return Err(errors::SYNTAX.to_string());
                 }
                 true
             } else {
@@ -12020,18 +11993,18 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 }
             }
             if !(args.len() - idx).is_multiple_of(3) || idx == args.len() || (nx && xx) {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             }
             let mut items = Vec::new();
             while idx < args.len() {
                 let lon: f64 = std::str::from_utf8(&args[idx])
-                    .map_err(|_| "value is not a valid float")?
+                    .map_err(|_| errors::NOT_FLOAT)?
                     .parse()
-                    .map_err(|_| "value is not a valid float")?;
+                    .map_err(|_| errors::NOT_FLOAT)?;
                 let lat: f64 = std::str::from_utf8(&args[idx + 1])
-                    .map_err(|_| "value is not a valid float")?
+                    .map_err(|_| errors::NOT_FLOAT)?
                     .parse()
-                    .map_err(|_| "value is not a valid float")?;
+                    .map_err(|_| errors::NOT_FLOAT)?;
                 if lon < crate::geo::GEO_LON_MIN
                     || lon > crate::geo::GEO_LON_MAX
                     || lat < crate::geo::GEO_LAT_MIN
@@ -12096,13 +12069,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let key = args[1].clone();
             let lon: f64 = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not a valid float")?
+                .map_err(|_| errors::NOT_FLOAT)?
                 .parse()
-                .map_err(|_| "value is not a valid float")?;
+                .map_err(|_| errors::NOT_FLOAT)?;
             let lat: f64 = std::str::from_utf8(&args[3])
-                .map_err(|_| "value is not a valid float")?
+                .map_err(|_| errors::NOT_FLOAT)?
                 .parse()
-                .map_err(|_| "value is not a valid float")?;
+                .map_err(|_| errors::NOT_FLOAT)?;
             if lon < crate::geo::GEO_LON_MIN
                 || lon > crate::geo::GEO_LON_MAX
                 || lat < crate::geo::GEO_LAT_MIN
@@ -12114,9 +12087,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 ));
             }
             let radius: f64 = std::str::from_utf8(&args[4])
-                .map_err(|_| "value is not a valid float")?
+                .map_err(|_| errors::NOT_FLOAT)?
                 .parse()
-                .map_err(|_| "value is not a valid float")?;
+                .map_err(|_| errors::NOT_FLOAT)?;
             if radius < 0.0 {
                 return Err("radius cannot be negative".to_string());
             }
@@ -12141,13 +12114,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     "DESC" => asc = Some(false),
                     "COUNT" => {
                         if idx + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         idx += 1;
                         let c: usize = std::str::from_utf8(&args[idx])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         if c == 0 {
                             return Err("COUNT must be > 0".to_string());
                         }
@@ -12159,19 +12132,19 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "STORE" => {
                         if is_ro || idx + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         idx += 1;
                         store = Some(args[idx].clone());
                     }
                     "STOREDIST" => {
                         if is_ro || idx + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         idx += 1;
                         storedist = Some(args[idx].clone());
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
                 idx += 1;
             }
@@ -12212,9 +12185,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let key = args[1].clone();
             let member = args[2].clone();
             let radius: f64 = std::str::from_utf8(&args[3])
-                .map_err(|_| "value is not a valid float")?
+                .map_err(|_| errors::NOT_FLOAT)?
                 .parse()
-                .map_err(|_| "value is not a valid float")?;
+                .map_err(|_| errors::NOT_FLOAT)?;
             if radius < 0.0 {
                 return Err("radius cannot be negative".to_string());
             }
@@ -12239,13 +12212,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     "DESC" => asc = Some(false),
                     "COUNT" => {
                         if idx + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         idx += 1;
                         let c: usize = std::str::from_utf8(&args[idx])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         if c == 0 {
                             return Err("COUNT must be > 0".to_string());
                         }
@@ -12257,19 +12230,19 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "STORE" => {
                         if is_ro || idx + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         idx += 1;
                         store = Some(args[idx].clone());
                     }
                     "STOREDIST" => {
                         if is_ro || idx + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         idx += 1;
                         storedist = Some(args[idx].clone());
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
                 idx += 1;
             }
@@ -12315,23 +12288,23 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "FROMMEMBER" => {
                         if from_lonlat.is_some() || from_member.is_some() || idx + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         idx += 1;
                         from_member = Some(args[idx].clone());
                     }
                     "FROMLONLAT" => {
                         if from_member.is_some() || from_lonlat.is_some() || idx + 2 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let lon: f64 = std::str::from_utf8(&args[idx + 1])
-                            .map_err(|_| "value is not a valid float")?
+                            .map_err(|_| errors::NOT_FLOAT)?
                             .parse()
-                            .map_err(|_| "value is not a valid float")?;
+                            .map_err(|_| errors::NOT_FLOAT)?;
                         let lat: f64 = std::str::from_utf8(&args[idx + 2])
-                            .map_err(|_| "value is not a valid float")?
+                            .map_err(|_| errors::NOT_FLOAT)?
                             .parse()
-                            .map_err(|_| "value is not a valid float")?;
+                            .map_err(|_| errors::NOT_FLOAT)?;
                         if lon < crate::geo::GEO_LON_MIN
                             || lon > crate::geo::GEO_LON_MAX
                             || lat < crate::geo::GEO_LAT_MIN
@@ -12347,12 +12320,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "BYRADIUS" => {
                         if by_box.is_some() || by_radius.is_some() || idx + 2 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let rad: f64 = std::str::from_utf8(&args[idx + 1])
-                            .map_err(|_| "value is not a valid float")?
+                            .map_err(|_| errors::NOT_FLOAT)?
                             .parse()
-                            .map_err(|_| "value is not a valid float")?;
+                            .map_err(|_| errors::NOT_FLOAT)?;
                         if rad < 0.0 {
                             return Err("radius cannot be negative".to_string());
                         }
@@ -12363,16 +12336,16 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "BYBOX" => {
                         if by_radius.is_some() || by_box.is_some() || idx + 3 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let w: f64 = std::str::from_utf8(&args[idx + 1])
-                            .map_err(|_| "value is not a valid float")?
+                            .map_err(|_| errors::NOT_FLOAT)?
                             .parse()
-                            .map_err(|_| "value is not a valid float")?;
+                            .map_err(|_| errors::NOT_FLOAT)?;
                         let h: f64 = std::str::from_utf8(&args[idx + 2])
-                            .map_err(|_| "value is not a valid float")?
+                            .map_err(|_| errors::NOT_FLOAT)?
                             .parse()
-                            .map_err(|_| "value is not a valid float")?;
+                            .map_err(|_| errors::NOT_FLOAT)?;
                         if w < 0.0 || h < 0.0 {
                             return Err("height or width cannot be negative".to_string());
                         }
@@ -12386,13 +12359,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     "ANY" => any = true,
                     "COUNT" => {
                         if idx + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         idx += 1;
                         let c: usize = std::str::from_utf8(&args[idx])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         if c == 0 {
                             return Err("COUNT must be > 0".to_string());
                         }
@@ -12405,7 +12378,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     "WITHCOORD" => withcoord = true,
                     "WITHDIST" => withdist = true,
                     "WITHHASH" => withhash = true,
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
                 idx += 1;
             }
@@ -12457,23 +12430,23 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "FROMMEMBER" => {
                         if from_lonlat.is_some() || from_member.is_some() || idx + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         idx += 1;
                         from_member = Some(args[idx].clone());
                     }
                     "FROMLONLAT" => {
                         if from_member.is_some() || from_lonlat.is_some() || idx + 2 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let lon: f64 = std::str::from_utf8(&args[idx + 1])
-                            .map_err(|_| "value is not a valid float")?
+                            .map_err(|_| errors::NOT_FLOAT)?
                             .parse()
-                            .map_err(|_| "value is not a valid float")?;
+                            .map_err(|_| errors::NOT_FLOAT)?;
                         let lat: f64 = std::str::from_utf8(&args[idx + 2])
-                            .map_err(|_| "value is not a valid float")?
+                            .map_err(|_| errors::NOT_FLOAT)?
                             .parse()
-                            .map_err(|_| "value is not a valid float")?;
+                            .map_err(|_| errors::NOT_FLOAT)?;
                         if lon < crate::geo::GEO_LON_MIN
                             || lon > crate::geo::GEO_LON_MAX
                             || lat < crate::geo::GEO_LAT_MIN
@@ -12489,12 +12462,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "BYRADIUS" => {
                         if by_box.is_some() || by_radius.is_some() || idx + 2 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let rad: f64 = std::str::from_utf8(&args[idx + 1])
-                            .map_err(|_| "value is not a valid float")?
+                            .map_err(|_| errors::NOT_FLOAT)?
                             .parse()
-                            .map_err(|_| "value is not a valid float")?;
+                            .map_err(|_| errors::NOT_FLOAT)?;
                         if rad < 0.0 {
                             return Err("radius cannot be negative".to_string());
                         }
@@ -12505,16 +12478,16 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "BYBOX" => {
                         if by_radius.is_some() || by_box.is_some() || idx + 3 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         let w: f64 = std::str::from_utf8(&args[idx + 1])
-                            .map_err(|_| "value is not a valid float")?
+                            .map_err(|_| errors::NOT_FLOAT)?
                             .parse()
-                            .map_err(|_| "value is not a valid float")?;
+                            .map_err(|_| errors::NOT_FLOAT)?;
                         let h: f64 = std::str::from_utf8(&args[idx + 2])
-                            .map_err(|_| "value is not a valid float")?
+                            .map_err(|_| errors::NOT_FLOAT)?
                             .parse()
-                            .map_err(|_| "value is not a valid float")?;
+                            .map_err(|_| errors::NOT_FLOAT)?;
                         if w < 0.0 || h < 0.0 {
                             return Err("height or width cannot be negative".to_string());
                         }
@@ -12528,13 +12501,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     "ANY" => any = true,
                     "COUNT" => {
                         if idx + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         idx += 1;
                         let c: usize = std::str::from_utf8(&args[idx])
-                            .map_err(|_| "value is not an integer or out of range")?
+                            .map_err(|_| errors::NOT_INTEGER)?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range")?;
+                            .map_err(|_| errors::NOT_INTEGER)?;
                         if c == 0 {
                             return Err("COUNT must be > 0".to_string());
                         }
@@ -12548,7 +12521,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     "WITHCOORD" | "WITHDIST" | "WITHHASH" => {
                         return Err("GEOSEARCHSTORE is not compatible with WITHDIST, WITHHASH and WITHCOORD options".to_string());
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
                 idx += 1;
             }
@@ -13841,7 +13814,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "VECTOR" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         if let Some(dim) = std::str::from_utf8(&args[i + 1])
                             .ok()
@@ -13873,9 +13846,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "EX" if i + 1 < args.len() => {
                         let secs: u64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         if secs == 0 {
                             return Err("invalid expire time in 'semantic.set' command".to_string());
                         }
@@ -13884,9 +13857,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "PX" if i + 1 < args.len() => {
                         let ms: u64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         if ms == 0 {
                             return Err("invalid expire time in 'semantic.set' command".to_string());
                         }
@@ -13903,13 +13876,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "TOKENS" if i + 1 < args.len() => {
                         let n: u64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         tokens = Some(n);
                         i += 2;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             if vector.is_empty() {
@@ -13944,7 +13917,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "VECTOR" => {
                         if i + 1 >= args.len() {
-                            return Err("syntax error".to_string());
+                            return Err(errors::SYNTAX.to_string());
                         }
                         if let Some(dim) = std::str::from_utf8(&args[i + 1])
                             .ok()
@@ -14004,7 +13977,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         with_id = true;
                         i += 1;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             if query.is_empty() {
@@ -14056,9 +14029,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "TOKENS" if i + 1 < args.len() => {
                         let n: u64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         tokens = Some(n);
                         i += 2;
                     }
@@ -14094,7 +14067,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         meta = Some(args[i + 1].clone());
                         i += 2;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             Ok(Some(Command::AgentMemAdd {
@@ -14120,9 +14093,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "MAX_TOKENS" | "MAXTOKENS" if i + 1 < args.len() => {
                         max_tokens = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         i += 2;
                     }
                     "QUERY" | "VEC" | "VECTOR" if i + 1 < args.len() => {
@@ -14160,12 +14133,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "RECALL" | "RECALL_K" if i + 1 < args.len() => {
                         recall_k = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         i += 2;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             Ok(Some(Command::AgentMemContext {
@@ -14190,9 +14163,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "KEEP_RECENT" | "KEEP" if i + 1 < args.len() => {
                         let k: usize = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         keep_recent = Some(k);
                         i += 2;
                     }
@@ -14202,9 +14175,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "TOKENS" if i + 1 < args.len() => {
                         let n: u64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         tokens = Some(n);
                         i += 2;
                     }
@@ -14238,7 +14211,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                             );
                         }
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             let Some(keep_recent) = keep_recent else {
@@ -14282,37 +14255,37 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "RPM" if i + 1 < args.len() => {
                         let v: usize = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         rpm = Some(v);
                         i += 2;
                     }
                     "TPM" if i + 1 < args.len() => {
                         let v: u64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         tpm = Some(v);
                         i += 2;
                     }
                     "EST_TOKENS" | "TOKENS" if i + 1 < args.len() => {
                         let v: u64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         est_tokens = Some(v);
                         i += 2;
                     }
                     "WINDOW" | "WINDOW_MS" if i + 1 < args.len() => {
                         let v: u64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         window_ms = Some(v);
                         i += 2;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             let Some(rpm) = rpm else {
@@ -14338,14 +14311,14 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let key = args[1].clone();
             let reservation_id: u64 = std::str::from_utf8(&args[2])
-                .map_err(|_| "value is not an integer or out of range".to_string())?
+                .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
-                .map_err(|_| "value is not an integer or out of range".to_string())?;
+                .map_err(|_| errors::NOT_INTEGER.to_string())?;
             let actual_tokens: u64 = if args.len() == 4 {
                 std::str::from_utf8(&args[3])
-                    .map_err(|_| "value is not an integer or out of range".to_string())?
+                    .map_err(|_| errors::NOT_INTEGER.to_string())?
                     .parse()
-                    .map_err(|_| "value is not an integer or out of range".to_string())?
+                    .map_err(|_| errors::NOT_INTEGER.to_string())?
             } else if args.len() == 5
                 && matches!(
                     String::from_utf8_lossy(&args[3]).to_uppercase().as_str(),
@@ -14353,11 +14326,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 )
             {
                 std::str::from_utf8(&args[4])
-                    .map_err(|_| "value is not an integer or out of range".to_string())?
+                    .map_err(|_| errors::NOT_INTEGER.to_string())?
                     .parse()
-                    .map_err(|_| "value is not an integer or out of range".to_string())?
+                    .map_err(|_| errors::NOT_INTEGER.to_string())?
             } else {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             };
             Ok(Some(Command::LlmQuotaSettle {
                 key,
@@ -14402,7 +14375,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         state = Some(args[i].clone());
                         i += 1;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             let Some(state) = state else {
@@ -14432,7 +14405,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             {
                 Some(args[3].clone())
             } else {
-                return Err("syntax error".to_string());
+                return Err(errors::SYNTAX.to_string());
             };
             Ok(Some(Command::AgentCheckpointGet { key, step_id }))
         }
@@ -14455,13 +14428,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "LIMIT" if i + 1 < args.len() => {
                         let v: usize = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         limit = v;
                         i += 2;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             Ok(Some(Command::AgentCheckpointHistory {
@@ -14484,9 +14457,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 match opt.as_str() {
                     "TTL" | "PX" if i + 1 < args.len() => {
                         let v: u64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         ttl_ms = v;
                         i += 2;
                     }
@@ -14494,7 +14467,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         input = Some(args[i + 1].clone());
                         i += 2;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             Ok(Some(Command::AgentToolClaim {
@@ -14524,9 +14497,9 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "TTL" | "PX" if i + 1 < args.len() => {
                         let v: u64 = std::str::from_utf8(&args[i + 1])
-                            .map_err(|_| "value is not an integer or out of range".to_string())?
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?
                             .parse()
-                            .map_err(|_| "value is not an integer or out of range".to_string())?;
+                            .map_err(|_| errors::NOT_INTEGER.to_string())?;
                         ttl_ms = Some(v);
                         i += 2;
                     }
@@ -14534,7 +14507,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                         output = Some(args[i].clone());
                         i += 1;
                     }
-                    _ => return Err("syntax error".to_string()),
+                    _ => return Err(errors::SYNTAX.to_string()),
                 }
             }
             let Some(output) = output else {
@@ -14686,13 +14659,13 @@ pub fn parse_score_bound(arg: &[u8]) -> Result<(f64, bool), String> {
     } else {
         (arg, true)
     };
-    let s = std::str::from_utf8(slice).map_err(|_| "value is not a valid float".to_string())?;
+    let s = std::str::from_utf8(slice).map_err(|_| errors::NOT_FLOAT.to_string())?;
     if s.eq_ignore_ascii_case("-inf") {
         Ok((f64::NEG_INFINITY, inc))
     } else if s.eq_ignore_ascii_case("+inf") || s.eq_ignore_ascii_case("inf") {
         Ok((f64::INFINITY, inc))
     } else {
-        let val = parse_redis_f64(s).ok_or_else(|| "value is not a valid float".to_string())?;
+        let val = parse_redis_f64(s).ok_or_else(|| errors::NOT_FLOAT.to_string())?;
         Ok((val, inc))
     }
 }

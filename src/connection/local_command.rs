@@ -1,4 +1,5 @@
 use super::*;
+use crate::errors;
 
 pub fn execute_local_command(
     cmd: &Command,
@@ -606,9 +607,7 @@ pub fn execute_local_command(
             Command::HimportSet { key, fields } => {
                 let ty = db.type_of(key);
                 if ty != "none" && ty != "hash" {
-                    out.extend_from_slice(
-                        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
-                    );
+                    out.extend_from_slice(errors::WRONGTYPE_REPLY);
                     return false;
                 }
                 // Replaces the key, so it goes to the AOF and replicas as
@@ -2201,7 +2200,7 @@ pub fn execute_local_command(
             }
             Command::Select(idx) => {
                 if *idx as usize >= crate::config::databases_count() {
-                    out.extend_from_slice(b"-ERR DB index is out of range\r\n");
+                    out.extend_from_slice(errors::DB_INDEX_OUT_OF_RANGE_REPLY);
                 } else {
                     let d = *idx as usize;
                     CURRENT_DB.set(d);
@@ -2310,7 +2309,7 @@ pub fn execute_local_command(
                 let num_dbs = crate::config::databases_count();
                 if *db1 < 0 || *db2 < 0 || (*db1 as usize) >= num_dbs || (*db2 as usize) >= num_dbs
                 {
-                    out.extend_from_slice(b"-ERR DB index is out of range\r\n");
+                    out.extend_from_slice(errors::DB_INDEX_OUT_OF_RANGE_REPLY);
                     return false;
                 }
                 let (d1, d2) = (*db1 as usize, *db2 as usize);
@@ -2343,7 +2342,7 @@ pub fn execute_local_command(
             Command::Move { key, db: dst_db } => {
                 let num_dbs = crate::config::databases_count();
                 if *dst_db < 0 || (*dst_db as usize) >= num_dbs {
-                    out.extend_from_slice(b"-ERR DB index is out of range\r\n");
+                    out.extend_from_slice(errors::DB_INDEX_OUT_OF_RANGE_REPLY);
                     return false;
                 }
                 let src_db = db.current_db;
@@ -2417,7 +2416,7 @@ pub fn execute_local_command(
                 let src_db = db.current_db;
                 let dst_db = destination_db.map(|d| d as usize).unwrap_or(src_db);
                 if dst_db >= crate::config::databases_count() {
-                    out.extend_from_slice(b"-ERR DB index is out of range\r\n");
+                    out.extend_from_slice(errors::DB_INDEX_OUT_OF_RANGE_REPLY);
                     return false;
                 }
                 let src_kind = db.type_of(source.as_ref());
@@ -4264,10 +4263,7 @@ pub fn execute_local_command(
                         .map(|pairs| pairs.into_iter().map(|(m, _)| m).collect())
                         .unwrap_or_default(),
                     _ => {
-                        write_resp_err(
-                            out,
-                            "WRONGTYPE Operation against a key holding the wrong kind of value",
-                        );
+                        write_resp_err(out, errors::WRONGTYPE);
                         return false;
                     }
                 };
@@ -4919,9 +4915,7 @@ pub fn execute_local_command(
             Command::Geodist { key, m1, m2, unit } => {
                 let t = db.type_of(key);
                 if t != "none" && t != "zset" {
-                    out.extend_from_slice(
-                        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
-                    );
+                    out.extend_from_slice(errors::WRONGTYPE_REPLY);
                     return false;
                 }
                 let s1 = db.zscore(key, m1);
@@ -4946,9 +4940,7 @@ pub fn execute_local_command(
             Command::Geopos { key, members } => {
                 let t = db.type_of(key);
                 if t != "none" && t != "zset" {
-                    out.extend_from_slice(
-                        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
-                    );
+                    out.extend_from_slice(errors::WRONGTYPE_REPLY);
                     return false;
                 }
                 out.extend_from_slice(format!("*{}\r\n", members.len()).as_bytes());
@@ -4970,9 +4962,7 @@ pub fn execute_local_command(
             Command::Geohash { key, members } => {
                 let t = db.type_of(key);
                 if t != "none" && t != "zset" {
-                    out.extend_from_slice(
-                        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
-                    );
+                    out.extend_from_slice(errors::WRONGTYPE_REPLY);
                     return false;
                 }
                 out.extend_from_slice(format!("*{}\r\n", members.len()).as_bytes());
@@ -5006,9 +4996,7 @@ pub fn execute_local_command(
             } => {
                 let key_type = db.type_of(key);
                 if key_type != "none" && key_type != "zset" {
-                    out.extend_from_slice(
-                        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
-                    );
+                    out.extend_from_slice(errors::WRONGTYPE_REPLY);
                     return false;
                 }
                 let storekey = store.as_ref().or(storedist.as_ref());
@@ -5092,9 +5080,7 @@ pub fn execute_local_command(
             } => {
                 let key_type = db.type_of(key);
                 if key_type != "none" && key_type != "zset" {
-                    out.extend_from_slice(
-                        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
-                    );
+                    out.extend_from_slice(errors::WRONGTYPE_REPLY);
                     return false;
                 }
                 let storekey = store.as_ref().or(storedist.as_ref());
@@ -5184,9 +5170,7 @@ pub fn execute_local_command(
             } => {
                 let key_type = db.type_of(key);
                 if key_type != "none" && key_type != "zset" {
-                    out.extend_from_slice(
-                        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
-                    );
+                    out.extend_from_slice(errors::WRONGTYPE_REPLY);
                     return false;
                 }
                 if key_type == "none" {
@@ -5253,9 +5237,7 @@ pub fn execute_local_command(
             } => {
                 let key_type = db.type_of(key);
                 if key_type != "none" && key_type != "zset" {
-                    out.extend_from_slice(
-                        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
-                    );
+                    out.extend_from_slice(errors::WRONGTYPE_REPLY);
                     return false;
                 }
                 if key_type == "none" {
@@ -6481,10 +6463,7 @@ pub fn execute_local_command(
             }
             Command::Vdel { key, element } => {
                 if db.table.exists(key.as_ref()) {
-                    write_resp_err(
-                        out,
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    write_resp_err(out, errors::WRONGTYPE);
                     return false;
                 }
                 let index = String::from_utf8_lossy(key);
@@ -6500,10 +6479,7 @@ pub fn execute_local_command(
             }
             Command::Vinfo(key) => {
                 if db.table.exists(key.as_ref()) {
-                    write_resp_err(
-                        out,
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    write_resp_err(out, errors::WRONGTYPE);
                     return false;
                 }
                 let index = String::from_utf8_lossy(key);
@@ -6550,10 +6526,7 @@ pub fn execute_local_command(
             }
             Command::Vcard(key) => {
                 if db.table.exists(key.as_ref()) {
-                    write_resp_err(
-                        out,
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    write_resp_err(out, errors::WRONGTYPE);
                     return false;
                 }
                 let index = String::from_utf8_lossy(key);
@@ -6567,10 +6540,7 @@ pub fn execute_local_command(
             }
             Command::Vdim(key) => {
                 if db.table.exists(key.as_ref()) {
-                    write_resp_err(
-                        out,
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    write_resp_err(out, errors::WRONGTYPE);
                     return false;
                 }
                 let index = String::from_utf8_lossy(key);
@@ -6583,10 +6553,7 @@ pub fn execute_local_command(
             }
             Command::Vemb { key, element, raw } => {
                 if db.table.exists(key.as_ref()) {
-                    write_resp_err(
-                        out,
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    write_resp_err(out, errors::WRONGTYPE);
                     return false;
                 }
                 let index = String::from_utf8_lossy(key);
@@ -6623,10 +6590,7 @@ pub fn execute_local_command(
                 with_scores,
             } => {
                 if db.table.exists(key.as_ref()) {
-                    write_resp_err(
-                        out,
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    write_resp_err(out, errors::WRONGTYPE);
                     return false;
                 }
                 let index = String::from_utf8_lossy(key);
@@ -6662,10 +6626,7 @@ pub fn execute_local_command(
             }
             Command::Vrandmember { key, count } => {
                 if db.table.exists(key.as_ref()) {
-                    write_resp_err(
-                        out,
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    write_resp_err(out, errors::WRONGTYPE);
                     return false;
                 }
                 let index = String::from_utf8_lossy(key);
@@ -6726,10 +6687,7 @@ pub fn execute_local_command(
             }
             Command::Vismember { key, element } => {
                 if db.table.exists(key.as_ref()) {
-                    write_resp_err(
-                        out,
-                        "WRONGTYPE Operation against a key holding the wrong kind of value",
-                    );
+                    write_resp_err(out, errors::WRONGTYPE);
                     return false;
                 }
                 let index = String::from_utf8_lossy(key);

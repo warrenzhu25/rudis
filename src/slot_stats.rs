@@ -7,6 +7,7 @@
 //! [`record`]) and `memory-bytes` (computed when asked for). Memory tracking
 //! can only be on from startup: once off, `CONFIG SET` can't turn it on.
 
+use crate::errors;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 pub const CPU: u8 = 1;
@@ -397,10 +398,10 @@ pub fn parse_query(args: &[bytes::Bytes]) -> Result<Query, String> {
     match s(0).as_deref() {
         Some("SLOTSRANGE") => {
             if args.len() != 3 {
-                return Err("syntax error".into());
+                return Err(errors::SYNTAX.into());
             }
             let (Some(a), Some(b)) = (num(1), num(2)) else {
-                return Err("value is not an integer or out of range".into());
+                return Err(errors::NOT_INTEGER.into());
             };
             if !(0..16384).contains(&a) || !(0..16384).contains(&b) {
                 return Err("Invalid or out of range slot".into());
@@ -413,7 +414,7 @@ pub fn parse_query(args: &[bytes::Bytes]) -> Result<Query, String> {
             Ok(Query::Range(a as u16, b as u16))
         }
         Some("ORDERBY") => {
-            let name = s(1).ok_or("syntax error")?.to_ascii_lowercase();
+            let name = s(1).ok_or(errors::SYNTAX)?.to_ascii_lowercase();
             let metric = METRICS
                 .iter()
                 .position(|(m, _)| *m == name)
@@ -423,7 +424,7 @@ pub fn parse_query(args: &[bytes::Bytes]) -> Result<Query, String> {
             while i < args.len() {
                 match s(i).as_deref() {
                     Some("LIMIT") => {
-                        let n = num(i + 1).ok_or("value is not an integer or out of range")?;
+                        let n = num(i + 1).ok_or(errors::NOT_INTEGER)?;
                         if !(1..=16384).contains(&n) {
                             return Err("Limit has to lie in between 1 and 16384 (maximum number of slots).".into());
                         }
@@ -438,7 +439,7 @@ pub fn parse_query(args: &[bytes::Bytes]) -> Result<Query, String> {
                         desc = true;
                         i += 1;
                     }
-                    _ => return Err("syntax error".into()),
+                    _ => return Err(errors::SYNTAX.into()),
                 }
             }
             Ok(Query::OrderBy {
@@ -447,7 +448,7 @@ pub fn parse_query(args: &[bytes::Bytes]) -> Result<Query, String> {
                 desc,
             })
         }
-        _ => Err("syntax error".into()),
+        _ => Err(errors::SYNTAX.into()),
     }
 }
 

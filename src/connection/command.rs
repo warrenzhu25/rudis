@@ -1,4 +1,5 @@
 use super::*;
+use crate::errors;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_command_inner(
@@ -3013,7 +3014,7 @@ pub(super) async fn execute_command_inner(
                                             blocked_moved_reply(router, slot, out)
                                         }
                                         crate::block::ClientUnblockType::WrongType => {
-                                            out.extend_from_slice(b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+                                            out.extend_from_slice(errors::WRONGTYPE_REPLY)
                                         }
                                     }
                                     return false;
@@ -3073,7 +3074,7 @@ pub(super) async fn execute_command_inner(
                                         blocked_moved_reply(router, slot, out)
                                     }
                                     crate::block::ClientUnblockType::WrongType => {
-                                        out.extend_from_slice(b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+                                        out.extend_from_slice(errors::WRONGTYPE_REPLY)
                                     }
                                 }
                                 return false;
@@ -3205,7 +3206,7 @@ pub(super) async fn execute_command_inner(
                                             blocked_moved_reply(router, slot, out)
                                         }
                                         crate::block::ClientUnblockType::WrongType => {
-                                            out.extend_from_slice(b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+                                            out.extend_from_slice(errors::WRONGTYPE_REPLY)
                                         }
                                     }
                                     return false;
@@ -3715,7 +3716,7 @@ pub(super) async fn execute_command_inner(
                     crate::block::ClientUnblockType::WrongType,
                 )) => {
                     out.extend_from_slice(
-                        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+                        errors::WRONGTYPE_REPLY,
                     );
                 }
                 Some(crate::block::BlockedListResult::Unblocked(
@@ -3869,7 +3870,7 @@ pub(super) async fn execute_command_inner(
                     crate::block::ClientUnblockType::WrongType,
                 )) => {
                     out.extend_from_slice(
-                        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+                        errors::WRONGTYPE_REPLY,
                     );
                 }
                 Some(crate::block::BlockedListResult::Unblocked(
@@ -4316,7 +4317,7 @@ pub(super) async fn execute_command_inner(
                     crate::block::ClientUnblockType::WrongType,
                 )) => {
                     out.extend_from_slice(
-                        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+                        errors::WRONGTYPE_REPLY,
                     );
                 }
                 Some(crate::block::BlockedListResult::Unblocked(
@@ -4551,7 +4552,7 @@ pub(super) async fn execute_command_inner(
                     crate::block::ClientUnblockType::WrongType,
                 )) => {
                     out.extend_from_slice(
-                        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+                        errors::WRONGTYPE_REPLY,
                     );
                 }
                 Some(crate::block::BlockedListResult::Unblocked(
@@ -6039,7 +6040,7 @@ pub(super) async fn execute_command_inner(
             if is_cluster && idx != 0 {
                 out.extend_from_slice(b"-ERR SELECT is not allowed in cluster mode\r\n");
             } else if idx as usize >= crate::config::databases_count() {
-                out.extend_from_slice(b"-ERR DB index is out of range\r\n");
+                out.extend_from_slice(errors::DB_INDEX_OUT_OF_RANGE_REPLY);
             } else {
                 let db_idx = idx as usize;
                 CURRENT_DB.set(db_idx);
@@ -6180,7 +6181,7 @@ pub(super) async fn execute_command_inner(
             if is_cluster {
                 out.extend_from_slice(b"-ERR SWAPDB is not allowed in cluster mode\r\n");
             } else if db1 < 0 || db2 < 0 || db1 as usize >= max_db || db2 as usize >= max_db {
-                out.extend_from_slice(b"-ERR DB index is out of range\r\n");
+                out.extend_from_slice(errors::DB_INDEX_OUT_OF_RANGE_REPLY);
             } else {
                 let (d1, d2) = (db1 as usize, db2 as usize);
                 touch_live_watched_keys_on_swapdb(router, d1, d2).await;
@@ -6294,7 +6295,7 @@ pub(super) async fn execute_command_inner(
             if let Some(d) = destination_db
                 && d as usize >= crate::config::databases_count()
             {
-                out.extend_from_slice(b"-ERR DB index is out of range\r\n");
+                out.extend_from_slice(errors::DB_INDEX_OUT_OF_RANGE_REPLY);
                 return false;
             }
             let target_src = router.target_shard(source);

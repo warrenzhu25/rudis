@@ -1,3 +1,4 @@
+use crate::errors;
 use bytes::{Bytes, BytesMut};
 use monoio::io::{AsyncReadRent, AsyncWriteRentExt, Splitable};
 use monoio::net::TcpStream;
@@ -10070,9 +10071,7 @@ async fn fetch_remote_zset(
         return Ok(set.into_iter().map(|m| (m, 1.0)).collect());
     }
     if t_raw.as_slice() != b"+zset\r\n" {
-        return Err(
-            b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n".to_vec(),
-        );
+        return Err(errors::WRONGTYPE_REPLY.to_vec());
     }
     let zrange_cmd = Command::Zrange {
         key: key.clone(),
@@ -13742,11 +13741,11 @@ async fn move_element_via_source(
         responder: tx,
     }));
     if router.senders[s].send(msg).is_err() {
-        return b"-ERR internal shard routing error\r\n".to_vec();
+        return errors::SHARD_ROUTING_REPLY.to_vec();
     }
     rx.recv_async()
         .await
-        .unwrap_or_else(|_| b"-ERR internal shard routing error\r\n".to_vec())
+        .unwrap_or_else(|_| errors::SHARD_ROUTING_REPLY.to_vec())
 }
 
 /// The RESP form of `cmd` to replicate (empty if it has none).
@@ -13937,8 +13936,7 @@ async fn move_element_across_shards(
         router.acquire_tx_locks(&shards, tx_id).await;
     }
     let xwrite = lock.then(crate::router::XShardWriteGuard::locked);
-    const WRONGTYPE: &[u8] =
-        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    const WRONGTYPE: &[u8] = errors::WRONGTYPE_REPLY;
     let (kind, missing): (&[u8], Vec<u8>) = match op {
         CrossShardElementMove::List { .. } => {
             let mut nil = Vec::new();
@@ -14112,9 +14110,7 @@ async fn blmove_across_shards(
             Some(crate::block::BlockedListResult::Unblocked(
                 crate::block::ClientUnblockType::WrongType,
             )) => {
-                out.extend_from_slice(
-                    b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
-                );
+                out.extend_from_slice(errors::WRONGTYPE_REPLY);
                 return false;
             }
             Some(crate::block::BlockedListResult::Unblocked(
