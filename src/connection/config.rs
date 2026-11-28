@@ -1160,6 +1160,238 @@ pub(super) fn write_config_get_reply(router: &Router, patterns: &[Bytes], out: &
     }
 }
 
+/// Why CONFIG SET refused a value.
+enum SetError {
+    /// Rendered as Redis's `CONFIG SET failed (possibly related to
+    /// argument '<name>') - <reason>`.
+    Failed(std::borrow::Cow<'static, str>),
+    /// A complete error line, without the leading `-` and the CRLF.
+    Line(std::borrow::Cow<'static, str>),
+}
+
+impl SetError {
+    fn write(&self, name: &str, out: &mut Vec<u8>) {
+        let line = match self {
+            SetError::Failed(reason) => format!(
+                "-ERR CONFIG SET failed (possibly related to argument '{}') - {}\r\n",
+                err_arg(name),
+                err_arg(reason)
+            ),
+            SetError::Line(line) => format!("-{}\r\n", err_arg(line)),
+        };
+        out.extend_from_slice(line.as_bytes());
+    }
+}
+
+fn failed(reason: impl Into<std::borrow::Cow<'static, str>>) -> SetError {
+    SetError::Failed(reason.into())
+}
+
+fn invalid_for(name: &str) -> SetError {
+    SetError::Line(format!("ERR Invalid argument for CONFIG SET {name}").into())
+}
+
+const INVALID_ARGUMENT: SetError = SetError::Line(std::borrow::Cow::Borrowed(
+    "ERR Invalid argument for CONFIG SET",
+));
+
+fn yes_no_arg(val: &str) -> Result<(), SetError> {
+    if matches!(val.to_ascii_lowercase().as_str(), "yes" | "no") {
+        Ok(())
+    } else {
+        Err(failed("argument must be 'yes' or 'no'"))
+    }
+}
+
+/// CONFIG SET's first pass over one parameter: checks `val` without
+/// applying it, so a bad value anywhere fails the whole command before
+/// anything changes. Values only `apply_config_value` can check are
+/// checked there (and rolled back).
+fn validate_config_set_value(router: &Router, name: &str, val: &str) -> Result<(), SetError> {
+    match name {
+        "daemonize"
+        | "logfile"
+        | "databases"
+        | "enable-debug-command"
+        | "enable-module-command" => Err(failed("can't set immutable config")),
+        "loglevel" => crate::log::validate_loglevel(val).map_err(failed),
+        "log-format" => crate::log::validate_log_format(val).map_err(failed),
+        "log-timestamp-format" => crate::log::validate_log_timestamp_format(val).map_err(failed),
+        "repl-timeout" | "repl-ping-replica-period" | "repl-ping-slave-period" => {
+            if val.parse::<u64>().is_ok_and(|v| v > 0) {
+                Ok(())
+            } else {
+                Err(failed("argument must be greater than 0"))
+            }
+        }
+        // appendonly is applied by the caller once every pair is valid (it
+        // is async: see `Router::enable_aof`).
+        "aof-load-truncated" | "appendonly" => yes_no_arg(val),
+        "cross-shard-spin" => val
+            .parse::<usize>()
+            .map(drop)
+            .map_err(|_| failed("argument must be a non-negative integer")),
+        "appendfsync" => crate::aof::parse_appendfsync(val).map(drop).map_err(failed),
+        "timeout" | "tcp-keepalive" | "replica-priority" | "slave-priority" => val
+            .parse::<u64>()
+            .map(drop)
+            .map_err(|_| failed("argument couldn't be parsed into an integer")),
+        "cluster-announce-ip" => {
+            if val.is_empty() || crate::cluster::valid_announced_ip(val) {
+                Ok(())
+            } else {
+                Err(failed(ANNOUNCE_IP_ERR))
+            }
+        }
+        "replica-announce-port"
+        | "slave-announce-port"
+        | "cluster-announce-port"
+        | "cluster-announce-bus-port" => val
+            .parse::<u16>()
+            .map(drop)
+            .map_err(|_| failed("argument couldn't be parsed into an integer")),
+        "replica-read-only"
+        | "slave-read-only"
+        | "replica-serve-stale-data"
+        | "slave-serve-stale-data"
+        | "replica-ignore-maxmemory"
+        | "slave-ignore-maxmemory"
+        | "stop-writes-on-bgsave-error"
+        | "tls-cluster"
+        | "protected-mode" => yes_no_arg(val),
+        "dbfilename" => crate::config::validate_dbfilename(val).map_err(failed),
+        "save" => crate::config::parse_save_points(val)
+            .map(drop)
+            .map_err(|_| failed("Invalid save parameters")),
+        "bind" => match crate::netsec::parse_bind_spec(val) {
+            Ok(requested) if requested == crate::netsec::bind_addrs(router.base_port) => Ok(()),
+            Ok(_) => Err(failed(
+                "changing bind at runtime is not supported; set it in the config file and restart",
+            )),
+            Err(_) => Err(failed("Failed to bind to specified addresses.")),
+        },
+        "maxmemory-clients" => match val.strip_suffix('%') {
+            Some(pct) => match pct.parse::<i64>() {
+                Ok(pct) if (0..=100).contains(&pct) => Ok(()),
+                _ => Err(failed("percentage argument must be less or equal to 100")),
+            },
+            None if crate::tiering::parse_memory_bytes(val).is_none() => {
+                Err(failed("invalid maxmemory-clients"))
+            }
+            None => Ok(()),
+        },
+        "client-query-buffer-limit" => match crate::tiering::parse_memory_bytes(val) {
+            None => Err(failed("invalid client-query-buffer-limit")),
+            Some(v) if v < MIN_CLIENT_QUERY_BUFFER_LIMIT => Err(failed(format!(
+                "argument must be between {} and {} inclusive",
+                MIN_CLIENT_QUERY_BUFFER_LIMIT,
+                i64::MAX
+            ))),
+            Some(_) => Ok(()),
+        },
+        "port" => match val.parse::<u16>() {
+            Ok(new_port) if new_port != 0 && new_port != router.port => {
+                std::net::TcpListener::bind(("127.0.0.1", new_port))
+                    .map(drop)
+                    .map_err(|e| failed(format!("Unable to listen on this port: {e}")))
+            }
+            Ok(_) => Ok(()),
+            Err(_) => Err(failed("Invalid argument")),
+        },
+        "proto-max-bulk-len" => match proto_max_bulk_len_arg(val) {
+            Some(_) => Ok(()),
+            None => Err(invalid_for(name)),
+        },
+        "maxmemory" => match crate::tiering::parse_memory_bytes(val) {
+            Some(_) => Ok(()),
+            None => Err(SetError::Line(
+                "ERR CONFIG SET failed (Invalid argument for 'maxmemory')".into(),
+            )),
+        },
+        "maxmemory-policy" => crate::config::validate_maxmemory_policy(val)
+            .map(drop)
+            .map_err(failed),
+        "tiered-offload-threshold" | "tiered-upload-threshold" => {
+            val.parse::<u64>().map(drop).map_err(|_| invalid_for(name))
+        }
+        "list-max-listpack-size" | "list-max-ziplist-size" => {
+            val.parse::<i64>().map(drop).map_err(|_| INVALID_ARGUMENT)
+        }
+        "hash-max-listpack-entries"
+        | "hash-max-ziplist-entries"
+        | "hash-max-listpack-value"
+        | "hash-max-ziplist-value" => val.parse::<usize>().map(drop).map_err(|_| INVALID_ARGUMENT),
+        "stream-node-max-entries" => match val.parse::<usize>() {
+            Ok(n) if n > 0 => Ok(()),
+            Ok(_) => Err(SetError::Line(
+                "ERR stream-node-max-entries must be a positive integer".into(),
+            )),
+            Err(_) => Err(INVALID_ARGUMENT),
+        },
+        "stream-idmp-duration" => match val.parse::<i64>() {
+            Ok(n) if (1..=86400).contains(&n) => Ok(()),
+            _ => Err(SetError::Line(
+                "ERR stream-idmp-duration must be between 1 and 86400".into(),
+            )),
+        },
+        "stream-idmp-maxsize" => match val.parse::<i64>() {
+            Ok(n) if (1..=10000).contains(&n) => Ok(()),
+            _ => Err(SetError::Line(
+                "ERR stream-idmp-maxsize must be between 1 and 10000".into(),
+            )),
+        },
+        "min-replicas-to-write"
+        | "min-slaves-to-write"
+        | "min-replicas-max-lag"
+        | "min-slaves-max-lag" => val.parse::<u32>().map(drop).map_err(|_| invalid_for(name)),
+        "slowlog-log-slower-than"
+        | "commandlog-execution-slower-than"
+        | "commandlog-request-larger-than"
+        | "commandlog-reply-larger-than"
+        | "latency-monitor-threshold" => {
+            val.parse::<i64>().map(drop).map_err(|_| invalid_for(name))
+        }
+        "slowlog-max-len"
+        | "commandlog-slow-execution-max-len"
+        | "commandlog-large-request-max-len"
+        | "commandlog-large-reply-max-len"
+        | "maxclients"
+        | "tracking-table-max-keys" => val
+            .parse::<usize>()
+            .map(drop)
+            .map_err(|_| invalid_for(name)),
+        "slowlog-entry-max-argc" => match val.parse::<usize>() {
+            Ok(v) if v >= 2 => Ok(()),
+            _ => Err(SetError::Line(
+                "ERR argument must be between 2 and 2147483647".into(),
+            )),
+        },
+        "slowlog-entry-max-string-len" => match val.parse::<usize>() {
+            Ok(v) if v >= 1 => Ok(()),
+            _ => Err(SetError::Line(
+                "ERR argument must be between 1 and 2147483647".into(),
+            )),
+        },
+        // Applies the limits as it checks them.
+        "client-output-buffer-limit" => set_client_output_buffer_limit_str(val)
+            .map_err(|e| SetError::Line(e.trim_start_matches('-').trim_end_matches("\r\n").into())),
+        "oom-score-adj" => oom_score_adj_target(val, &[0; 3], 0, false)
+            .map(drop)
+            .map_err(failed),
+        "oom-score-adj-values" => parse_oom_score_adj_values(val).map(drop).map_err(failed),
+        "maxmemory-samples" => maxmemory_samples_arg(val).map(drop).map_err(failed),
+        "client-default-resp" => parse_client_default_resp(val).map(drop).map_err(|_| {
+            SetError::Line(
+                "ERR Invalid argument for CONFIG SET client-default-resp (must be 2 or 3)".into(),
+            )
+        }),
+        "cluster-allow-reads-when-down" => parse_config_bool(name, val)
+            .map(drop)
+            .map_err(|_| invalid_for(name)),
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn apply_config_set_pairs(router: &Router, pairs: &[(Bytes, Bytes)], out: &mut Vec<u8>) {
     // Phase 1: Validate all pairs and check for duplicates before applying any change
     let mut seen_canonical: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1189,455 +1421,8 @@ pub(super) fn apply_config_set_pairs(router: &Router, pairs: &[(Bytes, Bytes)], 
             return;
         }
 
-        if matches!(
-            p_str.as_str(),
-            "daemonize"
-                | "logfile"
-                | "databases"
-                | "enable-debug-command"
-                | "enable-module-command"
-        ) {
-            out.extend_from_slice(
-                format!(
-                    "-ERR CONFIG SET failed (possibly related to argument '{}') - can't set immutable config\r\n",
-                    err_arg(&p_str)
-                )
-                .as_bytes(),
-            );
-            return;
-        } else if let Some(Err(e)) = match p_str.as_str() {
-            "loglevel" => Some(crate::log::validate_loglevel(&val_str)),
-            "log-format" => Some(crate::log::validate_log_format(&val_str)),
-            "log-timestamp-format" => Some(crate::log::validate_log_timestamp_format(&val_str)),
-            _ => None,
-        } {
-            out.extend_from_slice(
-                format!(
-                    "-ERR CONFIG SET failed (possibly related to argument '{}') - {}\r\n",
-                    err_arg(&p_str),
-                    err_arg(&e)
-                )
-                .as_bytes(),
-            );
-            return;
-        } else if matches!(
-            p_str.as_str(),
-            "repl-timeout" | "repl-ping-replica-period" | "repl-ping-slave-period"
-        ) && !val_str.parse::<u64>().is_ok_and(|v| v > 0)
-        {
-            out.extend_from_slice(
-                format!(
-                    "-ERR CONFIG SET failed (possibly related to argument '{}') - argument must be greater than 0\r\n",
-                    err_arg(&p_str)
-                )
-                .as_bytes(),
-            );
-            return;
-        } else if p_str == "aof-load-truncated" {
-            if !matches!(val_str.to_ascii_lowercase().as_str(), "yes" | "no") {
-                out.extend_from_slice(
-                    b"-ERR CONFIG SET failed (possibly related to argument 'aof-load-truncated') - argument must be 'yes' or 'no'\r\n",
-                );
-                return;
-            }
-        } else if p_str == "appendonly" {
-            let requested = match val_str.to_ascii_lowercase().as_str() {
-                "yes" => true,
-                "no" => false,
-                _ => {
-                    out.extend_from_slice(
-                        b"-ERR CONFIG SET failed (possibly related to argument 'appendonly') - argument must be 'yes' or 'no'\r\n",
-                    );
-                    return;
-                }
-            };
-            // Applied by the caller once every pair is valid (it is async:
-            // see `Router::enable_aof`).
-            let _ = requested;
-        } else if p_str == "cross-shard-spin" {
-            if val_str.parse::<usize>().is_err() {
-                out.extend_from_slice(
-                    b"-ERR CONFIG SET failed (possibly related to argument 'cross-shard-spin') - argument must be a non-negative integer\r\n",
-                );
-                return;
-            }
-        } else if p_str == "appendfsync" {
-            if let Err(e) = crate::aof::parse_appendfsync(&val_str) {
-                out.extend_from_slice(
-                    format!(
-                        "-ERR CONFIG SET failed (possibly related to argument 'appendfsync') - {}\r\n",
-                        err_arg(&e)
-                    )
-                    .as_bytes(),
-                );
-                return;
-            }
-        } else if matches!(
-            p_str.as_str(),
-            "timeout" | "tcp-keepalive" | "replica-priority" | "slave-priority"
-        ) {
-            if val_str.parse::<u64>().is_err() {
-                out.extend_from_slice(
-                    format!(
-                        "-ERR CONFIG SET failed (possibly related to argument '{}') - argument couldn't be parsed into an integer\r\n",
-                        err_arg(&p_str)
-                    )
-                    .as_bytes(),
-                );
-                return;
-            }
-        } else if p_str == "cluster-announce-ip" {
-            if !val_str.is_empty() && !crate::cluster::valid_announced_ip(&val_str) {
-                out.extend_from_slice(
-                    format!(
-                        "-ERR CONFIG SET failed (possibly related to argument 'cluster-announce-ip') - {ANNOUNCE_IP_ERR}\r\n"
-                    )
-                    .as_bytes(),
-                );
-                return;
-            }
-        } else if matches!(
-            p_str.as_str(),
-            "replica-announce-port"
-                | "slave-announce-port"
-                | "cluster-announce-port"
-                | "cluster-announce-bus-port"
-        ) {
-            if val_str.parse::<u16>().is_err() {
-                out.extend_from_slice(
-                    format!(
-                        "-ERR CONFIG SET failed (possibly related to argument '{}') - argument couldn't be parsed into an integer\r\n",
-                        err_arg(&p_str)
-                    )
-                    .as_bytes(),
-                );
-                return;
-            }
-        } else if matches!(
-            p_str.as_str(),
-            "replica-read-only"
-                | "slave-read-only"
-                | "replica-serve-stale-data"
-                | "slave-serve-stale-data"
-                | "replica-ignore-maxmemory"
-                | "slave-ignore-maxmemory"
-                | "stop-writes-on-bgsave-error"
-                | "tls-cluster"
-        ) {
-            if !matches!(val_str.to_ascii_lowercase().as_str(), "yes" | "no") {
-                out.extend_from_slice(
-                    format!(
-                        "-ERR CONFIG SET failed (possibly related to argument '{}') - argument must be 'yes' or 'no'\r\n",
-                        err_arg(&p_str)
-                    )
-                    .as_bytes(),
-                );
-                return;
-            }
-        } else if p_str == "dbfilename" {
-            if let Err(e) = crate::config::validate_dbfilename(&val_str) {
-                out.extend_from_slice(
-                    format!(
-                        "-ERR CONFIG SET failed (possibly related to argument 'dbfilename') - {}\r\n",
-                        e
-                    )
-                    .as_bytes(),
-                );
-                return;
-            }
-        } else if p_str == "save" {
-            if crate::config::parse_save_points(&val_str).is_err() {
-                out.extend_from_slice(
-                    b"-ERR CONFIG SET failed (possibly related to argument 'save') - Invalid save parameters\r\n",
-                );
-                return;
-            }
-        } else if p_str == "protected-mode" {
-            if !matches!(val_str.to_ascii_lowercase().as_str(), "yes" | "no") {
-                out.extend_from_slice(
-                    b"-ERR CONFIG SET failed (possibly related to argument 'protected-mode') - argument must be 'yes' or 'no'\r\n",
-                );
-                return;
-            }
-        } else if p_str == "bind" {
-            let current = crate::netsec::bind_addrs(router.base_port);
-            match crate::netsec::parse_bind_spec(&val_str) {
-                Ok(requested) if requested == current => {}
-                Ok(_) => {
-                    out.extend_from_slice(
-                        b"-ERR CONFIG SET failed (possibly related to argument 'bind') - changing bind at runtime is not supported; set it in the config file and restart\r\n",
-                    );
-                    return;
-                }
-                Err(_) => {
-                    out.extend_from_slice(
-                        b"-ERR CONFIG SET failed (possibly related to argument 'bind') - Failed to bind to specified addresses.\r\n",
-                    );
-                    return;
-                }
-            }
-        } else if p_str == "maxmemory-clients" {
-            if let Some(pct_str) = val_str.strip_suffix('%') {
-                match pct_str.parse::<i64>() {
-                    Ok(pct) if (0..=100).contains(&pct) => {}
-                    _ => {
-                        out.extend_from_slice(
-                            b"-ERR CONFIG SET failed (possibly related to argument 'maxmemory-clients') - percentage argument must be less or equal to 100\r\n",
-                        );
-                        return;
-                    }
-                }
-            } else if crate::tiering::parse_memory_bytes(&val_str).is_none() {
-                out.extend_from_slice(
-                    b"-ERR CONFIG SET failed (possibly related to argument 'maxmemory-clients') - invalid maxmemory-clients\r\n",
-                );
-                return;
-            }
-        } else if p_str == "client-query-buffer-limit" {
-            match crate::tiering::parse_memory_bytes(&val_str) {
-                None => {
-                    out.extend_from_slice(
-                        b"-ERR CONFIG SET failed (possibly related to argument 'client-query-buffer-limit') - invalid client-query-buffer-limit\r\n",
-                    );
-                    return;
-                }
-                Some(v) if v < MIN_CLIENT_QUERY_BUFFER_LIMIT => {
-                    out.extend_from_slice(
-                        format!(
-                            "-ERR CONFIG SET failed (possibly related to argument 'client-query-buffer-limit') - argument must be between {} and {} inclusive\r\n",
-                            MIN_CLIENT_QUERY_BUFFER_LIMIT,
-                            i64::MAX
-                        )
-                        .as_bytes(),
-                    );
-                    return;
-                }
-                Some(_) => {}
-            }
-        } else if p_str == "port" {
-            match val_str.parse::<u16>() {
-                Ok(new_port) => {
-                    if new_port != 0
-                        && new_port != router.port
-                        && let Err(e) = std::net::TcpListener::bind(("127.0.0.1", new_port))
-                    {
-                        out.extend_from_slice(
-                            format!(
-                                "-ERR CONFIG SET failed (possibly related to argument 'port') - Unable to listen on this port: {}\r\n",
-                                e
-                            )
-                            .as_bytes(),
-                        );
-                        return;
-                    }
-                }
-                Err(_) => {
-                    out.extend_from_slice(
-                        b"-ERR CONFIG SET failed (possibly related to argument 'port') - Invalid argument\r\n",
-                    );
-                    return;
-                }
-            }
-        } else if p_str == "proto-max-bulk-len" {
-            if proto_max_bulk_len_arg(&val_str).is_none() {
-                out.extend_from_slice(
-                    b"-ERR Invalid argument for CONFIG SET proto-max-bulk-len\r\n",
-                );
-                return;
-            }
-        } else if p_str == "maxmemory" {
-            if crate::tiering::parse_memory_bytes(&val_str).is_none() {
-                out.extend_from_slice(
-                    b"-ERR CONFIG SET failed (Invalid argument for 'maxmemory')\r\n",
-                );
-                return;
-            }
-        } else if p_str == "maxmemory-policy" {
-            if let Err(e) = crate::config::validate_maxmemory_policy(&val_str) {
-                out.extend_from_slice(
-                    format!(
-                        "-ERR CONFIG SET failed (possibly related to argument 'maxmemory-policy') - {}\r\n",
-                        err_arg(&e)
-                    )
-                    .as_bytes(),
-                );
-                return;
-            }
-        } else if p_str == "tiered-offload-threshold" {
-            if val_str.parse::<u64>().is_err() {
-                out.extend_from_slice(
-                    b"-ERR Invalid argument for CONFIG SET tiered-offload-threshold\r\n",
-                );
-                return;
-            }
-        } else if p_str == "tiered-upload-threshold" {
-            if val_str.parse::<u64>().is_err() {
-                out.extend_from_slice(
-                    b"-ERR Invalid argument for CONFIG SET tiered-upload-threshold\r\n",
-                );
-                return;
-            }
-        } else if p_str == "list-max-listpack-size" || p_str == "list-max-ziplist-size" {
-            if val_str.parse::<i64>().is_err() {
-                out.extend_from_slice(b"-ERR Invalid argument for CONFIG SET\r\n");
-                return;
-            }
-        } else if p_str == "hash-max-listpack-entries"
-            || p_str == "hash-max-ziplist-entries"
-            || p_str == "hash-max-listpack-value"
-            || p_str == "hash-max-ziplist-value"
-        {
-            if val_str.parse::<usize>().is_err() {
-                out.extend_from_slice(b"-ERR Invalid argument for CONFIG SET\r\n");
-                return;
-            }
-        } else if p_str == "stream-node-max-entries" {
-            match val_str.parse::<usize>() {
-                Ok(n) if n > 0 => {}
-                Ok(_) => {
-                    out.extend_from_slice(
-                        b"-ERR stream-node-max-entries must be a positive integer\r\n",
-                    );
-                    return;
-                }
-                Err(_) => {
-                    out.extend_from_slice(b"-ERR Invalid argument for CONFIG SET\r\n");
-                    return;
-                }
-            }
-        } else if p_str == "stream-idmp-duration" {
-            match val_str.parse::<i64>() {
-                Ok(n) if (1..=86400).contains(&n) => {}
-                _ => {
-                    out.extend_from_slice(
-                        b"-ERR stream-idmp-duration must be between 1 and 86400\r\n",
-                    );
-                    return;
-                }
-            }
-        } else if p_str == "stream-idmp-maxsize" {
-            match val_str.parse::<i64>() {
-                Ok(n) if (1..=10000).contains(&n) => {}
-                _ => {
-                    out.extend_from_slice(
-                        b"-ERR stream-idmp-maxsize must be between 1 and 10000\r\n",
-                    );
-                    return;
-                }
-            }
-        } else if matches!(
-            p_str.as_str(),
-            "min-replicas-to-write"
-                | "min-slaves-to-write"
-                | "min-replicas-max-lag"
-                | "min-slaves-max-lag"
-        ) {
-            if val_str.parse::<u32>().is_err() {
-                out.extend_from_slice(
-                    format!("-ERR Invalid argument for CONFIG SET {p_str}\r\n").as_bytes(),
-                );
-                return;
-            }
-        } else if matches!(
-            p_str.as_str(),
-            "slowlog-log-slower-than"
-                | "commandlog-execution-slower-than"
-                | "commandlog-request-larger-than"
-                | "commandlog-reply-larger-than"
-        ) {
-            if val_str.parse::<i64>().is_err() {
-                out.extend_from_slice(
-                    format!("-ERR Invalid argument for CONFIG SET {p_str}\r\n").as_bytes(),
-                );
-                return;
-            }
-        } else if matches!(
-            p_str.as_str(),
-            "slowlog-max-len"
-                | "commandlog-slow-execution-max-len"
-                | "commandlog-large-request-max-len"
-                | "commandlog-large-reply-max-len"
-        ) {
-            if val_str.parse::<usize>().is_err() {
-                out.extend_from_slice(
-                    format!("-ERR Invalid argument for CONFIG SET {p_str}\r\n").as_bytes(),
-                );
-                return;
-            }
-        } else if p_str == "slowlog-entry-max-argc" {
-            match val_str.parse::<usize>() {
-                Ok(v) if v >= 2 => {}
-                _ => {
-                    out.extend_from_slice(b"-ERR argument must be between 2 and 2147483647\r\n");
-                    return;
-                }
-            }
-        } else if p_str == "slowlog-entry-max-string-len" {
-            match val_str.parse::<usize>() {
-                Ok(v) if v >= 1 => {}
-                _ => {
-                    out.extend_from_slice(b"-ERR argument must be between 1 and 2147483647\r\n");
-                    return;
-                }
-            }
-        } else if p_str == "client-output-buffer-limit" {
-            if let Err(err) = set_client_output_buffer_limit_str(&val_str) {
-                out.extend_from_slice(err.as_bytes());
-                return;
-            }
-        } else if let Some(Err(e)) = match p_str.as_str() {
-            "oom-score-adj" => Some(oom_score_adj_target(&val_str, &[0; 3], 0, false).map(|_| ())),
-            "oom-score-adj-values" => Some(parse_oom_score_adj_values(&val_str).map(|_| ())),
-            _ => None,
-        } {
-            out.extend_from_slice(
-                format!(
-                    "-ERR CONFIG SET failed (possibly related to argument '{}') - {}\r\n",
-                    err_arg(&p_str),
-                    err_arg(&e)
-                )
-                .as_bytes(),
-            );
-            return;
-        } else if p_str == "maxmemory-samples" {
-            if let Err(e) = maxmemory_samples_arg(&val_str) {
-                out.extend_from_slice(
-                    format!(
-                        "-ERR CONFIG SET failed (possibly related to argument 'maxmemory-samples') - {}\r\n",
-                        e
-                    )
-                    .as_bytes(),
-                );
-                return;
-            }
-        } else if p_str == "latency-monitor-threshold" {
-            if val_str.parse::<i64>().is_err() {
-                out.extend_from_slice(
-                    b"-ERR Invalid argument for CONFIG SET latency-monitor-threshold\r\n",
-                );
-                return;
-            }
-        } else if p_str == "maxclients" {
-            if val_str.parse::<usize>().is_err() {
-                out.extend_from_slice(b"-ERR Invalid argument for CONFIG SET maxclients\r\n");
-                return;
-            }
-        } else if p_str == "client-default-resp" && parse_client_default_resp(&val_str).is_err() {
-            out.extend_from_slice(
-                b"-ERR Invalid argument for CONFIG SET client-default-resp (must be 2 or 3)\r\n",
-            );
-            return;
-        } else if p_str == "cluster-allow-reads-when-down"
-            && parse_config_bool(&p_str, &val_str).is_err()
-        {
-            out.extend_from_slice(
-                b"-ERR Invalid argument for CONFIG SET cluster-allow-reads-when-down\r\n",
-            );
-            return;
-        } else if p_str == "tracking-table-max-keys" && val_str.parse::<usize>().is_err() {
-            out.extend_from_slice(
-                b"-ERR Invalid argument for CONFIG SET tracking-table-max-keys\r\n",
-            );
+        if let Err(e) = validate_config_set_value(router, &p_str, &val_str) {
+            e.write(&p_str, out);
             return;
         }
     }
