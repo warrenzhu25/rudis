@@ -2905,11 +2905,7 @@ impl Router {
         }
 
         if keys.len() == 1 {
-            return if self.del(keys.swap_remove(0)).await {
-                1
-            } else {
-                0
-            };
+            return usize::from(self.del(keys.swap_remove(0)).await);
         }
 
         if self.num_shards <= 1 {
@@ -8097,7 +8093,7 @@ mod tests {
                 while !seen.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
                     std::thread::yield_now();
                 }
-                let n = if seen.load(Ordering::Acquire) { 1 } else { 0 };
+                let n = i32::from(seen.load(Ordering::Acquire));
                 responder.write_slot(
                     0,
                     crate::shard::CompactResp::from_slice(format!(":{n}\r\n").as_bytes()),

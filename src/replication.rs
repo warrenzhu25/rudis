@@ -2923,11 +2923,7 @@ impl ReplicationHub {
                     -1
                 };
                 let priority = self.replica_priority.load(Ordering::Relaxed);
-                let ro = if crate::connection::REPLICA_READ_ONLY.load(Ordering::Relaxed) {
-                    1
-                } else {
-                    0
-                };
+                let ro = i32::from(crate::connection::REPLICA_READ_ONLY.load(Ordering::Relaxed));
                 let now_ms = unix_ms();
                 let down_since = self.link_down_since_ms.load(Ordering::Relaxed);
                 let down_line = if link_status == "up" {
@@ -2972,7 +2968,7 @@ impl ReplicationHub {
                     master_port,
                     link_status,
                     last_io_ago,
-                    if sync_in_progress { 1 } else { 0 },
+                    i32::from(sync_in_progress),
                     down_line,
                     self.current_sync_attempts.load(Ordering::Relaxed),
                     self.total_sync_attempts.load(Ordering::Relaxed),
