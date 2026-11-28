@@ -25,6 +25,9 @@ or the persistence format; such changes are called out under **Breaking**.
 
 ### Fixed
 
+- A CONFIG SET of `maxmemory-policy` or `appendfsync` with a rejected value containing CR/LF
+  replied an error followed by whatever came after the line break, as an extra reply, putting the
+  client out of step with the server; the value is now quoted with CR/LF as spaces.
 - `BGREWRITEAOF` right after `CONFIG SET appendonly no` stopped a running rewrite was refused
   ("already in progress") until the stopped rewrite had wound down; it is now queued behind it.
 - As in Redis, the AOF buffers don't count toward `maxmemory`, so a burst of writes with AOF on
