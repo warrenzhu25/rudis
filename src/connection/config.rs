@@ -541,619 +541,613 @@ pub fn apply_config_value(
     Ok(true)
 }
 
-#[inline(never)]
-pub(super) fn write_config_get_reply(router: &Router, patterns: &[Bytes], out: &mut Vec<u8>) {
-    let max_mem = crate::tiering::get_max_memory(router.base_port).to_string();
-    let offload = crate::tiering::get_offload_threshold_pct(router.base_port).to_string();
-    let upload = crate::tiering::get_upload_threshold_pct(router.base_port).to_string();
-    let hash_entries = HASH_MAX_ENTRIES
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let hash_value = HASH_MAX_VALUE
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let stream_entries = crate::table::STREAM_NODE_MAX_ENTRIES
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let stream_idmp_dur = crate::table::STREAM_IDMP_DURATION
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let stream_idmp_max = crate::table::STREAM_IDMP_MAXSIZE
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let max_c = get_max_clients().to_string();
-    let policy = get_max_memory_policy();
-    let slow_than = crate::slowlog::SLOWLOG_LOG_SLOWER_THAN
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let slow_len = crate::slowlog::SLOWLOG_MAX_LEN
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let slow_argc = crate::slowlog::SLOWLOG_ENTRY_MAX_ARGC
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let slow_str = crate::slowlog::SLOWLOG_ENTRY_MAX_STRING_LEN
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let cmdlog_req_than = crate::slowlog::COMMANDLOG_REQUEST_LARGER_THAN
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let cmdlog_req_len = crate::slowlog::COMMANDLOG_LARGE_REQUEST_MAX_LEN
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let cmdlog_rep_than = crate::slowlog::COMMANDLOG_REPLY_LARGER_THAN
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let cmdlog_rep_len = crate::slowlog::COMMANDLOG_LARGE_REPLY_MAX_LEN
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let obuf = format_client_output_buffer_limit_config();
-    let acl = crate::acl::get_acl_for_port(router.port);
-    let (pass, acllog_max_len, acl_pubsub_default, aclfile_str) = {
-        let g = acl.read();
-        (
-            g.requirepass.clone().unwrap_or_default(),
-            g.acllog_max_len.to_string(),
-            if g.acl_pubsub_default_all {
-                "allchannels".to_string()
-            } else {
-                "resetchannels".to_string()
-            },
-            g.aclfile
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-        )
-    };
-    let layout = crate::aof_manifest::layout_for(&router.db_dir);
-    let app = if router.aof().is_some() {
-        "yes".to_string()
-    } else {
-        "no".to_string()
-    };
-    let proto_bulk = crate::resp::get_proto_max_bulk_len().to_string();
-    let notify_ev = get_notify_keyspace_events_str();
-    let lazy_exp = if crate::table::is_lazyfree_lazy_expire() {
-        "yes".to_string()
-    } else {
-        "no".to_string()
-    };
-    let latency_thresh = LATENCY_MONITOR_THRESHOLD
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let tracking_max = TRACKING_TABLE_MAX_KEYS
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let port_str = router.port.to_string();
-    let repl_backlog = crate::replication::repl_backlog_size().to_string();
-    let backup_ttl = CONFIG_BACKUP_SEALED_TTL
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let maxmem_samples = CONFIG_MAXMEMORY_SAMPLES
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let qbuf_limit = CONFIG_CLIENT_QUERY_BUFFER_LIMIT
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let key_load_delay = CONFIG_KEY_LOAD_DELAY
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let rdb_save_delay = RDB_KEY_SAVE_DELAY
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let lua_time_limit = CONFIG_LUA_TIME_LIMIT
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let oom_adj = CONFIG_OOM_SCORE_ADJ.read().clone();
-    let oom_adj_vals = CONFIG_OOM_SCORE_ADJ_VALUES.read().clone();
-    let save_cfg =
-        crate::snapshot::format_save_points(&crate::config::save_points(router.base_port));
-    let maxmem_clients = CONFIG_MAXMEMORY_CLIENTS.read().clone();
-    let bind_cfg = crate::netsec::format_bind_spec(&crate::netsec::bind_addrs(router.base_port));
-    let backup_dir = CONFIG_BACKUPDIRNAME.read().clone();
-    let slaveof_cfg = CONFIG_SLAVEOF.read().clone();
+/// Reads one config parameter for CONFIG GET.
+type ConfigGetter = fn(&Router) -> String;
 
-    let ro = if REPLICA_READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
-        "yes"
-    } else {
-        "no"
+/// A getter reporting an atomic's value.
+macro_rules! get_num {
+    ($a:expr) => {
+        (|_: &Router| $a.load(std::sync::atomic::Ordering::Relaxed).to_string()) as ConfigGetter
     };
-    let ignore_maxmem = if REPLICA_IGNORE_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed) {
-        "yes"
-    } else {
-        "no"
+}
+
+/// A getter reporting an atomic flag as `yes`/`no`.
+macro_rules! get_flag {
+    ($a:expr) => {
+        (|_: &Router| yes_no($a.load(std::sync::atomic::Ordering::Relaxed))) as ConfigGetter
     };
-    let min_replicas = MIN_REPLICAS_TO_WRITE
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let min_replicas_lag = MIN_REPLICAS_MAX_LAG
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let repl_ping_period = crate::replication::REPL_PING_PERIOD
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let hub = crate::replication::cached_hub(router.base_port);
-    let replica_priority = hub
-        .replica_priority
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let announce_ip = hub.announce_ip.read().clone().unwrap_or_default();
-    let announce_port = hub
-        .announce_port
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .to_string();
-    let (tls_auth_clients, tls_ca_cert_file, tls_cert_file, tls_key_file) = {
-        let tls_rt = crate::tls::get_tls_runtime(router.base_port);
-        let rt = tls_rt.read();
-        (
-            rt.auth_clients.as_str().to_string(),
-            rt.ca_cert_file
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            rt.cert_file
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            rt.key_file
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-        )
+}
+
+/// A getter reporting a lock-protected string.
+macro_rules! get_locked_str {
+    ($a:expr) => {
+        (|_: &Router| $a.read().clone()) as ConfigGetter
     };
-    let cluster_hub = crate::cluster::get_cluster_hub(router.base_port);
-    let all_configs: [(&str, String); 129] = [
-        ("port", port_str),
-        (
-            "client-default-resp",
-            if client_default_resp3() { "3" } else { "2" }.to_string(),
-        ),
-        (
-            "cluster-allow-reads-when-down",
-            if cluster_hub
+}
+
+/// A getter from an expression over the router `r`.
+macro_rules! get_with {
+    (|$r:ident| $e:expr) => {
+        (|$r: &Router| $e) as ConfigGetter
+    };
+}
+
+fn path_or_empty(p: Option<&std::path::PathBuf>) -> String {
+    p.map(|p| p.display().to_string()).unwrap_or_default()
+}
+
+/// Every parameter CONFIG GET reports, in reply order. Aliases (`slave-*`,
+/// `*-ziplist-*`, ...) are separate rows sharing a getter, as Redis lists
+/// both names.
+static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
+    ("port", get_with!(|r| r.port.to_string())),
+    (
+        "client-default-resp",
+        get_with!(|_r| if client_default_resp3() { "3" } else { "2" }.to_string()),
+    ),
+    (
+        "cluster-allow-reads-when-down",
+        get_with!(|r| yes_no(
+            crate::cluster::get_cluster_hub(r.base_port)
                 .allow_reads_when_down
                 .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string(),
-        ),
-        ("cluster-announce-hostname", cluster_hub.my_hostname()),
-        (
-            "cluster-announce-human-nodename",
-            cluster_hub.human_nodename.read().clone(),
-        ),
-        (
-            "cluster-preferred-endpoint-type",
-            cluster_hub.preferred_endpoint().name().to_string(),
-        ),
-        (
-            "cluster-replica-validity-factor",
-            cluster_hub
-                .replica_validity_factor
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "cluster-allow-replica-migration",
-            if cluster_hub
+        )),
+    ),
+    (
+        "cluster-announce-hostname",
+        get_with!(|r| crate::cluster::get_cluster_hub(r.base_port).my_hostname()),
+    ),
+    (
+        "cluster-announce-human-nodename",
+        get_with!(|r| crate::cluster::get_cluster_hub(r.base_port)
+            .human_nodename
+            .read()
+            .clone()),
+    ),
+    (
+        "cluster-preferred-endpoint-type",
+        get_with!(|r| crate::cluster::get_cluster_hub(r.base_port)
+            .preferred_endpoint()
+            .name()
+            .to_string()),
+    ),
+    (
+        "cluster-replica-validity-factor",
+        get_with!(|r| crate::cluster::get_cluster_hub(r.base_port)
+            .replica_validity_factor
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_string()),
+    ),
+    (
+        "cluster-allow-replica-migration",
+        get_with!(|r| yes_no(
+            crate::cluster::get_cluster_hub(r.base_port)
                 .allow_replica_migration
                 .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string(),
-        ),
-        (
-            "cluster-slot-stats-enabled",
-            crate::slot_stats::config_value(),
-        ),
-        (
-            "cluster-require-full-coverage",
-            if cluster_hub
+        )),
+    ),
+    (
+        "cluster-slot-stats-enabled",
+        get_with!(|_r| crate::slot_stats::config_value()),
+    ),
+    (
+        "cluster-require-full-coverage",
+        get_with!(|r| yes_no(
+            crate::cluster::get_cluster_hub(r.base_port)
                 .require_full_coverage
                 .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string(),
-        ),
-        ("tls-auth-clients", tls_auth_clients),
-        ("tls-ca-cert-file", tls_ca_cert_file),
-        ("tls-cert-file", tls_cert_file),
-        ("tls-key-file", tls_key_file),
-        ("cluster-config-file", cluster_hub.config_file_name()),
-        (
-            "cluster-node-timeout",
-            cluster_hub
-                .node_timeout_ms
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "cluster-announce-ip",
-            cluster_hub.announce_ip.read().clone().unwrap_or_default(),
-        ),
-        (
-            "tls-cluster",
-            if cluster_hub.tls.load(std::sync::atomic::Ordering::Relaxed) {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string(),
-        ),
-        (
-            "cluster-announce-port",
-            cluster_hub
-                .announce_port
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "cluster-announce-bus-port",
-            cluster_hub
-                .announce_bus_port
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        ("acllog-max-len", acllog_max_len),
-        ("acl-pubsub-default", acl_pubsub_default),
-        ("aclfile", aclfile_str),
-        ("databases", crate::config::databases_count().to_string()),
-        ("loglevel", crate::log::loglevel().to_string()),
-        ("logfile", crate::log::logfile()),
-        ("log-format", crate::log::log_format().to_string()),
-        (
-            "log-timestamp-format",
-            crate::log::log_timestamp_format().to_string(),
-        ),
-        ("idle-poll-us", monoio::idle_poll_us().to_string()),
-        (
-            "dual-channel-replication-enabled",
-            if crate::replication::dual_channel_replication() {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string(),
-        ),
-        (
-            "cross-shard-strict",
-            if cross_shard_strict() { "yes" } else { "no" }.to_string(),
-        ),
-        (
-            "latency-tracking",
-            if LATENCY_TRACKING.load(std::sync::atomic::Ordering::Relaxed) {
-                "yes".to_string()
-            } else {
-                "no".to_string()
-            },
-        ),
-        (
-            "latency-tracking-info-percentiles",
-            latency_percentiles()
-                .iter()
-                .map(|p| format_percentile(*p))
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
-        (
-            "protected-mode",
-            if crate::netsec::protected_mode(router.base_port) {
-                "yes".to_string()
-            } else {
-                "no".to_string()
-            },
-        ),
-        ("daemonize", "no".to_string()),
-        (
-            "enable-debug-command",
-            crate::netsec::enable_debug_command(router.base_port)
-                .name()
-                .to_string(),
-        ),
-        (
-            "enable-module-command",
-            crate::netsec::enable_module_command(router.base_port)
-                .name()
-                .to_string(),
-        ),
-        ("maxmemory", max_mem),
-        ("maxmemory-samples", maxmem_samples),
-        (
-            "auto-aof-rewrite-percentage",
-            crate::aof::auto_rewrite_config(router.base_port)
-                .percentage
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "auto-aof-rewrite-min-size",
-            crate::aof::auto_rewrite_config(router.base_port)
-                .min_size
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "lfu-log-factor",
-            crate::table::LFU_LOG_FACTOR
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "lfu-decay-time",
-            crate::table::LFU_DECAY_TIME
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        ("maxmemory-clients", maxmem_clients),
-        ("maxmemory-policy", policy),
-        ("client-query-buffer-limit", qbuf_limit),
-        ("repl-backlog-size", repl_backlog),
-        ("save", save_cfg),
-        ("backup-sealed-ttl", backup_ttl),
-        ("backupdirname", backup_dir),
-        ("bind", bind_cfg),
-        ("slaveof", slaveof_cfg.clone()),
-        ("replicaof", slaveof_cfg),
-        ("oom-score-adj", oom_adj),
-        ("oom-score-adj-values", oom_adj_vals),
-        ("busy-reply-threshold", lua_time_limit.clone()),
-        ("lua-time-limit", lua_time_limit),
-        ("tiered-offload-threshold", offload),
-        ("tiered-upload-threshold", upload),
-        (
-            "list-max-listpack-size",
-            LIST_MAX_LISTPACK_SIZE
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "list-max-ziplist-size",
-            LIST_MAX_LISTPACK_SIZE
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        ("hash-max-listpack-entries", hash_entries.clone()),
-        ("hash-max-ziplist-entries", hash_entries),
-        ("hash-max-listpack-value", hash_value.clone()),
-        ("hash-max-ziplist-value", hash_value),
-        ("stream-node-max-entries", stream_entries),
-        ("stream-idmp-duration", stream_idmp_dur),
-        ("stream-idmp-maxsize", stream_idmp_max),
-        ("maxclients", max_c),
-        ("slowlog-log-slower-than", slow_than.clone()),
-        ("slowlog-max-len", slow_len.clone()),
-        ("commandlog-execution-slower-than", slow_than),
-        ("commandlog-slow-execution-max-len", slow_len),
-        ("commandlog-request-larger-than", cmdlog_req_than),
-        ("commandlog-large-request-max-len", cmdlog_req_len),
-        ("commandlog-reply-larger-than", cmdlog_rep_than),
-        ("commandlog-large-reply-max-len", cmdlog_rep_len),
-        ("slowlog-entry-max-argc", slow_argc),
-        ("slowlog-entry-max-string-len", slow_str),
-        ("client-output-buffer-limit", obuf),
-        ("requirepass", pass),
-        ("appendonly", app),
-        (
-            "aof-multipart",
-            if layout.is_some() { "yes" } else { "no" }.to_string(),
-        ),
-        (
-            "appenddirname",
-            layout
+        )),
+    ),
+    (
+        "tls-auth-clients",
+        get_with!(|r| crate::tls::get_tls_runtime(r.base_port)
+            .read()
+            .auth_clients
+            .as_str()
+            .to_string()),
+    ),
+    (
+        "tls-ca-cert-file",
+        get_with!(|r| path_or_empty(
+            crate::tls::get_tls_runtime(r.base_port)
+                .read()
+                .ca_cert_file
                 .as_ref()
-                .and_then(|l| l.dir.file_name())
-                .map_or("appendonlydir".to_string(), |n| {
-                    n.to_string_lossy().into_owned()
-                }),
-        ),
-        (
-            "appendfilename",
-            layout
+        )),
+    ),
+    (
+        "tls-cert-file",
+        get_with!(|r| path_or_empty(
+            crate::tls::get_tls_runtime(r.base_port)
+                .read()
+                .cert_file
                 .as_ref()
-                .map_or("appendonly.aof".to_string(), |l| l.name.clone()),
-        ),
-        (
-            "appendfsync",
-            crate::aof::appendfsync_name(router.base_port).to_string(),
-        ),
-        (
-            "cross-shard-spin",
-            crate::mailbox::cross_shard_spin().to_string(),
-        ),
-        (
-            "aof-load-truncated",
-            if crate::aof::aof_load_truncated() {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string(),
-        ),
-        ("proto-max-bulk-len", proto_bulk),
-        ("notify-keyspace-events", notify_ev),
-        ("lazyfree-lazy-expire", lazy_exp),
-        (
-            "replica-lazy-flush",
-            if crate::router::REPLICA_LAZY_FLUSH.load(std::sync::atomic::Ordering::Relaxed) {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string(),
-        ),
-        (
-            "lazyfree-lazy-server-del",
-            if crate::table::LAZYFREE_LAZY_SERVER_DEL.load(std::sync::atomic::Ordering::Relaxed) {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string(),
-        ),
-        ("latency-monitor-threshold", latency_thresh),
-        ("tracking-table-max-keys", tracking_max),
-        (
-            "dir",
-            std::fs::canonicalize(&router.db_dir)
-                .unwrap_or_else(|_| router.db_dir.clone())
-                .display()
-                .to_string(),
-        ),
-        ("dbfilename", crate::config::dbfilename(router.base_port)),
-        (
-            "timeout",
-            CLIENT_IDLE_TIMEOUT_SECS
+        )),
+    ),
+    (
+        "tls-key-file",
+        get_with!(|r| path_or_empty(
+            crate::tls::get_tls_runtime(r.base_port)
+                .read()
+                .key_file
+                .as_ref()
+        )),
+    ),
+    (
+        "cluster-config-file",
+        get_with!(|r| crate::cluster::get_cluster_hub(r.base_port).config_file_name()),
+    ),
+    (
+        "cluster-node-timeout",
+        get_with!(|r| crate::cluster::get_cluster_hub(r.base_port)
+            .node_timeout_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_string()),
+    ),
+    (
+        "cluster-announce-ip",
+        get_with!(|r| crate::cluster::get_cluster_hub(r.base_port)
+            .announce_ip
+            .read()
+            .clone()
+            .unwrap_or_default()),
+    ),
+    (
+        "tls-cluster",
+        get_with!(|r| yes_no(
+            crate::cluster::get_cluster_hub(r.base_port)
+                .tls
                 .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
+        )),
+    ),
+    (
+        "cluster-announce-port",
+        get_with!(|r| crate::cluster::get_cluster_hub(r.base_port)
+            .announce_port
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_string()),
+    ),
+    (
+        "cluster-announce-bus-port",
+        get_with!(|r| crate::cluster::get_cluster_hub(r.base_port)
+            .announce_bus_port
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_string()),
+    ),
+    (
+        "acllog-max-len",
+        get_with!(|r| crate::acl::get_acl_for_port(r.port)
+            .read()
+            .acllog_max_len
+            .to_string()),
+    ),
+    (
+        "acl-pubsub-default",
+        get_with!(|r| if crate::acl::get_acl_for_port(r.port)
+            .read()
+            .acl_pubsub_default_all
+        {
+            "allchannels"
+        } else {
+            "resetchannels"
+        }
+        .to_string()),
+    ),
+    (
+        "aclfile",
+        get_with!(|r| path_or_empty(crate::acl::get_acl_for_port(r.port).read().aclfile.as_ref())),
+    ),
+    (
+        "databases",
+        get_with!(|_r| crate::config::databases_count().to_string()),
+    ),
+    (
+        "loglevel",
+        get_with!(|_r| crate::log::loglevel().to_string()),
+    ),
+    ("logfile", get_with!(|_r| crate::log::logfile())),
+    (
+        "log-format",
+        get_with!(|_r| crate::log::log_format().to_string()),
+    ),
+    (
+        "log-timestamp-format",
+        get_with!(|_r| crate::log::log_timestamp_format().to_string()),
+    ),
+    (
+        "idle-poll-us",
+        get_with!(|_r| monoio::idle_poll_us().to_string()),
+    ),
+    (
+        "dual-channel-replication-enabled",
+        get_with!(|_r| yes_no(crate::replication::dual_channel_replication())),
+    ),
+    (
+        "cross-shard-strict",
+        get_with!(|_r| yes_no(cross_shard_strict())),
+    ),
+    ("latency-tracking", get_flag!(LATENCY_TRACKING)),
+    (
+        "latency-tracking-info-percentiles",
+        get_with!(|_r| latency_percentiles()
+            .iter()
+            .map(|p| format_percentile(*p))
+            .collect::<Vec<_>>()
+            .join(" ")),
+    ),
+    (
+        "protected-mode",
+        get_with!(|r| yes_no(crate::netsec::protected_mode(r.base_port))),
+    ),
+    ("daemonize", get_with!(|_r| "no".to_string())),
+    (
+        "enable-debug-command",
+        get_with!(|r| crate::netsec::enable_debug_command(r.base_port)
+            .name()
+            .to_string()),
+    ),
+    (
+        "enable-module-command",
+        get_with!(|r| crate::netsec::enable_module_command(r.base_port)
+            .name()
+            .to_string()),
+    ),
+    (
+        "maxmemory",
+        get_with!(|r| crate::tiering::get_max_memory(r.base_port).to_string()),
+    ),
+    ("maxmemory-samples", get_num!(CONFIG_MAXMEMORY_SAMPLES)),
+    (
+        "auto-aof-rewrite-percentage",
+        get_with!(|r| crate::aof::auto_rewrite_config(r.base_port)
+            .percentage
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_string()),
+    ),
+    (
+        "auto-aof-rewrite-min-size",
+        get_with!(|r| crate::aof::auto_rewrite_config(r.base_port)
+            .min_size
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_string()),
+    ),
+    ("lfu-log-factor", get_num!(crate::table::LFU_LOG_FACTOR)),
+    ("lfu-decay-time", get_num!(crate::table::LFU_DECAY_TIME)),
+    (
+        "maxmemory-clients",
+        get_locked_str!(CONFIG_MAXMEMORY_CLIENTS),
+    ),
+    ("maxmemory-policy", get_with!(|_r| get_max_memory_policy())),
+    (
+        "client-query-buffer-limit",
+        get_num!(CONFIG_CLIENT_QUERY_BUFFER_LIMIT),
+    ),
+    (
+        "repl-backlog-size",
+        get_with!(|_r| crate::replication::repl_backlog_size().to_string()),
+    ),
+    (
+        "save",
+        get_with!(
+            |r| crate::snapshot::format_save_points(&crate::config::save_points(r.base_port))
         ),
-        (
-            "tcp-keepalive",
-            TCP_KEEPALIVE_SECS
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "stop-writes-on-bgsave-error",
-            if STOP_WRITES_ON_BGSAVE_ERROR.load(std::sync::atomic::Ordering::Relaxed) {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string(),
-        ),
-        ("replica-read-only", ro.to_string()),
-        ("slave-read-only", ro.to_string()),
-        (
-            "replica-serve-stale-data",
-            if REPLICA_SERVE_STALE_DATA.load(std::sync::atomic::Ordering::Relaxed) {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string(),
-        ),
-        ("replica-ignore-maxmemory", ignore_maxmem.to_string()),
-        ("slave-ignore-maxmemory", ignore_maxmem.to_string()),
-        ("replica-priority", replica_priority.clone()),
-        ("slave-priority", replica_priority),
-        ("replica-announce-ip", announce_ip.clone()),
-        ("slave-announce-ip", announce_ip),
-        ("replica-announce-port", announce_port.clone()),
-        ("slave-announce-port", announce_port),
-        ("min-replicas-to-write", min_replicas.clone()),
-        ("min-slaves-to-write", min_replicas),
-        ("min-replicas-max-lag", min_replicas_lag.clone()),
-        ("min-slaves-max-lag", min_replicas_lag),
-        (
-            "repl-backlog-ttl",
-            crate::replication::REPL_BACKLOG_TTL
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        ("repl-ping-replica-period", repl_ping_period.clone()),
-        ("repl-ping-slave-period", repl_ping_period),
-        (
-            "repl-timeout",
-            crate::replication::REPL_TIMEOUT_SECS
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "repl-backpressure-threshold",
-            crate::replication::REPL_BACKPRESSURE_THRESHOLD
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "repl-backpressure-max-delay",
-            crate::replication::REPL_BACKPRESSURE_MAX_DELAY_MS
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "shutdown-timeout",
-            crate::replication::SHUTDOWN_TIMEOUT_SECS
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "repl-diskless-load",
-            crate::replication::repl_diskless_load_name().to_string(),
-        ),
-        (
-            "cluster-slot-migration-write-pause-timeout",
-            crate::asm::WRITE_PAUSE_TIMEOUT_MS
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "cluster-slot-migration-handoff-max-lag-bytes",
-            crate::asm::HANDOFF_MAX_LAG_BYTES
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "cluster-slot-migration-sync-buffer-drain-timeout",
-            crate::asm::SYNC_BUFFER_DRAIN_TIMEOUT_MS
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "replica-full-sync-buffer-limit",
-            crate::asm::FULL_SYNC_BUFFER_LIMIT
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "repl-diskless-sync-delay",
-            crate::replication::REPL_DISKLESS_SYNC_DELAY
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .to_string(),
-        ),
-        (
-            "repl-diskless-sync",
-            yes_no(
-                crate::replication::REPL_DISKLESS_SYNC.load(std::sync::atomic::Ordering::Relaxed),
-            ),
-        ),
-    ];
-    // As in Redis, which hides repl-rdb-channel from CONFIG GET *.
-    let hidden_configs: [(&str, String); 3] = [
-        ("key-load-delay", key_load_delay),
-        ("rdb-key-save-delay", rdb_save_delay),
-        (
-            "repl-rdb-channel",
-            yes_no(crate::replication::dual_channel_replication()),
-        ),
-    ];
+    ),
+    ("backup-sealed-ttl", get_num!(CONFIG_BACKUP_SEALED_TTL)),
+    ("backupdirname", get_locked_str!(CONFIG_BACKUPDIRNAME)),
+    (
+        "bind",
+        get_with!(|r| crate::netsec::format_bind_spec(&crate::netsec::bind_addrs(r.base_port))),
+    ),
+    ("slaveof", get_locked_str!(CONFIG_SLAVEOF)),
+    ("replicaof", get_locked_str!(CONFIG_SLAVEOF)),
+    ("oom-score-adj", get_locked_str!(CONFIG_OOM_SCORE_ADJ)),
+    (
+        "oom-score-adj-values",
+        get_locked_str!(CONFIG_OOM_SCORE_ADJ_VALUES),
+    ),
+    ("busy-reply-threshold", get_num!(CONFIG_LUA_TIME_LIMIT)),
+    ("lua-time-limit", get_num!(CONFIG_LUA_TIME_LIMIT)),
+    (
+        "tiered-offload-threshold",
+        get_with!(|r| crate::tiering::get_offload_threshold_pct(r.base_port).to_string()),
+    ),
+    (
+        "tiered-upload-threshold",
+        get_with!(|r| crate::tiering::get_upload_threshold_pct(r.base_port).to_string()),
+    ),
+    ("list-max-listpack-size", get_num!(LIST_MAX_LISTPACK_SIZE)),
+    ("list-max-ziplist-size", get_num!(LIST_MAX_LISTPACK_SIZE)),
+    ("hash-max-listpack-entries", get_num!(HASH_MAX_ENTRIES)),
+    ("hash-max-ziplist-entries", get_num!(HASH_MAX_ENTRIES)),
+    ("hash-max-listpack-value", get_num!(HASH_MAX_VALUE)),
+    ("hash-max-ziplist-value", get_num!(HASH_MAX_VALUE)),
+    (
+        "stream-node-max-entries",
+        get_num!(crate::table::STREAM_NODE_MAX_ENTRIES),
+    ),
+    (
+        "stream-idmp-duration",
+        get_num!(crate::table::STREAM_IDMP_DURATION),
+    ),
+    (
+        "stream-idmp-maxsize",
+        get_num!(crate::table::STREAM_IDMP_MAXSIZE),
+    ),
+    ("maxclients", get_with!(|_r| get_max_clients().to_string())),
+    (
+        "slowlog-log-slower-than",
+        get_num!(crate::slowlog::SLOWLOG_LOG_SLOWER_THAN),
+    ),
+    ("slowlog-max-len", get_num!(crate::slowlog::SLOWLOG_MAX_LEN)),
+    (
+        "commandlog-execution-slower-than",
+        get_num!(crate::slowlog::SLOWLOG_LOG_SLOWER_THAN),
+    ),
+    (
+        "commandlog-slow-execution-max-len",
+        get_num!(crate::slowlog::SLOWLOG_MAX_LEN),
+    ),
+    (
+        "commandlog-request-larger-than",
+        get_num!(crate::slowlog::COMMANDLOG_REQUEST_LARGER_THAN),
+    ),
+    (
+        "commandlog-large-request-max-len",
+        get_num!(crate::slowlog::COMMANDLOG_LARGE_REQUEST_MAX_LEN),
+    ),
+    (
+        "commandlog-reply-larger-than",
+        get_num!(crate::slowlog::COMMANDLOG_REPLY_LARGER_THAN),
+    ),
+    (
+        "commandlog-large-reply-max-len",
+        get_num!(crate::slowlog::COMMANDLOG_LARGE_REPLY_MAX_LEN),
+    ),
+    (
+        "slowlog-entry-max-argc",
+        get_num!(crate::slowlog::SLOWLOG_ENTRY_MAX_ARGC),
+    ),
+    (
+        "slowlog-entry-max-string-len",
+        get_num!(crate::slowlog::SLOWLOG_ENTRY_MAX_STRING_LEN),
+    ),
+    (
+        "client-output-buffer-limit",
+        get_with!(|_r| format_client_output_buffer_limit_config()),
+    ),
+    (
+        "requirepass",
+        get_with!(|r| crate::acl::get_acl_for_port(r.port)
+            .read()
+            .requirepass
+            .clone()
+            .unwrap_or_default()),
+    ),
+    ("appendonly", get_with!(|r| yes_no(r.aof().is_some()))),
+    (
+        "aof-multipart",
+        get_with!(|r| yes_no(crate::aof_manifest::layout_for(&r.db_dir).is_some())),
+    ),
+    (
+        "appenddirname",
+        get_with!(|r| crate::aof_manifest::layout_for(&r.db_dir)
+            .as_ref()
+            .and_then(|l| l.dir.file_name())
+            .map_or("appendonlydir".to_string(), |n| n
+                .to_string_lossy()
+                .into_owned())),
+    ),
+    (
+        "appendfilename",
+        get_with!(|r| crate::aof_manifest::layout_for(&r.db_dir)
+            .as_ref()
+            .map_or("appendonly.aof".to_string(), |l| l.name.clone())),
+    ),
+    (
+        "appendfsync",
+        get_with!(|r| crate::aof::appendfsync_name(r.base_port).to_string()),
+    ),
+    (
+        "cross-shard-spin",
+        get_with!(|_r| crate::mailbox::cross_shard_spin().to_string()),
+    ),
+    (
+        "aof-load-truncated",
+        get_with!(|_r| yes_no(crate::aof::aof_load_truncated())),
+    ),
+    (
+        "proto-max-bulk-len",
+        get_with!(|_r| crate::resp::get_proto_max_bulk_len().to_string()),
+    ),
+    (
+        "notify-keyspace-events",
+        get_with!(|_r| get_notify_keyspace_events_str()),
+    ),
+    (
+        "lazyfree-lazy-expire",
+        get_with!(|_r| yes_no(crate::table::is_lazyfree_lazy_expire())),
+    ),
+    (
+        "replica-lazy-flush",
+        get_flag!(crate::router::REPLICA_LAZY_FLUSH),
+    ),
+    (
+        "lazyfree-lazy-server-del",
+        get_flag!(crate::table::LAZYFREE_LAZY_SERVER_DEL),
+    ),
+    (
+        "latency-monitor-threshold",
+        get_num!(LATENCY_MONITOR_THRESHOLD),
+    ),
+    ("tracking-table-max-keys", get_num!(TRACKING_TABLE_MAX_KEYS)),
+    (
+        "dir",
+        get_with!(|r| std::fs::canonicalize(&r.db_dir)
+            .unwrap_or_else(|_| r.db_dir.clone())
+            .display()
+            .to_string()),
+    ),
+    (
+        "dbfilename",
+        get_with!(|r| crate::config::dbfilename(r.base_port)),
+    ),
+    ("timeout", get_num!(CLIENT_IDLE_TIMEOUT_SECS)),
+    ("tcp-keepalive", get_num!(TCP_KEEPALIVE_SECS)),
+    (
+        "stop-writes-on-bgsave-error",
+        get_flag!(STOP_WRITES_ON_BGSAVE_ERROR),
+    ),
+    ("replica-read-only", get_flag!(REPLICA_READ_ONLY)),
+    ("slave-read-only", get_flag!(REPLICA_READ_ONLY)),
+    (
+        "replica-serve-stale-data",
+        get_flag!(REPLICA_SERVE_STALE_DATA),
+    ),
+    (
+        "replica-ignore-maxmemory",
+        get_flag!(REPLICA_IGNORE_MAXMEMORY),
+    ),
+    (
+        "slave-ignore-maxmemory",
+        get_flag!(REPLICA_IGNORE_MAXMEMORY),
+    ),
+    ("replica-priority", get_with!(|r| replica_priority(r))),
+    ("slave-priority", get_with!(|r| replica_priority(r))),
+    ("replica-announce-ip", get_with!(|r| replica_announce_ip(r))),
+    ("slave-announce-ip", get_with!(|r| replica_announce_ip(r))),
+    (
+        "replica-announce-port",
+        get_with!(|r| replica_announce_port(r)),
+    ),
+    (
+        "slave-announce-port",
+        get_with!(|r| replica_announce_port(r)),
+    ),
+    ("min-replicas-to-write", get_num!(MIN_REPLICAS_TO_WRITE)),
+    ("min-slaves-to-write", get_num!(MIN_REPLICAS_TO_WRITE)),
+    ("min-replicas-max-lag", get_num!(MIN_REPLICAS_MAX_LAG)),
+    ("min-slaves-max-lag", get_num!(MIN_REPLICAS_MAX_LAG)),
+    (
+        "repl-backlog-ttl",
+        get_num!(crate::replication::REPL_BACKLOG_TTL),
+    ),
+    (
+        "repl-ping-replica-period",
+        get_num!(crate::replication::REPL_PING_PERIOD),
+    ),
+    (
+        "repl-ping-slave-period",
+        get_num!(crate::replication::REPL_PING_PERIOD),
+    ),
+    (
+        "repl-timeout",
+        get_num!(crate::replication::REPL_TIMEOUT_SECS),
+    ),
+    (
+        "repl-backpressure-threshold",
+        get_num!(crate::replication::REPL_BACKPRESSURE_THRESHOLD),
+    ),
+    (
+        "repl-backpressure-max-delay",
+        get_num!(crate::replication::REPL_BACKPRESSURE_MAX_DELAY_MS),
+    ),
+    (
+        "shutdown-timeout",
+        get_num!(crate::replication::SHUTDOWN_TIMEOUT_SECS),
+    ),
+    (
+        "repl-diskless-load",
+        get_with!(|_r| crate::replication::repl_diskless_load_name().to_string()),
+    ),
+    (
+        "cluster-slot-migration-write-pause-timeout",
+        get_num!(crate::asm::WRITE_PAUSE_TIMEOUT_MS),
+    ),
+    (
+        "cluster-slot-migration-handoff-max-lag-bytes",
+        get_num!(crate::asm::HANDOFF_MAX_LAG_BYTES),
+    ),
+    (
+        "cluster-slot-migration-sync-buffer-drain-timeout",
+        get_num!(crate::asm::SYNC_BUFFER_DRAIN_TIMEOUT_MS),
+    ),
+    (
+        "replica-full-sync-buffer-limit",
+        get_num!(crate::asm::FULL_SYNC_BUFFER_LIMIT),
+    ),
+    (
+        "repl-diskless-sync-delay",
+        get_num!(crate::replication::REPL_DISKLESS_SYNC_DELAY),
+    ),
+    (
+        "repl-diskless-sync",
+        get_flag!(crate::replication::REPL_DISKLESS_SYNC),
+    ),
+];
 
-    let mut matched: Vec<(&str, &str)> = Vec::new();
+/// Parameters CONFIG GET reports only when named exactly, never for a
+/// pattern (as Redis hides repl-rdb-channel from CONFIG GET *).
+static HIDDEN_CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
+    ("key-load-delay", get_num!(CONFIG_KEY_LOAD_DELAY)),
+    ("rdb-key-save-delay", get_num!(RDB_KEY_SAVE_DELAY)),
+    (
+        "repl-rdb-channel",
+        get_with!(|_r| yes_no(crate::replication::dual_channel_replication())),
+    ),
+];
+
+fn replica_priority(r: &Router) -> String {
+    crate::replication::cached_hub(r.base_port)
+        .replica_priority
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .to_string()
+}
+
+fn replica_announce_ip(r: &Router) -> String {
+    crate::replication::cached_hub(r.base_port)
+        .announce_ip
+        .read()
+        .clone()
+        .unwrap_or_default()
+}
+
+fn replica_announce_port(r: &Router) -> String {
+    crate::replication::cached_hub(r.base_port)
+        .announce_port
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .to_string()
+}
+
+/// The current value of config parameter `name` (lowercase), as CONFIG GET
+/// reports it, or `None` when CONFIG GET doesn't know it.
+pub(super) fn config_value_string(router: &Router, name: &str) -> Option<String> {
+    CONFIG_GETTERS
+        .iter()
+        .chain(HIDDEN_CONFIG_GETTERS)
+        .find(|(n, _)| *n == name)
+        .map(|(_, get)| get(router))
+}
+
+#[inline(never)]
+pub(super) fn write_config_get_reply(router: &Router, patterns: &[Bytes], out: &mut Vec<u8>) {
+    let mut matched: Vec<(&str, String)> = Vec::new();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
 
     for pat in patterns {
         let pat_str = String::from_utf8_lossy(pat).to_lowercase();
         let is_exact = !pat_str.contains('*') && !pat_str.contains('?') && !pat_str.contains('[');
-        for (name, val) in &all_configs {
-            if ((is_exact && pat_str == *name)
+        for &(name, get) in CONFIG_GETTERS {
+            if ((is_exact && pat_str == name)
                 || (!is_exact && crate::pubsub::glob_match(pat_str.as_bytes(), name.as_bytes())))
-                && seen.insert(*name)
+                && seen.insert(name)
             {
-                matched.push((*name, val.as_str()));
+                matched.push((name, get(router)));
             }
         }
         if is_exact {
-            for (name, val) in &hidden_configs {
-                if pat_str == *name && seen.insert(*name) {
-                    matched.push((*name, val.as_str()));
+            for &(name, get) in HIDDEN_CONFIG_GETTERS {
+                if pat_str == name && seen.insert(name) {
+                    matched.push((name, get(router)));
                 }
             }
         }
@@ -1699,33 +1693,7 @@ pub(super) fn apply_config_set_pairs(router: &Router, pairs: &[(Bytes, Bytes)], 
     out.extend_from_slice(b"+OK\r\n");
 }
 
-/// The current value of config parameter `name`, as CONFIG GET reports it.
+/// A flag as CONFIG GET reports it.
 pub(super) fn yes_no(on: bool) -> String {
     if on { "yes" } else { "no" }.to_string()
-}
-
-pub(super) fn config_value_string(router: &Router, name: &str) -> Option<String> {
-    let mut buf = Vec::new();
-    write_config_get_reply(router, &[Bytes::copy_from_slice(name.as_bytes())], &mut buf);
-    let mut lines = buf
-        .split(|&b| b == b'\n')
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
-    let header = lines.next()?;
-    if header != b"*2" && header != b"%1" {
-        return None;
-    }
-    let _name_len = lines.next()?;
-    let _name = lines.next()?;
-    let val_len: usize = std::str::from_utf8(lines.next()?.strip_prefix(b"$")?)
-        .ok()?
-        .parse()
-        .ok()?;
-    // The value starts right after its `$len\r\n` line.
-    let header_len: usize = buf
-        .split_inclusive(|&b| b == b'\n')
-        .take(4)
-        .map(|l| l.len())
-        .sum();
-    let val = buf.get(header_len..header_len + val_len)?;
-    Some(String::from_utf8_lossy(val).into_owned())
 }
