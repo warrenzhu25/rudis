@@ -11336,361 +11336,285 @@ thread_local! {
         RefCell::new(hashbrown::HashMap::new());
 }
 
-pub fn target_shard_of_cmd(cmd: &Command, num_shards: usize) -> Option<usize> {
+/// Commands that run on one shard when all their keys are on it (the
+/// rest go through the multi-shard paths even then). A guard keeps
+/// multi-key forms of EXISTS / DEL / UNLINK / TOUCH / PFCOUNT off it.
+fn runs_on_one_shard(cmd: &Command) -> bool {
     match cmd {
-        Command::Exists(keys) if keys.len() == 1 => Some(target_shard(&keys[0], num_shards)),
-        Command::Del(keys) | Command::Unlink(keys) if keys.len() == 1 => {
-            Some(target_shard(&keys[0], num_shards))
-        }
-        Command::Sismember { key, .. } => Some(target_shard(key, num_shards)),
-        Command::Sadd { key, .. } => Some(target_shard(key, num_shards)),
-        Command::Hset { key, .. } => Some(target_shard(key, num_shards)),
-        Command::Hget { key, .. } => Some(target_shard(key, num_shards)),
-        Command::Lpop { key, .. } => Some(target_shard(key, num_shards)),
-        Command::Lpush { key, .. } => Some(target_shard(key, num_shards)),
-        Command::Zadd { key, .. } => Some(target_shard(key, num_shards)),
-        Command::Get(key)
-        | Command::Getex { key, .. }
-        | Command::Set { key, .. }
-        | Command::Digest(key)
-        | Command::IncrBy(key, _, _)
-        | Command::Expire { key, .. }
-        | Command::Persist(key)
-        | Command::Ttl(key, _)
-        | Command::Hsetnx { key, .. }
-        | Command::HimportSet { key, .. }
-        | Command::Himport(crate::resp::HimportSubcommand::Set { key, .. })
-        | Command::Hmset { key, .. }
-        | Command::Hmget { key, .. }
-        | Command::Hdel { key, .. }
-        | Command::Hexists { key, .. }
-        | Command::Hlen(key)
-        | Command::Hgetall(key)
-        | Command::Hkeys(key)
-        | Command::Hvals(key)
-        | Command::Hstrlen { key, .. }
-        | Command::Hgetdel { key, .. }
-        | Command::Rpush { key, .. }
-        | Command::Lpushx { key, .. }
-        | Command::Rpushx { key, .. }
-        | Command::Rpop { key, .. }
-        | Command::Lrange { key, .. }
-        | Command::Llen(key)
-        | Command::Lindex { key, .. }
-        | Command::Srem { key, .. }
-        | Command::Smembers(key)
-        | Command::Scard(key)
-        | Command::Spop { key, .. }
-        | Command::Zrem { key, .. }
-        | Command::Zscore { key, .. }
-        | Command::Zcard(key)
-        | Command::Zrank { key, .. }
-        | Command::Zrevrank { key, .. }
-        | Command::Zcount { key, .. }
-        | Command::Zincrby { key, .. }
-        | Command::Zrange { key, .. }
-        | Command::Zpopmin { key, .. }
-        | Command::Zpopmax { key, .. }
-        | Command::Type(key)
-        | Command::Setnx { key, .. }
-        | Command::Getset { key, .. }
-        | Command::Getdel(key)
-        | Command::Append { key, .. }
-        | Command::Strlen(key)
-        | Command::Expiretime(key, _)
-        | Command::Setbit { key, .. }
-        | Command::Getbit { key, .. }
-        | Command::Bitcount { key, .. }
-        | Command::Bitpos { key, .. }
-        | Command::Bitfield { key, .. }
-        | Command::Pfadd { key, .. }
-        | Command::PfdebugGetreg(key)
-        | Command::PfdebugEncoding(key)
-        | Command::PfdebugTodense(key)
-        | Command::Dump(key)
-        | Command::Restore { key, .. }
-        | Command::Xadd { key, .. }
-        | Command::Xcfgset { key, .. }
-        | Command::Xsetid { key, .. }
-        | Command::Xdelex { key, .. }
-        | Command::Xidmprecord { key, .. }
-        | Command::Xlen(key)
-        | Command::Xrange { key, .. }
-        | Command::Xrevrange { key, .. }
-        | Command::Xdel { key, .. }
-        | Command::Xtrim { key, .. }
-        | Command::XgroupCreate { key, .. }
-        | Command::XgroupDestroy { key, .. }
-        | Command::XgroupCreateConsumer { key, .. }
-        | Command::XgroupDelConsumer { key, .. }
-        | Command::XgroupSetId { key, .. }
-        | Command::Xack { key, .. }
-        | Command::Xackdel { key, .. }
-        | Command::Xnack { key, .. }
-        | Command::Xpending { key, .. }
-        | Command::Hincrby { key, .. }
-        | Command::Hincrbyfloat { key, .. }
-        | Command::Hrandfield { key, .. }
-        | Command::Hscan { key, .. }
-        | Command::Smismember { key, .. }
-        | Command::Srandmember { key, .. }
-        | Command::Sscan { key, .. }
-        | Command::Zmscore { key, .. }
-        | Command::Zrandmember { key, .. }
-        | Command::Zremrangebyrank { key, .. }
-        | Command::Zremrangebyscore { key, .. }
-        | Command::Zremrangebylex { key, .. }
-        | Command::Zlexcount { key, .. }
-        | Command::Zscan { key, .. }
-        | Command::Ltrim { key, .. }
-        | Command::Lset { key, .. }
-        | Command::Lrem { key, .. }
-        | Command::Lpos { key, .. }
-        | Command::Linsert { key, .. }
-        | Command::Incrbyfloat { key, .. }
-        | Command::Increx { key, .. }
-        | Command::Setrange { key, .. }
-        | Command::Getrange { key, .. }
-        | Command::JsonSet { key, .. }
-        | Command::JsonGet { key, .. }
-        | Command::JsonDel { key, .. }
-        | Command::JsonType { key, .. }
-        | Command::JsonNumIncrBy { key, .. }
-        | Command::JsonNumMultBy { key, .. }
-        | Command::JsonStrAppend { key, .. }
-        | Command::JsonStrLen { key, .. }
-        | Command::JsonArrAppend { key, .. }
-        | Command::JsonArrLen { key, .. }
-        | Command::JsonArrPop { key, .. }
-        | Command::JsonObjKeys { key, .. }
-        | Command::JsonObjLen { key, .. }
-        | Command::JsonToggle { key, .. }
-        | Command::JsonClear { key, .. }
-        | Command::Geoadd { key, .. }
-        | Command::Geodist { key, .. }
-        | Command::Geopos { key, .. }
-        | Command::Geohash { key, .. }
-        | Command::Georadius { key, .. }
-        | Command::Georadiusbymember { key, .. }
-        | Command::Geosearch { key, .. }
-        | Command::Geosearchstore { key, .. }
-        | Command::BfReserve { key, .. }
-        | Command::BfAdd { key, .. }
-        | Command::BfMadd { key, .. }
-        | Command::BfExists { key, .. }
-        | Command::BfMexists { key, .. }
-        | Command::BfInfo(key)
-        | Command::CfReserve { key, .. }
-        | Command::CfAdd { key, .. }
-        | Command::CfAddnx { key, .. }
-        | Command::CfExists { key, .. }
-        | Command::CfDel { key, .. }
-        | Command::CfInfo(key)
-        | Command::CmsInitbydim { key, .. }
-        | Command::CmsInitbyprob { key, .. }
-        | Command::CmsIncrby { key, .. }
-        | Command::CmsQuery { key, .. }
-        | Command::CmsInfo(key)
-        | Command::TopkReserve { key, .. }
-        | Command::TopkAdd { key, .. }
-        | Command::TopkQuery { key, .. }
-        | Command::TopkList(key)
-        | Command::TopkInfo(key)
-        | Command::ProbRestore { key, .. }
-        | Command::Sticky(key)
-        | Command::Delex { key, .. }
-        | Command::MemcachedSet { key, .. }
-        | Command::MemcachedAdd { key, .. }
-        | Command::MemcachedReplace { key, .. }
-        | Command::MemcachedDelete { key, .. }
-        | Command::MemcachedIncr { key, .. }
-        | Command::MemcachedDecr { key, .. }
-        | Command::CrdtSet { key, .. }
-        | Command::CrdtGet(key)
-        | Command::CrdtDel(key)
-        | Command::CrdtIncrby { key, .. }
-        | Command::CrdtSadd { key, .. }
-        | Command::CrdtSmembers(key)
-        | Command::CrdtSrem { key, .. }
-        | Command::SemanticSet { namespace: key, .. }
-        | Command::SemanticGet { namespace: key, .. }
-        | Command::SemanticDel { namespace: key, .. }
-        | Command::SemanticFlush(key)
-        | Command::SemanticInfo(key)
-        | Command::AgentMemAdd { session: key, .. }
-        | Command::AgentMemContext { session: key, .. }
-        | Command::AgentMemCompact { session: key, .. }
-        | Command::AgentMemInfo(key)
-        | Command::AgentMemClear(key)
-        | Command::LlmQuotaReserve { key, .. }
-        | Command::LlmQuotaSettle { key, .. }
-        | Command::LlmQuotaInfo(key)
-        | Command::AgentCheckpointPut { key, .. }
-        | Command::AgentCheckpointGet { key, .. }
-        | Command::AgentCheckpointHistory { key, .. }
-        | Command::AgentToolClaim { key, .. }
-        | Command::AgentToolComplete { key, .. }
-        | Command::Vadd { key, .. }
-        | Command::Vquery { key, .. }
-        | Command::Vsim { key, .. }
-        | Command::Vdist { key, .. }
-        | Command::Vdel { key, .. }
-        | Command::Vinfo(key)
-        | Command::Vcard(key)
-        | Command::Vdim(key)
-        | Command::Vemb { key, .. }
-        | Command::Vlinks { key, .. }
-        | Command::Vrandmember { key, .. }
-        | Command::Vsetattr { key, .. }
-        | Command::Vgetattr { key, .. }
-        | Command::Vismember { key, .. }
-        | Command::Object(crate::resp::ObjectSubcommand::Encoding(key))
-        | Command::Object(crate::resp::ObjectSubcommand::Freq(key))
-        | Command::Object(crate::resp::ObjectSubcommand::Idletime(key))
-        | Command::Object(crate::resp::ObjectSubcommand::Refcount(key))
-        | Command::Xinfo(crate::resp::XinfoSubcommand::Stream(key))
-        | Command::Xinfo(crate::resp::XinfoSubcommand::StreamFull { key, .. })
-        | Command::Xinfo(crate::resp::XinfoSubcommand::Groups(key))
-        | Command::Xinfo(crate::resp::XinfoSubcommand::Consumers { key, .. })
-        | Command::Hexpire { key, .. }
-        | Command::Httl { key, .. }
-        | Command::Hpersist { key, .. }
-        | Command::Hgetex { key, .. }
-        | Command::Hsetex { key, .. }
-        | Command::Xclaim { key, .. }
-        | Command::Xautoclaim { key, .. }
-        | Command::Move { key, .. } => Some(target_shard(key, num_shards)),
-        Command::Zrangestore {
-            dst: destination,
-            src: source,
-            ..
-        }
-        | Command::Smove {
-            source,
-            destination,
-            ..
-        } => {
-            let s1 = target_shard(source, num_shards);
-            let s2 = target_shard(destination, num_shards);
-            if s1 == s2 { Some(s1) } else { None }
-        }
-        Command::Lmove {
-            source,
-            destination,
-            ..
-        }
-        | Command::Lmovem {
-            source,
-            destination,
-            ..
-        }
-        | Command::Blmovem {
-            source,
-            destination,
-            ..
-        } => {
-            let s1 = target_shard(source, num_shards);
-            let s2 = target_shard(destination, num_shards);
-            if s1 == s2 { Some(s1) } else { None }
-        }
-        Command::Sort {
-            key,
-            store: Some(dest),
-            ..
-        } => {
-            let s1 = target_shard(key, num_shards);
-            let s2 = target_shard(dest, num_shards);
-            if s1 == s2 { Some(s1) } else { None }
-        }
-        Command::Sort {
-            key, store: None, ..
-        } => Some(target_shard(key, num_shards)),
-        Command::Pfcount { keys } if keys.len() == 1 => Some(target_shard(&keys[0], num_shards)),
-        Command::Rename { key, newkey, .. } => {
-            let s1 = target_shard(key, num_shards);
-            let s2 = target_shard(newkey, num_shards);
-            if s1 == s2 { Some(s1) } else { None }
-        }
-        Command::Copy {
-            source,
-            destination,
-            ..
-        } => {
-            let s1 = target_shard(source, num_shards);
-            let s2 = target_shard(destination, num_shards);
-            if s1 == s2 { Some(s1) } else { None }
-        }
-        Command::Pfmerge { destkey, srckeys }
-            if srckeys
-                .iter()
-                .all(|k| target_shard(k, num_shards) == target_shard(destkey, num_shards)) =>
-        {
-            Some(target_shard(destkey, num_shards))
-        }
-        Command::Bitop {
-            destkey, srckeys, ..
-        } if srckeys
-            .iter()
-            .all(|k| target_shard(k, num_shards) == target_shard(destkey, num_shards)) =>
-        {
-            Some(target_shard(destkey, num_shards))
-        }
-        Command::Touch(keys) if keys.len() == 1 => Some(target_shard(&keys[0], num_shards)),
-        Command::Mget(keys)
-            if !keys.is_empty()
-                && keys
-                    .iter()
-                    .all(|k| target_shard(k, num_shards) == target_shard(&keys[0], num_shards)) =>
-        {
-            Some(target_shard(&keys[0], num_shards))
-        }
-        Command::Mset(pairs)
-            if !pairs.is_empty()
-                && pairs.iter().all(|(k, _)| {
-                    target_shard(k, num_shards) == target_shard(&pairs[0].0, num_shards)
-                }) =>
-        {
-            Some(target_shard(&pairs[0].0, num_shards))
-        }
-        Command::Xread { keys, .. } | Command::Xreadgroup { keys, .. }
-            if !keys.is_empty()
-                && keys
-                    .iter()
-                    .all(|k| target_shard(k, num_shards) == target_shard(&keys[0], num_shards)) =>
-        {
-            Some(target_shard(&keys[0], num_shards))
-        }
-        Command::Sinter(keys)
-        | Command::Sunion(keys)
-        | Command::Sdiff(keys)
-        | Command::Zdiff { keys, .. }
-        | Command::Zinter { keys, .. }
-        | Command::Zunion { keys, .. }
-            if !keys.is_empty()
-                && keys
-                    .iter()
-                    .all(|k| target_shard(k, num_shards) == target_shard(&keys[0], num_shards)) =>
-        {
-            Some(target_shard(&keys[0], num_shards))
-        }
-        Command::Sinterstore { destination, keys }
-        | Command::Sunionstore { destination, keys }
-        | Command::Sdiffstore { destination, keys }
-        | Command::Zunionstore {
-            destination, keys, ..
-        }
-        | Command::Zinterstore {
-            destination, keys, ..
-        }
-        | Command::Zdiffstore { destination, keys }
-            if keys
-                .iter()
-                .all(|k| target_shard(k, num_shards) == target_shard(destination, num_shards)) =>
-        {
-            Some(target_shard(destination, num_shards))
-        }
-        _ => None,
+        Command::Exists(keys) if keys.len() == 1 => true,
+        Command::Del(keys) | Command::Unlink(keys) if keys.len() == 1 => true,
+        Command::Pfcount { keys } if keys.len() == 1 => true,
+        Command::Touch(keys) if keys.len() == 1 => true,
+        Command::Sismember { .. }
+        | Command::Sadd { .. }
+        | Command::Hset { .. }
+        | Command::Hget { .. }
+        | Command::Lpop { .. }
+        | Command::Lpush { .. }
+        | Command::Zadd { .. }
+        | Command::Get(..)
+        | Command::Getex { .. }
+        | Command::Set { .. }
+        | Command::Digest(..)
+        | Command::IncrBy(..)
+        | Command::Expire { .. }
+        | Command::Persist(..)
+        | Command::Ttl(..)
+        | Command::Hsetnx { .. }
+        | Command::HimportSet { .. }
+        | Command::Himport(crate::resp::HimportSubcommand::Set { .. })
+        | Command::Hmset { .. }
+        | Command::Hmget { .. }
+        | Command::Hdel { .. }
+        | Command::Hexists { .. }
+        | Command::Hlen(..)
+        | Command::Hgetall(..)
+        | Command::Hkeys(..)
+        | Command::Hvals(..)
+        | Command::Hstrlen { .. }
+        | Command::Hgetdel { .. }
+        | Command::Rpush { .. }
+        | Command::Lpushx { .. }
+        | Command::Rpushx { .. }
+        | Command::Rpop { .. }
+        | Command::Lrange { .. }
+        | Command::Llen(..)
+        | Command::Lindex { .. }
+        | Command::Srem { .. }
+        | Command::Smembers(..)
+        | Command::Scard(..)
+        | Command::Spop { .. }
+        | Command::Zrem { .. }
+        | Command::Zscore { .. }
+        | Command::Zcard(..)
+        | Command::Zrank { .. }
+        | Command::Zrevrank { .. }
+        | Command::Zcount { .. }
+        | Command::Zincrby { .. }
+        | Command::Zrange { .. }
+        | Command::Zpopmin { .. }
+        | Command::Zpopmax { .. }
+        | Command::Type(..)
+        | Command::Setnx { .. }
+        | Command::Getset { .. }
+        | Command::Getdel(..)
+        | Command::Append { .. }
+        | Command::Strlen(..)
+        | Command::Expiretime(..)
+        | Command::Setbit { .. }
+        | Command::Getbit { .. }
+        | Command::Bitcount { .. }
+        | Command::Bitpos { .. }
+        | Command::Bitfield { .. }
+        | Command::Pfadd { .. }
+        | Command::PfdebugGetreg(..)
+        | Command::PfdebugEncoding(..)
+        | Command::PfdebugTodense(..)
+        | Command::Dump(..)
+        | Command::Restore { .. }
+        | Command::Xadd { .. }
+        | Command::Xcfgset { .. }
+        | Command::Xsetid { .. }
+        | Command::Xdelex { .. }
+        | Command::Xidmprecord { .. }
+        | Command::Xlen(..)
+        | Command::Xrange { .. }
+        | Command::Xrevrange { .. }
+        | Command::Xdel { .. }
+        | Command::Xtrim { .. }
+        | Command::XgroupCreate { .. }
+        | Command::XgroupDestroy { .. }
+        | Command::XgroupCreateConsumer { .. }
+        | Command::XgroupDelConsumer { .. }
+        | Command::XgroupSetId { .. }
+        | Command::Xack { .. }
+        | Command::Xackdel { .. }
+        | Command::Xnack { .. }
+        | Command::Xpending { .. }
+        | Command::Hincrby { .. }
+        | Command::Hincrbyfloat { .. }
+        | Command::Hrandfield { .. }
+        | Command::Hscan { .. }
+        | Command::Smismember { .. }
+        | Command::Srandmember { .. }
+        | Command::Sscan { .. }
+        | Command::Zmscore { .. }
+        | Command::Zrandmember { .. }
+        | Command::Zremrangebyrank { .. }
+        | Command::Zremrangebyscore { .. }
+        | Command::Zremrangebylex { .. }
+        | Command::Zlexcount { .. }
+        | Command::Zscan { .. }
+        | Command::Ltrim { .. }
+        | Command::Lset { .. }
+        | Command::Lrem { .. }
+        | Command::Lpos { .. }
+        | Command::Linsert { .. }
+        | Command::Incrbyfloat { .. }
+        | Command::Increx { .. }
+        | Command::Setrange { .. }
+        | Command::Getrange { .. }
+        | Command::JsonSet { .. }
+        | Command::JsonGet { .. }
+        | Command::JsonDel { .. }
+        | Command::JsonType { .. }
+        | Command::JsonNumIncrBy { .. }
+        | Command::JsonNumMultBy { .. }
+        | Command::JsonStrAppend { .. }
+        | Command::JsonStrLen { .. }
+        | Command::JsonArrAppend { .. }
+        | Command::JsonArrLen { .. }
+        | Command::JsonArrPop { .. }
+        | Command::JsonObjKeys { .. }
+        | Command::JsonObjLen { .. }
+        | Command::JsonToggle { .. }
+        | Command::JsonClear { .. }
+        | Command::Geoadd { .. }
+        | Command::Geodist { .. }
+        | Command::Geopos { .. }
+        | Command::Geohash { .. }
+        | Command::Georadius { .. }
+        | Command::Georadiusbymember { .. }
+        | Command::Geosearch { .. }
+        | Command::Geosearchstore { .. }
+        | Command::BfReserve { .. }
+        | Command::BfAdd { .. }
+        | Command::BfMadd { .. }
+        | Command::BfExists { .. }
+        | Command::BfMexists { .. }
+        | Command::BfInfo(..)
+        | Command::CfReserve { .. }
+        | Command::CfAdd { .. }
+        | Command::CfAddnx { .. }
+        | Command::CfExists { .. }
+        | Command::CfDel { .. }
+        | Command::CfInfo(..)
+        | Command::CmsInitbydim { .. }
+        | Command::CmsInitbyprob { .. }
+        | Command::CmsIncrby { .. }
+        | Command::CmsQuery { .. }
+        | Command::CmsInfo(..)
+        | Command::TopkReserve { .. }
+        | Command::TopkAdd { .. }
+        | Command::TopkQuery { .. }
+        | Command::TopkList(..)
+        | Command::TopkInfo(..)
+        | Command::ProbRestore { .. }
+        | Command::Sticky(..)
+        | Command::Delex { .. }
+        | Command::MemcachedSet { .. }
+        | Command::MemcachedAdd { .. }
+        | Command::MemcachedReplace { .. }
+        | Command::MemcachedDelete { .. }
+        | Command::MemcachedIncr { .. }
+        | Command::MemcachedDecr { .. }
+        | Command::CrdtSet { .. }
+        | Command::CrdtGet(..)
+        | Command::CrdtDel(..)
+        | Command::CrdtIncrby { .. }
+        | Command::CrdtSadd { .. }
+        | Command::CrdtSmembers(..)
+        | Command::CrdtSrem { .. }
+        | Command::SemanticSet { .. }
+        | Command::SemanticGet { .. }
+        | Command::SemanticDel { .. }
+        | Command::SemanticFlush(..)
+        | Command::SemanticInfo(..)
+        | Command::AgentMemAdd { .. }
+        | Command::AgentMemContext { .. }
+        | Command::AgentMemCompact { .. }
+        | Command::AgentMemInfo(..)
+        | Command::AgentMemClear(..)
+        | Command::LlmQuotaReserve { .. }
+        | Command::LlmQuotaSettle { .. }
+        | Command::LlmQuotaInfo(..)
+        | Command::AgentCheckpointPut { .. }
+        | Command::AgentCheckpointGet { .. }
+        | Command::AgentCheckpointHistory { .. }
+        | Command::AgentToolClaim { .. }
+        | Command::AgentToolComplete { .. }
+        | Command::Vadd { .. }
+        | Command::Vquery { .. }
+        | Command::Vsim { .. }
+        | Command::Vdist { .. }
+        | Command::Vdel { .. }
+        | Command::Vinfo(..)
+        | Command::Vcard(..)
+        | Command::Vdim(..)
+        | Command::Vemb { .. }
+        | Command::Vlinks { .. }
+        | Command::Vrandmember { .. }
+        | Command::Vsetattr { .. }
+        | Command::Vgetattr { .. }
+        | Command::Vismember { .. }
+        | Command::Object(crate::resp::ObjectSubcommand::Encoding(..))
+        | Command::Object(crate::resp::ObjectSubcommand::Freq(..))
+        | Command::Object(crate::resp::ObjectSubcommand::Idletime(..))
+        | Command::Object(crate::resp::ObjectSubcommand::Refcount(..))
+        | Command::Xinfo(crate::resp::XinfoSubcommand::Stream(..))
+        | Command::Xinfo(crate::resp::XinfoSubcommand::StreamFull { .. })
+        | Command::Xinfo(crate::resp::XinfoSubcommand::Groups(..))
+        | Command::Xinfo(crate::resp::XinfoSubcommand::Consumers { .. })
+        | Command::Hexpire { .. }
+        | Command::Httl { .. }
+        | Command::Hpersist { .. }
+        | Command::Hgetex { .. }
+        | Command::Hsetex { .. }
+        | Command::Xclaim { .. }
+        | Command::Xautoclaim { .. }
+        | Command::Move { .. }
+        | Command::Zrangestore { .. }
+        | Command::Smove { .. }
+        | Command::Lmove { .. }
+        | Command::Lmovem { .. }
+        | Command::Blmovem { .. }
+        | Command::Sort { .. }
+        | Command::Rename { .. }
+        | Command::Copy { .. }
+        | Command::Pfmerge { .. }
+        | Command::Bitop { .. }
+        | Command::Mget(..)
+        | Command::Mset(..)
+        | Command::Xread { .. }
+        | Command::Xreadgroup { .. }
+        | Command::Sinter(..)
+        | Command::Sunion(..)
+        | Command::Sdiff(..)
+        | Command::Zdiff { .. }
+        | Command::Zinter { .. }
+        | Command::Zunion { .. }
+        | Command::Sinterstore { .. }
+        | Command::Sunionstore { .. }
+        | Command::Sdiffstore { .. }
+        | Command::Zunionstore { .. }
+        | Command::Zinterstore { .. }
+        | Command::Zdiffstore { .. } => true,
+        _ => false,
     }
+}
+
+/// The one shard that runs `cmd`: the shard of all its keys, for a command
+/// that runs on one shard; `None` otherwise (keys on several shards, no
+/// keys, or a command that always takes a multi-shard path).
+pub fn target_shard_of_cmd(cmd: &Command, num_shards: usize) -> Option<usize> {
+    // GET and SET skip the generic walk below: they are most of the traffic.
+    if let Command::Get(key) | Command::Set { key, .. } = cmd {
+        return Some(target_shard(key, num_shards));
+    }
+    if !runs_on_one_shard(cmd) {
+        return None;
+    }
+    let mut shard = None;
+    let mut same = true;
+    for_each_cmd_key(cmd, |k| {
+        let s = target_shard(k, num_shards);
+        match shard {
+            None => shard = Some(s),
+            Some(p) if p != s => same = false,
+            _ => {}
+        }
+    });
+    if same { shard } else { None }
 }
 
 /// Which container a HDEL/SREM/ZREM fast path removes from.
