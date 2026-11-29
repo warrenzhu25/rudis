@@ -7521,155 +7521,215 @@ impl Drop for ShardFlowLink {
     }
 }
 
-pub fn cmd_primary_key(cmd: &Command) -> Option<&bytes::Bytes> {
+/// The key of a command whose only key is one field of its variant: the
+/// shared part of cmd_primary_key and for_each_cmd_key.
+#[inline]
+fn cmd_single_key(cmd: &Command) -> Option<&bytes::Bytes> {
     match cmd {
-        Command::Exists(keys) => keys.first(),
-        Command::Del(keys) | Command::Unlink(keys) => keys.first(),
-        Command::Sismember { key, .. } => Some(key),
-        Command::Sadd { key, .. } => Some(key),
-        Command::Hset { key, .. } => Some(key),
-        Command::Hget { key, .. } => Some(key),
-        Command::Lpop { key, .. } => Some(key),
-        Command::Lpush { key, .. } => Some(key),
-        Command::Zadd { key, .. } => Some(key),
-        Command::Get(key)
-        | Command::Getex { key, .. }
-        | Command::Set { key, .. }
-        | Command::IncrBy(key, _, _)
+        Command::AgentCheckpointGet { key, .. }
+        | Command::AgentCheckpointHistory { key, .. }
+        | Command::AgentCheckpointPut { key, .. }
+        | Command::AgentMemAdd { session: key, .. }
+        | Command::AgentMemClear(key)
+        | Command::AgentMemCompact { session: key, .. }
+        | Command::AgentMemContext { session: key, .. }
+        | Command::AgentMemInfo(key)
+        | Command::AgentToolClaim { key, .. }
+        | Command::AgentToolComplete { key, .. }
+        | Command::Append { key, .. }
+        | Command::Bitcount { key, .. }
+        | Command::Bitfield { key, .. }
+        | Command::Bitpos { key, .. }
+        | Command::CrdtDel(key)
+        | Command::CrdtGet(key)
+        | Command::CrdtIncrby { key, .. }
+        | Command::CrdtSadd { key, .. }
+        | Command::CrdtSet { key, .. }
+        | Command::CrdtSmembers(key)
+        | Command::CrdtSrem { key, .. }
+        | Command::Delex { key, .. }
+        | Command::Dump(key)
         | Command::Expire { key, .. }
-        | Command::Persist(key)
-        | Command::Ttl(key, _)
-        | Command::Hsetnx { key, .. }
-        | Command::HimportSet { key, .. }
-        | Command::Himport(crate::resp::HimportSubcommand::Set { key, .. })
-        | Command::Hmset { key, .. }
-        | Command::Hmget { key, .. }
+        | Command::Expiretime(key, _)
+        | Command::Geoadd { key, .. }
+        | Command::Geodist { key, .. }
+        | Command::Geohash { key, .. }
+        | Command::Geopos { key, .. }
+        | Command::Geosearch { key, .. }
+        | Command::Get(key)
+        | Command::Getbit { key, .. }
+        | Command::Getdel(key)
+        | Command::Getex { key, .. }
+        | Command::Getrange { key, .. }
+        | Command::Getset { key, .. }
         | Command::Hdel { key, .. }
         | Command::Hexists { key, .. }
-        | Command::Hlen(key)
+        | Command::Hexpire { key, .. }
+        | Command::Hget { key, .. }
         | Command::Hgetall(key)
-        | Command::Hkeys(key)
-        | Command::Hvals(key)
-        | Command::Hstrlen { key, .. }
         | Command::Hgetdel { key, .. }
-        | Command::Rpush { key, .. }
-        | Command::Lpushx { key, .. }
-        | Command::Rpushx { key, .. }
-        | Command::Rpop { key, .. }
-        | Command::Lrange { key, .. }
-        | Command::Llen(key)
-        | Command::Lindex { key, .. }
-        | Command::Srem { key, .. }
-        | Command::Smembers(key)
-        | Command::Scard(key)
-        | Command::Spop { key, .. }
-        | Command::Zrem { key, .. }
-        | Command::Zscore { key, .. }
-        | Command::Zcard(key)
-        | Command::Zrank { key, .. }
-        | Command::Zrevrank { key, .. }
-        | Command::Zcount { key, .. }
-        | Command::Zincrby { key, .. }
-        | Command::Zrange { key, .. }
-        | Command::Zrangestore { dst: key, .. }
-        | Command::Zpopmin { key, .. }
-        | Command::Zpopmax { key, .. }
-        | Command::Type(key)
-        | Command::Sort { key, .. }
-        | Command::Setnx { key, .. }
-        | Command::Getset { key, .. }
-        | Command::Getdel(key)
-        | Command::Append { key, .. }
-        | Command::Strlen(key)
-        | Command::Expiretime(key, _)
-        | Command::Rename { key, .. }
-        | Command::Copy { source: key, .. }
-        | Command::Move { key, .. }
-        | Command::Setbit { key, .. }
-        | Command::Getbit { key, .. }
-        | Command::Bitcount { key, .. }
-        | Command::Bitpos { key, .. }
-        | Command::Bitfield { key, .. }
-        | Command::Pfadd { key, .. }
-        | Command::Dump(key)
-        | Command::Restore { key, .. }
-        | Command::Xadd { key, .. }
-        | Command::Xcfgset { key, .. }
-        | Command::Xsetid { key, .. }
-        | Command::Xdelex { key, .. }
-        | Command::Xackdel { key, .. }
-        | Command::Xidmprecord { key, .. }
-        | Command::Xlen(key)
-        | Command::Xrange { key, .. }
-        | Command::Xrevrange { key, .. }
-        | Command::Xdel { key, .. }
-        | Command::Xtrim { key, .. }
-        | Command::XgroupCreate { key, .. }
-        | Command::XgroupDestroy { key, .. }
-        | Command::XgroupCreateConsumer { key, .. }
-        | Command::XgroupDelConsumer { key, .. }
-        | Command::XgroupSetId { key, .. }
-        | Command::Xack { key, .. }
-        | Command::Xpending { key, .. }
+        | Command::Hgetex { key, .. }
+        | Command::Himport(crate::resp::HimportSubcommand::Set { key, .. })
+        | Command::HimportSet { key, .. }
         | Command::Hincrby { key, .. }
         | Command::Hincrbyfloat { key, .. }
+        | Command::Hkeys(key)
+        | Command::Hlen(key)
+        | Command::Hmget { key, .. }
+        | Command::Hmset { key, .. }
+        | Command::Hpersist { key, .. }
         | Command::Hrandfield { key, .. }
         | Command::Hscan { key, .. }
-        | Command::Smismember { key, .. }
-        | Command::Srandmember { key, .. }
-        | Command::Sscan { key, .. }
-        | Command::Zmscore { key, .. }
-        | Command::Zrandmember { key, .. }
-        | Command::Zremrangebyrank { key, .. }
-        | Command::Zremrangebyscore { key, .. }
-        | Command::Zremrangebylex { key, .. }
-        | Command::Zlexcount { key, .. }
-        | Command::Zscan { key, .. }
-        | Command::Ltrim { key, .. }
-        | Command::Lset { key, .. }
-        | Command::Lrem { key, .. }
-        | Command::Lpos { key, .. }
-        | Command::Linsert { key, .. }
+        | Command::Hset { key, .. }
+        | Command::Hsetex { key, .. }
+        | Command::Hsetnx { key, .. }
+        | Command::Hstrlen { key, .. }
+        | Command::Httl { key, .. }
+        | Command::Hvals(key)
+        | Command::IncrBy(key, _, _)
         | Command::Incrbyfloat { key, .. }
         | Command::Increx { key, .. }
-        | Command::Setrange { key, .. }
-        | Command::Getrange { key, .. }
-        | Command::Vadd { key, .. }
-        | Command::Vquery { key, .. }
-        | Command::Vsim { key, .. }
-        | Command::Vdist { key, .. }
-        | Command::Vdel { key, .. }
-        | Command::Vinfo(key)
-        | Command::Vcard(key)
-        | Command::Vdim(key)
-        | Command::Vemb { key, .. }
-        | Command::Vlinks { key, .. }
-        | Command::Vrandmember { key, .. }
-        | Command::Vsetattr { key, .. }
-        | Command::Vgetattr { key, .. }
-        | Command::Vismember { key, .. }
-        | Command::JsonSet { key, .. }
-        | Command::JsonGet { key, .. }
-        | Command::JsonDel { key, .. }
-        | Command::JsonType { key, .. }
-        | Command::JsonNumIncrBy { key, .. }
-        | Command::JsonNumMultBy { key, .. }
-        | Command::JsonStrAppend { key, .. }
-        | Command::JsonStrLen { key, .. }
         | Command::JsonArrAppend { key, .. }
         | Command::JsonArrLen { key, .. }
         | Command::JsonArrPop { key, .. }
+        | Command::JsonClear { key, .. }
+        | Command::JsonDel { key, .. }
+        | Command::JsonGet { key, .. }
+        | Command::JsonNumIncrBy { key, .. }
+        | Command::JsonNumMultBy { key, .. }
         | Command::JsonObjKeys { key, .. }
         | Command::JsonObjLen { key, .. }
+        | Command::JsonSet { key, .. }
+        | Command::JsonStrAppend { key, .. }
+        | Command::JsonStrLen { key, .. }
         | Command::JsonToggle { key, .. }
-        | Command::JsonClear { key, .. }
-        | Command::Geoadd { key, .. }
-        | Command::Geodist { key, .. }
-        | Command::Geopos { key, .. }
-        | Command::Geohash { key, .. }
+        | Command::JsonType { key, .. }
+        | Command::Lindex { key, .. }
+        | Command::Linsert { key, .. }
+        | Command::Llen(key)
+        | Command::LlmQuotaInfo(key)
+        | Command::LlmQuotaReserve { key, .. }
+        | Command::LlmQuotaSettle { key, .. }
+        | Command::Lpop { key, .. }
+        | Command::Lpos { key, .. }
+        | Command::Lpush { key, .. }
+        | Command::Lpushx { key, .. }
+        | Command::Lrange { key, .. }
+        | Command::Lrem { key, .. }
+        | Command::Lset { key, .. }
+        | Command::Ltrim { key, .. }
+        | Command::MemcachedAdd { key, .. }
+        | Command::MemcachedDecr { key, .. }
+        | Command::MemcachedDelete { key, .. }
+        | Command::MemcachedIncr { key, .. }
+        | Command::MemcachedReplace { key, .. }
+        | Command::MemcachedSet { key, .. }
+        | Command::Object(crate::resp::ObjectSubcommand::Encoding(key))
+        | Command::Object(crate::resp::ObjectSubcommand::Freq(key))
+        | Command::Object(crate::resp::ObjectSubcommand::Idletime(key))
+        | Command::Object(crate::resp::ObjectSubcommand::Refcount(key))
+        | Command::Persist(key)
+        | Command::Pfadd { key, .. }
+        | Command::Restore { key, .. }
+        | Command::Rpop { key, .. }
+        | Command::Rpush { key, .. }
+        | Command::Rpushx { key, .. }
+        | Command::Sadd { key, .. }
+        | Command::Scard(key)
+        | Command::SemanticDel { namespace: key, .. }
+        | Command::SemanticFlush(key)
+        | Command::SemanticGet { namespace: key, .. }
+        | Command::SemanticInfo(key)
+        | Command::SemanticSet { namespace: key, .. }
+        | Command::Set { key, .. }
+        | Command::Setbit { key, .. }
+        | Command::Setnx { key, .. }
+        | Command::Setrange { key, .. }
+        | Command::Sismember { key, .. }
+        | Command::Smembers(key)
+        | Command::Smismember { key, .. }
+        | Command::Spop { key, .. }
+        | Command::Srandmember { key, .. }
+        | Command::Srem { key, .. }
+        | Command::Sscan { key, .. }
+        | Command::Sticky(key)
+        | Command::Strlen(key)
+        | Command::Ttl(key, _)
+        | Command::Type(key)
+        | Command::Vadd { key, .. }
+        | Command::Vcard(key)
+        | Command::Vdel { key, .. }
+        | Command::Vdim(key)
+        | Command::Vdist { key, .. }
+        | Command::Vemb { key, .. }
+        | Command::Vgetattr { key, .. }
+        | Command::Vinfo(key)
+        | Command::Vismember { key, .. }
+        | Command::Vlinks { key, .. }
+        | Command::Vquery { key, .. }
+        | Command::Vrandmember { key, .. }
+        | Command::Vsetattr { key, .. }
+        | Command::Vsim { key, .. }
+        | Command::Xack { key, .. }
+        | Command::Xackdel { key, .. }
+        | Command::Xadd { key, .. }
+        | Command::Xautoclaim { key, .. }
+        | Command::Xcfgset { key, .. }
+        | Command::Xclaim { key, .. }
+        | Command::Xdel { key, .. }
+        | Command::Xdelex { key, .. }
+        | Command::XgroupCreate { key, .. }
+        | Command::XgroupCreateConsumer { key, .. }
+        | Command::XgroupDelConsumer { key, .. }
+        | Command::XgroupDestroy { key, .. }
+        | Command::XgroupSetId { key, .. }
+        | Command::Xidmprecord { key, .. }
+        | Command::Xinfo(crate::resp::XinfoSubcommand::Consumers { key, .. })
+        | Command::Xinfo(crate::resp::XinfoSubcommand::Groups(key))
+        | Command::Xinfo(crate::resp::XinfoSubcommand::Stream(key))
+        | Command::Xinfo(crate::resp::XinfoSubcommand::StreamFull { key, .. })
+        | Command::Xlen(key)
+        | Command::Xpending { key, .. }
+        | Command::Xrange { key, .. }
+        | Command::Xrevrange { key, .. }
+        | Command::Xsetid { key, .. }
+        | Command::Xtrim { key, .. }
+        | Command::Zadd { key, .. }
+        | Command::Zcard(key)
+        | Command::Zcount { key, .. }
+        | Command::Zincrby { key, .. }
+        | Command::Zlexcount { key, .. }
+        | Command::Zmscore { key, .. }
+        | Command::Zpopmax { key, .. }
+        | Command::Zpopmin { key, .. }
+        | Command::Zrandmember { key, .. }
+        | Command::Zrange { key, .. }
+        | Command::Zrank { key, .. }
+        | Command::Zrem { key, .. }
+        | Command::Zremrangebylex { key, .. }
+        | Command::Zremrangebyrank { key, .. }
+        | Command::Zremrangebyscore { key, .. }
+        | Command::Zrevrank { key, .. }
+        | Command::Zscan { key, .. }
+        | Command::Zscore { key, .. } => Some(key),
+        _ => None,
+    }
+}
+
+pub fn cmd_primary_key(cmd: &Command) -> Option<&bytes::Bytes> {
+    if let Some(key) = cmd_single_key(cmd) {
+        return Some(key);
+    }
+    match cmd {
+        Command::Exists(keys) => keys.first(),
+        Command::Del(keys) | Command::Unlink(keys) => keys.first(),
+        Command::Zrangestore { dst: key, .. }
+        | Command::Sort { key, .. }
+        | Command::Rename { key, .. }
+        | Command::Copy { source: key, .. }
+        | Command::Move { key, .. }
         | Command::Georadius { key, .. }
         | Command::Georadiusbymember { key, .. }
-        | Command::Geosearch { key, .. }
         | Command::Geosearchstore { key, .. }
         | Command::BfReserve { key, .. }
         | Command::BfAdd { key, .. }
@@ -7693,33 +7753,7 @@ pub fn cmd_primary_key(cmd: &Command) -> Option<&bytes::Bytes> {
         | Command::TopkQuery { key, .. }
         | Command::TopkList(key)
         | Command::TopkInfo(key)
-        | Command::ProbRestore { key, .. }
-        | Command::CrdtSet { key, .. }
-        | Command::CrdtGet(key)
-        | Command::CrdtDel(key)
-        | Command::CrdtIncrby { key, .. }
-        | Command::CrdtSadd { key, .. }
-        | Command::CrdtSmembers(key)
-        | Command::CrdtSrem { key, .. }
-        | Command::SemanticSet { namespace: key, .. }
-        | Command::SemanticGet { namespace: key, .. }
-        | Command::SemanticDel { namespace: key, .. }
-        | Command::SemanticFlush(key)
-        | Command::SemanticInfo(key)
-        | Command::AgentMemAdd { session: key, .. }
-        | Command::AgentMemContext { session: key, .. }
-        | Command::AgentMemCompact { session: key, .. }
-        | Command::AgentMemInfo(key)
-        | Command::AgentMemClear(key)
-        | Command::LlmQuotaReserve { key, .. }
-        | Command::LlmQuotaSettle { key, .. }
-        | Command::LlmQuotaInfo(key)
-        | Command::AgentCheckpointPut { key, .. }
-        | Command::AgentCheckpointGet { key, .. }
-        | Command::AgentCheckpointHistory { key, .. }
-        | Command::AgentToolClaim { key, .. }
-        | Command::AgentToolComplete { key, .. } => Some(key),
-
+        | Command::ProbRestore { key, .. } => Some(key),
         Command::Smove { source, .. }
         | Command::Lmove { source, .. }
         | Command::Blmove { source, .. }
@@ -7757,32 +7791,9 @@ pub fn cmd_primary_key(cmd: &Command) -> Option<&bytes::Bytes> {
         Command::Lcs { key1, .. } => Some(key1),
         Command::Bitop { destkey, .. } | Command::Pfmerge { destkey, .. } => Some(destkey),
         Command::Eval { keys, .. } | Command::Evalsha { keys, .. } => keys.first(),
-        Command::Sticky(key)
-        | Command::Digest(key)
-        | Command::Delex { key, .. }
-        | Command::MemcachedSet { key, .. }
-        | Command::MemcachedAdd { key, .. }
-        | Command::MemcachedReplace { key, .. }
-        | Command::MemcachedDelete { key, .. }
-        | Command::MemcachedIncr { key, .. }
-        | Command::MemcachedDecr { key, .. } => Some(key),
+        Command::Digest(key) => Some(key),
         Command::MemcachedGet { keys } => keys.first(),
-        Command::Object(crate::resp::ObjectSubcommand::Encoding(key))
-        | Command::Object(crate::resp::ObjectSubcommand::Freq(key))
-        | Command::Object(crate::resp::ObjectSubcommand::Idletime(key))
-        | Command::Object(crate::resp::ObjectSubcommand::Refcount(key))
-        | Command::Xinfo(crate::resp::XinfoSubcommand::Stream(key))
-        | Command::Xinfo(crate::resp::XinfoSubcommand::StreamFull { key, .. })
-        | Command::Xinfo(crate::resp::XinfoSubcommand::Groups(key))
-        | Command::Xinfo(crate::resp::XinfoSubcommand::Consumers { key, .. })
-        | Command::Hexpire { key, .. }
-        | Command::Httl { key, .. }
-        | Command::Hpersist { key, .. }
-        | Command::Hgetex { key, .. }
-        | Command::Hsetex { key, .. }
-        | Command::Xclaim { key, .. }
-        | Command::Xautoclaim { key, .. }
-        | Command::PfdebugGetreg(key)
+        Command::PfdebugGetreg(key)
         | Command::PfdebugEncoding(key)
         | Command::PfdebugTodense(key) => Some(key),
         _ => None,
@@ -7790,144 +7801,11 @@ pub fn cmd_primary_key(cmd: &Command) -> Option<&bytes::Bytes> {
 }
 
 pub fn for_each_cmd_key<'a, F: FnMut(&'a [u8])>(cmd: &'a Command, mut f: F) {
+    if let Some(key) = cmd_single_key(cmd) {
+        return f(key.as_ref());
+    }
     match cmd {
-        Command::Get(k)
-        | Command::IncrBy(k, _, _)
-        | Command::Expire { key: k, .. }
-        | Command::Persist(k)
-        | Command::Ttl(k, _)
-        | Command::Hlen(k)
-        | Command::Hgetall(k)
-        | Command::Hkeys(k)
-        | Command::Hvals(k)
-        | Command::Llen(k)
-        | Command::Smembers(k)
-        | Command::Scard(k)
-        | Command::Zcard(k)
-        | Command::Type(k)
-        | Command::Getdel(k)
-        | Command::Strlen(k)
-        | Command::Expiretime(k, _)
-        | Command::Dump(k)
-        | Command::Xlen(k) => f(k.as_ref()),
-
-        Command::Set { key, .. }
-        | Command::Hget { key, .. }
-        | Command::Lpop { key, .. }
-        | Command::Rpop { key, .. }
-        | Command::Lrange { key, .. }
-        | Command::Lindex { key, .. }
-        | Command::Sismember { key, .. }
-        | Command::Spop { key, .. }
-        | Command::Zscore { key, .. }
-        | Command::Zrank { key, .. }
-        | Command::Zrevrank { key, .. }
-        | Command::Zcount { key, .. }
-        | Command::Zincrby { key, .. }
-        | Command::Zrange { key, .. }
-        | Command::Zpopmin { key, .. }
-        | Command::Zpopmax { key, .. }
-        | Command::Setnx { key, .. }
-        | Command::Getset { key, .. }
-        | Command::Append { key, .. }
-        | Command::Hset { key, .. }
-        | Command::Hsetnx { key, .. }
-        | Command::HimportSet { key, .. }
-        | Command::Himport(crate::resp::HimportSubcommand::Set { key, .. })
-        | Command::Hmset { key, .. }
-        | Command::Hexists { key, .. }
-        | Command::Hstrlen { key, .. }
-        | Command::Hgetdel { key, .. }
-        | Command::Lpush { key, .. }
-        | Command::Rpush { key, .. }
-        | Command::Lpushx { key, .. }
-        | Command::Rpushx { key, .. }
-        | Command::Sadd { key, .. }
-        | Command::Srem { key, .. }
-        | Command::Zadd { key, .. }
-        | Command::Zrem { key, .. }
-        | Command::Setbit { key, .. }
-        | Command::Getbit { key, .. }
-        | Command::Bitcount { key, .. }
-        | Command::Bitpos { key, .. }
-        | Command::Bitfield { key, .. }
-        | Command::Pfadd { key, .. }
-        | Command::Restore { key, .. }
-        | Command::Xadd { key, .. }
-        | Command::Xcfgset { key, .. }
-        | Command::Xsetid { key, .. }
-        | Command::Xdelex { key, .. }
-        | Command::Xidmprecord { key, .. }
-        | Command::Xrange { key, .. }
-        | Command::Xrevrange { key, .. }
-        | Command::Xdel { key, .. }
-        | Command::Xtrim { key, .. }
-        | Command::XgroupCreate { key, .. }
-        | Command::XgroupDestroy { key, .. }
-        | Command::XgroupCreateConsumer { key, .. }
-        | Command::XgroupDelConsumer { key, .. }
-        | Command::XgroupSetId { key, .. }
-        | Command::Xack { key, .. }
-        | Command::Xackdel { key, .. }
-        | Command::Xnack { key, .. }
-        | Command::Xpending { key, .. }
-        | Command::Hincrby { key, .. }
-        | Command::Hincrbyfloat { key, .. }
-        | Command::Hrandfield { key, .. }
-        | Command::Hscan { key, .. }
-        | Command::Smismember { key, .. }
-        | Command::Srandmember { key, .. }
-        | Command::Sscan { key, .. }
-        | Command::Zmscore { key, .. }
-        | Command::Zrandmember { key, .. }
-        | Command::Zremrangebyrank { key, .. }
-        | Command::Zremrangebyscore { key, .. }
-        | Command::Zremrangebylex { key, .. }
-        | Command::Zlexcount { key, .. }
-        | Command::Zscan { key, .. }
-        | Command::Ltrim { key, .. }
-        | Command::Lset { key, .. }
-        | Command::Lrem { key, .. }
-        | Command::Lpos { key, .. }
-        | Command::Linsert { key, .. }
-        | Command::Incrbyfloat { key, .. }
-        | Command::Increx { key, .. }
-        | Command::Setrange { key, .. }
-        | Command::Getrange { key, .. }
-        | Command::Vadd { key, .. }
-        | Command::Vquery { key, .. }
-        | Command::Vsim { key, .. }
-        | Command::Vdist { key, .. }
-        | Command::Vdel { key, .. }
-        | Command::Vinfo(key)
-        | Command::Vcard(key)
-        | Command::Vdim(key)
-        | Command::Vemb { key, .. }
-        | Command::Vlinks { key, .. }
-        | Command::Vrandmember { key, .. }
-        | Command::Vsetattr { key, .. }
-        | Command::Vgetattr { key, .. }
-        | Command::Vismember { key, .. }
-        | Command::JsonSet { key, .. }
-        | Command::JsonGet { key, .. }
-        | Command::JsonDel { key, .. }
-        | Command::JsonType { key, .. }
-        | Command::JsonNumIncrBy { key, .. }
-        | Command::JsonNumMultBy { key, .. }
-        | Command::JsonStrAppend { key, .. }
-        | Command::JsonStrLen { key, .. }
-        | Command::JsonArrAppend { key, .. }
-        | Command::JsonArrLen { key, .. }
-        | Command::JsonArrPop { key, .. }
-        | Command::JsonObjKeys { key, .. }
-        | Command::JsonObjLen { key, .. }
-        | Command::JsonToggle { key, .. }
-        | Command::JsonClear { key, .. }
-        | Command::Geoadd { key, .. }
-        | Command::Geodist { key, .. }
-        | Command::Geopos { key, .. }
-        | Command::Geohash { key, .. }
-        | Command::Geosearch { key, .. } => f(key.as_ref()),
+        Command::Xnack { key, .. } => f(key.as_ref()),
         Command::Geosearchstore { dest, key, .. } => {
             f(dest.as_ref());
             f(key.as_ref());
@@ -8134,60 +8012,10 @@ pub fn for_each_cmd_key<'a, F: FnMut(&'a [u8])>(cmd: &'a Command, mut f: F) {
             }
         }
 
-        Command::Hmget { key, .. } | Command::Hdel { key, .. } => f(key.as_ref()),
         Command::PfdebugGetreg(k) | Command::PfdebugEncoding(k) | Command::PfdebugTodense(k) => {
             f(k.as_ref())
         }
-        Command::Object(crate::resp::ObjectSubcommand::Encoding(k))
-        | Command::Object(crate::resp::ObjectSubcommand::Freq(k))
-        | Command::Object(crate::resp::ObjectSubcommand::Idletime(k))
-        | Command::Object(crate::resp::ObjectSubcommand::Refcount(k))
-        | Command::Memory(crate::resp::MemorySubcommand::Usage { key: k })
-        | Command::Xinfo(crate::resp::XinfoSubcommand::Stream(k))
-        | Command::Xinfo(crate::resp::XinfoSubcommand::StreamFull { key: k, .. })
-        | Command::Xinfo(crate::resp::XinfoSubcommand::Groups(k))
-        | Command::Xinfo(crate::resp::XinfoSubcommand::Consumers { key: k, .. })
-        | Command::Getex { key: k, .. }
-        | Command::Delex { key: k, .. }
-        | Command::Sticky(k)
-        | Command::MemcachedSet { key: k, .. }
-        | Command::MemcachedAdd { key: k, .. }
-        | Command::MemcachedReplace { key: k, .. }
-        | Command::MemcachedDelete { key: k, .. }
-        | Command::MemcachedIncr { key: k, .. }
-        | Command::MemcachedDecr { key: k, .. }
-        | Command::CrdtSet { key: k, .. }
-        | Command::CrdtGet(k)
-        | Command::CrdtDel(k)
-        | Command::CrdtIncrby { key: k, .. }
-        | Command::CrdtSadd { key: k, .. }
-        | Command::CrdtSmembers(k)
-        | Command::CrdtSrem { key: k, .. }
-        | Command::SemanticSet { namespace: k, .. }
-        | Command::SemanticGet { namespace: k, .. }
-        | Command::SemanticDel { namespace: k, .. }
-        | Command::SemanticFlush(k)
-        | Command::SemanticInfo(k)
-        | Command::AgentMemAdd { session: k, .. }
-        | Command::AgentMemContext { session: k, .. }
-        | Command::AgentMemCompact { session: k, .. }
-        | Command::AgentMemInfo(k)
-        | Command::AgentMemClear(k)
-        | Command::LlmQuotaReserve { key: k, .. }
-        | Command::LlmQuotaSettle { key: k, .. }
-        | Command::LlmQuotaInfo(k)
-        | Command::AgentCheckpointPut { key: k, .. }
-        | Command::AgentCheckpointGet { key: k, .. }
-        | Command::AgentCheckpointHistory { key: k, .. }
-        | Command::AgentToolClaim { key: k, .. }
-        | Command::AgentToolComplete { key: k, .. }
-        | Command::Hexpire { key: k, .. }
-        | Command::Httl { key: k, .. }
-        | Command::Hpersist { key: k, .. }
-        | Command::Hgetex { key: k, .. }
-        | Command::Hsetex { key: k, .. }
-        | Command::Xclaim { key: k, .. }
-        | Command::Xautoclaim { key: k, .. } => f(k.as_ref()),
+        Command::Memory(crate::resp::MemorySubcommand::Usage { key: k }) => f(k.as_ref()),
         Command::Eval { keys, .. }
         | Command::Evalsha { keys, .. }
         | Command::Fcall { keys, .. }
