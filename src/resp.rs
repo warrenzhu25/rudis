@@ -3261,6 +3261,34 @@ fn parse_random_count(arg: &[u8]) -> Result<i64, String> {
     Ok(c)
 }
 
+/// Redis's arity error for command (or `container|sub`) `cmd`.
+#[cold]
+fn arity_error(cmd: &str) -> String {
+    format!("wrong number of arguments for '{cmd}' command")
+}
+
+/// Fails with the arity error unless there are exactly `n` arguments
+/// (command name included).
+#[inline]
+fn arity_exact(args: &[Bytes], n: usize, cmd: &str) -> Result<(), String> {
+    if args.len() == n {
+        Ok(())
+    } else {
+        Err(arity_error(cmd))
+    }
+}
+
+/// Fails with the arity error unless there are at least `n` arguments
+/// (command name included).
+#[inline]
+fn arity_min(args: &[Bytes], n: usize, cmd: &str) -> Result<(), String> {
+    if args.len() >= n {
+        Ok(())
+    } else {
+        Err(arity_error(cmd))
+    }
+}
+
 pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
     if args.is_empty() {
         return Ok(None);
@@ -3296,33 +3324,23 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     password,
                 }))
             } else {
-                Err("wrong number of arguments for 'auth' command".to_string())
+                Err(arity_error("auth"))
             }
         }
         "ACL" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'acl' command".to_string());
-            }
+            arity_min(&args, 2, "acl")?;
             let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
             match sub.as_str() {
                 "LIST" => {
-                    if args.len() != 2 {
-                        return Err("wrong number of arguments for 'acl|list' command".to_string());
-                    }
+                    arity_exact(&args, 2, "acl|list")?;
                     Ok(Some(Command::Acl(AclSubcommand::List)))
                 }
                 "USERS" => {
-                    if args.len() != 2 {
-                        return Err("wrong number of arguments for 'acl|users' command".to_string());
-                    }
+                    arity_exact(&args, 2, "acl|users")?;
                     Ok(Some(Command::Acl(AclSubcommand::Users)))
                 }
                 "WHOAMI" => {
-                    if args.len() != 2 {
-                        return Err(
-                            "wrong number of arguments for 'acl|whoami' command".to_string()
-                        );
-                    }
+                    arity_exact(&args, 2, "acl|whoami")?;
                     Ok(Some(Command::Acl(AclSubcommand::WhoAmI)))
                 }
                 "CAT" => {
@@ -3347,11 +3365,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                 }
                 "DRYRUN" => {
-                    if args.len() < 4 {
-                        return Err(
-                            "wrong number of arguments for 'acl|dryrun' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 4, "acl|dryrun")?;
                     let username = String::from_utf8_lossy(&args[2]).to_string();
                     let cmd_args = args[3..].to_vec();
                     Ok(Some(Command::Acl(AclSubcommand::DryRun {
@@ -3378,38 +3392,24 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                 }
                 "SAVE" => {
-                    if args.len() != 2 {
-                        return Err("wrong number of arguments for 'acl|save' command".to_string());
-                    }
+                    arity_exact(&args, 2, "acl|save")?;
                     Ok(Some(Command::Acl(AclSubcommand::Save)))
                 }
                 "LOAD" => {
-                    if args.len() != 2 {
-                        return Err("wrong number of arguments for 'acl|load' command".to_string());
-                    }
+                    arity_exact(&args, 2, "acl|load")?;
                     Ok(Some(Command::Acl(AclSubcommand::Load)))
                 }
                 "HELP" => {
-                    if args.len() != 2 {
-                        return Err("wrong number of arguments for 'acl|help' command".to_string());
-                    }
+                    arity_exact(&args, 2, "acl|help")?;
                     Ok(Some(Command::Acl(AclSubcommand::Help)))
                 }
                 "GETUSER" => {
-                    if args.len() != 3 {
-                        return Err(
-                            "wrong number of arguments for 'acl|getuser' command".to_string()
-                        );
-                    }
+                    arity_exact(&args, 3, "acl|getuser")?;
                     let username = String::from_utf8_lossy(&args[2]).to_string();
                     Ok(Some(Command::Acl(AclSubcommand::GetUser(username))))
                 }
                 "SETUSER" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'acl|setuser' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "acl|setuser")?;
                     let username = String::from_utf8_lossy(&args[2]).to_string();
                     let rules = args[3..]
                         .iter()
@@ -3421,11 +3421,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     })))
                 }
                 "DELUSER" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'acl|deluser' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "acl|deluser")?;
                     let usernames = args[2..]
                         .iter()
                         .map(|a| String::from_utf8_lossy(a).to_string())
@@ -3439,15 +3435,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
         }
         "GET" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'get' command".to_string());
-            }
+            arity_exact(&args, 2, "get")?;
             Ok(Some(Command::Get(args[1].clone())))
         }
         "GETEX" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'getex' command".to_string());
-            }
+            arity_min(&args, 2, "getex")?;
             let key = args[1].clone();
             let mut expire_in = None;
             let mut persist = false;
@@ -3560,9 +3552,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "SET" | "PUT" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'set' command".to_string());
-            }
+            arity_min(&args, 3, "set")?;
             let mut expire_in = None;
             let mut condition = SetCondition::None;
             let mut get = false;
@@ -3737,15 +3727,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "MGET" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'mget' command".to_string());
-            }
+            arity_min(&args, 2, "mget")?;
             args.remove(0);
             Ok(Some(Command::Mget(args)))
         }
         "MSET" => {
             if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
-                return Err("wrong number of arguments for 'mset' command".to_string());
+                return Err(arity_error("mset"));
             }
             let mut pairs = Vec::with_capacity((args.len() - 1) / 2);
             let mut i = 1;
@@ -3756,9 +3744,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::Mset(pairs)))
         }
         "MSETEX" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'msetex' command".to_string());
-            }
+            arity_min(&args, 2, "msetex")?;
             let numkeys_str =
                 std::str::from_utf8(&args[1]).map_err(|_| "invalid numkeys value".to_string())?;
             let numkeys: i64 = numkeys_str
@@ -3883,9 +3869,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "LCS" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'lcs' command".to_string());
-            }
+            arity_min(&args, 3, "lcs")?;
             let key1 = args[1].clone();
             let key2 = args[2].clone();
             let mut len_only = false;
@@ -3943,10 +3927,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "DEL" | "DELETE" | "UNLINK" => {
             if args.len() < 2 {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    cmd_name.to_lowercase()
-                ));
+                return Err(arity_error(&cmd_name.to_lowercase()));
             }
             if cmd_name == "DELETE" {
                 let noreply = args.len() > 2 && args[2].eq_ignore_ascii_case(b"noreply");
@@ -3965,9 +3946,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "READONLY" => Ok(Some(Command::Readonly)),
         "READWRITE" => Ok(Some(Command::Readwrite)),
         "WAIT" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'wait' command".to_string());
-            }
+            arity_min(&args, 3, "wait")?;
             let numreplicas: usize = std::str::from_utf8(&args[1])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -3979,9 +3958,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "WAITAOF" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'waitaof' command".to_string());
-            }
+            arity_min(&args, 4, "waitaof")?;
             let numlocal: usize = std::str::from_utf8(&args[1])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -3998,47 +3975,29 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "OBJECT" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'object' command".to_string());
-            }
+            arity_min(&args, 2, "object")?;
             let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
             match sub.as_str() {
                 "ENCODING" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'object|encoding' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "object|encoding")?;
                     Ok(Some(Command::Object(ObjectSubcommand::Encoding(
                         args[2].clone(),
                     ))))
                 }
                 "FREQ" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'object|freq' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "object|freq")?;
                     Ok(Some(Command::Object(ObjectSubcommand::Freq(
                         args[2].clone(),
                     ))))
                 }
                 "IDLETIME" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'object|idletime' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "object|idletime")?;
                     Ok(Some(Command::Object(ObjectSubcommand::Idletime(
                         args[2].clone(),
                     ))))
                 }
                 "REFCOUNT" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'object|refcount' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "object|refcount")?;
                     Ok(Some(Command::Object(ObjectSubcommand::Refcount(
                         args[2].clone(),
                     ))))
@@ -4048,9 +4007,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
         }
         "EXISTS" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'exists' command".to_string());
-            }
+            arity_min(&args, 2, "exists")?;
             args.remove(0);
             Ok(Some(Command::Exists(SmallVec::from_vec(args))))
         }
@@ -4070,7 +4027,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     noreply,
                 }));
             }
-            Err("wrong number of arguments for 'incr' command".to_string())
+            Err(arity_error("incr"))
         }
         "DECR" => {
             if args.len() == 2 {
@@ -4088,12 +4045,10 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     noreply,
                 }));
             }
-            Err("wrong number of arguments for 'decr' command".to_string())
+            Err(arity_error("decr"))
         }
         "INCRBY" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'incrby' command".to_string());
-            }
+            arity_exact(&args, 3, "incrby")?;
             let delta = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse::<i64>().ok())
@@ -4105,9 +4060,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             )))
         }
         "DECRBY" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'decrby' command".to_string());
-            }
+            arity_exact(&args, 3, "decrby")?;
             let delta = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse::<i64>().ok())
@@ -4122,9 +4075,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             )))
         }
         "EXPIRE" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'expire' command".to_string());
-            }
+            arity_min(&args, 3, "expire")?;
             let secs: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -4151,9 +4102,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "PEXPIRE" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'pexpire' command".to_string());
-            }
+            arity_min(&args, 3, "pexpire")?;
             let ms: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -4178,26 +4127,20 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "PERSIST" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'persist' command".to_string());
-            }
+            arity_min(&args, 2, "persist")?;
             Ok(Some(Command::Persist(args[1].clone())))
         }
         "TTL" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'ttl' command".to_string());
-            }
+            arity_min(&args, 2, "ttl")?;
             Ok(Some(Command::Ttl(args[1].clone(), false)))
         }
         "PTTL" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'pttl' command".to_string());
-            }
+            arity_min(&args, 2, "pttl")?;
             Ok(Some(Command::Ttl(args[1].clone(), true)))
         }
         "PING" => {
             if args.len() > 2 {
-                return Err("wrong number of arguments for 'ping' command".to_string());
+                return Err(arity_error("ping"));
             }
             let msg = if args.len() == 2 {
                 Some(args[1].clone())
@@ -4207,17 +4150,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::Ping(msg)))
         }
         "CLUSTER" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'cluster' command".to_string());
-            }
+            arity_min(&args, 2, "cluster")?;
             let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
             match sub.as_str() {
                 "KEYSLOT" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'cluster|keyslot' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "cluster|keyslot")?;
                     Ok(Some(Command::Cluster(ClusterSubcommand::KeySlot(
                         args[2].clone(),
                     ))))
@@ -4226,11 +4163,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     crate::slot_stats::parse_query(&args[2..])?,
                 )))),
                 "SYNCSLOTS" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'cluster|syncslots' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "cluster|syncslots")?;
                     Ok(Some(Command::SyncSlots(args[2..].to_vec())))
                 }
                 "MIGRATION" => Ok(Some(Command::Cluster(ClusterSubcommand::Migration(
@@ -4272,11 +4205,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     ))))
                 }
                 "SETSLOT" => {
-                    if args.len() < 4 {
-                        return Err(
-                            "wrong number of arguments for 'cluster|setslot' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 4, "cluster|setslot")?;
                     let slot: u16 = std::str::from_utf8(&args[2])
                         .ok()
                         .and_then(|s| s.parse().ok())
@@ -4284,9 +4213,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     let action = String::from_utf8_lossy(&args[3]).to_uppercase();
                     match action.as_str() {
                         "MIGRATING" => {
-                            if args.len() < 5 {
-                                return Err("wrong number of arguments for 'cluster setslot migrating' command".to_string());
-                            }
+                            arity_min(&args, 5, "cluster setslot migrating")?;
                             let node = String::from_utf8_lossy(&args[4]).to_string();
                             Ok(Some(Command::Cluster(ClusterSubcommand::SetSlot(
                                 slot,
@@ -4294,9 +4221,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                             ))))
                         }
                         "IMPORTING" => {
-                            if args.len() < 5 {
-                                return Err("wrong number of arguments for 'cluster setslot importing' command".to_string());
-                            }
+                            arity_min(&args, 5, "cluster setslot importing")?;
                             let node = String::from_utf8_lossy(&args[4]).to_string();
                             Ok(Some(Command::Cluster(ClusterSubcommand::SetSlot(
                                 slot,
@@ -4330,11 +4255,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 "SHARDS" => Ok(Some(Command::Cluster(ClusterSubcommand::Shards))),
                 "LINKS" => Ok(Some(Command::Cluster(ClusterSubcommand::Links))),
                 "ADDSLOTS" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'cluster|addslots' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "cluster|addslots")?;
                     let mut slots = Vec::with_capacity(args.len() - 2);
                     for a in &args[2..] {
                         slots.push(parse_cluster_slot(a)?);
@@ -4342,11 +4263,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     Ok(Some(Command::Cluster(ClusterSubcommand::AddSlots(slots))))
                 }
                 "DELSLOTS" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'cluster|delslots' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "cluster|delslots")?;
                     let mut slots = Vec::with_capacity(args.len() - 2);
                     for a in &args[2..] {
                         slots.push(parse_cluster_slot(a)?);
@@ -4401,11 +4318,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     })))
                 }
                 "MEET" => {
-                    if args.len() < 4 {
-                        return Err(
-                            "wrong number of arguments for 'cluster|meet' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 4, "cluster|meet")?;
                     let ip = String::from_utf8_lossy(&args[2]).to_string();
                     let port: u16 = std::str::from_utf8(&args[3])
                         .ok()
@@ -4497,11 +4410,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 }
                 "CHECK" => Ok(Some(Command::Cluster(ClusterSubcommand::Check))),
                 "RESHARD" => {
-                    if args.len() < 5 {
-                        return Err(
-                            "wrong number of arguments for 'cluster|reshard' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 5, "cluster|reshard")?;
                     let target_node_id = String::from_utf8_lossy(&args[2]).to_string();
                     let source_node_id = String::from_utf8_lossy(&args[3]).to_string();
                     let slots: usize = std::str::from_utf8(&args[4])
@@ -4529,20 +4438,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     Ok(Some(Command::Cluster(ClusterSubcommand::Reset { hard })))
                 }
                 "FORGET" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'cluster|forget' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "cluster|forget")?;
                     let node_id = String::from_utf8_lossy(&args[2]).to_string();
                     Ok(Some(Command::Cluster(ClusterSubcommand::Forget(node_id))))
                 }
                 "REPLICATE" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'cluster|replicate' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "cluster|replicate")?;
                     let node_id = String::from_utf8_lossy(&args[2]).to_string();
                     Ok(Some(Command::Cluster(ClusterSubcommand::Replicate(
                         node_id,
@@ -4571,9 +4472,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "ASKING" => Ok(Some(Command::Asking)),
         "MIGRATE" => {
-            if args.len() < 6 {
-                return Err("wrong number of arguments for 'migrate' command".to_string());
-            }
+            arity_min(&args, 6, "migrate")?;
             let host = String::from_utf8_lossy(&args[1]).to_string();
             let port: u16 = std::str::from_utf8(&args[2])
                 .ok()
@@ -4651,9 +4550,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "CLIENT" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'client' command".to_string());
-            }
+            arity_min(&args, 2, "client")?;
             let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
             match sub.as_str() {
                 "LIST" => {
@@ -4690,20 +4587,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 }
                 "INFO" => Ok(Some(Command::Client(ClientSubcommand::Info))),
                 "SETNAME" => {
-                    if args.len() != 3 {
-                        return Err(
-                            "wrong number of arguments for 'client|setname' command".to_string()
-                        );
-                    }
+                    arity_exact(&args, 3, "client|setname")?;
                     let name = String::from_utf8_lossy(&args[2]).to_string();
                     Ok(Some(Command::Client(ClientSubcommand::SetName(name))))
                 }
                 "SETINFO" => {
-                    if args.len() != 4 {
-                        return Err(
-                            "wrong number of arguments for 'client|setinfo' command".to_string()
-                        );
-                    }
+                    arity_exact(&args, 4, "client|setinfo")?;
                     let attr = String::from_utf8_lossy(&args[2]).to_string();
                     let val = String::from_utf8_lossy(&args[3]).to_string();
                     Ok(Some(Command::Client(ClientSubcommand::SetInfo {
@@ -4717,11 +4606,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     args[2..].to_vec(),
                 )))),
                 "TRACKING" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'client|tracking' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "client|tracking")?;
                     let state = String::from_utf8_lossy(&args[2]).to_uppercase();
                     let enabled = match state.as_str() {
                         "ON" => true,
@@ -4794,11 +4679,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     })))
                 }
                 "CACHING" => {
-                    if args.len() != 3 {
-                        return Err(
-                            "wrong number of arguments for 'client|caching' command".to_string()
-                        );
-                    }
+                    arity_exact(&args, 3, "client|caching")?;
                     let state = String::from_utf8_lossy(&args[2]).to_uppercase();
                     let flag = match state.as_str() {
                         "YES" => Some(true),
@@ -4808,11 +4689,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     Ok(Some(Command::Client(ClientSubcommand::Caching(flag))))
                 }
                 "GETREDIR" => {
-                    if args.len() != 2 {
-                        return Err(
-                            "wrong number of arguments for 'client|getredir' command".to_string()
-                        );
-                    }
+                    arity_exact(&args, 2, "client|getredir")?;
                     Ok(Some(Command::Client(ClientSubcommand::GetRedir)))
                 }
                 "TRACKINGINFO" => {
@@ -4826,9 +4703,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 }
                 "UNBLOCK" => {
                     if args.len() < 3 || args.len() > 4 {
-                        return Err(
-                            "wrong number of arguments for 'client|unblock' command".to_string()
-                        );
+                        return Err(arity_error("client|unblock"));
                     }
                     let client_id: u64 = std::str::from_utf8(&args[2])
                         .map_err(|_| errors::NOT_INTEGER.to_string())?
@@ -4851,9 +4726,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 }
                 "PAUSE" => {
                     if args.len() < 3 || args.len() > 4 {
-                        return Err(
-                            "wrong number of arguments for 'client|pause' command".to_string()
-                        );
+                        return Err(arity_error("client|pause"));
                     }
                     let timeout_i64: i64 = std::str::from_utf8(&args[2])
                         .map_err(|_| "timeout is not an integer or out of range".to_string())?
@@ -4881,11 +4754,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 }
                 "UNPAUSE" => Ok(Some(Command::Client(ClientSubcommand::Unpause))),
                 "NO-TOUCH" => {
-                    if args.len() != 3 {
-                        return Err(
-                            "wrong number of arguments for 'client|no-touch' command".to_string()
-                        );
-                    }
+                    arity_exact(&args, 3, "client|no-touch")?;
                     let opt = String::from_utf8_lossy(&args[2]).to_uppercase();
                     let enabled = match opt.as_str() {
                         "ON" | "YES" | "1" => true,
@@ -4895,11 +4764,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     Ok(Some(Command::Client(ClientSubcommand::NoTouch(enabled))))
                 }
                 "NO-EVICT" => {
-                    if args.len() != 3 {
-                        return Err(
-                            "wrong number of arguments for 'client|no-evict' command".to_string()
-                        );
-                    }
+                    arity_exact(&args, 3, "client|no-evict")?;
                     let opt = String::from_utf8_lossy(&args[2]).to_uppercase();
                     let enabled = match opt.as_str() {
                         "ON" => true,
@@ -4909,11 +4774,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     Ok(Some(Command::Client(ClientSubcommand::NoEvict(enabled))))
                 }
                 "REPLY" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'client|reply' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "client|reply")?;
                     let mode_str = String::from_utf8_lossy(&args[2]).to_uppercase();
                     let mode = match mode_str.as_str() {
                         "ON" => ClientReplyMode::On,
@@ -4929,7 +4790,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
 
         "HSET" => {
             if args.len() < 4 || !(args.len() - 2).is_multiple_of(2) {
-                return Err("wrong number of arguments for 'hset' command".to_string());
+                return Err(arity_error("hset"));
             }
             let key = args[1].clone();
             let mut fields = SmallVec::with_capacity((args.len() - 2) / 2);
@@ -4942,9 +4803,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "HIMPORT" => parse_himport(&args).map(Some),
         "HSETNX" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'hsetnx' command".to_string());
-            }
+            arity_exact(&args, 4, "hsetnx")?;
             Ok(Some(Command::Hsetnx {
                 key: args[1].clone(),
                 field: args[2].clone(),
@@ -4953,7 +4812,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "HMSET" => {
             if args.len() < 4 || !(args.len() - 2).is_multiple_of(2) {
-                return Err("wrong number of arguments for 'hmset' command".to_string());
+                return Err(arity_error("hmset"));
             }
             let key = args[1].clone();
             let mut fields = SmallVec::with_capacity((args.len() - 2) / 2);
@@ -4965,78 +4824,58 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::Hmset { key, fields }))
         }
         "HGET" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'hget' command".to_string());
-            }
+            arity_exact(&args, 3, "hget")?;
             Ok(Some(Command::Hget {
                 key: args[1].clone(),
                 field: args[2].clone(),
             }))
         }
         "HMGET" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'hmget' command".to_string());
-            }
+            arity_min(&args, 3, "hmget")?;
             Ok(Some(Command::Hmget {
                 key: args[1].clone(),
                 fields: args[2..].to_vec(),
             }))
         }
         "HDEL" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'hdel' command".to_string());
-            }
+            arity_min(&args, 3, "hdel")?;
             Ok(Some(Command::Hdel {
                 key: args[1].clone(),
                 fields: SmallVec::from_vec(args[2..].to_vec()),
             }))
         }
         "HEXISTS" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'hexists' command".to_string());
-            }
+            arity_exact(&args, 3, "hexists")?;
             Ok(Some(Command::Hexists {
                 key: args[1].clone(),
                 field: args[2].clone(),
             }))
         }
         "HLEN" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'hlen' command".to_string());
-            }
+            arity_exact(&args, 2, "hlen")?;
             Ok(Some(Command::Hlen(args[1].clone())))
         }
         "HGETALL" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'hgetall' command".to_string());
-            }
+            arity_exact(&args, 2, "hgetall")?;
             Ok(Some(Command::Hgetall(args[1].clone())))
         }
         "HKEYS" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'hkeys' command".to_string());
-            }
+            arity_exact(&args, 2, "hkeys")?;
             Ok(Some(Command::Hkeys(args[1].clone())))
         }
         "HVALS" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'hvals' command".to_string());
-            }
+            arity_exact(&args, 2, "hvals")?;
             Ok(Some(Command::Hvals(args[1].clone())))
         }
         "HSTRLEN" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'hstrlen' command".to_string());
-            }
+            arity_exact(&args, 3, "hstrlen")?;
             Ok(Some(Command::Hstrlen {
                 key: args[1].clone(),
                 field: args[2].clone(),
             }))
         }
         "HGETDEL" => {
-            if args.len() < 5 {
-                return Err("wrong number of arguments for 'hgetdel' command".to_string());
-            }
+            arity_min(&args, 5, "hgetdel")?;
             if !args[2].eq_ignore_ascii_case(b"FIELDS") {
                 return Err("ERR argument FIELDS is missing or invalid".to_string());
             }
@@ -5060,36 +4899,28 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "LPUSH" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'lpush' command".to_string());
-            }
+            arity_min(&args, 3, "lpush")?;
             Ok(Some(Command::Lpush {
                 key: args[1].clone(),
                 values: args[2..].iter().cloned().collect(),
             }))
         }
         "RPUSH" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'rpush' command".to_string());
-            }
+            arity_min(&args, 3, "rpush")?;
             Ok(Some(Command::Rpush {
                 key: args[1].clone(),
                 values: args[2..].iter().cloned().collect(),
             }))
         }
         "LPUSHX" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'lpushx' command".to_string());
-            }
+            arity_min(&args, 3, "lpushx")?;
             Ok(Some(Command::Lpushx {
                 key: args[1].clone(),
                 values: args[2..].to_vec(),
             }))
         }
         "RPUSHX" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'rpushx' command".to_string());
-            }
+            arity_min(&args, 3, "rpushx")?;
             Ok(Some(Command::Rpushx {
                 key: args[1].clone(),
                 values: args[2..].to_vec(),
@@ -5097,7 +4928,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "LPOP" => {
             if args.len() < 2 || args.len() > 3 {
-                return Err("wrong number of arguments for 'lpop' command".to_string());
+                return Err(arity_error("lpop"));
             }
             let count = if args.len() > 2 {
                 let c = std::str::from_utf8(&args[2])
@@ -5115,7 +4946,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "RPOP" => {
             if args.len() < 2 || args.len() > 3 {
-                return Err("wrong number of arguments for 'rpop' command".to_string());
+                return Err(arity_error("rpop"));
             }
             let count = if args.len() > 2 {
                 let c = std::str::from_utf8(&args[2])
@@ -5132,9 +4963,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "LRANGE" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'lrange' command".to_string());
-            }
+            arity_exact(&args, 4, "lrange")?;
             let start: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -5150,15 +4979,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "LLEN" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'llen' command".to_string());
-            }
+            arity_exact(&args, 2, "llen")?;
             Ok(Some(Command::Llen(args[1].clone())))
         }
         "LINDEX" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'lindex' command".to_string());
-            }
+            arity_exact(&args, 3, "lindex")?;
             let index: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -5169,9 +4994,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "BLPOP" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'blpop' command".to_string());
-            }
+            arity_min(&args, 3, "blpop")?;
             let s = std::str::from_utf8(args.last().unwrap())
                 .map_err(|_| "timeout is not a float or out of range".to_string())?;
             let timeout: f64 =
@@ -5199,9 +5022,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::Blpop { keys, timeout }))
         }
         "BRPOP" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'brpop' command".to_string());
-            }
+            arity_min(&args, 3, "brpop")?;
             let s = std::str::from_utf8(args.last().unwrap())
                 .map_err(|_| "timeout is not a float or out of range".to_string())?;
             let timeout: f64 =
@@ -5229,9 +5050,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::Brpop { keys, timeout }))
         }
         "LMPOP" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'lmpop' command".to_string());
-            }
+            arity_min(&args, 4, "lmpop")?;
             let numkeys: i64 = std::str::from_utf8(&args[1])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -5275,9 +5094,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "BLMPOP" => {
-            if args.len() < 5 {
-                return Err("wrong number of arguments for 'blmpop' command".to_string());
-            }
+            arity_min(&args, 5, "blmpop")?;
             let timeout: f64 = std::str::from_utf8(&args[1])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -5332,48 +5149,36 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "SADD" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'sadd' command".to_string());
-            }
+            arity_min(&args, 3, "sadd")?;
             Ok(Some(Command::Sadd {
                 key: args[1].clone(),
                 members: SmallVec::from_vec(args[2..].to_vec()),
             }))
         }
         "SREM" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'srem' command".to_string());
-            }
+            arity_min(&args, 3, "srem")?;
             Ok(Some(Command::Srem {
                 key: args[1].clone(),
                 members: SmallVec::from_vec(args[2..].to_vec()),
             }))
         }
         "SMEMBERS" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'smembers' command".to_string());
-            }
+            arity_exact(&args, 2, "smembers")?;
             Ok(Some(Command::Smembers(args[1].clone())))
         }
         "SISMEMBER" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'sismember' command".to_string());
-            }
+            arity_exact(&args, 3, "sismember")?;
             Ok(Some(Command::Sismember {
                 key: args[1].clone(),
                 member: args[2].clone(),
             }))
         }
         "SCARD" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'scard' command".to_string());
-            }
+            arity_exact(&args, 2, "scard")?;
             Ok(Some(Command::Scard(args[1].clone())))
         }
         "SPOP" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'spop' command".to_string());
-            }
+            arity_min(&args, 2, "spop")?;
             let count = if args.len() > 2 {
                 let c = std::str::from_utf8(&args[2])
                     .ok()
@@ -5389,45 +5194,33 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "SINTER" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'sinter' command".to_string());
-            }
+            arity_min(&args, 2, "sinter")?;
             Ok(Some(Command::Sinter(args[1..].to_vec())))
         }
         "SUNION" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'sunion' command".to_string());
-            }
+            arity_min(&args, 2, "sunion")?;
             Ok(Some(Command::Sunion(args[1..].to_vec())))
         }
         "SDIFF" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'sdiff' command".to_string());
-            }
+            arity_min(&args, 2, "sdiff")?;
             Ok(Some(Command::Sdiff(args[1..].to_vec())))
         }
         "SINTERSTORE" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'sinterstore' command".to_string());
-            }
+            arity_min(&args, 3, "sinterstore")?;
             Ok(Some(Command::Sinterstore {
                 destination: args[1].clone(),
                 keys: args[2..].to_vec(),
             }))
         }
         "SUNIONSTORE" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'sunionstore' command".to_string());
-            }
+            arity_min(&args, 3, "sunionstore")?;
             Ok(Some(Command::Sunionstore {
                 destination: args[1].clone(),
                 keys: args[2..].to_vec(),
             }))
         }
         "SDIFFSTORE" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'sdiffstore' command".to_string());
-            }
+            arity_min(&args, 3, "sdiffstore")?;
             Ok(Some(Command::Sdiffstore {
                 destination: args[1].clone(),
                 keys: args[2..].to_vec(),
@@ -5435,10 +5228,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "SINTERCARD" | "SUNIONCARD" | "SDIFFCARD" => {
             if args.len() < 3 {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    cmd_name.to_lowercase()
-                ));
+                return Err(arity_error(&cmd_name.to_lowercase()));
             }
             let numkeys: i64 = std::str::from_utf8(&args[1])
                 .ok()
@@ -5482,9 +5272,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
         }
         "ZADD" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'zadd' command".to_string());
-            }
+            arity_min(&args, 4, "zadd")?;
             let mut i = 2;
             let mut flags = crate::table::ZAddFlags::default();
             while i < args.len() {
@@ -5551,32 +5339,26 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "ZREM" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'zrem' command".to_string());
-            }
+            arity_min(&args, 3, "zrem")?;
             Ok(Some(Command::Zrem {
                 key: args[1].clone(),
                 members: SmallVec::from_vec(args[2..].to_vec()),
             }))
         }
         "ZSCORE" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'zscore' command".to_string());
-            }
+            arity_exact(&args, 3, "zscore")?;
             Ok(Some(Command::Zscore {
                 key: args[1].clone(),
                 member: args[2].clone(),
             }))
         }
         "ZCARD" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'zcard' command".to_string());
-            }
+            arity_exact(&args, 2, "zcard")?;
             Ok(Some(Command::Zcard(args[1].clone())))
         }
         "ZRANK" => {
             if args.len() != 3 && args.len() != 4 {
-                return Err("wrong number of arguments for 'zrank' command".to_string());
+                return Err(arity_error("zrank"));
             }
             let with_score = if args.len() == 4 {
                 if !args[3].eq_ignore_ascii_case(b"WITHSCORE") {
@@ -5594,7 +5376,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "ZREVRANK" => {
             if args.len() != 3 && args.len() != 4 {
-                return Err("wrong number of arguments for 'zrevrank' command".to_string());
+                return Err(arity_error("zrevrank"));
             }
             let with_score = if args.len() == 4 {
                 if !args[3].eq_ignore_ascii_case(b"WITHSCORE") {
@@ -5611,9 +5393,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "ZCOUNT" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'zcount' command".to_string());
-            }
+            arity_exact(&args, 4, "zcount")?;
             let (min, min_inc) = parse_score_bound(&args[2])?;
             let (max, max_inc) = parse_score_bound(&args[3])?;
             Ok(Some(Command::Zcount {
@@ -5625,9 +5405,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "ZINCRBY" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'zincrby' command".to_string());
-            }
+            arity_exact(&args, 4, "zincrby")?;
             let delta_str = std::str::from_utf8(&args[2]).map_err(|_| errors::NOT_FLOAT)?;
             let delta = parse_redis_f64(delta_str).ok_or_else(|| errors::NOT_FLOAT.to_string())?;
             Ok(Some(Command::Zincrby {
@@ -5637,9 +5415,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "ZRANGE" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'zrange' command".to_string());
-            }
+            arity_min(&args, 4, "zrange")?;
             let mut by_score = false;
             let mut by_lex = false;
             let mut rev = false;
@@ -5746,9 +5522,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "ZREVRANGE" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'zrevrange' command".to_string());
-            }
+            arity_min(&args, 4, "zrevrange")?;
             let start: i64 = std::str::from_utf8(&args[2])
                 .map_err(|_| errors::NOT_INTEGER)?
                 .parse()
@@ -5779,9 +5553,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "ZRANGEBYSCORE" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'zrangebyscore' command".to_string());
-            }
+            arity_min(&args, 4, "zrangebyscore")?;
             let (min, min_inc) = parse_score_bound(&args[2])?;
             let (max, max_inc) = parse_score_bound(&args[3])?;
             let mut with_scores = false;
@@ -5831,9 +5603,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "ZREVRANGEBYSCORE" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'zrevrangebyscore' command".to_string());
-            }
+            arity_min(&args, 4, "zrevrangebyscore")?;
             let (max, max_inc) = parse_score_bound(&args[2])?;
             let (min, min_inc) = parse_score_bound(&args[3])?;
             let mut with_scores = false;
@@ -5884,7 +5654,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "ZRANGEBYLEX" => {
             if args.len() != 4 && args.len() != 7 {
-                return Err("wrong number of arguments for 'zrangebylex' command".to_string());
+                return Err(arity_error("zrangebylex"));
             }
             let min = crate::table::parse_lex_bound(&args[2]).map_err(|e| e.to_string())?;
             let max = crate::table::parse_lex_bound(&args[3]).map_err(|e| e.to_string())?;
@@ -5920,7 +5690,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "ZREVRANGEBYLEX" => {
             if args.len() != 4 && args.len() != 7 {
-                return Err("wrong number of arguments for 'zrevrangebylex' command".to_string());
+                return Err(arity_error("zrevrangebylex"));
             }
             let max = crate::table::parse_lex_bound(&args[2]).map_err(|e| e.to_string())?;
             let min = crate::table::parse_lex_bound(&args[3]).map_err(|e| e.to_string())?;
@@ -5956,9 +5726,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "ZRANGESTORE" => {
-            if args.len() < 5 {
-                return Err("wrong number of arguments for 'zrangestore' command".to_string());
-            }
+            arity_min(&args, 5, "zrangestore")?;
             let mut by_score = false;
             let mut by_lex = false;
             let mut rev = false;
@@ -6060,10 +5828,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "ZPOPMIN" | "ZPOPMAX" => {
             let is_min = cmd_name == "ZPOPMIN";
             if args.len() < 2 {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    cmd_name.to_lowercase()
-                ));
+                return Err(arity_error(&cmd_name.to_lowercase()));
             }
             let count = if args.len() > 2 {
                 let val = std::str::from_utf8(&args[2])
@@ -6092,10 +5857,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "BZPOPMIN" | "BZPOPMAX" => {
             let is_min = cmd_name == "BZPOPMIN";
             if args.len() < 3 {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    cmd_name.to_lowercase()
-                ));
+                return Err(arity_error(&cmd_name.to_lowercase()));
             }
             let timeout: f64 = std::str::from_utf8(&args[args.len() - 1])
                 .ok()
@@ -6115,9 +5877,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
         }
         "ZMPOP" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'zmpop' command".to_string());
-            }
+            arity_min(&args, 4, "zmpop")?;
             let numkeys: i64 = std::str::from_utf8(&args[1])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -6161,9 +5921,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "BZMPOP" => {
-            if args.len() < 5 {
-                return Err("wrong number of arguments for 'bzmpop' command".to_string());
-            }
+            arity_min(&args, 5, "bzmpop")?;
             let timeout: f64 = std::str::from_utf8(&args[1])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -6220,10 +5978,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "ZUNIONSTORE" | "ZINTERSTORE" => {
             let is_union = cmd_name == "ZUNIONSTORE";
             if args.len() < 4 {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    cmd_name.to_lowercase()
-                ));
+                return Err(arity_error(&cmd_name.to_lowercase()));
             }
             let destination = args[1].clone();
             let numkeys: i64 = std::str::from_utf8(&args[2])
@@ -6293,9 +6048,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
         }
         "ZDIFFSTORE" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'zdiffstore' command".to_string());
-            }
+            arity_min(&args, 4, "zdiffstore")?;
             let destination = args[1].clone();
             let numkeys: i64 = std::str::from_utf8(&args[2])
                 .ok()
@@ -6312,9 +6065,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::Zdiffstore { destination, keys }))
         }
         "ZDIFF" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'zdiff' command".to_string());
-            }
+            arity_min(&args, 3, "zdiff")?;
             let numkeys: i64 = std::str::from_utf8(&args[1])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -6341,10 +6092,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "ZUNION" | "ZINTER" => {
             let is_union = cmd_name == "ZUNION";
             if args.len() < 3 {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    cmd_name.to_lowercase()
-                ));
+                return Err(arity_error(&cmd_name.to_lowercase()));
             }
             let numkeys: i64 = std::str::from_utf8(&args[1])
                 .ok()
@@ -6417,9 +6165,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
         }
         "ZINTERCARD" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'zintercard' command".to_string());
-            }
+            arity_min(&args, 3, "zintercard")?;
             let numkeys: i64 = std::str::from_utf8(&args[1])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -6456,21 +6202,15 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::Zintercard { keys, limit }))
         }
         "TYPE" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'type' command".to_string());
-            }
+            arity_exact(&args, 2, "type")?;
             Ok(Some(Command::Type(args[1].clone())))
         }
         "DBSIZE" => {
-            if args.len() != 1 {
-                return Err("wrong number of arguments for 'dbsize' command".to_string());
-            }
+            arity_exact(&args, 1, "dbsize")?;
             Ok(Some(Command::Dbsize))
         }
         "SELECT" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'select' command".to_string());
-            }
+            arity_exact(&args, 2, "select")?;
             let idx_i64: i64 = std::str::from_utf8(&args[1])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -6495,23 +6235,15 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "SENTINEL" => Ok(Some(Command::Sentinel(args[1..].to_vec()))),
         "DEBUG" => Ok(Some(Command::Debug(args[1..].to_vec()))),
         "DIGEST" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'digest' command".to_string());
-            }
+            arity_exact(&args, 2, "digest")?;
             Ok(Some(Command::Digest(args[1].clone())))
         }
         "MEMORY" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'memory' command".to_string());
-            }
+            arity_min(&args, 2, "memory")?;
             let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
             match sub.as_str() {
                 "USAGE" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'memory|usage' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "memory|usage")?;
                     Ok(Some(Command::Memory(MemorySubcommand::Usage {
                         key: args[2].clone(),
                     })))
@@ -6527,28 +6259,20 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "DEFRAG" | "ACTIVE-DEFRAG" => Ok(Some(Command::Memory(MemorySubcommand::Defrag))),
         "MODULE" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'module' command".to_string());
-            }
+            arity_min(&args, 2, "module")?;
             let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
             Ok(Some(Command::Unknown(format!("MODULE {}", sub))))
         }
         "HOTKEYS" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'hotkeys' command".to_string());
-            }
+            arity_min(&args, 2, "hotkeys")?;
             Ok(Some(Command::Hotkeys(args[1..].to_vec())))
         }
         "MONITOR" => {
-            if args.len() != 1 {
-                return Err("wrong number of arguments for 'monitor' command".to_string());
-            }
+            arity_exact(&args, 1, "monitor")?;
             Ok(Some(Command::Monitor))
         }
         "EXPIREAT" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'expireat' command".to_string());
-            }
+            arity_min(&args, 3, "expireat")?;
             let ts: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -6573,9 +6297,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "PEXPIREAT" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'pexpireat' command".to_string());
-            }
+            arity_min(&args, 3, "pexpireat")?;
             let ts_ms: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -6597,16 +6319,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "TOUCH" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'touch' command".to_string());
-            }
+            arity_min(&args, 2, "touch")?;
             args.remove(0);
             Ok(Some(Command::Touch(SmallVec::from_vec(args))))
         }
         "RENAME" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'rename' command".to_string());
-            }
+            arity_exact(&args, 3, "rename")?;
             Ok(Some(Command::Rename {
                 key: args[1].clone(),
                 newkey: args[2].clone(),
@@ -6614,9 +6332,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "RENAMENX" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'renamenx' command".to_string());
-            }
+            arity_exact(&args, 3, "renamenx")?;
             Ok(Some(Command::Rename {
                 key: args[1].clone(),
                 newkey: args[2].clone(),
@@ -6624,9 +6340,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "MOVE" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'move' command".to_string());
-            }
+            arity_exact(&args, 3, "move")?;
             let db: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -6637,9 +6351,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "SWAPDB" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'swapdb' command".to_string());
-            }
+            arity_exact(&args, 3, "swapdb")?;
             let db1: i64 = std::str::from_utf8(&args[1])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -6651,9 +6363,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::Swapdb { db1, db2 }))
         }
         "COPY" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'copy' command".to_string());
-            }
+            arity_min(&args, 3, "copy")?;
             let source = args[1].clone();
             let destination = args[2].clone();
             let mut replace = false;
@@ -6697,18 +6407,14 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "FLUSHDB" => Ok(Some(Command::Flushdb)),
         "FLUSHALL" => Ok(Some(Command::Flushall)),
         "SETNX" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'setnx' command".to_string());
-            }
+            arity_exact(&args, 3, "setnx")?;
             Ok(Some(Command::Setnx {
                 key: args[1].clone(),
                 value: args[2].clone(),
             }))
         }
         "SETEX" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'setex' command".to_string());
-            }
+            arity_exact(&args, 4, "setex")?;
             let secs: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -6734,9 +6440,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "PSETEX" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'psetex' command".to_string());
-            }
+            arity_exact(&args, 4, "psetex")?;
             let ms: i64 = std::str::from_utf8(&args[2])
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -6759,38 +6463,30 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "GETSET" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'getset' command".to_string());
-            }
+            arity_exact(&args, 3, "getset")?;
             Ok(Some(Command::Getset {
                 key: args[1].clone(),
                 value: args[2].clone(),
             }))
         }
         "GETDEL" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'getdel' command".to_string());
-            }
+            arity_exact(&args, 2, "getdel")?;
             Ok(Some(Command::Getdel(args[1].clone())))
         }
         "APPEND" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'append' command".to_string());
-            }
+            arity_exact(&args, 3, "append")?;
             Ok(Some(Command::Append {
                 key: args[1].clone(),
                 value: args[2].clone(),
             }))
         }
         "STRLEN" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'strlen' command".to_string());
-            }
+            arity_exact(&args, 2, "strlen")?;
             Ok(Some(Command::Strlen(args[1].clone())))
         }
         "MSETNX" => {
             if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
-                return Err("wrong number of arguments for 'msetnx' command".to_string());
+                return Err(arity_error("msetnx"));
             }
             let mut pairs = Vec::with_capacity((args.len() - 1) / 2);
             let mut i = 1;
@@ -6811,9 +6507,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "BGREWRITEAOF" => Ok(Some(Command::Bgrewriteaof)),
         "LASTSAVE" => Ok(Some(Command::Lastsave)),
         "LATENCY" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'latency' command".to_string());
-            }
+            arity_min(&args, 2, "latency")?;
             let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
             match sub.as_str() {
                 "LATEST" => Ok(Some(Command::Latency(LatencySubcommand::Latest))),
@@ -6850,9 +6544,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 }
                 "HELP" => {
                     if args.len() > 2 {
-                        return Err(
-                            "wrong number of arguments for 'latency|help' command".to_string()
-                        );
+                        return Err(arity_error("latency|help"));
                     }
                     Ok(Some(Command::Latency(LatencySubcommand::Help)))
                 }
@@ -6867,11 +6559,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
                 match sub.as_str() {
                     "COUNT" => {
-                        if args.len() != 2 {
-                            return Err(
-                                "wrong number of arguments for 'command|count' command".to_string()
-                            );
-                        }
+                        arity_exact(&args, 2, "command|count")?;
                         Ok(Some(Command::CommandCount))
                     }
                     "LIST" => {
@@ -6947,9 +6635,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::Info(section)))
         }
         "REPLICAOF" | "SLAVEOF" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'replicaof' command".to_string());
-            }
+            arity_exact(&args, 3, "replicaof")?;
             Ok(Some(Command::Replicaof {
                 host: args[1].clone(),
                 port: args[2].clone(),
@@ -6959,7 +6645,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "PSYNC" => {
             let failover = args.len() == 4 && args[3].eq_ignore_ascii_case(b"failover");
             if args.len() != 3 && !failover {
-                return Err("wrong number of arguments for 'psync' command".to_string());
+                return Err(arity_error("psync"));
             }
             let replid = args[1].clone();
             let offset = match std::str::from_utf8(&args[2])
@@ -6981,9 +6667,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "SYNC" => {
-            if args.len() != 1 {
-                return Err("wrong number of arguments for 'sync' command".to_string());
-            }
+            arity_exact(&args, 1, "sync")?;
             Ok(Some(Command::Sync))
         }
         "TRIMSLOTS" => Ok(Some(Command::Trimslots(
@@ -6991,9 +6675,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 .map_err(|e| e.trim_start_matches("ERR ").to_string())?,
         ))),
         "REPLCONF" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'replconf' command".to_string());
-            }
+            arity_min(&args, 2, "replconf")?;
             Ok(Some(Command::Replconf(args[1..].to_vec())))
         }
         "ROLE" => Ok(Some(Command::Role)),
@@ -7001,10 +6683,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let cmd_name = String::from_utf8_lossy(&args[0]).to_uppercase();
             let read_only = cmd_name == "EVAL_RO";
             if args.len() < 3 {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    cmd_name.to_lowercase()
-                ));
+                return Err(arity_error(&cmd_name.to_lowercase()));
             }
             let script = args[1].clone();
             let numkeys_str = std::str::from_utf8(&args[2]).unwrap_or("");
@@ -7032,10 +6711,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let cmd_name = String::from_utf8_lossy(&args[0]).to_uppercase();
             let read_only = cmd_name == "EVALSHA_RO";
             if args.len() < 3 {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    cmd_name.to_lowercase()
-                ));
+                return Err(arity_error(&cmd_name.to_lowercase()));
             }
             let sha = args[1].clone();
             let numkeys_str = std::str::from_utf8(&args[2]).unwrap_or("");
@@ -7060,25 +6736,15 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "SCRIPT" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'script' command".to_string());
-            }
+            arity_min(&args, 2, "script")?;
             let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
             match sub.as_str() {
                 "LOAD" => {
-                    if args.len() != 3 {
-                        return Err(
-                            "wrong number of arguments for 'script|load' command".to_string()
-                        );
-                    }
+                    arity_exact(&args, 3, "script|load")?;
                     Ok(Some(Command::ScriptLoad(args[2].clone())))
                 }
                 "EXISTS" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'script|exists' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "script|exists")?;
                     Ok(Some(Command::ScriptExists(args[2..].to_vec())))
                 }
                 "FLUSH" => Ok(Some(Command::ScriptFlush)),
@@ -7091,29 +6757,19 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
         }
         "TIER" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'tier' command".to_string());
-            }
+            arity_min(&args, 2, "tier")?;
             let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
             match sub.as_str() {
                 "SPILL" => {
-                    if args.len() != 3 {
-                        return Err(
-                            "wrong number of arguments for 'tier|spill' command".to_string()
-                        );
-                    }
+                    arity_exact(&args, 3, "tier|spill")?;
                     Ok(Some(Command::Tier(TierSubcommand::Spill(args[2].clone()))))
                 }
                 "LOAD" | "PROMOTE" => {
-                    if args.len() != 3 {
-                        return Err("wrong number of arguments for 'tier|load' command".to_string());
-                    }
+                    arity_exact(&args, 3, "tier|load")?;
                     Ok(Some(Command::Tier(TierSubcommand::Load(args[2].clone()))))
                 }
                 "COOL" => {
-                    if args.len() != 3 {
-                        return Err("wrong number of arguments for 'tier|cool' command".to_string());
-                    }
+                    arity_exact(&args, 3, "tier|cool")?;
                     Ok(Some(Command::Tier(TierSubcommand::Cool(args[2].clone()))))
                 }
                 "DECOMMIT" => {
@@ -7124,7 +6780,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                             args[2].clone(),
                         )))))
                     } else {
-                        Err("wrong number of arguments for 'tier|decommit' command".to_string())
+                        Err(arity_error("tier|decommit"))
                     }
                 }
                 "INFO" => Ok(Some(Command::Tier(TierSubcommand::Info))),
@@ -7303,26 +6959,20 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
         }
         "STICK" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'stick' command".to_string());
-            }
+            arity_min(&args, 2, "stick")?;
             Ok(Some(Command::Stick(args[1..].to_vec())))
         }
         "UNSTICK" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'unstick' command".to_string());
-            }
+            arity_min(&args, 2, "unstick")?;
             Ok(Some(Command::Unstick(args[1..].to_vec())))
         }
         "STICKY" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'sticky' command".to_string());
-            }
+            arity_exact(&args, 2, "sticky")?;
             Ok(Some(Command::Sticky(args[1].clone())))
         }
         "DELEX" => {
             if args.len() != 2 && args.len() != 4 {
-                return Err("wrong number of arguments for 'delex' command".to_string());
+                return Err(arity_error("delex"));
             }
             let key = args[1].clone();
             let condition = if args.len() == 4 {
@@ -7342,24 +6992,16 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "STATS" => Ok(Some(Command::MemcachedStats)),
         "VERSION" => Ok(Some(Command::MemcachedVersion)),
         "CONFIG" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'config' command".to_string());
-            }
+            arity_min(&args, 2, "config")?;
             let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
             match sub.as_str() {
                 "GET" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'config|get' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "config|get")?;
                     Ok(Some(Command::ConfigGet(args[2..].to_vec())))
                 }
                 "SET" => {
                     if args.len() < 4 || !(args.len() - 2).is_multiple_of(2) {
-                        return Err(
-                            "wrong number of arguments for 'config|set' command".to_string()
-                        );
+                        return Err(arity_error("config|set"));
                     }
                     let mut pairs = Vec::with_capacity((args.len() - 2) / 2);
                     let mut i = 2;
@@ -7417,48 +7059,36 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "SUBSCRIBE" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'subscribe' command".to_string());
-            }
+            arity_min(&args, 2, "subscribe")?;
             Ok(Some(Command::Subscribe(args[1..].to_vec())))
         }
         "UNSUBSCRIBE" => Ok(Some(Command::Unsubscribe(args[1..].to_vec()))),
         "PSUBSCRIBE" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'psubscribe' command".to_string());
-            }
+            arity_min(&args, 2, "psubscribe")?;
             Ok(Some(Command::Psubscribe(args[1..].to_vec())))
         }
         "PUNSUBSCRIBE" => Ok(Some(Command::Punsubscribe(args[1..].to_vec()))),
         "PUBLISH" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'publish' command".to_string());
-            }
+            arity_exact(&args, 3, "publish")?;
             Ok(Some(Command::Publish {
                 channel: args[1].clone(),
                 message: args[2].clone(),
             }))
         }
         "SPUBLISH" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'spublish' command".to_string());
-            }
+            arity_exact(&args, 3, "spublish")?;
             Ok(Some(Command::Spublish {
                 channel: args[1].clone(),
                 message: args[2].clone(),
             }))
         }
         "SSUBSCRIBE" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'ssubscribe' command".to_string());
-            }
+            arity_min(&args, 2, "ssubscribe")?;
             Ok(Some(Command::Ssubscribe(args[1..].to_vec())))
         }
         "SUNSUBSCRIBE" => Ok(Some(Command::Sunsubscribe(args[1..].to_vec()))),
         "PUBSUB" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'pubsub' command".to_string());
-            }
+            arity_min(&args, 2, "pubsub")?;
             let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
             match sub.as_str() {
                 "CHANNELS" => {
@@ -7499,15 +7129,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
         }
         "KEYS" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'keys' command".to_string());
-            }
+            arity_exact(&args, 2, "keys")?;
             Ok(Some(Command::Keys(args[1].clone())))
         }
         "SCAN" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'scan' command".to_string());
-            }
+            arity_min(&args, 2, "scan")?;
             let cursor: u64 = std::str::from_utf8(&args[1])
                 .map_err(|_| errors::NOT_INTEGER)?
                 .parse()
@@ -7555,57 +7181,39 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "RANDOMKEY" => {
-            if args.len() != 1 {
-                return Err("wrong number of arguments for 'randomkey' command".to_string());
-            }
+            arity_exact(&args, 1, "randomkey")?;
             Ok(Some(Command::Randomkey))
         }
         "EXPIRETIME" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'expiretime' command".to_string());
-            }
+            arity_exact(&args, 2, "expiretime")?;
             Ok(Some(Command::Expiretime(args[1].clone(), false)))
         }
         "PEXPIRETIME" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'pexpiretime' command".to_string());
-            }
+            arity_exact(&args, 2, "pexpiretime")?;
             Ok(Some(Command::Expiretime(args[1].clone(), true)))
         }
         "MULTI" => {
-            if args.len() != 1 {
-                return Err("wrong number of arguments for 'multi' command".to_string());
-            }
+            arity_exact(&args, 1, "multi")?;
             Ok(Some(Command::Multi))
         }
         "EXEC" => {
-            if args.len() != 1 {
-                return Err("wrong number of arguments for 'exec' command".to_string());
-            }
+            arity_exact(&args, 1, "exec")?;
             Ok(Some(Command::Exec))
         }
         "DISCARD" => {
-            if args.len() != 1 {
-                return Err("wrong number of arguments for 'discard' command".to_string());
-            }
+            arity_exact(&args, 1, "discard")?;
             Ok(Some(Command::Discard))
         }
         "WATCH" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'watch' command".to_string());
-            }
+            arity_min(&args, 2, "watch")?;
             Ok(Some(Command::Watch(args[1..].to_vec())))
         }
         "UNWATCH" => {
-            if args.len() != 1 {
-                return Err("wrong number of arguments for 'unwatch' command".to_string());
-            }
+            arity_exact(&args, 1, "unwatch")?;
             Ok(Some(Command::Unwatch))
         }
         "SETBIT" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'setbit' command".to_string());
-            }
+            arity_exact(&args, 4, "setbit")?;
             let offset_raw: u64 = std::str::from_utf8(&args[2])
                 .map_err(|_| "bit offset is not an integer or out of range")?
                 .parse()
@@ -7630,9 +7238,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "GETBIT" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'getbit' command".to_string());
-            }
+            arity_exact(&args, 3, "getbit")?;
             let offset_raw: u64 = std::str::from_utf8(&args[2])
                 .map_err(|_| "bit offset is not an integer or out of range")?
                 .parse()
@@ -7648,9 +7254,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "BITCOUNT" => {
             if args.len() != 2 && args.len() != 4 && args.len() != 5 {
-                if args.len() < 2 {
-                    return Err("wrong number of arguments for 'bitcount' command".to_string());
-                }
+                arity_min(&args, 2, "bitcount")?;
                 return Err(errors::SYNTAX.to_string());
             }
             let mut start = None;
@@ -7687,9 +7291,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "BITPOS" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'bitpos' command".to_string());
-            }
+            arity_min(&args, 3, "bitpos")?;
             if args.len() > 6 {
                 return Err(errors::SYNTAX.to_string());
             }
@@ -7741,10 +7343,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "BITFIELD" | "BITFIELD_RO" => {
             let is_ro = cmd_name.eq_ignore_ascii_case("BITFIELD_RO");
             if args.len() < 2 {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    if is_ro { "bitfield_ro" } else { "bitfield" }
-                ));
+                return Err(arity_error(if is_ro { "bitfield_ro" } else { "bitfield" }));
             }
             let key = args[1].clone();
             let mut ops = Vec::new();
@@ -7878,9 +7477,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "BITOP" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'bitop' command".to_string());
-            }
+            arity_min(&args, 4, "bitop")?;
             let op = String::from_utf8_lossy(&args[1]).to_uppercase();
             let destkey = args[2].clone();
             let srckeys = args[3..].to_vec();
@@ -7902,57 +7499,41 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
         }
         "PFADD" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'pfadd' command".to_string());
-            }
+            arity_min(&args, 2, "pfadd")?;
             let key = args[1].clone();
             let elements = args[2..].to_vec();
             Ok(Some(Command::Pfadd { key, elements }))
         }
         "PFCOUNT" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'pfcount' command".to_string());
-            }
+            arity_min(&args, 2, "pfcount")?;
             let keys = args[1..].to_vec();
             Ok(Some(Command::Pfcount { keys }))
         }
         "PFMERGE" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'pfmerge' command".to_string());
-            }
+            arity_min(&args, 2, "pfmerge")?;
             let destkey = args[1].clone();
             let srckeys = args[2..].to_vec();
             Ok(Some(Command::Pfmerge { destkey, srckeys }))
         }
         "PFSELFTEST" => Ok(Some(Command::Pfselftest)),
         "PFDEBUG" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'pfdebug' command".to_string());
-            }
+            arity_min(&args, 2, "pfdebug")?;
             let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
             match sub.as_str() {
                 "GETREG" => {
-                    if args.len() != 3 {
-                        return Err("wrong number of arguments for 'pfdebug' command".to_string());
-                    }
+                    arity_exact(&args, 3, "pfdebug")?;
                     Ok(Some(Command::PfdebugGetreg(args[2].clone())))
                 }
                 "ENCODING" => {
-                    if args.len() != 3 {
-                        return Err("wrong number of arguments for 'pfdebug' command".to_string());
-                    }
+                    arity_exact(&args, 3, "pfdebug")?;
                     Ok(Some(Command::PfdebugEncoding(args[2].clone())))
                 }
                 "TODENSE" => {
-                    if args.len() != 3 {
-                        return Err("wrong number of arguments for 'pfdebug' command".to_string());
-                    }
+                    arity_exact(&args, 3, "pfdebug")?;
                     Ok(Some(Command::PfdebugTodense(args[2].clone())))
                 }
                 "SIMD" => {
-                    if args.len() != 3 {
-                        return Err("wrong number of arguments for 'pfdebug' command".to_string());
-                    }
+                    arity_exact(&args, 3, "pfdebug")?;
                     let on = matches!(
                         args[2].to_ascii_lowercase().as_slice(),
                         b"on" | b"1" | b"yes"
@@ -7963,17 +7544,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
         }
         "DUMP" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'dump' command".to_string());
-            }
+            arity_exact(&args, 2, "dump")?;
             Ok(Some(Command::Dump(args[1].clone())))
         }
         cmd_name @ ("RESTORE" | "RESTORE-ASKING") => {
             if args.len() < 4 {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    cmd_name.to_lowercase()
-                ));
+                return Err(arity_error(&cmd_name.to_lowercase()));
             }
             let key = args[1].clone();
             let ttl_ms: u64 = std::str::from_utf8(&args[2])
@@ -8040,9 +7616,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "XADD" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'xadd' command".to_string());
-            }
+            arity_min(&args, 4, "xadd")?;
             let key = args[1].clone();
             let mut nomkstream = false;
             let mut maxlen = None;
@@ -8187,7 +7761,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 );
             }
             if i >= args.len() {
-                return Err("wrong number of arguments for 'xadd' command".to_string());
+                return Err(arity_error("xadd"));
             }
             let id_str = std::str::from_utf8(&args[i])
                 .map_err(|_| "Invalid stream ID specified as stream command argument")?;
@@ -8200,7 +7774,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             i += 1;
             let rem = args.len() - i;
             if rem == 0 || !rem.is_multiple_of(2) {
-                return Err("wrong number of arguments for 'xadd' command".to_string());
+                return Err(arity_error("xadd"));
             }
             let mut fields = Vec::with_capacity(rem / 2);
             while i < args.len() {
@@ -8221,14 +7795,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "XLEN" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'xlen' command".to_string());
-            }
+            arity_exact(&args, 2, "xlen")?;
             Ok(Some(Command::Xlen(args[1].clone())))
         }
         "XRANGE" => {
             if args.len() < 4 || args.len() > 6 {
-                return Err("wrong number of arguments for 'xrange' command".to_string());
+                return Err(arity_error("xrange"));
             }
             let key = args[1].clone();
             let start = String::from_utf8_lossy(&args[2]).to_string();
@@ -8256,7 +7828,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "XREVRANGE" => {
             if args.len() < 4 || args.len() > 6 {
-                return Err("wrong number of arguments for 'xrevrange' command".to_string());
+                return Err(arity_error("xrevrange"));
             }
             let key = args[1].clone();
             let end = String::from_utf8_lossy(&args[2]).to_string();
@@ -8283,9 +7855,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "XREAD" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'xread' command".to_string());
-            }
+            arity_min(&args, 4, "xread")?;
             let mut count = None;
             let mut maxcount = None;
             let mut maxsize = None;
@@ -8381,9 +7951,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "XDEL" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'xdel' command".to_string());
-            }
+            arity_min(&args, 3, "xdel")?;
             let key = args[1].clone();
             let mut ids = Vec::with_capacity(args.len() - 2);
             for arg in &args[2..] {
@@ -8395,9 +7963,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::Xdel { key, ids }))
         }
         "XTRIM" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'xtrim' command".to_string());
-            }
+            arity_min(&args, 4, "xtrim")?;
             let key = args[1].clone();
             let mut maxlen = None;
             let mut minid = None;
@@ -8515,9 +8081,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "XCFGSET" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'xcfgset' command".to_string());
-            }
+            arity_min(&args, 2, "xcfgset")?;
             if args.len() == 2 {
                 return Err("ERR At least one parameter must be specified for XCFGSET".to_string());
             }
@@ -8574,9 +8138,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "XSETID" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'xsetid' command".to_string());
-            }
+            arity_min(&args, 3, "xsetid")?;
             let key = args[1].clone();
             let last_id_str = std::str::from_utf8(&args[2])
                 .map_err(|_| "Invalid stream ID specified as stream command argument")?;
@@ -8620,9 +8182,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "XDELEX" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'xdelex' command".to_string());
-            }
+            arity_min(&args, 4, "xdelex")?;
             let key = args[1].clone();
             let mut strategy = crate::table::StreamTrimStrategy::KeepRef;
             let mut strategy_seen = false;
@@ -8692,9 +8252,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::Xdelex { key, strategy, ids }))
         }
         "XACKDEL" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'xackdel' command".to_string());
-            }
+            arity_min(&args, 4, "xackdel")?;
             let key = args[1].clone();
             let group = args[2].clone();
             let mut strategy = crate::table::StreamTrimStrategy::KeepRef;
@@ -8770,9 +8328,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "XIDMPRECORD" => {
-            if args.len() != 5 {
-                return Err("wrong number of arguments for 'xidmprecord' command".to_string());
-            }
+            arity_exact(&args, 5, "xidmprecord")?;
             let key = args[1].clone();
             let pid = args[2].clone();
             let iid = args[3].clone();
@@ -8785,17 +8341,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "XGROUP" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'xgroup' command".to_string());
-            }
+            arity_min(&args, 2, "xgroup")?;
             let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
             match sub.as_str() {
                 "CREATE" => {
-                    if args.len() < 5 {
-                        return Err(
-                            "wrong number of arguments for 'xgroup|create' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 5, "xgroup|create")?;
                     let key = args[2].clone();
                     let group = args[3].clone();
                     let id = String::from_utf8_lossy(&args[4]).to_string();
@@ -8838,11 +8388,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }))
                 }
                 "DESTROY" => {
-                    if args.len() < 4 {
-                        return Err(
-                            "wrong number of arguments for 'xgroup|destroy' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 4, "xgroup|destroy")?;
                     let key = args[2].clone();
                     let group = args[3].clone();
                     Ok(Some(Command::XgroupDestroy { key, group }))
@@ -8878,11 +8424,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }))
                 }
                 "SETID" => {
-                    if args.len() < 5 {
-                        return Err(
-                            "wrong number of arguments for 'xgroup|setid' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 5, "xgroup|setid")?;
                     let key = args[2].clone();
                     let group = args[3].clone();
                     let id = String::from_utf8_lossy(&args[4]).to_string();
@@ -8914,20 +8456,14 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }))
                 }
                 "HELP" => {
-                    if args.len() != 2 {
-                        return Err(
-                            "wrong number of arguments for 'xgroup|help' command".to_string()
-                        );
-                    }
+                    arity_exact(&args, 2, "xgroup|help")?;
                     Ok(Some(Command::XgroupHelp))
                 }
                 _ => Ok(Some(Command::Unknown(format!("XGROUP {}", sub)))),
             }
         }
         "XREADGROUP" => {
-            if args.len() < 7 {
-                return Err("wrong number of arguments for 'xreadgroup' command".to_string());
-            }
+            arity_min(&args, 7, "xreadgroup")?;
             let mut group = None;
             let mut consumer = None;
             let mut count = None;
@@ -9059,9 +8595,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "XNACK" => {
-            if args.len() < 7 {
-                return Err("wrong number of arguments for 'xnack' command".to_string());
-            }
+            arity_min(&args, 7, "xnack")?;
             let key = args[1].clone();
             let group = args[2].clone();
             let mut mode = None;
@@ -9101,9 +8635,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     "RETRYCOUNT" => {
                         if i + 1 >= args.len() {
                             if ids.is_none() {
-                                return Err(
-                                    "wrong number of arguments for 'xnack' command".to_string()
-                                );
+                                return Err(arity_error("xnack"));
                             }
                             return Err("ERR Unrecognized XNACK option 'RETRYCOUNT'".to_string());
                         }
@@ -9133,7 +8665,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                     "IDS" => {
                         if i + 1 >= args.len() {
-                            return Err("wrong number of arguments for 'xnack' command".to_string());
+                            return Err(arity_error("xnack"));
                         }
                         let numids_i: i64 = std::str::from_utf8(&args[i + 1])
                             .map_err(|_| "ERR numids must be a positive integer")?
@@ -9192,9 +8724,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "XACK" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'xack' command".to_string());
-            }
+            arity_min(&args, 4, "xack")?;
             let key = args[1].clone();
             let group = args[2].clone();
             let mut ids = Vec::with_capacity(args.len() - 3);
@@ -9207,9 +8737,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::Xack { key, group, ids }))
         }
         "XPENDING" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'xpending' command".to_string());
-            }
+            arity_min(&args, 3, "xpending")?;
             let key = args[1].clone();
             let group = args[2].clone();
             if args.len() == 3 {
@@ -9258,10 +8786,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" => {
             if args.len() < 6 {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    cmd_name.to_lowercase()
-                ));
+                return Err(arity_error(&cmd_name.to_lowercase()));
             }
             let key = args[1].clone();
             let raw_time: i64 = std::str::from_utf8(&args[2])
@@ -9348,10 +8873,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 return Err("ERR unknown argument".to_string());
             }
             if idx + 1 >= args.len() {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    cmd_name.to_lowercase()
-                ));
+                return Err(arity_error(&cmd_name.to_lowercase()));
             }
             let numfields = parse_integer(&args[idx + 1]).map_err(|_| errors::NOT_INTEGER)?;
             if numfields <= 0 {
@@ -9360,10 +8882,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let numfields = numfields as usize;
             let expected_len = idx + 2 + numfields;
             if args.len() < expected_len {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    cmd_name.to_lowercase()
-                ));
+                return Err(arity_error(&cmd_name.to_lowercase()));
             } else if args.len() > expected_len {
                 let remaining = &args[expected_len..];
                 if remaining.iter().any(|a| a.eq_ignore_ascii_case(b"FIELDS")) {
@@ -9388,10 +8907,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "HTTL" | "HPTTL" | "HEXPIRETIME" | "HPEXPIRETIME" => {
             if args.len() < 5 || !args[2].eq_ignore_ascii_case(b"FIELDS") {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    cmd_name.to_lowercase()
-                ));
+                return Err(arity_error(&cmd_name.to_lowercase()));
             }
             let key = args[1].clone();
             let numfields = parse_integer(&args[3]).map_err(|_| errors::NOT_INTEGER)?;
@@ -9400,10 +8916,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let numfields = numfields as usize;
             if args.len() != 4 + numfields {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    cmd_name.to_lowercase()
-                ));
+                return Err(arity_error(&cmd_name.to_lowercase()));
             }
             let is_ms = matches!(cmd_name, "HPTTL" | "HPEXPIRETIME");
             let is_expiretime = matches!(cmd_name, "HEXPIRETIME" | "HPEXPIRETIME");
@@ -9417,7 +8930,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "HPERSIST" => {
             if args.len() < 5 || !args[2].eq_ignore_ascii_case(b"FIELDS") {
-                return Err("wrong number of arguments for 'hpersist' command".to_string());
+                return Err(arity_error("hpersist"));
             }
             let key = args[1].clone();
             let numfields = parse_integer(&args[3]).map_err(|_| errors::NOT_INTEGER)?;
@@ -9426,15 +8939,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
             let numfields = numfields as usize;
             if args.len() != 4 + numfields {
-                return Err("wrong number of arguments for 'hpersist' command".to_string());
+                return Err(arity_error("hpersist"));
             }
             let fields = args[4..].to_vec();
             Ok(Some(Command::Hpersist { key, fields }))
         }
         "HGETEX" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'hgetex' command".to_string());
-            }
+            arity_min(&args, 4, "hgetex")?;
             let key = args[1].clone();
             let mut fields_idx = None;
             let mut i = 2;
@@ -9544,9 +9055,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "HSETEX" => {
-            if args.len() < 5 {
-                return Err("wrong number of arguments for 'hsetex' command".to_string());
-            }
+            arity_min(&args, 5, "hsetex")?;
             let key = args[1].clone();
             let mut fields_idx = None;
             let mut i = 2;
@@ -9678,9 +9187,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "XCLAIM" => {
-            if args.len() < 6 {
-                return Err("wrong number of arguments for 'xclaim' command".to_string());
-            }
+            arity_min(&args, 6, "xclaim")?;
             let key = args[1].clone();
             let group = args[2].clone();
             let consumer = args[3].clone();
@@ -9779,9 +9286,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "XAUTOCLAIM" => {
-            if args.len() < 6 {
-                return Err("wrong number of arguments for 'xautoclaim' command".to_string());
-            }
+            arity_min(&args, 6, "xautoclaim")?;
             let key = args[1].clone();
             let group = args[2].clone();
             let consumer = args[3].clone();
@@ -9828,17 +9333,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "XINFO" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'xinfo' command".to_string());
-            }
+            arity_min(&args, 2, "xinfo")?;
             let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
             match sub.as_str() {
                 "STREAM" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'xinfo|stream' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "xinfo|stream")?;
                     let key = args[2].clone();
                     if args.len() == 3 {
                         Ok(Some(Command::Xinfo(XinfoSubcommand::Stream(key))))
@@ -9866,20 +9365,12 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     }
                 }
                 "GROUPS" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'xinfo|groups' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "xinfo|groups")?;
                     let key = args[2].clone();
                     Ok(Some(Command::Xinfo(XinfoSubcommand::Groups(key))))
                 }
                 "CONSUMERS" => {
-                    if args.len() < 4 {
-                        return Err(
-                            "wrong number of arguments for 'xinfo|consumers' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 4, "xinfo|consumers")?;
                     let key = args[2].clone();
                     let group = args[3].clone();
                     Ok(Some(Command::Xinfo(XinfoSubcommand::Consumers {
@@ -9888,11 +9379,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     })))
                 }
                 "HELP" => {
-                    if args.len() != 2 {
-                        return Err(
-                            "wrong number of arguments for 'xinfo|help' command".to_string()
-                        );
-                    }
+                    arity_exact(&args, 2, "xinfo|help")?;
                     Ok(Some(Command::Xinfo(XinfoSubcommand::Help)))
                 }
                 _ => Ok(Some(Command::Unknown(format!("XINFO {}", sub)))),
@@ -9947,15 +9434,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "RESET" => Ok(Some(Command::Reset)),
         "TIME" => Ok(Some(Command::Time)),
         "ECHO" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'echo' command".to_string());
-            }
+            arity_exact(&args, 2, "echo")?;
             Ok(Some(Command::Echo(args[1].clone())))
         }
         "HINCRBY" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'hincrby' command".to_string());
-            }
+            arity_exact(&args, 4, "hincrby")?;
             let increment: i64 = std::str::from_utf8(&args[3])
                 .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
@@ -9967,9 +9450,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "HINCRBYFLOAT" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'hincrbyfloat' command".to_string());
-            }
+            arity_exact(&args, 4, "hincrbyfloat")?;
             let s = std::str::from_utf8(&args[3]).map_err(|_| errors::NOT_FLOAT.to_string())?;
             let increment: f64 = parse_redis_f64(s).ok_or_else(|| errors::NOT_FLOAT.to_string())?;
             if increment.is_nan() || increment.is_infinite() {
@@ -9983,7 +9464,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "HRANDFIELD" => {
             if args.len() < 2 || args.len() > 4 {
-                return Err("wrong number of arguments for 'hrandfield' command".to_string());
+                return Err(arity_error("hrandfield"));
             }
             let count = if args.len() >= 3 {
                 Some(parse_random_count(&args[2])?)
@@ -10010,9 +9491,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "HSCAN" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'hscan' command".to_string());
-            }
+            arity_min(&args, 3, "hscan")?;
             let cursor: usize = std::str::from_utf8(&args[2])
                 .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
@@ -10058,9 +9537,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "SMISMEMBER" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'smismember' command".to_string());
-            }
+            arity_min(&args, 3, "smismember")?;
             Ok(Some(Command::Smismember {
                 key: args[1].clone(),
                 members: args[2..].to_vec(),
@@ -10068,7 +9545,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "SRANDMEMBER" => {
             if args.len() < 2 || args.len() > 3 {
-                return Err("wrong number of arguments for 'srandmember' command".to_string());
+                return Err(arity_error("srandmember"));
             }
             let count = if args.len() == 3 {
                 Some(parse_random_count(&args[2])?)
@@ -10081,9 +9558,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "SMOVE" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'smove' command".to_string());
-            }
+            arity_exact(&args, 4, "smove")?;
             Ok(Some(Command::Smove {
                 source: args[1].clone(),
                 destination: args[2].clone(),
@@ -10091,9 +9566,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "SSCAN" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'sscan' command".to_string());
-            }
+            arity_min(&args, 3, "sscan")?;
             let cursor: u64 = std::str::from_utf8(&args[2])
                 .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
@@ -10133,9 +9606,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "ZMSCORE" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'zmscore' command".to_string());
-            }
+            arity_min(&args, 3, "zmscore")?;
             Ok(Some(Command::Zmscore {
                 key: args[1].clone(),
                 members: args[2..].to_vec(),
@@ -10143,7 +9614,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "ZRANDMEMBER" => {
             if args.len() < 2 || args.len() > 4 {
-                return Err("wrong number of arguments for 'zrandmember' command".to_string());
+                return Err(arity_error("zrandmember"));
             }
             let count = if args.len() >= 3 {
                 Some(parse_random_count(&args[2])?)
@@ -10170,9 +9641,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "ZREMRANGEBYRANK" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'zremrangebyrank' command".to_string());
-            }
+            arity_exact(&args, 4, "zremrangebyrank")?;
             let start: i64 = std::str::from_utf8(&args[2])
                 .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
@@ -10188,9 +9657,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "ZREMRANGEBYSCORE" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'zremrangebyscore' command".to_string());
-            }
+            arity_exact(&args, 4, "zremrangebyscore")?;
             let (min_score, min_inc) = parse_score_bound(&args[2])?;
             let (max_score, max_inc) = parse_score_bound(&args[3])?;
             Ok(Some(Command::Zremrangebyscore {
@@ -10202,9 +9669,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "ZREMRANGEBYLEX" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'zremrangebylex' command".to_string());
-            }
+            arity_exact(&args, 4, "zremrangebylex")?;
             let min = crate::table::parse_lex_bound(&args[2]).map_err(|e| e.to_string())?;
             let max = crate::table::parse_lex_bound(&args[3]).map_err(|e| e.to_string())?;
             Ok(Some(Command::Zremrangebylex {
@@ -10214,9 +9679,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "ZLEXCOUNT" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'zlexcount' command".to_string());
-            }
+            arity_exact(&args, 4, "zlexcount")?;
             let min = crate::table::parse_lex_bound(&args[2]).map_err(|e| e.to_string())?;
             let max = crate::table::parse_lex_bound(&args[3]).map_err(|e| e.to_string())?;
             Ok(Some(Command::Zlexcount {
@@ -10226,9 +9689,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "ZSCAN" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'zscan' command".to_string());
-            }
+            arity_min(&args, 3, "zscan")?;
             let cursor: usize = std::str::from_utf8(&args[2])
                 .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
@@ -10268,9 +9729,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "LTRIM" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'ltrim' command".to_string());
-            }
+            arity_exact(&args, 4, "ltrim")?;
             let start: i64 = std::str::from_utf8(&args[2])
                 .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
@@ -10286,9 +9745,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "LSET" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'lset' command".to_string());
-            }
+            arity_exact(&args, 4, "lset")?;
             let index: i64 = std::str::from_utf8(&args[2])
                 .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
@@ -10300,9 +9757,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "LREM" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'lrem' command".to_string());
-            }
+            arity_exact(&args, 4, "lrem")?;
             let count: i64 = std::str::from_utf8(&args[2])
                 .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
@@ -10314,9 +9769,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "LPOS" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'lpos' command".to_string());
-            }
+            arity_min(&args, 3, "lpos")?;
             let mut rank = None;
             let mut count = None;
             let mut maxlen = None;
@@ -10375,9 +9828,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "LINSERT" => {
-            if args.len() != 5 {
-                return Err("wrong number of arguments for 'linsert' command".to_string());
-            }
+            arity_exact(&args, 5, "linsert")?;
             let dir_str = String::from_utf8_lossy(&args[2]).to_uppercase();
             let before = match dir_str.as_str() {
                 "BEFORE" => true,
@@ -10392,9 +9843,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "LMOVE" => {
-            if args.len() != 5 {
-                return Err("wrong number of arguments for 'lmove' command".to_string());
-            }
+            arity_exact(&args, 5, "lmove")?;
             let from_str = String::from_utf8_lossy(&args[3]).to_uppercase();
             let where_from = match from_str.as_str() {
                 "LEFT" => crate::table::ListDirection::Left,
@@ -10416,9 +9865,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "BLMOVE" => {
-            if args.len() != 6 {
-                return Err("wrong number of arguments for 'blmove' command".to_string());
-            }
+            arity_exact(&args, 6, "blmove")?;
             let from_str = String::from_utf8_lossy(&args[3]).to_uppercase();
             let where_from = match from_str.as_str() {
                 "LEFT" => crate::table::ListDirection::Left,
@@ -10451,9 +9898,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "LMOVEM" => {
-            if args.len() < 5 {
-                return Err("wrong number of arguments for 'lmovem' command".to_string());
-            }
+            arity_min(&args, 5, "lmovem")?;
             if args.len() != 5 && args.len() != 8 {
                 return Err(errors::SYNTAX.to_string());
             }
@@ -10497,9 +9942,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "BLMOVEM" => {
-            if args.len() < 6 {
-                return Err("wrong number of arguments for 'blmovem' command".to_string());
-            }
+            arity_min(&args, 6, "blmovem")?;
             if args.len() != 6 && args.len() != 9 {
                 return Err(errors::SYNTAX.to_string());
             }
@@ -10539,10 +9982,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "SORT" | "SORT_RO" => {
             if args.len() < 2 {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    cmd_name.to_ascii_lowercase()
-                ));
+                return Err(arity_error(&cmd_name.to_ascii_lowercase()));
             }
             let readonly = cmd_name == "SORT_RO";
             let key = args[1].clone();
@@ -10624,9 +10064,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "RPOPLPUSH" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'rpoplpush' command".to_string());
-            }
+            arity_exact(&args, 3, "rpoplpush")?;
             Ok(Some(Command::Lmove {
                 source: args[1].clone(),
                 destination: args[2].clone(),
@@ -10636,9 +10074,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "BRPOPLPUSH" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'brpoplpush' command".to_string());
-            }
+            arity_exact(&args, 4, "brpoplpush")?;
             let timeout: f64 = std::str::from_utf8(&args[3])
                 .map_err(|_| "timeout is not a float or out of range".to_string())?
                 .parse()
@@ -10659,9 +10095,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "INCRBYFLOAT" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'incrbyfloat' command".to_string());
-            }
+            arity_exact(&args, 3, "incrbyfloat")?;
             let s = std::str::from_utf8(&args[2]).map_err(|_| errors::NOT_FLOAT.to_string())?;
             let increment: f64 = parse_redis_f64(s).ok_or_else(|| errors::NOT_FLOAT.to_string())?;
             if increment.is_nan() || increment.is_infinite() {
@@ -10673,9 +10107,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "INCREX" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'increx' command".to_string());
-            }
+            arity_min(&args, 2, "increx")?;
             let key = args[1].clone();
             let mut seen_byint = false;
             let mut seen_byfloat = false;
@@ -10944,9 +10376,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
         }
         "SETRANGE" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'setrange' command".to_string());
-            }
+            arity_exact(&args, 4, "setrange")?;
             let offset: usize = std::str::from_utf8(&args[2])
                 .map_err(|_| errors::NOT_INTEGER.to_string())?
                 .parse()
@@ -10964,7 +10394,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 } else {
                     "getrange"
                 };
-                return Err(format!("wrong number of arguments for '{}' command", name));
+                return Err(arity_error(name));
             }
             let start: i64 = std::str::from_utf8(&args[2])
                 .map_err(|_| errors::NOT_INTEGER.to_string())?
@@ -10981,9 +10411,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "VADD" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'vadd' command".to_string());
-            }
+            arity_min(&args, 4, "vadd")?;
             let key = args[1].clone();
             let second_upper = String::from_utf8_lossy(&args[2]).to_ascii_uppercase();
             if second_upper == "REDUCE" || second_upper == "FP32" || second_upper == "VALUES" {
@@ -11067,7 +10495,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     ));
                 }
                 if i >= args.len() {
-                    return Err("wrong number of arguments for 'vadd' command".to_string());
+                    return Err(arity_error("vadd"));
                 }
                 let element = args[i].clone();
                 i += 1;
@@ -11208,9 +10636,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
         }
         "VQUERY" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'vquery' command".to_string());
-            }
+            arity_min(&args, 4, "vquery")?;
             let key = args[1].clone();
             let k: usize = std::str::from_utf8(&args[2])
                 .map_err(|_| errors::NOT_INTEGER)?
@@ -11235,30 +10661,22 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "CRDT.SET" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'crdt.set' command".to_string());
-            }
+            arity_exact(&args, 3, "crdt.set")?;
             Ok(Some(Command::CrdtSet {
                 key: args[1].clone(),
                 val: args[2].clone(),
             }))
         }
         "CRDT.GET" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'crdt.get' command".to_string());
-            }
+            arity_exact(&args, 2, "crdt.get")?;
             Ok(Some(Command::CrdtGet(args[1].clone())))
         }
         "CRDT.DEL" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'crdt.del' command".to_string());
-            }
+            arity_exact(&args, 2, "crdt.del")?;
             Ok(Some(Command::CrdtDel(args[1].clone())))
         }
         "CRDT.INCRBY" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'crdt.incrby' command".to_string());
-            }
+            arity_exact(&args, 3, "crdt.incrby")?;
             let delta: i64 = std::str::from_utf8(&args[2])
                 .map_err(|_| errors::NOT_INTEGER)?
                 .parse()
@@ -11269,24 +10687,18 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "CRDT.SADD" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'crdt.sadd' command".to_string());
-            }
+            arity_min(&args, 3, "crdt.sadd")?;
             Ok(Some(Command::CrdtSadd {
                 key: args[1].clone(),
                 member: args[2].clone(),
             }))
         }
         "CRDT.SMEMBERS" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'crdt.smembers' command".to_string());
-            }
+            arity_exact(&args, 2, "crdt.smembers")?;
             Ok(Some(Command::CrdtSmembers(args[1].clone())))
         }
         "CRDT.SREM" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'crdt.srem' command".to_string());
-            }
+            arity_exact(&args, 3, "crdt.srem")?;
             Ok(Some(Command::CrdtSrem {
                 key: args[1].clone(),
                 member: args[2].clone(),
@@ -11294,9 +10706,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "CRDT.DUMP" => Ok(Some(Command::CrdtDump)),
         "CRDT.MERGE" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'crdt.merge' command".to_string());
-            }
+            arity_exact(&args, 2, "crdt.merge")?;
             Ok(Some(Command::CrdtMerge(args[1].clone())))
         }
         "CRDT.GC" => {
@@ -11317,9 +10727,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::CrdtGc(horizon)))
         }
         "VSIM" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'vsim' command".to_string());
-            }
+            arity_min(&args, 4, "vsim")?;
             let key = args[1].clone();
             let mode = String::from_utf8_lossy(&args[2]).to_ascii_uppercase();
             if mode == "ELE" || mode == "FP32" || mode == "VALUES" {
@@ -11491,35 +10899,27 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }
         }
         "VDEL" | "VREM" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'vrem' command".to_string());
-            }
+            arity_exact(&args, 3, "vrem")?;
             Ok(Some(Command::Vdel {
                 key: args[1].clone(),
                 element: args[2].clone(),
             }))
         }
         "VINFO" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'vinfo' command".to_string());
-            }
+            arity_exact(&args, 2, "vinfo")?;
             Ok(Some(Command::Vinfo(args[1].clone())))
         }
         "VCARD" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'vcard' command".to_string());
-            }
+            arity_exact(&args, 2, "vcard")?;
             Ok(Some(Command::Vcard(args[1].clone())))
         }
         "VDIM" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'vdim' command".to_string());
-            }
+            arity_exact(&args, 2, "vdim")?;
             Ok(Some(Command::Vdim(args[1].clone())))
         }
         "VEMB" => {
             if args.len() != 3 && args.len() != 4 {
-                return Err("wrong number of arguments for 'vemb' command".to_string());
+                return Err(arity_error("vemb"));
             }
             let raw = if args.len() == 4 {
                 if !String::from_utf8_lossy(&args[3]).eq_ignore_ascii_case("RAW") {
@@ -11537,7 +10937,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "VLINKS" => {
             if args.len() != 3 && args.len() != 4 {
-                return Err("wrong number of arguments for 'vlinks' command".to_string());
+                return Err(arity_error("vlinks"));
             }
             let with_scores = if args.len() == 4 {
                 if !String::from_utf8_lossy(&args[3]).eq_ignore_ascii_case("WITHSCORES") {
@@ -11555,7 +10955,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "VRANDMEMBER" => {
             if args.len() != 2 && args.len() != 3 {
-                return Err("wrong number of arguments for 'vrandmember' command".to_string());
+                return Err(arity_error("vrandmember"));
             }
             let count = if args.len() == 3 {
                 Some(parse_random_count(&args[2])?)
@@ -11568,9 +10968,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "VSETATTR" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'vsetattr' command".to_string());
-            }
+            arity_exact(&args, 4, "vsetattr")?;
             let attr = std::str::from_utf8(&args[3])
                 .map_err(|_| "Invalid JSON attributes")?
                 .to_string();
@@ -11585,35 +10983,25 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "VGETATTR" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'vgetattr' command".to_string());
-            }
+            arity_exact(&args, 3, "vgetattr")?;
             Ok(Some(Command::Vgetattr {
                 key: args[1].clone(),
                 element: args[2].clone(),
             }))
         }
         "VISMEMBER" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'vismember' command".to_string());
-            }
+            arity_exact(&args, 3, "vismember")?;
             Ok(Some(Command::Vismember {
                 key: args[1].clone(),
                 element: args[2].clone(),
             }))
         }
         "FUNCTION" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'function' command".to_string());
-            }
+            arity_min(&args, 2, "function")?;
             let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
             match sub.as_str() {
                 "LOAD" => {
-                    if args.len() < 3 {
-                        return Err(
-                            "wrong number of arguments for 'function|load' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 3, "function|load")?;
                     let (replace, code) = if args.len() == 3 {
                         (false, args[2].clone())
                     } else if args.len() == 4 {
@@ -11635,11 +11023,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     Ok(Some(Command::FunctionLoad { replace, code }))
                 }
                 "DUMP" => {
-                    if args.len() != 2 {
-                        return Err(
-                            "wrong number of arguments for 'function|dump' command".to_string()
-                        );
-                    }
+                    arity_exact(&args, 2, "function|dump")?;
                     Ok(Some(Command::FunctionDump))
                 }
                 "RESTORE" => {
@@ -11707,11 +11091,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                 "KILL" => Ok(Some(Command::FunctionKill)),
                 "HELP" => Ok(Some(Command::Unknown("FUNCTION HELP".to_string()))),
                 "DELETE" => {
-                    if args.len() != 3 {
-                        return Err(
-                            "wrong number of arguments for 'function|delete' command".to_string()
-                        );
-                    }
+                    arity_exact(&args, 3, "function|delete")?;
                     let lib = String::from_utf8_lossy(&args[2]).to_string();
                     Ok(Some(Command::FunctionDelete(lib)))
                 }
@@ -11725,10 +11105,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             let cmd_name = String::from_utf8_lossy(&args[0]).to_uppercase();
             let read_only = cmd_name == "FCALL_RO";
             if args.len() < 3 {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    cmd_name.to_lowercase()
-                ));
+                return Err(arity_error(&cmd_name.to_lowercase()));
             }
             let function = String::from_utf8_lossy(&args[1]).to_string();
             let numkeys_str = std::str::from_utf8(&args[2]).unwrap_or("");
@@ -11758,9 +11135,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "JSON.SET" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'json.set' command".to_string());
-            }
+            arity_min(&args, 4, "json.set")?;
             let key = args[1].clone();
             let path = String::from_utf8_lossy(&args[2]).to_string();
             let json_val = String::from_utf8_lossy(&args[3]).to_string();
@@ -11783,9 +11158,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "JSON.GET" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'json.get' command".to_string());
-            }
+            arity_min(&args, 2, "json.get")?;
             let key = args[1].clone();
             let paths = if args.len() > 2 {
                 args[2..]
@@ -11798,9 +11171,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::JsonGet { key, paths }))
         }
         "JSON.DEL" | "JSON.FORGET" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'json.del' command".to_string());
-            }
+            arity_min(&args, 2, "json.del")?;
             let key = args[1].clone();
             let path = if args.len() > 2 {
                 Some(String::from_utf8_lossy(&args[2]).to_string())
@@ -11810,9 +11181,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::JsonDel { key, path }))
         }
         "JSON.TYPE" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'json.type' command".to_string());
-            }
+            arity_min(&args, 2, "json.type")?;
             let key = args[1].clone();
             let path = if args.len() > 2 {
                 Some(String::from_utf8_lossy(&args[2]).to_string())
@@ -11822,9 +11191,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::JsonType { key, path }))
         }
         "JSON.NUMINCRBY" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'json.numincrby' command".to_string());
-            }
+            arity_min(&args, 4, "json.numincrby")?;
             let key = args[1].clone();
             let path = String::from_utf8_lossy(&args[2]).to_string();
             let delta = String::from_utf8_lossy(&args[3])
@@ -11833,9 +11200,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::JsonNumIncrBy { key, path, delta }))
         }
         "JSON.NUMMULTBY" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'json.nummultby' command".to_string());
-            }
+            arity_min(&args, 4, "json.nummultby")?;
             let key = args[1].clone();
             let path = String::from_utf8_lossy(&args[2]).to_string();
             let factor = String::from_utf8_lossy(&args[3])
@@ -11844,9 +11209,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::JsonNumMultBy { key, path, factor }))
         }
         "JSON.STRAPPEND" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'json.strappend' command".to_string());
-            }
+            arity_min(&args, 3, "json.strappend")?;
             let key = args[1].clone();
             let (path, value) = if args.len() == 3 {
                 (None, String::from_utf8_lossy(&args[2]).to_string())
@@ -11859,9 +11222,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::JsonStrAppend { key, path, value }))
         }
         "JSON.STRLEN" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'json.strlen' command".to_string());
-            }
+            arity_min(&args, 2, "json.strlen")?;
             let key = args[1].clone();
             let path = if args.len() > 2 {
                 Some(String::from_utf8_lossy(&args[2]).to_string())
@@ -11871,9 +11232,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::JsonStrLen { key, path }))
         }
         "JSON.ARRAPPEND" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'json.arrappend' command".to_string());
-            }
+            arity_min(&args, 4, "json.arrappend")?;
             let key = args[1].clone();
             let path = String::from_utf8_lossy(&args[2]).to_string();
             let values = args[3..]
@@ -11883,9 +11242,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::JsonArrAppend { key, path, values }))
         }
         "JSON.ARRLEN" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'json.arrlen' command".to_string());
-            }
+            arity_min(&args, 2, "json.arrlen")?;
             let key = args[1].clone();
             let path = if args.len() > 2 {
                 Some(String::from_utf8_lossy(&args[2]).to_string())
@@ -11895,9 +11252,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::JsonArrLen { key, path }))
         }
         "JSON.ARRPOP" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'json.arrpop' command".to_string());
-            }
+            arity_min(&args, 2, "json.arrpop")?;
             let key = args[1].clone();
             let path = if args.len() > 2 {
                 Some(String::from_utf8_lossy(&args[2]).to_string())
@@ -11912,9 +11267,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::JsonArrPop { key, path, index }))
         }
         "JSON.OBJKEYS" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'json.objkeys' command".to_string());
-            }
+            arity_min(&args, 2, "json.objkeys")?;
             let key = args[1].clone();
             let path = if args.len() > 2 {
                 Some(String::from_utf8_lossy(&args[2]).to_string())
@@ -11924,9 +11277,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::JsonObjKeys { key, path }))
         }
         "JSON.OBJLEN" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'json.objlen' command".to_string());
-            }
+            arity_min(&args, 2, "json.objlen")?;
             let key = args[1].clone();
             let path = if args.len() > 2 {
                 Some(String::from_utf8_lossy(&args[2]).to_string())
@@ -11936,17 +11287,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::JsonObjLen { key, path }))
         }
         "JSON.TOGGLE" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'json.toggle' command".to_string());
-            }
+            arity_min(&args, 3, "json.toggle")?;
             let key = args[1].clone();
             let path = String::from_utf8_lossy(&args[2]).to_string();
             Ok(Some(Command::JsonToggle { key, path }))
         }
         "JSON.CLEAR" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'json.clear' command".to_string());
-            }
+            arity_min(&args, 2, "json.clear")?;
             let key = args[1].clone();
             let path = if args.len() > 2 {
                 Some(String::from_utf8_lossy(&args[2]).to_string())
@@ -11956,17 +11303,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::JsonClear { key, path }))
         }
         "JSON.MGET" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'json.mget' command".to_string());
-            }
+            arity_min(&args, 3, "json.mget")?;
             let path = String::from_utf8_lossy(args.last().unwrap()).to_string();
             let keys = args[1..args.len() - 1].to_vec();
             Ok(Some(Command::JsonMget { keys, path }))
         }
         "GEOADD" => {
-            if args.len() < 5 {
-                return Err("wrong number of arguments for 'geoadd' command".to_string());
-            }
+            arity_min(&args, 5, "geoadd")?;
             let key = args[1].clone();
             let mut nx = false;
             let mut xx = false;
@@ -12024,7 +11367,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "GEODIST" => {
             if args.len() < 4 || args.len() > 5 {
-                return Err("wrong number of arguments for 'geodist' command".to_string());
+                return Err(arity_error("geodist"));
             }
             let key = args[1].clone();
             let m1 = args[2].clone();
@@ -12039,17 +11382,13 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::Geodist { key, m1, m2, unit }))
         }
         "GEOPOS" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'geopos' command".to_string());
-            }
+            arity_min(&args, 2, "geopos")?;
             let key = args[1].clone();
             let members = args[2..].to_vec();
             Ok(Some(Command::Geopos { key, members }))
         }
         "GEOHASH" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'geohash' command".to_string());
-            }
+            arity_min(&args, 2, "geohash")?;
             let key = args[1].clone();
             let members = args[2..].to_vec();
             Ok(Some(Command::Geohash { key, members }))
@@ -12057,10 +11396,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "GEORADIUS" | "GEORADIUS_RO" => {
             let is_ro = args[0].eq_ignore_ascii_case(b"GEORADIUS_RO");
             if args.len() < 6 {
-                return Err(format!(
-                    "wrong number of arguments for '{}' command",
-                    if is_ro { "georadius_ro" } else { "georadius" }
-                ));
+                return Err(arity_error(if is_ro {
+                    "georadius_ro"
+                } else {
+                    "georadius"
+                }));
             }
             let key = args[1].clone();
             let lon: f64 = std::str::from_utf8(&args[2])
@@ -12263,9 +11603,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "GEOSEARCH" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'geosearch' command".to_string());
-            }
+            arity_min(&args, 4, "geosearch")?;
             let key = args[1].clone();
             let mut from_member = None;
             let mut from_lonlat = None;
@@ -12406,9 +11744,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "GEOSEARCHSTORE" => {
-            if args.len() < 5 {
-                return Err("wrong number of arguments for 'geosearchstore' command".to_string());
-            }
+            arity_min(&args, 5, "geosearchstore")?;
             let dest = args[1].clone();
             let key = args[2].clone();
             let mut from_member = None;
@@ -12549,9 +11885,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "BF.RESERVE" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'bf.reserve' command".to_string());
-            }
+            arity_exact(&args, 4, "bf.reserve")?;
             let key = args[1].clone();
             let error_rate: f64 = std::str::from_utf8(&args[2])
                 .map_err(|_| "not a valid float")?
@@ -12572,51 +11906,39 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "BF.ADD" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'bf.add' command".to_string());
-            }
+            arity_exact(&args, 3, "bf.add")?;
             Ok(Some(Command::BfAdd {
                 key: args[1].clone(),
                 item: args[2].clone(),
             }))
         }
         "BF.MADD" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'bf.madd' command".to_string());
-            }
+            arity_min(&args, 3, "bf.madd")?;
             Ok(Some(Command::BfMadd {
                 key: args[1].clone(),
                 items: args[2..].to_vec(),
             }))
         }
         "BF.EXISTS" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'bf.exists' command".to_string());
-            }
+            arity_exact(&args, 3, "bf.exists")?;
             Ok(Some(Command::BfExists {
                 key: args[1].clone(),
                 item: args[2].clone(),
             }))
         }
         "BF.MEXISTS" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'bf.mexists' command".to_string());
-            }
+            arity_min(&args, 3, "bf.mexists")?;
             Ok(Some(Command::BfMexists {
                 key: args[1].clone(),
                 items: args[2..].to_vec(),
             }))
         }
         "BF.INFO" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'bf.info' command".to_string());
-            }
+            arity_exact(&args, 2, "bf.info")?;
             Ok(Some(Command::BfInfo(args[1].clone())))
         }
         "CF.RESERVE" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'cf.reserve' command".to_string());
-            }
+            arity_exact(&args, 3, "cf.reserve")?;
             let key = args[1].clone();
             let capacity: usize = std::str::from_utf8(&args[2])
                 .map_err(|_| "not an integer")?
@@ -12625,51 +11947,39 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::CfReserve { key, capacity }))
         }
         "CF.ADD" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'cf.add' command".to_string());
-            }
+            arity_exact(&args, 3, "cf.add")?;
             Ok(Some(Command::CfAdd {
                 key: args[1].clone(),
                 item: args[2].clone(),
             }))
         }
         "CF.ADDNX" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'cf.addnx' command".to_string());
-            }
+            arity_exact(&args, 3, "cf.addnx")?;
             Ok(Some(Command::CfAddnx {
                 key: args[1].clone(),
                 item: args[2].clone(),
             }))
         }
         "CF.EXISTS" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'cf.exists' command".to_string());
-            }
+            arity_exact(&args, 3, "cf.exists")?;
             Ok(Some(Command::CfExists {
                 key: args[1].clone(),
                 item: args[2].clone(),
             }))
         }
         "CF.DEL" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'cf.del' command".to_string());
-            }
+            arity_exact(&args, 3, "cf.del")?;
             Ok(Some(Command::CfDel {
                 key: args[1].clone(),
                 item: args[2].clone(),
             }))
         }
         "CF.INFO" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'cf.info' command".to_string());
-            }
+            arity_exact(&args, 2, "cf.info")?;
             Ok(Some(Command::CfInfo(args[1].clone())))
         }
         "CMS.INITBYDIM" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'cms.initbydim' command".to_string());
-            }
+            arity_exact(&args, 4, "cms.initbydim")?;
             let key = args[1].clone();
             let width: usize = std::str::from_utf8(&args[2])
                 .map_err(|_| "not an integer")?
@@ -12682,9 +11992,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::CmsInitbydim { key, width, depth }))
         }
         "CMS.INITBYPROB" => {
-            if args.len() != 4 {
-                return Err("wrong number of arguments for 'cms.initbyprob' command".to_string());
-            }
+            arity_exact(&args, 4, "cms.initbyprob")?;
             let key = args[1].clone();
             let error: f64 = std::str::from_utf8(&args[2])
                 .map_err(|_| "not a valid float")?
@@ -12702,7 +12010,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "CMS.INCRBY" => {
             if args.len() < 4 || !(args.len() - 2).is_multiple_of(2) {
-                return Err("wrong number of arguments for 'cms.incrby' command".to_string());
+                return Err(arity_error("cms.incrby"));
             }
             let key = args[1].clone();
             let mut pairs = Vec::new();
@@ -12719,24 +12027,18 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::CmsIncrby { key, pairs }))
         }
         "CMS.QUERY" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'cms.query' command".to_string());
-            }
+            arity_min(&args, 3, "cms.query")?;
             Ok(Some(Command::CmsQuery {
                 key: args[1].clone(),
                 items: args[2..].to_vec(),
             }))
         }
         "CMS.INFO" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'cms.info' command".to_string());
-            }
+            arity_exact(&args, 2, "cms.info")?;
             Ok(Some(Command::CmsInfo(args[1].clone())))
         }
         "TOPK.RESERVE" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'topk.reserve' command".to_string());
-            }
+            arity_exact(&args, 3, "topk.reserve")?;
             let key = args[1].clone();
             let topk: usize = std::str::from_utf8(&args[2])
                 .map_err(|_| "not an integer")?
@@ -12745,33 +12047,25 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::TopkReserve { key, topk }))
         }
         "TOPK.ADD" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'topk.add' command".to_string());
-            }
+            arity_min(&args, 3, "topk.add")?;
             Ok(Some(Command::TopkAdd {
                 key: args[1].clone(),
                 items: args[2..].to_vec(),
             }))
         }
         "TOPK.QUERY" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'topk.query' command".to_string());
-            }
+            arity_min(&args, 3, "topk.query")?;
             Ok(Some(Command::TopkQuery {
                 key: args[1].clone(),
                 items: args[2..].to_vec(),
             }))
         }
         "TOPK.LIST" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'topk.list' command".to_string());
-            }
+            arity_exact(&args, 2, "topk.list")?;
             Ok(Some(Command::TopkList(args[1].clone())))
         }
         "TOPK.INFO" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'topk.info' command".to_string());
-            }
+            arity_exact(&args, 2, "topk.info")?;
             Ok(Some(Command::TopkInfo(args[1].clone())))
         }
         "BF.RESTORE" | "CF.RESTORE" | "CMS.RESTORE" | "TOPK.RESTORE" => {
@@ -12795,9 +12089,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "FT.CREATE" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'ft.create' command".to_string());
-            }
+            arity_min(&args, 4, "ft.create")?;
             let index = String::from_utf8_lossy(&args[1]).to_string();
             let mut on_type = "HASH".to_string();
             let mut prefixes = Vec::new();
@@ -13060,9 +12352,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "FT.SEARCH" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'ft.search' command".to_string());
-            }
+            arity_min(&args, 3, "ft.search")?;
             let index = String::from_utf8_lossy(&args[1]).to_string();
             let query = String::from_utf8_lossy(&args[2]).to_string();
             let mut options = crate::search::SearchOptions::default();
@@ -13200,9 +12490,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "FT.AGGREGATE" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'ft.aggregate' command".to_string());
-            }
+            arity_min(&args, 3, "ft.aggregate")?;
             let index = String::from_utf8_lossy(&args[1]).to_string();
             let query = String::from_utf8_lossy(&args[2]).to_string();
             let mut options = crate::search::AggregateOptions::default();
@@ -13354,33 +12642,25 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "FT.INFO" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'ft.info' command".to_string());
-            }
+            arity_exact(&args, 2, "ft.info")?;
             Ok(Some(Command::FtInfo(
                 String::from_utf8_lossy(&args[1]).to_string(),
             )))
         }
         "FT.DROPINDEX" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'ft.dropindex' command".to_string());
-            }
+            arity_min(&args, 2, "ft.dropindex")?;
             let index = String::from_utf8_lossy(&args[1]).to_string();
             let dd = args.len() >= 3 && String::from_utf8_lossy(&args[2]).to_uppercase() == "DD";
             Ok(Some(Command::FtDropIndex { index, dd }))
         }
         "FT.EXPLAIN" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'ft.explain' command".to_string());
-            }
+            arity_exact(&args, 3, "ft.explain")?;
             let index = String::from_utf8_lossy(&args[1]).to_string();
             let query = String::from_utf8_lossy(&args[2]).to_string();
             Ok(Some(Command::FtExplain { index, query }))
         }
         "FT.ADD" => {
-            if args.len() < 5 {
-                return Err("wrong number of arguments for 'ft.add' command".to_string());
-            }
+            arity_min(&args, 5, "ft.add")?;
             let index = String::from_utf8_lossy(&args[1]).to_string();
             let doc_id = String::from_utf8_lossy(&args[2]).to_string();
             let score: f64 = String::from_utf8_lossy(&args[3]).parse().unwrap_or(1.0);
@@ -13408,9 +12688,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "FT._LIST" => Ok(Some(Command::FtList)),
         "FT.ALTER" => {
-            if args.len() < 5 {
-                return Err("wrong number of arguments for 'ft.alter' command".to_string());
-            }
+            arity_min(&args, 5, "ft.alter")?;
             let index = String::from_utf8_lossy(&args[1]).to_string();
             let mut i = 2;
             while i < args.len() {
@@ -13611,9 +12889,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "FT.PROFILE" => {
             // FT.PROFILE <index> SEARCH [LIMITED] QUERY <query> [options ...]
-            if args.len() < 5 {
-                return Err("wrong number of arguments for 'ft.profile' command".to_string());
-            }
+            arity_min(&args, 5, "ft.profile")?;
             let index = String::from_utf8_lossy(&args[1]).to_string();
             let mut i = 2;
             let mut query_opt = None;
@@ -13659,9 +12935,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "FT.HYBRID" => {
             // FT.HYBRID <index> <text_query> <vector_query> [SCORER RRF [K <k>] | LINEAR [ALPHA <a>] [BETA <b>]] [LIMIT ...] [PARAMS ...] [WITHSCORES] [NOCONTENT]
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'ft.hybrid' command".to_string());
-            }
+            arity_min(&args, 4, "ft.hybrid")?;
             let index = String::from_utf8_lossy(&args[1]).to_string();
             let text_query = String::from_utf8_lossy(&args[2]).to_string();
             let vec_query = String::from_utf8_lossy(&args[3]).to_string();
@@ -13791,9 +13065,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "SEMANTIC.SET" => {
-            if args.len() < 7 {
-                return Err("wrong number of arguments for 'semantic.set' command".to_string());
-            }
+            arity_min(&args, 7, "semantic.set")?;
             let namespace = args[1].clone();
             let id = args[2].clone();
             let prompt = args[3].clone();
@@ -13896,9 +13168,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "SEMANTIC.GET" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'semantic.get' command".to_string());
-            }
+            arity_min(&args, 4, "semantic.get")?;
             let namespace = args[1].clone();
             let mut query = Vec::new();
             let mut threshold = 0.90f32;
@@ -13989,29 +13259,21 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "SEMANTIC.DEL" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'semantic.del' command".to_string());
-            }
+            arity_min(&args, 3, "semantic.del")?;
             let namespace = args[1].clone();
             let ids = args[2..].to_vec();
             Ok(Some(Command::SemanticDel { namespace, ids }))
         }
         "SEMANTIC.FLUSH" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'semantic.flush' command".to_string());
-            }
+            arity_exact(&args, 2, "semantic.flush")?;
             Ok(Some(Command::SemanticFlush(args[1].clone())))
         }
         "SEMANTIC.INFO" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'semantic.info' command".to_string());
-            }
+            arity_exact(&args, 2, "semantic.info")?;
             Ok(Some(Command::SemanticInfo(args[1].clone())))
         }
         "AGENT.MEM.ADD" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'agent.mem.add' command".to_string());
-            }
+            arity_min(&args, 4, "agent.mem.add")?;
             let session = args[1].clone();
             let role = args[2].clone();
             let content = args[3].clone();
@@ -14075,9 +13337,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "AGENT.MEM.CONTEXT" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'agent.mem.context' command".to_string());
-            }
+            arity_min(&args, 4, "agent.mem.context")?;
             let session = args[1].clone();
             let mut max_tokens = 2048u64;
             let mut query = None;
@@ -14144,9 +13404,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "AGENT.MEM.COMPACT" => {
-            if args.len() < 6 {
-                return Err("wrong number of arguments for 'agent.mem.compact' command".to_string());
-            }
+            arity_min(&args, 6, "agent.mem.compact")?;
             let session = args[1].clone();
             let mut keep_recent = None;
             let mut summary = None;
@@ -14224,21 +13482,15 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "AGENT.MEM.INFO" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'agent.mem.info' command".to_string());
-            }
+            arity_exact(&args, 2, "agent.mem.info")?;
             Ok(Some(Command::AgentMemInfo(args[1].clone())))
         }
         "AGENT.MEM.CLEAR" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'agent.mem.clear' command".to_string());
-            }
+            arity_exact(&args, 2, "agent.mem.clear")?;
             Ok(Some(Command::AgentMemClear(args[1].clone())))
         }
         "LLM.QUOTA.RESERVE" => {
-            if args.len() < 8 {
-                return Err("wrong number of arguments for 'llm.quota.reserve' command".to_string());
-            }
+            arity_min(&args, 8, "llm.quota.reserve")?;
             let key = args[1].clone();
             let mut rpm = None;
             let mut tpm = None;
@@ -14301,9 +13553,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "LLM.QUOTA.SETTLE" => {
-            if args.len() < 4 {
-                return Err("wrong number of arguments for 'llm.quota.settle' command".to_string());
-            }
+            arity_min(&args, 4, "llm.quota.settle")?;
             let key = args[1].clone();
             let reservation_id: u64 = std::str::from_utf8(&args[2])
                 .map_err(|_| errors::NOT_INTEGER.to_string())?
@@ -14334,17 +13584,11 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "LLM.QUOTA.INFO" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'llm.quota.info' command".to_string());
-            }
+            arity_exact(&args, 2, "llm.quota.info")?;
             Ok(Some(Command::LlmQuotaInfo(args[1].clone())))
         }
         "AGENT.CHECKPOINT.PUT" => {
-            if args.len() < 4 {
-                return Err(
-                    "wrong number of arguments for 'agent.checkpoint.put' command".to_string(),
-                );
-            }
+            arity_min(&args, 4, "agent.checkpoint.put")?;
             let key = args[1].clone();
             let step_id = args[2].clone();
             let mut parent_id: Option<Bytes> = None;
@@ -14385,11 +13629,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "AGENT.CHECKPOINT.GET" => {
-            if args.len() < 2 {
-                return Err(
-                    "wrong number of arguments for 'agent.checkpoint.get' command".to_string(),
-                );
-            }
+            arity_min(&args, 2, "agent.checkpoint.get")?;
             let key = args[1].clone();
             let step_id = if args.len() == 2 {
                 None
@@ -14405,11 +13645,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::AgentCheckpointGet { key, step_id }))
         }
         "AGENT.CHECKPOINT.HISTORY" => {
-            if args.len() < 2 {
-                return Err(
-                    "wrong number of arguments for 'agent.checkpoint.history' command".to_string(),
-                );
-            }
+            arity_min(&args, 2, "agent.checkpoint.history")?;
             let key = args[1].clone();
             let mut from_step: Option<Bytes> = None;
             let mut limit: usize = 50;
@@ -14439,9 +13675,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "AGENT.TOOL.CLAIM" => {
-            if args.len() < 3 {
-                return Err("wrong number of arguments for 'agent.tool.claim' command".to_string());
-            }
+            arity_min(&args, 3, "agent.tool.claim")?;
             let key = args[1].clone();
             let call_id = args[2].clone();
             let mut ttl_ms: u64 = 30_000;
@@ -14473,11 +13707,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             }))
         }
         "AGENT.TOOL.COMPLETE" => {
-            if args.len() < 4 {
-                return Err(
-                    "wrong number of arguments for 'agent.tool.complete' command".to_string(),
-                );
-            }
+            arity_min(&args, 4, "agent.tool.complete")?;
             let key = args[1].clone();
             let call_id = args[2].clone();
             let mut output: Option<Bytes> = None;
@@ -14518,7 +13748,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "MCP.TOOLS" => Ok(Some(Command::McpTools)),
         "MCP.CALL" => {
             if args.len() < 2 || args.len() > 3 {
-                return Err("wrong number of arguments for 'mcp.call' command".to_string());
+                return Err(arity_error("mcp.call"));
             }
             let tool = String::from_utf8_lossy(&args[1]).to_string();
             let args_json = if args.len() == 3 {
@@ -14529,24 +13759,16 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             Ok(Some(Command::McpCall { tool, args_json }))
         }
         "MCP.RPC" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'mcp.rpc' command".to_string());
-            }
+            arity_exact(&args, 2, "mcp.rpc")?;
             Ok(Some(Command::McpRpc(args[1].clone())))
         }
         "XDP.INFO" => Ok(Some(Command::XdpInfo)),
         "XDP.RULE" => {
-            if args.len() < 2 {
-                return Err("wrong number of arguments for 'xdp.rule' command".to_string());
-            }
+            arity_min(&args, 2, "xdp.rule")?;
             let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
             match sub.as_str() {
                 "ADD" => {
-                    if args.len() < 4 {
-                        return Err(
-                            "wrong number of arguments for 'xdp.rule add' command".to_string()
-                        );
-                    }
+                    arity_min(&args, 4, "xdp.rule add")?;
                     let action_str = String::from_utf8_lossy(&args[2]).to_uppercase();
                     let action = match action_str.as_str() {
                         "DROP" => crate::xdp::XdpAction::Drop,
@@ -14559,11 +13781,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
                     Ok(Some(Command::XdpRuleAdd { action, cidr }))
                 }
                 "DEL" => {
-                    if args.len() != 3 {
-                        return Err(
-                            "wrong number of arguments for 'xdp.rule del' command".to_string()
-                        );
-                    }
+                    arity_exact(&args, 3, "xdp.rule del")?;
                     let id: u32 = String::from_utf8_lossy(&args[2])
                         .parse()
                         .map_err(|_| "Invalid rule ID".to_string())?;
@@ -14575,22 +13793,16 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         }
         "XDP.STATS" => Ok(Some(Command::XdpStats)),
         "XDP.PACKET" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'xdp.packet' command".to_string());
-            }
+            arity_exact(&args, 2, "xdp.packet")?;
             Ok(Some(Command::XdpPacket(args[1].clone())))
         }
         "XDP.SOCKET" => {
-            if args.len() != 2 {
-                return Err("wrong number of arguments for 'xdp.socket' command".to_string());
-            }
+            arity_exact(&args, 2, "xdp.socket")?;
             let qid: u32 = String::from_utf8_lossy(&args[1]).parse().unwrap_or(0);
             Ok(Some(Command::XdpSocket(qid)))
         }
         "XDP.INJECT" => {
-            if args.len() != 3 {
-                return Err("wrong number of arguments for 'xdp.inject' command".to_string());
-            }
+            arity_exact(&args, 3, "xdp.inject")?;
             let qid: u32 = String::from_utf8_lossy(&args[1]).parse().unwrap_or(0);
             Ok(Some(Command::XdpInject {
                 queue_id: qid,
@@ -14691,7 +13903,7 @@ fn find_newline_at(buf: &[u8], start: usize) -> Option<(usize, usize)> {
 fn parse_himport(args: &[Bytes]) -> Result<Command, String> {
     let arity = |sub: &str| format!("wrong number of arguments for 'himport|{sub}' command");
     let Some(sub) = args.get(1) else {
-        return Err("wrong number of arguments for 'himport' command".to_string());
+        return Err(arity_error("himport"));
     };
     let sub_str = String::from_utf8_lossy(sub).to_ascii_lowercase();
     let sub = match sub_str.as_str() {
