@@ -4698,80 +4698,10 @@ pub(super) async fn execute_command_inner(
             is_min,
             count,
         } => {
-            let mut popped: Option<(Bytes, Vec<(Bytes, f64)>)> = None;
-            for k in &keys {
-                let target = router.target_shard(k);
-                if target == router.shard_id {
-                    let mut db = router.local_db.borrow_mut();
-                    if !db.exists(k) {
-                        continue;
-                    }
-                    let res = if is_min {
-                        db.zpopmin(k, count)
-                    } else {
-                        db.zpopmax(k, count)
-                    };
-                    match res {
-                        Ok(items) => {
-                            if !items.is_empty() {
-                                let rep_cmd = if is_min {
-                                    Command::Zpopmin {
-                                        key: k.clone(),
-                                        count: Some(items.len()),
-                                    }
-                                } else {
-                                    Command::Zpopmax {
-                                        key: k.clone(),
-                                        count: Some(items.len()),
-                                    }
-                                };
-                                if let Some(bytes) = crate::aof::command_to_resp(&rep_cmd) {
-                                    if let Some(aof_w) = &router.aof() {
-                                        aof_w.borrow_mut().append(&bytes);
-                                    }
-                                    if crate::replication::has_connected_replicas(router.base_port) {
-                                        crate::replication::propagate_shard_bytes(
-                                            router.base_port,
-                                            router.shard_id,
-                                            &bytes,
-                                        );
-                                    }
-                                }
-                                popped = Some((k.clone(), items));
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            write_resp_err(out, err);
-                            return false;
-                        }
-                    }
-                } else {
-                    let remote_cmd = if is_min {
-                        Command::Zpopmin {
-                            key: k.clone(),
-                            count: Some(count),
-                        }
-                    } else {
-                        Command::Zpopmax {
-                            key: k.clone(),
-                            count: Some(count),
-                        }
-                    };
-                    let remote_res = router.execute_remote(target, remote_cmd).await;
-                    if remote_res.starts_with(b"-WRONGTYPE") {
-                        out.extend_from_slice(&remote_res);
-                        return false;
-                    }
-                    if let Some(items) = parse_zpop_items(&remote_res)
-                        && !items.is_empty()
-                    {
-                        popped = Some((k.clone(), items));
-                        break;
-                    }
-                }
-            }
-
+            let popped = match zmpop_first_nonempty(router, &keys, is_min, count, out).await {
+                Ok(p) => p,
+                Err(()) => return false,
+            };
             if let Some((k, items)) = popped {
                 format_zmpop_response(out, &k, &items);
             } else {
@@ -4785,80 +4715,10 @@ pub(super) async fn execute_command_inner(
             is_min,
             count,
         } => {
-            let mut popped: Option<(Bytes, Vec<(Bytes, f64)>)> = None;
-            for k in &keys {
-                let target = router.target_shard(k);
-                if target == router.shard_id {
-                    let mut db = router.local_db.borrow_mut();
-                    if !db.exists(k) {
-                        continue;
-                    }
-                    let res = if is_min {
-                        db.zpopmin(k, count)
-                    } else {
-                        db.zpopmax(k, count)
-                    };
-                    match res {
-                        Ok(items) => {
-                            if !items.is_empty() {
-                                let rep_cmd = if is_min {
-                                    Command::Zpopmin {
-                                        key: k.clone(),
-                                        count: Some(items.len()),
-                                    }
-                                } else {
-                                    Command::Zpopmax {
-                                        key: k.clone(),
-                                        count: Some(items.len()),
-                                    }
-                                };
-                                if let Some(bytes) = crate::aof::command_to_resp(&rep_cmd) {
-                                    if let Some(aof_w) = &router.aof() {
-                                        aof_w.borrow_mut().append(&bytes);
-                                    }
-                                    if crate::replication::has_connected_replicas(router.base_port) {
-                                        crate::replication::propagate_shard_bytes(
-                                            router.base_port,
-                                            router.shard_id,
-                                            &bytes,
-                                        );
-                                    }
-                                }
-                                popped = Some((k.clone(), items));
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            write_resp_err(out, err);
-                            return false;
-                        }
-                    }
-                } else {
-                    let remote_cmd = if is_min {
-                        Command::Zpopmin {
-                            key: k.clone(),
-                            count: Some(count),
-                        }
-                    } else {
-                        Command::Zpopmax {
-                            key: k.clone(),
-                            count: Some(count),
-                        }
-                    };
-                    let remote_res = router.execute_remote(target, remote_cmd).await;
-                    if remote_res.starts_with(b"-WRONGTYPE") {
-                        out.extend_from_slice(&remote_res);
-                        return false;
-                    }
-                    if let Some(items) = parse_zpop_items(&remote_res)
-                        && !items.is_empty()
-                    {
-                        popped = Some((k.clone(), items));
-                        break;
-                    }
-                }
-            }
-
+            let popped = match zmpop_first_nonempty(router, &keys, is_min, count, out).await {
+                Ok(p) => p,
+                Err(()) => return false,
+            };
             if let Some((k, items)) = popped {
                 format_zmpop_response(out, &k, &items);
                 return false;
@@ -8414,4 +8274,87 @@ fn write_key_and_values(out: &mut Vec<u8>, k: &[u8], vals: &[Bytes]) {
         out.extend_from_slice(v);
         out.extend_from_slice(b"\r\n");
     }
+}
+
+/// ZMPOP / BZMPOP: pops up to `count` members from the first of `keys`
+/// that holds a non-empty sorted set (logging it as the ZPOPMIN / ZPOPMAX
+/// of what was popped). `Err` when an error reply was written to `out`.
+async fn zmpop_first_nonempty(
+    router: &Router,
+    keys: &[Bytes],
+    is_min: bool,
+    count: usize,
+    out: &mut Vec<u8>,
+) -> Result<Option<(Bytes, Vec<(Bytes, f64)>)>, ()> {
+    for k in keys {
+        let target = router.target_shard(k);
+        if target == router.shard_id {
+            let mut db = router.local_db.borrow_mut();
+            if !db.exists(k) {
+                continue;
+            }
+            let res = if is_min {
+                db.zpopmin(k, count)
+            } else {
+                db.zpopmax(k, count)
+            };
+            match res {
+                Ok(items) => {
+                    if !items.is_empty() {
+                        let rep_cmd = if is_min {
+                            Command::Zpopmin {
+                                key: k.clone(),
+                                count: Some(items.len()),
+                            }
+                        } else {
+                            Command::Zpopmax {
+                                key: k.clone(),
+                                count: Some(items.len()),
+                            }
+                        };
+                        if let Some(bytes) = crate::aof::command_to_resp(&rep_cmd) {
+                            if let Some(aof_w) = &router.aof() {
+                                aof_w.borrow_mut().append(&bytes);
+                            }
+                            if crate::replication::has_connected_replicas(router.base_port) {
+                                crate::replication::propagate_shard_bytes(
+                                    router.base_port,
+                                    router.shard_id,
+                                    &bytes,
+                                );
+                            }
+                        }
+                        return Ok(Some((k.clone(), items)));
+                    }
+                }
+                Err(err) => {
+                    write_resp_err(out, err);
+                    return Err(());
+                }
+            }
+        } else {
+            let remote_cmd = if is_min {
+                Command::Zpopmin {
+                    key: k.clone(),
+                    count: Some(count),
+                }
+            } else {
+                Command::Zpopmax {
+                    key: k.clone(),
+                    count: Some(count),
+                }
+            };
+            let remote_res = router.execute_remote(target, remote_cmd).await;
+            if remote_res.starts_with(b"-WRONGTYPE") {
+                out.extend_from_slice(&remote_res);
+                return Err(());
+            }
+            if let Some(items) = parse_zpop_items(&remote_res)
+                && !items.is_empty()
+            {
+                return Ok(Some((k.clone(), items)));
+            }
+        }
+    }
+    Ok(None)
 }
