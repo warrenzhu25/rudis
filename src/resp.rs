@@ -6789,7 +6789,7 @@ mod tests {
         );
         for (attr, val) in [("DIM", over_dim.as_str()), ("M", over_m.as_str())] {
             let err = build_command(cmd_args(&[
-                "FT.ALTER", "i", "SCHEMA", "ADD", "w", "VECTOR", "HNSW", "6", "TYPE", "FLOAT32",
+                "FT.ALTER", "i", "SCHEMA", "ADD", "w", "VECTOR", "HNSW", "4", "TYPE", "FLOAT32",
                 attr, val,
             ]))
             .unwrap_err();
@@ -6853,5 +6853,43 @@ mod tests {
             );
             assert!(build_command(cmd_args(&[cmd, "k", "9223372036854775807"])).is_ok());
         }
+    }
+
+    /// FT.ALTER checks the fields it adds as FT.CREATE does. It had its own
+    /// copy of the schema parser, which took a VECTOR field with DIM 0, an
+    /// unknown DISTANCE_METRIC or TYPE, or none of the three, and filled in
+    /// defaults.
+    #[test]
+    fn test_ft_alter_validates_vector_fields_like_create() {
+        let alter = |attrs: &[&str]| {
+            let mut a = vec!["FT.ALTER", "idx", "SCHEMA", "ADD", "v", "VECTOR", "HNSW"];
+            let n = attrs.len().to_string();
+            a.push(&n);
+            a.extend_from_slice(attrs);
+            super::parse::search::parse_ft_alter(cmd_args(&a))
+        };
+        let ok = ["TYPE", "FLOAT32", "DIM", "4", "DISTANCE_METRIC", "L2"];
+        assert!(alter(&ok).is_ok());
+        for bad in [
+            &["TYPE", "FLOAT32", "DIM", "0", "DISTANCE_METRIC", "L2"][..],
+            &[
+                "TYPE",
+                "FLOAT32",
+                "DIM",
+                "4",
+                "DISTANCE_METRIC",
+                "MANHATTAN",
+            ],
+            &["TYPE", "FLOAT99", "DIM", "4", "DISTANCE_METRIC", "L2"],
+            &["DIM", "4", "DISTANCE_METRIC", "L2"],
+            &["TYPE", "FLOAT32", "DISTANCE_METRIC", "L2"],
+        ] {
+            let r = alter(bad);
+            assert!(r.is_err(), "{bad:?} was accepted");
+        }
+        let flat = super::parse::search::parse_ft_alter(cmd_args(&[
+            "FT.ALTER", "idx", "SCHEMA", "ADD", "v", "VECTOR", "KDTREE", "2", "DIM", "4",
+        ]));
+        assert!(flat.is_err());
     }
 }

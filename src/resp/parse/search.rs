@@ -26,231 +26,7 @@ pub(in crate::resp) fn parse_ft_create(args: Vec<Bytes>) -> Result<Option<Comman
         }
     }
 
-    let mut fields = std::collections::HashMap::new();
-    let mut schema_fields = Vec::new();
-    while i < args.len() {
-        let identifier = String::from_utf8_lossy(&args[i]).to_string();
-        i += 1;
-        if i >= args.len() {
-            break;
-        }
-        let mut alias = identifier.clone();
-        if i < args.len() && String::from_utf8_lossy(&args[i]).to_uppercase() == "AS" {
-            if i + 1 < args.len() {
-                alias = String::from_utf8_lossy(&args[i + 1]).to_string();
-                i += 2;
-            }
-        } else if alias.starts_with("$.") {
-            alias = alias
-                .trim_start_matches("$.")
-                .trim_end_matches(".*")
-                .trim_end_matches("[*]")
-                .to_string();
-        }
-
-        if i >= args.len() {
-            break;
-        }
-
-        let ftype_str = String::from_utf8_lossy(&args[i]).to_uppercase();
-        i += 1;
-        let field_type = match ftype_str.as_str() {
-            "TEXT" => {
-                let mut weight = 1.0;
-                let mut sortable = false;
-                let mut nostem = false;
-                while i < args.len() {
-                    let sub_opt = String::from_utf8_lossy(&args[i]).to_uppercase();
-                    if sub_opt == "WEIGHT" && i + 1 < args.len() {
-                        weight = String::from_utf8_lossy(&args[i + 1]).parse().unwrap_or(1.0);
-                        i += 2;
-                    } else if sub_opt == "SORTABLE" {
-                        sortable = true;
-                        i += 1;
-                    } else if sub_opt == "NOSTEM" {
-                        nostem = true;
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                Some(crate::search::FieldType::Text {
-                    weight,
-                    sortable,
-                    nostem,
-                })
-            }
-            "NUMERIC" => {
-                let mut sortable = false;
-                if i < args.len() && String::from_utf8_lossy(&args[i]).to_uppercase() == "SORTABLE"
-                {
-                    sortable = true;
-                    i += 1;
-                }
-                Some(crate::search::FieldType::Numeric { sortable })
-            }
-            "TAG" => {
-                let mut separator = ',';
-                let mut casesensitive = false;
-                while i < args.len() {
-                    let sub_opt = String::from_utf8_lossy(&args[i]).to_uppercase();
-                    if sub_opt == "SEPARATOR" && i + 1 < args.len() {
-                        separator = String::from_utf8_lossy(&args[i + 1])
-                            .chars()
-                            .next()
-                            .unwrap_or(',');
-                        i += 2;
-                    } else if sub_opt == "CASESENSITIVE" {
-                        casesensitive = true;
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                Some(crate::search::FieldType::Tag {
-                    separator,
-                    casesensitive,
-                })
-            }
-            "VECTOR" => {
-                if i >= args.len() {
-                    return Err("Bad arguments for vector field: missing algorithm".to_string());
-                }
-                let algorithm = String::from_utf8_lossy(&args[i]).to_uppercase();
-                if algorithm != "HNSW" && algorithm != "FLAT" {
-                    return Err(format!(
-                        "Bad arguments for vector similarity algorithm: {}",
-                        algorithm
-                    ));
-                }
-                i += 1;
-                // `<nargs>` is mandatory in RediSearch; accept its absence for
-                // backward compatibility and parse attribute pairs greedily instead.
-                let nargs = if i < args.len() {
-                    String::from_utf8_lossy(&args[i]).parse::<usize>().ok()
-                } else {
-                    None
-                };
-                let end = match nargs {
-                    Some(n) => {
-                        i += 1;
-                        if n % 2 != 0 || n > args.len() - i {
-                            return Err(format!(
-                                "Bad arguments for vector similarity {} index arguments",
-                                algorithm
-                            ));
-                        }
-                        i + n
-                    }
-                    None => args.len(),
-                };
-                let mut dim: Option<usize> = None;
-                let mut distance_metric: Option<String> = None;
-                let mut data_type: Option<crate::search::VectorDataType> = None;
-                let mut attrs = crate::search::VectorFieldAttrs::default();
-                let bad = |attr: &str| {
-                    format!(
-                        "Bad arguments for vector similarity {} argument {}",
-                        algorithm, attr
-                    )
-                };
-                while i + 1 < args.len() && (nargs.is_none() || i < end) {
-                    let attr = String::from_utf8_lossy(&args[i]).to_uppercase();
-                    let val = String::from_utf8_lossy(&args[i + 1]).to_string();
-                    let parse_usize = |v: &str| v.parse::<usize>().map_err(|_| bad(&attr));
-                    match attr.as_str() {
-                        "TYPE" => {
-                            data_type = Some(
-                                crate::search::VectorDataType::parse(&val)
-                                    .ok_or_else(|| bad("TYPE"))?,
-                            );
-                        }
-                        "DIM" => {
-                            let d = parse_usize(&val)?;
-                            if d == 0 || d > crate::vector::MAX_VECTOR_DIM {
-                                return Err(bad("DIM"));
-                            }
-                            dim = Some(d);
-                        }
-                        "DISTANCE_METRIC" => {
-                            let m = val.to_uppercase();
-                            if !matches!(m.as_str(), "L2" | "IP" | "COSINE") {
-                                return Err(bad("DISTANCE_METRIC"));
-                            }
-                            distance_metric = Some(m);
-                        }
-                        "INITIAL_CAP" => attrs.initial_cap = parse_usize(&val)?,
-                        "BLOCK_SIZE" if algorithm == "FLAT" => {
-                            attrs.block_size = parse_usize(&val)?
-                        }
-                        "M" if algorithm == "HNSW" => {
-                            attrs.m = parse_usize(&val)?;
-                            if attrs.m > crate::vector::MAX_HNSW_M {
-                                return Err(bad("M"));
-                            }
-                        }
-                        "EF_CONSTRUCTION" if algorithm == "HNSW" => {
-                            attrs.ef_construction = parse_usize(&val)?
-                        }
-                        "EF_RUNTIME" if algorithm == "HNSW" => {
-                            attrs.ef_runtime = parse_usize(&val)?
-                        }
-                        "EPSILON" if algorithm == "HNSW" => {
-                            attrs.epsilon = val
-                                .parse::<f64>()
-                                .ok()
-                                .filter(|e| *e > 0.0)
-                                .ok_or_else(|| bad("EPSILON"))?
-                        }
-                        _ if nargs.is_none() => break,
-                        _ => return Err(bad(&attr)),
-                    }
-                    i += 2;
-                }
-                if nargs.is_some() {
-                    i = end;
-                }
-                let Some(dim) = dim else {
-                    return Err(format!(
-                        "Missing mandatory parameter: cannot create {} index without specifying DIM",
-                        algorithm
-                    ));
-                };
-                let Some(distance_metric) = distance_metric else {
-                    return Err(format!(
-                        "Missing mandatory parameter: cannot create {} index without specifying DISTANCE_METRIC",
-                        algorithm
-                    ));
-                };
-                let Some(data_type) = data_type else {
-                    return Err(format!(
-                        "Missing mandatory parameter: cannot create {} index without specifying TYPE",
-                        algorithm
-                    ));
-                };
-                attrs.data_type = data_type;
-                Some(crate::search::FieldType::Vector {
-                    dim,
-                    distance_metric,
-                    algorithm,
-                    attrs,
-                })
-            }
-            _ => None,
-        };
-
-        if let Some(ftype) = field_type {
-            fields.insert(alias.clone(), ftype.clone());
-            if alias != identifier {
-                fields.insert(identifier.clone(), ftype.clone());
-            }
-            schema_fields.push(crate::search::SchemaField {
-                identifier,
-                alias,
-                field_type: ftype,
-            });
-        }
-    }
+    let (fields, schema_fields) = parse_schema_fields(&args, i)?;
     Ok(Some(Command::FtCreate {
         index,
         on_type,
@@ -590,167 +366,7 @@ pub(in crate::resp) fn parse_ft_alter(args: Vec<Bytes>) -> Result<Option<Command
     if i >= args.len() {
         return Err("syntax error in 'ft.alter': expected SCHEMA ADD <field> <type>".to_string());
     }
-    let mut fields = std::collections::HashMap::new();
-    let mut schema_fields = Vec::new();
-    while i < args.len() {
-        let identifier = String::from_utf8_lossy(&args[i]).to_string();
-        i += 1;
-        if i >= args.len() {
-            break;
-        }
-        let mut alias = identifier.clone();
-        if i < args.len() && String::from_utf8_lossy(&args[i]).to_uppercase() == "AS" {
-            if i + 1 < args.len() {
-                alias = String::from_utf8_lossy(&args[i + 1]).to_string();
-                i += 2;
-            }
-        } else if alias.starts_with("$.") {
-            alias = alias
-                .trim_start_matches("$.")
-                .trim_end_matches(".*")
-                .trim_end_matches("[*]")
-                .to_string();
-        }
-        if i >= args.len() {
-            break;
-        }
-        let ftype_str = String::from_utf8_lossy(&args[i]).to_uppercase();
-        i += 1;
-        let field_type = match ftype_str.as_str() {
-            "TEXT" => {
-                let mut weight = 1.0;
-                let mut sortable = false;
-                let mut nostem = false;
-                while i < args.len() {
-                    let sub_opt = String::from_utf8_lossy(&args[i]).to_uppercase();
-                    if sub_opt == "WEIGHT" && i + 1 < args.len() {
-                        weight = String::from_utf8_lossy(&args[i + 1]).parse().unwrap_or(1.0);
-                        i += 2;
-                    } else if sub_opt == "SORTABLE" {
-                        sortable = true;
-                        i += 1;
-                    } else if sub_opt == "NOSTEM" {
-                        nostem = true;
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                Some(crate::search::FieldType::Text {
-                    weight,
-                    sortable,
-                    nostem,
-                })
-            }
-            "NUMERIC" => {
-                let mut sortable = false;
-                if i < args.len() && String::from_utf8_lossy(&args[i]).to_uppercase() == "SORTABLE"
-                {
-                    sortable = true;
-                    i += 1;
-                }
-                Some(crate::search::FieldType::Numeric { sortable })
-            }
-            "TAG" => {
-                let mut separator = ',';
-                let mut casesensitive = false;
-                while i < args.len() {
-                    let sub_opt = String::from_utf8_lossy(&args[i]).to_uppercase();
-                    if sub_opt == "SEPARATOR" && i + 1 < args.len() {
-                        separator = String::from_utf8_lossy(&args[i + 1])
-                            .chars()
-                            .next()
-                            .unwrap_or(',');
-                        i += 2;
-                    } else if sub_opt == "CASESENSITIVE" {
-                        casesensitive = true;
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                Some(crate::search::FieldType::Tag {
-                    separator,
-                    casesensitive,
-                })
-            }
-            "VECTOR" => {
-                if i >= args.len() {
-                    return Err("Bad arguments for vector field: missing algorithm".to_string());
-                }
-                let algorithm = String::from_utf8_lossy(&args[i]).to_uppercase();
-                i += 1;
-                let nargs = if i < args.len() {
-                    String::from_utf8_lossy(&args[i]).parse::<usize>().ok()
-                } else {
-                    None
-                };
-                let end = match nargs {
-                    Some(n) => {
-                        i += 1;
-                        (i + n).min(args.len())
-                    }
-                    None => args.len(),
-                };
-                let mut dim = 1usize;
-                let mut distance_metric = "COSINE".to_string();
-                let mut attrs = crate::search::VectorFieldAttrs::default();
-                while i + 1 < args.len() && (nargs.is_none() || i < end) {
-                    let attr = String::from_utf8_lossy(&args[i]).to_uppercase();
-                    let val = String::from_utf8_lossy(&args[i + 1]).to_string();
-                    match attr.as_str() {
-                        "TYPE" => {
-                            if let Some(dt) = crate::search::VectorDataType::parse(&val) {
-                                attrs.data_type = dt;
-                            }
-                        }
-                        "DIM" => dim = val.parse().unwrap_or(1),
-                        "DISTANCE_METRIC" => distance_metric = val.to_uppercase(),
-                        "INITIAL_CAP" => attrs.initial_cap = val.parse().unwrap_or(1024),
-                        "M" => attrs.m = val.parse().unwrap_or(16),
-                        "EF_CONSTRUCTION" => attrs.ef_construction = val.parse().unwrap_or(200),
-                        "EF_RUNTIME" => attrs.ef_runtime = val.parse().unwrap_or(10),
-                        "EPSILON" => attrs.epsilon = val.parse().unwrap_or(0.01),
-                        _ if nargs.is_none() => break,
-                        _ => {}
-                    }
-                    i += 2;
-                }
-                if nargs.is_some() {
-                    i = end;
-                }
-                for (attr, val, max) in [
-                    ("DIM", dim, crate::vector::MAX_VECTOR_DIM),
-                    ("M", attrs.m, crate::vector::MAX_HNSW_M),
-                ] {
-                    if val > max {
-                        return Err(format!(
-                            "Bad arguments for vector similarity {} argument {}",
-                            algorithm, attr
-                        ));
-                    }
-                }
-                Some(crate::search::FieldType::Vector {
-                    dim,
-                    distance_metric,
-                    algorithm,
-                    attrs,
-                })
-            }
-            _ => None,
-        };
-        if let Some(ftype) = field_type {
-            fields.insert(alias.clone(), ftype.clone());
-            if alias != identifier {
-                fields.insert(identifier.clone(), ftype.clone());
-            }
-            schema_fields.push(crate::search::SchemaField {
-                identifier,
-                alias,
-                field_type: ftype,
-            });
-        }
-    }
+    let (fields, schema_fields) = parse_schema_fields(&args, i)?;
     if schema_fields.is_empty() {
         return Err("syntax error in 'ft.alter': no valid schema fields provided".to_string());
     }
@@ -937,4 +553,246 @@ pub(in crate::resp) fn parse_ft_hybrid(args: Vec<Bytes>) -> Result<Option<Comman
         query,
         options: Box::new(options),
     }))
+}
+
+/// The field definitions of FT.CREATE's SCHEMA and FT.ALTER's SCHEMA ADD,
+/// from `args[i..]`: fields by alias (and by identifier when aliased), and
+/// in order.
+#[allow(clippy::type_complexity)]
+fn parse_schema_fields(
+    args: &[Bytes],
+    mut i: usize,
+) -> Result<
+    (
+        std::collections::HashMap<String, crate::search::FieldType>,
+        Vec<crate::search::SchemaField>,
+    ),
+    String,
+> {
+    let mut fields = std::collections::HashMap::new();
+    let mut schema_fields = Vec::new();
+    while i < args.len() {
+        let identifier = String::from_utf8_lossy(&args[i]).to_string();
+        i += 1;
+        if i >= args.len() {
+            break;
+        }
+        let mut alias = identifier.clone();
+        if i < args.len() && String::from_utf8_lossy(&args[i]).to_uppercase() == "AS" {
+            if i + 1 < args.len() {
+                alias = String::from_utf8_lossy(&args[i + 1]).to_string();
+                i += 2;
+            }
+        } else if alias.starts_with("$.") {
+            alias = alias
+                .trim_start_matches("$.")
+                .trim_end_matches(".*")
+                .trim_end_matches("[*]")
+                .to_string();
+        }
+
+        if i >= args.len() {
+            break;
+        }
+
+        let ftype_str = String::from_utf8_lossy(&args[i]).to_uppercase();
+        i += 1;
+        let field_type = match ftype_str.as_str() {
+            "TEXT" => {
+                let mut weight = 1.0;
+                let mut sortable = false;
+                let mut nostem = false;
+                while i < args.len() {
+                    let sub_opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+                    if sub_opt == "WEIGHT" && i + 1 < args.len() {
+                        weight = String::from_utf8_lossy(&args[i + 1]).parse().unwrap_or(1.0);
+                        i += 2;
+                    } else if sub_opt == "SORTABLE" {
+                        sortable = true;
+                        i += 1;
+                    } else if sub_opt == "NOSTEM" {
+                        nostem = true;
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Some(crate::search::FieldType::Text {
+                    weight,
+                    sortable,
+                    nostem,
+                })
+            }
+            "NUMERIC" => {
+                let mut sortable = false;
+                if i < args.len() && String::from_utf8_lossy(&args[i]).to_uppercase() == "SORTABLE"
+                {
+                    sortable = true;
+                    i += 1;
+                }
+                Some(crate::search::FieldType::Numeric { sortable })
+            }
+            "TAG" => {
+                let mut separator = ',';
+                let mut casesensitive = false;
+                while i < args.len() {
+                    let sub_opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+                    if sub_opt == "SEPARATOR" && i + 1 < args.len() {
+                        separator = String::from_utf8_lossy(&args[i + 1])
+                            .chars()
+                            .next()
+                            .unwrap_or(',');
+                        i += 2;
+                    } else if sub_opt == "CASESENSITIVE" {
+                        casesensitive = true;
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Some(crate::search::FieldType::Tag {
+                    separator,
+                    casesensitive,
+                })
+            }
+            "VECTOR" => {
+                if i >= args.len() {
+                    return Err("Bad arguments for vector field: missing algorithm".to_string());
+                }
+                let algorithm = String::from_utf8_lossy(&args[i]).to_uppercase();
+                if algorithm != "HNSW" && algorithm != "FLAT" {
+                    return Err(format!(
+                        "Bad arguments for vector similarity algorithm: {}",
+                        algorithm
+                    ));
+                }
+                i += 1;
+                // `<nargs>` is mandatory in RediSearch; accept its absence for
+                // backward compatibility and parse attribute pairs greedily instead.
+                let nargs = if i < args.len() {
+                    String::from_utf8_lossy(&args[i]).parse::<usize>().ok()
+                } else {
+                    None
+                };
+                let end = match nargs {
+                    Some(n) => {
+                        i += 1;
+                        if n % 2 != 0 || n > args.len() - i {
+                            return Err(format!(
+                                "Bad arguments for vector similarity {} index arguments",
+                                algorithm
+                            ));
+                        }
+                        i + n
+                    }
+                    None => args.len(),
+                };
+                let mut dim: Option<usize> = None;
+                let mut distance_metric: Option<String> = None;
+                let mut data_type: Option<crate::search::VectorDataType> = None;
+                let mut attrs = crate::search::VectorFieldAttrs::default();
+                let bad = |attr: &str| {
+                    format!(
+                        "Bad arguments for vector similarity {} argument {}",
+                        algorithm, attr
+                    )
+                };
+                while i + 1 < args.len() && (nargs.is_none() || i < end) {
+                    let attr = String::from_utf8_lossy(&args[i]).to_uppercase();
+                    let val = String::from_utf8_lossy(&args[i + 1]).to_string();
+                    let parse_usize = |v: &str| v.parse::<usize>().map_err(|_| bad(&attr));
+                    match attr.as_str() {
+                        "TYPE" => {
+                            data_type = Some(
+                                crate::search::VectorDataType::parse(&val)
+                                    .ok_or_else(|| bad("TYPE"))?,
+                            );
+                        }
+                        "DIM" => {
+                            let d = parse_usize(&val)?;
+                            if d == 0 || d > crate::vector::MAX_VECTOR_DIM {
+                                return Err(bad("DIM"));
+                            }
+                            dim = Some(d);
+                        }
+                        "DISTANCE_METRIC" => {
+                            let m = val.to_uppercase();
+                            if !matches!(m.as_str(), "L2" | "IP" | "COSINE") {
+                                return Err(bad("DISTANCE_METRIC"));
+                            }
+                            distance_metric = Some(m);
+                        }
+                        "INITIAL_CAP" => attrs.initial_cap = parse_usize(&val)?,
+                        "BLOCK_SIZE" if algorithm == "FLAT" => {
+                            attrs.block_size = parse_usize(&val)?
+                        }
+                        "M" if algorithm == "HNSW" => {
+                            attrs.m = parse_usize(&val)?;
+                            if attrs.m > crate::vector::MAX_HNSW_M {
+                                return Err(bad("M"));
+                            }
+                        }
+                        "EF_CONSTRUCTION" if algorithm == "HNSW" => {
+                            attrs.ef_construction = parse_usize(&val)?
+                        }
+                        "EF_RUNTIME" if algorithm == "HNSW" => {
+                            attrs.ef_runtime = parse_usize(&val)?
+                        }
+                        "EPSILON" if algorithm == "HNSW" => {
+                            attrs.epsilon = val
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|e| *e > 0.0)
+                                .ok_or_else(|| bad("EPSILON"))?
+                        }
+                        _ if nargs.is_none() => break,
+                        _ => return Err(bad(&attr)),
+                    }
+                    i += 2;
+                }
+                if nargs.is_some() {
+                    i = end;
+                }
+                let Some(dim) = dim else {
+                    return Err(format!(
+                        "Missing mandatory parameter: cannot create {} index without specifying DIM",
+                        algorithm
+                    ));
+                };
+                let Some(distance_metric) = distance_metric else {
+                    return Err(format!(
+                        "Missing mandatory parameter: cannot create {} index without specifying DISTANCE_METRIC",
+                        algorithm
+                    ));
+                };
+                let Some(data_type) = data_type else {
+                    return Err(format!(
+                        "Missing mandatory parameter: cannot create {} index without specifying TYPE",
+                        algorithm
+                    ));
+                };
+                attrs.data_type = data_type;
+                Some(crate::search::FieldType::Vector {
+                    dim,
+                    distance_metric,
+                    algorithm,
+                    attrs,
+                })
+            }
+            _ => None,
+        };
+
+        if let Some(ftype) = field_type {
+            fields.insert(alias.clone(), ftype.clone());
+            if alias != identifier {
+                fields.insert(identifier.clone(), ftype.clone());
+            }
+            schema_fields.push(crate::search::SchemaField {
+                identifier,
+                alias,
+                field_type: ftype,
+            });
+        }
+    }
+    Ok((fields, schema_fields))
 }
