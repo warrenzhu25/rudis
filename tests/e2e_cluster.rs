@@ -6517,8 +6517,12 @@ fn test_atomic_slot_migration_dumps_in_steps_under_writes_e2e() {
         );
     }
     assert_eq!(cmd(b, &["DBSIZE"]), format!(":{}\r\n", n + 100));
+    // Dumping the keys in one go stalled it for about 2.4 s in a release
+    // build (several seconds in a debug one, which is also slower at
+    // everything else, so it gets more room).
+    let limit = Duration::from_millis(if cfg!(debug_assertions) { 1500 } else { 500 });
     assert!(
-        worst < Duration::from_millis(500),
+        worst < limit,
         "the source stalled for {worst:?} while it dumped the slots"
     );
     for d in &dirs {
