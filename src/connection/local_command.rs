@@ -15,36 +15,12 @@ pub fn execute_local_command(
     // The client this command runs for, 0 for internal work (replication,
     // expiry, eviction); the connection path and shard batches set it.
     let cid = CURRENT_CLIENT_ID.get();
-    macro_rules! record_change {
-        // `$warn`: whether a change `command_to_resp` cannot encode (and so
-        // never reaches the AOF or the replicas) is reported.
-        (@log $cmd_expr:expr, $warn:expr) => {{
-            let changed: &Command = $cmd_expr;
-            if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed)
-                || HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                for_each_cmd_key(changed, |k| {
-                    notify_key_invalidation(db.port, k, cid);
-                });
-            }
-            log_change(changed, aof, db.port, db.shard_id, $warn);
-        }};
-        ($cmd_expr:expr) => {
-            record_change!(@log $cmd_expr, true)
-        };
-    }
-    // CRDT writes are logged as their effect, a CRDT.MERGE of the changed
-    // state: their HLC timestamps (and the counter's node id) would differ
-    // if the command itself were replayed. `record_change!` still runs for
-    // key invalidation; it logs nothing for these commands.
-    macro_rules! record_crdt_effect {
-        ($payload:expr) => {
-            record_change!(@log cmd, false);
-            crate::replication::log_shard_mutation(db.port, db.shard_id, aof, || {
-                Command::CrdtMerge(bytes::Bytes::from($payload))
-            });
-        };
-    }
+    let changelog = ChangeLog {
+        aof,
+        port: db.port,
+        shard_id: db.shard_id,
+        cid,
+    };
     struct ReadTrackGuard<'a> {
         port: u16,
         cid: u64,
@@ -118,7 +94,7 @@ pub fn execute_local_command(
                             None
                         };
                         if let Some((event, change)) = ttl_change {
-                            record_change!(&change);
+                            changelog.record(&change);
                             if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
                                 touch_watched_key(db.port, key.as_ref());
                             }
@@ -258,7 +234,7 @@ pub fn execute_local_command(
                         // Logged as the deletion: the SET itself would be
                         // encoded without its (past) expiry, and replicas
                         // and AOF reloads would keep the key for good.
-                        record_change!(&server_del_cmd(key));
+                        changelog.record(&server_del_cmd(key));
                     }
                     if *get {
                         if let Some(v) = current_val {
@@ -282,7 +258,7 @@ pub fn execute_local_command(
                     db.table
                         .expire(key.as_ref(), std::time::Duration::ZERO, Default::default());
                 }
-                record_change!(cmd);
+                changelog.record(cmd);
                 notify_set_key_events_local(prev_kind, "string", key);
                 notify_keyspace_event(NOTIFY_STRING, "set", key);
                 notify_stream_or_defer(db, key);
@@ -307,7 +283,7 @@ pub fn execute_local_command(
                 for (k, v) in pairs {
                     db.set(k.clone(), v.clone(), None);
                 }
-                record_change!(cmd);
+                changelog.record(cmd);
                 for (k, _) in pairs {
                     notify_keyspace_event(NOTIFY_STRING, "set", k);
                 }
@@ -338,7 +314,7 @@ pub fn execute_local_command(
                     };
                     db.set(k.clone(), v.clone(), ttl);
                 }
-                record_change!(cmd);
+                changelog.record(cmd);
                 match condition {
                     MsetexCondition::None => {
                         out.extend_from_slice(b"+OK\r\n");
@@ -480,7 +456,7 @@ pub fn execute_local_command(
                         }
                         db.delete_document_local(&String::from_utf8_lossy(&keys[0]));
                         crate::search::delete_document_hook(&String::from_utf8_lossy(&keys[0]));
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_keyspace_event(NOTIFY_GENERIC, "del", &keys[0]);
                         notify_stream_or_defer(db, &keys[0]);
                         out.extend_from_slice(b":1\r\n");
@@ -504,7 +480,7 @@ pub fn execute_local_command(
                     }
                 }
                 if count > 0 {
-                    record_change!(cmd);
+                    changelog.record(cmd);
                 }
                 write_resp_integer(out, count as i64);
                 false
@@ -527,7 +503,7 @@ pub fn execute_local_command(
             Command::IncrBy(key, delta, _) => {
                 match db.incr_by_slice(key.as_ref(), *delta) {
                     Ok(val) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_keyspace_event(NOTIFY_STRING, "incrby", key);
                         write_resp_integer(out, val);
                     }
@@ -544,7 +520,7 @@ pub fn execute_local_command(
             } => {
                 let res = db.expire(key, *duration, *opts);
                 if res {
-                    record_change!(cmd);
+                    changelog.record(cmd);
                     if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
                         touch_watched_key(db.port, key.as_ref());
                     }
@@ -561,7 +537,7 @@ pub fn execute_local_command(
             Command::Persist(key) => {
                 let res = db.persist(key);
                 if res {
-                    record_change!(cmd);
+                    changelog.record(cmd);
                     if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
                         touch_watched_key(db.port, key.as_ref());
                     }
@@ -583,7 +559,7 @@ pub fn execute_local_command(
             Command::Hset { key, fields } => {
                 match db.hset_slice_fast(key, fields) {
                     Ok(count) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_hset_fields(key, fields);
                         if db.has_search_indices() || crate::search::has_active_search_indices() {
                             reindex_hash_for_search(db, key);
@@ -613,7 +589,7 @@ pub fn execute_local_command(
                 // Replaces the key, so it goes to the AOF and replicas as
                 // DEL + HSET (the fieldset is the client's, not theirs).
                 if db.del(key) {
-                    record_change!(&Command::Del(smallvec::smallvec![key.clone()]));
+                    changelog.record(&Command::Del(smallvec::smallvec![key.clone()]));
                 }
                 match db.hset_slice_fast(key, fields) {
                     Ok(_) => {
@@ -621,7 +597,7 @@ pub fn execute_local_command(
                             key: key.clone(),
                             fields: fields.clone(),
                         };
-                        record_change!(&as_hset);
+                        changelog.record(&as_hset);
                         notify_hset_fields(key, fields);
                         if db.has_search_indices() || crate::search::has_active_search_indices() {
                             reindex_hash_for_search(db, key);
@@ -636,7 +612,7 @@ pub fn execute_local_command(
                 match db.hsetnx(key.clone(), field.clone(), value.clone()) {
                     Ok(count) => {
                         if count > 0 {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_hash_fields_event("hset", key, std::slice::from_ref(field));
                         }
                         write_resp_integer(out, count as i64);
@@ -650,7 +626,7 @@ pub fn execute_local_command(
             Command::Hmset { key, fields } => {
                 match db.hset_slice_fast(key, fields) {
                     Ok(_) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_hset_fields(key, fields);
                         if db.has_search_indices() || crate::search::has_active_search_indices() {
                             reindex_hash_for_search(db, key);
@@ -707,7 +683,7 @@ pub fn execute_local_command(
                 match db.hdel(key, fields) {
                     Ok(count) => {
                         if count > 0 {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_hash_event_then_del(db, key, event, &deleted);
                         }
                         out.extend_from_slice(format!(":{}\r\n", count).as_bytes());
@@ -810,7 +786,7 @@ pub fn execute_local_command(
                 match db.hgetdel(key, fields) {
                     Ok((vals, deleted_fields)) => {
                         if !deleted_fields.is_empty() {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_hash_event_then_del(db, key, "hdel", &deleted_fields);
                         }
                         out.extend_from_slice(format!("*{}\r\n", vals.len()).as_bytes());
@@ -837,7 +813,7 @@ pub fn execute_local_command(
             Command::Lpush { key, values } => {
                 match db.lpush_slice(key.as_ref(), values) {
                     Ok(len) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_keyspace_event(NOTIFY_LIST, "lpush", key);
                         notify_list_or_defer(db, key);
                         write_resp_integer(out, len as i64);
@@ -851,7 +827,7 @@ pub fn execute_local_command(
             Command::Rpush { key, values } => {
                 match db.rpush_slice_fast(key, values) {
                     Ok(len) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_keyspace_event(NOTIFY_LIST, "rpush", key);
                         notify_list_or_defer(db, key);
                         write_resp_integer(out, len as i64);
@@ -866,7 +842,7 @@ pub fn execute_local_command(
                 match db.lpushx_slice(key.as_ref(), values) {
                     Ok(len) => {
                         if len > 0 {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_list_or_defer(db, key);
                         }
                         write_resp_integer(out, len as i64);
@@ -881,7 +857,7 @@ pub fn execute_local_command(
                 match db.rpushx_slice(key.as_ref(), values) {
                     Ok(len) => {
                         if len > 0 {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_list_or_defer(db, key);
                         }
                         write_resp_integer(out, len as i64);
@@ -896,7 +872,7 @@ pub fn execute_local_command(
                 if count.is_none() {
                     match db.lpop_one(key.as_ref()) {
                         Ok(Some(v)) => {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_keyspace_event(NOTIFY_LIST, "lpop", key);
                             if !db.exists(key) {
                                 notify_keyspace_event(NOTIFY_GENERIC, "del", key);
@@ -916,7 +892,7 @@ pub fn execute_local_command(
                 match db.lpop(key, n) {
                     Ok(popped) => {
                         if !popped.is_empty() {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_keyspace_event(NOTIFY_LIST, "lpop", key);
                             if !db.exists(key) {
                                 notify_keyspace_event(NOTIFY_GENERIC, "del", key);
@@ -943,7 +919,7 @@ pub fn execute_local_command(
                 if count.is_none() {
                     match db.rpop_one(key.as_ref()) {
                         Ok(Some(v)) => {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_keyspace_event(NOTIFY_LIST, "rpop", key);
                             if !db.exists(key) {
                                 notify_keyspace_event(NOTIFY_GENERIC, "del", key);
@@ -963,7 +939,7 @@ pub fn execute_local_command(
                 match db.rpop(key, n) {
                     Ok(popped) => {
                         if !popped.is_empty() {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_keyspace_event(NOTIFY_LIST, "rpop", key);
                             if !db.exists(key) {
                                 notify_keyspace_event(NOTIFY_GENERIC, "del", key);
@@ -1003,7 +979,7 @@ pub fn execute_local_command(
                     match res {
                         Ok(vals) => {
                             if !vals.is_empty() {
-                                record_change!(cmd);
+                                changelog.record(cmd);
                                 popped = Some((k.clone(), vals));
                                 break;
                             }
@@ -1073,7 +1049,7 @@ pub fn execute_local_command(
                 match db.sadd_slice(key.as_ref(), members) {
                     Ok(added) => {
                         if added > 0 {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_keyspace_event(NOTIFY_SET, "sadd", key);
                         }
                         out.extend_from_slice(format!(":{}\r\n", added).as_bytes());
@@ -1088,7 +1064,7 @@ pub fn execute_local_command(
                 match db.srem(key, members) {
                     Ok(count) => {
                         if count > 0 {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_keyspace_event(NOTIFY_SET, "srem", key);
                             if !db.exists(key) {
                                 notify_keyspace_event(NOTIFY_GENERIC, "del", key);
@@ -1154,7 +1130,7 @@ pub fn execute_local_command(
                                 // replicate the set's deletion, DEL (UNLINK
                                 // under lazyfree-lazy-server-del), not every
                                 // member.
-                                record_change!(&server_del_cmd(key));
+                                changelog.record(&server_del_cmd(key));
                             } else {
                                 // Like Redis, replicate as SREMs of at most
                                 // 1024 members each, so no single propagated
@@ -1164,7 +1140,7 @@ pub fn execute_local_command(
                                         key: key.clone(),
                                         members: chunk.iter().cloned().collect(),
                                     };
-                                    record_change!(&srem_cmd);
+                                    changelog.record(&srem_cmd);
                                 }
                             }
                             notify_keyspace_event(NOTIFY_SET, "spop", key);
@@ -1243,7 +1219,7 @@ pub fn execute_local_command(
                 let prev_kind = db.type_of(destination.as_ref());
                 match db.sinterstore(destination.clone(), keys) {
                     Ok(count) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if count > 0 {
                             notify_set_key_events_local(prev_kind, "set", destination.as_ref());
                         } else if prev_kind != "none" {
@@ -1261,7 +1237,7 @@ pub fn execute_local_command(
                 let prev_kind = db.type_of(destination.as_ref());
                 match db.sunionstore(destination.clone(), keys) {
                     Ok(count) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if count > 0 {
                             notify_set_key_events_local(prev_kind, "set", destination.as_ref());
                         } else if prev_kind != "none" {
@@ -1279,7 +1255,7 @@ pub fn execute_local_command(
                 let prev_kind = db.type_of(destination.as_ref());
                 match db.sdiffstore(destination.clone(), keys) {
                     Ok(count) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if count > 0 {
                             notify_set_key_events_local(prev_kind, "set", destination.as_ref());
                         } else if prev_kind != "none" {
@@ -1324,14 +1300,14 @@ pub fn execute_local_command(
                     Ok((count, changed, incr_score)) => {
                         if flags.incr {
                             if incr_score.is_some() {
-                                record_change!(cmd);
+                                changelog.record(cmd);
                                 notify_zset_or_defer(db, key);
                                 notify_keyspace_event(NOTIFY_ZSET, "zadd", key);
                             }
                         } else if changed > 0 {
                             // Not `count`: without CH it only counts new
                             // members, and a score update must replicate too.
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_zset_or_defer(db, key);
                             notify_keyspace_event(NOTIFY_ZSET, "zadd", key);
                         }
@@ -1355,7 +1331,7 @@ pub fn execute_local_command(
                 match db.zrem(key, members) {
                     Ok(count) => {
                         if count > 0 {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_keyspace_event(NOTIFY_ZSET, "zrem", key);
                             if !db.exists(key) {
                                 notify_keyspace_event(NOTIFY_GENERIC, "del", key);
@@ -1468,7 +1444,7 @@ pub fn execute_local_command(
             Command::Zincrby { key, delta, member } => {
                 match db.zincrby(key.clone(), *delta, member.clone()) {
                     Ok(score) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_zset_or_defer(db, key);
                         write_resp_score(out, score);
                     }
@@ -1489,7 +1465,7 @@ pub fn execute_local_command(
                 let prev_kind = db.type_of(dst.as_ref());
                 match db.zrangestore(dst, src, opts) {
                     Ok(count) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if count > 0 {
                             notify_set_key_events_local(prev_kind, "zset", dst.as_ref());
                         } else if prev_kind != "none" {
@@ -1512,7 +1488,7 @@ pub fn execute_local_command(
                                 key: key.clone(),
                                 members: popped.iter().map(|(m, _)| m.clone()).collect(),
                             };
-                            record_change!(&zrem_cmd);
+                            changelog.record(&zrem_cmd);
                             notify_keyspace_event(NOTIFY_ZSET, "zpopmin", key);
                             notify_del_if_emptied(db, key);
                         }
@@ -1555,7 +1531,7 @@ pub fn execute_local_command(
                                 key: key.clone(),
                                 members: popped.iter().map(|(m, _)| m.clone()).collect(),
                             };
-                            record_change!(&zrem_cmd);
+                            changelog.record(&zrem_cmd);
                             notify_keyspace_event(NOTIFY_ZSET, "zpopmax", key);
                             notify_del_if_emptied(db, key);
                         }
@@ -1618,7 +1594,7 @@ pub fn execute_local_command(
                                         count: Some(items.len()),
                                     }
                                 };
-                                record_change!(&rep_cmd);
+                                changelog.record(&rep_cmd);
                                 popped = Some((k.clone(), items));
                                 break;
                             }
@@ -1645,7 +1621,7 @@ pub fn execute_local_command(
                 let prev_kind = db.type_of(destination.as_ref());
                 match db.zunionstore(destination.clone(), keys, weights, *aggregate) {
                     Ok(count) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if count > 0 {
                             notify_set_key_events_local(prev_kind, "zset", destination.as_ref());
                         } else if prev_kind != "none" {
@@ -1668,7 +1644,7 @@ pub fn execute_local_command(
                 let prev_kind = db.type_of(destination.as_ref());
                 match db.zinterstore(destination.clone(), keys, weights, *aggregate) {
                     Ok(count) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if count > 0 {
                             notify_set_key_events_local(prev_kind, "zset", destination.as_ref());
                         } else if prev_kind != "none" {
@@ -1686,7 +1662,7 @@ pub fn execute_local_command(
                 let prev_kind = db.type_of(destination.as_ref());
                 match db.zdiffstore(destination.clone(), keys) {
                     Ok(count) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if count > 0 {
                             notify_set_key_events_local(prev_kind, "zset", destination.as_ref());
                         } else if prev_kind != "none" {
@@ -2298,7 +2274,7 @@ pub fn execute_local_command(
                 } else {
                     db.flushdb();
                 }
-                record_change!(cmd);
+                changelog.record(cmd);
                 crate::block::get_block_hub_for_port(db.port)
                     .lock()
                     .notify_all_streams(db);
@@ -2335,7 +2311,7 @@ pub fn execute_local_command(
                     }
                 }
                 db.swap_dbs(d1, d2);
-                record_change!(cmd);
+                changelog.record(cmd);
                 out.extend_from_slice(b"+OK\r\n");
                 false
             }
@@ -2348,7 +2324,7 @@ pub fn execute_local_command(
                 let src_db = db.current_db;
                 let dst = *dst_db as usize;
                 if db.move_key(src_db, dst, key) {
-                    record_change!(cmd);
+                    changelog.record(cmd);
                     touch_watched_key_in_db(db.port, src_db, key.as_ref());
                     db.select_db(dst);
                     CURRENT_DB.set(dst);
@@ -2381,7 +2357,7 @@ pub fn execute_local_command(
                 match db.rename(key, newkey.clone(), *nx) {
                     Ok(success) => {
                         if success {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_stream_or_defer(db, key);
                             notify_stream_or_defer(db, newkey);
                             if db.type_of(newkey) == "list" {
@@ -2426,7 +2402,7 @@ pub fn execute_local_command(
                 match db.copy_to_db(src_db, dst_db, source, destination.clone(), *replace) {
                     Ok(success) => {
                         if success {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             db.select_db(dst_db);
                             CURRENT_DB.set(dst_db);
                             match db.type_of(destination) {
@@ -2471,7 +2447,7 @@ pub fn execute_local_command(
             Command::Setnx { key, value } => {
                 let set = db.setnx(key.clone(), value.clone());
                 if set {
-                    record_change!(cmd);
+                    changelog.record(cmd);
                     notify_keyspace_event(NOTIFY_STRING, "set", key);
                     out.extend_from_slice(b":1\r\n");
                 } else {
@@ -2482,7 +2458,7 @@ pub fn execute_local_command(
             Command::Getset { key, value } => {
                 match db.getset(key.clone(), value.clone()) {
                     Ok(old) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_keyspace_event(NOTIFY_STRING, "set", key);
                         match old {
                             Some(v) => {
@@ -2503,7 +2479,7 @@ pub fn execute_local_command(
                 match db.getdel(key) {
                     Ok(old) => {
                         if old.is_some() {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_keyspace_event(NOTIFY_GENERIC, "del", key);
                         }
                         match old {
@@ -2524,7 +2500,7 @@ pub fn execute_local_command(
             Command::Append { key, value } => {
                 match db.append(key.clone(), value) {
                     Ok(new_len) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_keyspace_event(NOTIFY_STRING, "append", key);
                         out.extend_from_slice(format!(":{}\r\n", new_len).as_bytes());
                     }
@@ -2553,7 +2529,7 @@ pub fn execute_local_command(
                     for (k, v) in pairs {
                         db.set(k.clone(), v.clone(), None);
                     }
-                    record_change!(cmd);
+                    changelog.record(cmd);
                     for (k, _) in pairs {
                         notify_keyspace_event(NOTIFY_STRING, "set", k);
                     }
@@ -2659,7 +2635,7 @@ pub fn execute_local_command(
                     Ok((old, changed)) => {
                         if changed {
                             crate::snapshot::note_changes(1);
-                            record_change!(cmd);
+                            changelog.record(cmd);
                         }
                         notify_keyspace_event(NOTIFY_STRING, "setbit", key);
                         out.extend_from_slice(format!(":{}\r\n", old).as_bytes());
@@ -2765,7 +2741,7 @@ pub fn execute_local_command(
                 let prev_kind = db.type_of(destkey.as_ref());
                 match db.bitop(op, destkey.clone(), srckeys) {
                     Ok(len) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if len > 0 {
                             notify_set_key_events_local(prev_kind, "string", destkey.as_ref());
                             notify_keyspace_event(NOTIFY_STRING, "set", destkey);
@@ -2784,7 +2760,7 @@ pub fn execute_local_command(
                 match db.pfadd(key.clone(), elements) {
                     Ok(updated) => {
                         if updated {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_keyspace_event(NOTIFY_STRING, "pfadd", key);
                             out.extend_from_slice(b":1\r\n");
                         } else {
@@ -2811,7 +2787,7 @@ pub fn execute_local_command(
             Command::Pfmerge { destkey, srckeys } => {
                 match db.pfmerge(destkey.clone(), srckeys) {
                     Ok(()) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         out.extend_from_slice(b"+OK\r\n");
                     }
                     Err(err) => {
@@ -2849,7 +2825,7 @@ pub fn execute_local_command(
                 match db.pfdebug_todense(key) {
                     Ok(changed) => {
                         if changed {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             out.extend_from_slice(b":1\r\n");
                         } else {
                             out.extend_from_slice(b":0\r\n");
@@ -2903,14 +2879,14 @@ pub fn execute_local_command(
                         // replicas and the AOF see the deletion of the key it
                         // replaced (if any), never the RESTORE.
                         if replaced {
-                            record_change!(&server_del_cmd(key));
+                            changelog.record(&server_del_cmd(key));
                             notify_keyspace_event(NOTIFY_GENERIC, "del", key);
                         }
                         out.extend_from_slice(b"+OK\r\n");
                     }
                     Ok(crate::table::RestoreOutcome::Stored) => {
                         db.table.set_lru_or_lfu(key, *freq, *idletime);
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_keyspace_event(NOTIFY_GENERIC, "restore", key);
                         if let Some(prev) = prev_type
                             && prev != "none"
@@ -2988,7 +2964,7 @@ pub fn execute_local_command(
                                     crate::table::compute_stream_auto_iid(fields),
                                 ),
                             };
-                            record_change!(&Command::Xadd {
+                            changelog.record(&Command::Xadd {
                                 key: key.clone(),
                                 nomkstream: *nomkstream,
                                 maxlen: None,
@@ -3000,14 +2976,14 @@ pub fn execute_local_command(
                                 fields: fields.clone(),
                                 limit: None,
                             });
-                            record_change!(&Command::Xidmprecord {
+                            changelog.record(&Command::Xidmprecord {
                                 key: key.clone(),
                                 pid,
                                 iid,
                                 id_raw: Bytes::from(generated_id.to_string()),
                             });
                             if trims {
-                                record_change!(&Command::Xtrim {
+                                changelog.record(&Command::Xtrim {
                                     key: key.clone(),
                                     maxlen: p_maxlen,
                                     minid: p_minid,
@@ -3017,7 +2993,7 @@ pub fn execute_local_command(
                                 });
                             }
                         } else {
-                            record_change!(&Command::Xadd {
+                            changelog.record(&Command::Xadd {
                                 key: key.clone(),
                                 nomkstream: *nomkstream,
                                 maxlen: p_maxlen,
@@ -3195,7 +3171,7 @@ pub fn execute_local_command(
                     Ok(count) => {
                         if count > 0 {
                             crate::snapshot::note_changes(count as u64);
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_keyspace_event(NOTIFY_STREAM, "xdel", key);
                         }
                         out.extend_from_slice(format!(":{}\r\n", count).as_bytes());
@@ -3227,7 +3203,7 @@ pub fn execute_local_command(
                                     *minid,
                                     *trim_strategy,
                                 );
-                                record_change!(&Command::Xtrim {
+                                changelog.record(&Command::Xtrim {
                                     key: key.clone(),
                                     maxlen: m,
                                     minid: n,
@@ -3236,7 +3212,7 @@ pub fn execute_local_command(
                                     limit: None,
                                 });
                             } else {
-                                record_change!(cmd);
+                                changelog.record(cmd);
                             }
                             notify_keyspace_event(NOTIFY_STREAM, "xtrim", key);
                         }
@@ -3255,7 +3231,7 @@ pub fn execute_local_command(
             } => {
                 match db.xcfgset(key, *duration, *maxsize) {
                     Ok(()) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         out.extend_from_slice(b"+OK\r\n");
                     }
                     Err(err) => {
@@ -3276,7 +3252,7 @@ pub fn execute_local_command(
             } => {
                 match db.xsetid(key, *last_id, *entries_added, *max_deleted_id) {
                     Ok(()) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         out.extend_from_slice(b"+OK\r\n");
                     }
                     Err(err) => {
@@ -3293,7 +3269,7 @@ pub fn execute_local_command(
                 let (res, dirty_count) = db.xdelex(key, *strategy, ids);
                 if dirty_count > 0 {
                     crate::snapshot::note_changes(dirty_count as u64);
-                    record_change!(cmd);
+                    changelog.record(cmd);
                 }
                 write_resp_array_header(out, res.len());
                 for code in res {
@@ -3309,7 +3285,7 @@ pub fn execute_local_command(
             } => {
                 match db.xidmprecord(key, pid.clone(), iid.clone(), id_raw) {
                     Ok(()) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         out.extend_from_slice(b"+OK\r\n");
                     }
                     Err(err) => {
@@ -3331,7 +3307,7 @@ pub fn execute_local_command(
             } => {
                 match db.xgroup_create(key.clone(), group.clone(), id, *mkstream, *entries_read) {
                     Ok(()) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_keyspace_event(NOTIFY_STREAM, "xgroup-create", key);
                         out.extend_from_slice(b"+OK\r\n");
                     }
@@ -3349,7 +3325,7 @@ pub fn execute_local_command(
                 match db.xgroup_destroy(key, group) {
                     Ok(destroyed) => {
                         if destroyed {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_keyspace_event(NOTIFY_STREAM, "xgroup-destroy", key);
                             notify_stream_or_defer(db, key);
                             out.extend_from_slice(b":1\r\n");
@@ -3376,7 +3352,7 @@ pub fn execute_local_command(
                     Ok(created) => {
                         if created {
                             crate::snapshot::note_changes(1);
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_keyspace_event(NOTIFY_STREAM, "xgroup-createconsumer", key);
                             out.extend_from_slice(b":1\r\n");
                         } else {
@@ -3400,7 +3376,7 @@ pub fn execute_local_command(
             } => {
                 match db.xgroup_delconsumer(key, group, consumer) {
                     Ok(Some(pending_count)) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_keyspace_event(NOTIFY_STREAM, "xgroup-delconsumer", key);
                         out.extend_from_slice(format!(":{}\r\n", pending_count).as_bytes());
                     }
@@ -3425,7 +3401,7 @@ pub fn execute_local_command(
             } => {
                 match db.xgroup_setid(key, group, id, *entries_read) {
                     Ok(()) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_keyspace_event(NOTIFY_STREAM, "xgroup-setid", key);
                         out.extend_from_slice(b"+OK\r\n");
                     }
@@ -3565,7 +3541,7 @@ pub fn execute_local_command(
                 // Never XREADGROUP itself: with BLOCK it would hang the
                 // replica's link, and it would deliver differently there.
                 for p in &props {
-                    record_change!(p);
+                    changelog.record(p);
                 }
                 false
             }
@@ -3573,7 +3549,7 @@ pub fn execute_local_command(
                 match db.xack(key, group, ids) {
                     Ok(count) => {
                         if count > 0 {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                         }
                         out.extend_from_slice(format!(":{}\r\n", count).as_bytes());
                     }
@@ -3595,7 +3571,7 @@ pub fn execute_local_command(
             } => {
                 let (res, dirty_count) = db.xackdel(key, group, *strategy, ids);
                 if dirty_count > 0 {
-                    record_change!(cmd);
+                    changelog.record(cmd);
                 }
                 write_resp_array_header(out, res.len());
                 for code in res {
@@ -3614,7 +3590,7 @@ pub fn execute_local_command(
                 match db.xnack(key, group, *mode, ids, *retrycount, *force) {
                     Ok(count) => {
                         if count > 0 {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_stream_or_defer(db, key);
                         }
                         write_resp_integer(out, count as i64);
@@ -3722,7 +3698,7 @@ pub fn execute_local_command(
             } => {
                 match db.hincrby(key.clone(), field.clone(), *increment) {
                     Ok(val) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_hash_fields_event("hincrby", key, std::slice::from_ref(field));
                         write_resp_integer(out, val);
                     }
@@ -3747,7 +3723,7 @@ pub fn execute_local_command(
                         // Redis does: the float can't round differently on a
                         // replica, and the field keeps its TTL there.
                         let value = Bytes::from(val.to_string());
-                        record_change!(&Command::Hsetex {
+                        changelog.record(&Command::Hsetex {
                             key: key.clone(),
                             condition: crate::resp::HsetexCondition::None,
                             expire: crate::resp::HFieldExpireOpt::KeepTtl,
@@ -4017,7 +3993,7 @@ pub fn execute_local_command(
                 match db.zremrangebyrank(key, *start, *stop) {
                     Ok(removed) => {
                         if removed > 0 {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                         }
                         write_resp_integer(out, removed as i64);
                     }
@@ -4041,7 +4017,7 @@ pub fn execute_local_command(
                 match db.zremrangebyscore(key, *min_score, *min_inc, *max_score, *max_inc) {
                     Ok(removed) => {
                         if removed > 0 {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                         }
                         write_resp_integer(out, removed as i64);
                     }
@@ -4059,7 +4035,7 @@ pub fn execute_local_command(
                 match db.zremrangebylex(key, min, max) {
                     Ok(removed) => {
                         if removed > 0 {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                         }
                         write_resp_integer(out, removed as i64);
                     }
@@ -4121,7 +4097,7 @@ pub fn execute_local_command(
                     && db.exists(key);
                 match db.ltrim(key, *start, *stop) {
                     Ok(()) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if existed {
                             notify_keyspace_event(NOTIFY_LIST, "ltrim", key);
                             notify_del_if_emptied(db, key);
@@ -4145,7 +4121,7 @@ pub fn execute_local_command(
             } => {
                 match db.lset(key, *index, element.clone()) {
                     Ok(()) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_keyspace_event(NOTIFY_LIST, "lset", key);
                         out.extend_from_slice(b"+OK\r\n");
                     }
@@ -4167,7 +4143,7 @@ pub fn execute_local_command(
                 match db.lrem(key, *count, element) {
                     Ok(removed) => {
                         if removed > 0 {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_keyspace_event(NOTIFY_LIST, "lrem", key);
                             notify_del_if_emptied(db, key);
                         }
@@ -4224,7 +4200,7 @@ pub fn execute_local_command(
                 match db.linsert(key.clone(), *before, pivot, element.clone()) {
                     Ok(len) => {
                         if len > 0 {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_list_or_defer(db, key);
                             notify_keyspace_event(NOTIFY_LIST, "linsert", key);
                         }
@@ -4406,7 +4382,7 @@ pub fn execute_local_command(
                     let prev_kind = db.type_of(dest);
                     if results.is_empty() {
                         if db.del(dest) {
-                            record_change!(&Command::Del(smallvec::smallvec![dest.clone()]));
+                            changelog.record(&Command::Del(smallvec::smallvec![dest.clone()]));
                         }
                         if prev_kind != "none" {
                             notify_keyspace_event(NOTIFY_GENERIC, "del", dest.as_ref());
@@ -4419,14 +4395,14 @@ pub fn execute_local_command(
                             .map(|opt| opt.unwrap_or_else(|| Bytes::from_static(b"")))
                             .collect();
                         if db.del(dest) {
-                            record_change!(&Command::Del(smallvec::smallvec![dest.clone()]));
+                            changelog.record(&Command::Del(smallvec::smallvec![dest.clone()]));
                         }
                         let rpush = Command::Rpush {
                             key: dest.clone(),
                             values: list_items.clone().into(),
                         };
                         let _ = db.rpush(dest.clone(), list_items);
-                        record_change!(&rpush);
+                        changelog.record(&rpush);
                         notify_list_or_defer(db, dest);
                         notify_set_key_events_local(prev_kind, "list", dest.as_ref());
                         out.extend_from_slice(format!(":{}\r\n", count).as_bytes());
@@ -4451,7 +4427,7 @@ pub fn execute_local_command(
             } => {
                 match db.lmove(source, destination.clone(), *where_from, *where_to) {
                     Ok(Some(val)) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_list_or_defer(db, destination);
                         write_resp_bulk(out, &val);
                     }
@@ -4484,7 +4460,7 @@ pub fn execute_local_command(
                     *ordering,
                 ) {
                     Ok(Some(vals)) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_list_or_defer(db, destination);
                         write_resp_array_header(out, vals.len());
                         for v in &vals {
@@ -4506,7 +4482,7 @@ pub fn execute_local_command(
                         // Replicated as SET of the result, as Redis does: a
                         // replica re-adding the float could round differently.
                         let value = Bytes::from(val.to_string());
-                        record_change!(&Command::Set {
+                        changelog.record(&Command::Set {
                             key: key.clone(),
                             value: value.clone(),
                             expire_in: None,
@@ -4548,7 +4524,7 @@ pub fn execute_local_command(
                 ) {
                     Ok(out_res) => {
                         if let Some(rep) = out_res.rep_cmd {
-                            record_change!(&rep);
+                            changelog.record(&rep);
                         }
                         for ev in out_res.events {
                             let ev_type = match ev {
@@ -4587,7 +4563,7 @@ pub fn execute_local_command(
             Command::Setrange { key, offset, value } => {
                 match db.setrange(key.clone(), *offset, value) {
                     Ok(len) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if !value.is_empty() {
                             notify_keyspace_event(NOTIFY_STRING, "setrange", key);
                         }
@@ -4650,7 +4626,7 @@ pub fn execute_local_command(
             } => {
                 match db.json_store.json_set(key, path, json_val, *nx, *xx) {
                     Ok(true) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if let Some(doc) = db.json_store.get(key).cloned() {
                             let k_str = String::from_utf8_lossy(key);
                             db.index_json_document_local(&k_str, &doc);
@@ -4682,7 +4658,7 @@ pub fn execute_local_command(
             Command::JsonDel { key, path } => {
                 let count = db.json_store.json_del(key, path.as_deref());
                 if count > 0 {
-                    record_change!(cmd);
+                    changelog.record(cmd);
                     let k_str = String::from_utf8_lossy(key);
                     if let Some(doc) = db.json_store.get(key).cloned() {
                         db.index_json_document_local(&k_str, &doc);
@@ -4709,7 +4685,7 @@ pub fn execute_local_command(
             Command::JsonNumIncrBy { key, path, delta } => {
                 match db.json_store.json_numincrby(key, path, *delta) {
                     Ok(new_val) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if let Some(doc) = db.json_store.get(key) {
                             crate::search::index_json_document_hook(
                                 &String::from_utf8_lossy(key),
@@ -4727,7 +4703,7 @@ pub fn execute_local_command(
             Command::JsonNumMultBy { key, path, factor } => {
                 match db.json_store.json_nummultby(key, path, *factor) {
                     Ok(res) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if let Some(doc) = db.json_store.get(key) {
                             crate::search::index_json_document_hook(
                                 &String::from_utf8_lossy(key),
@@ -4745,7 +4721,7 @@ pub fn execute_local_command(
             Command::JsonStrAppend { key, path, value } => {
                 match db.json_store.json_strappend(key, path.as_deref(), value) {
                     Ok(new_len) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if let Some(doc) = db.json_store.get(key) {
                             crate::search::index_json_document_hook(
                                 &String::from_utf8_lossy(key),
@@ -4775,7 +4751,7 @@ pub fn execute_local_command(
                 let val_refs: Vec<&str> = values.iter().map(|v| v.as_str()).collect();
                 match db.json_store.json_arrappend(key, path, &val_refs) {
                     Ok(new_len) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if let Some(doc) = db.json_store.get(key) {
                             crate::search::index_json_document_hook(
                                 &String::from_utf8_lossy(key),
@@ -4804,7 +4780,7 @@ pub fn execute_local_command(
             Command::JsonArrPop { key, path, index } => {
                 match db.json_store.json_arrpop(key, path.as_deref(), *index) {
                     Some(popped) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if let Some(doc) = db.json_store.get(key) {
                             crate::search::index_json_document_hook(
                                 &String::from_utf8_lossy(key),
@@ -4847,7 +4823,7 @@ pub fn execute_local_command(
             Command::JsonToggle { key, path } => {
                 match db.json_store.json_toggle(key, path) {
                     Ok(b) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if let Some(doc) = db.json_store.get(key) {
                             crate::search::index_json_document_hook(
                                 &String::from_utf8_lossy(key),
@@ -4865,7 +4841,7 @@ pub fn execute_local_command(
             Command::JsonClear { key, path } => {
                 let cleared = db.json_store.json_clear(key, path.as_deref());
                 if cleared > 0 {
-                    record_change!(cmd);
+                    changelog.record(cmd);
                     if let Some(doc) = db.json_store.get(key) {
                         crate::search::index_json_document_hook(&String::from_utf8_lossy(key), doc);
                     }
@@ -4903,7 +4879,7 @@ pub fn execute_local_command(
                 };
                 match db.zadd(key.clone(), elements, flags) {
                     Ok((added, _)) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         write_resp_integer(out, added as i64);
                     }
                     Err(err) => {
@@ -5004,7 +4980,8 @@ pub fn execute_local_command(
                 if key_type == "none" {
                     if let Some(store_dest) = storekey {
                         if db.del(store_dest) {
-                            record_change!(&Command::Del(smallvec::smallvec![store_dest.clone()]));
+                            changelog
+                                .record(&Command::Del(smallvec::smallvec![store_dest.clone()]));
                         }
                         write_resp_integer(out, 0);
                         return true;
@@ -5023,7 +5000,8 @@ pub fn execute_local_command(
                     let prev_kind = db.type_of(store_dest.as_ref());
                     if results.is_empty() {
                         if db.del(store_dest) {
-                            record_change!(&Command::Del(smallvec::smallvec![store_dest.clone()]));
+                            changelog
+                                .record(&Command::Del(smallvec::smallvec![store_dest.clone()]));
                         }
                         if prev_kind != "none" {
                             notify_keyspace_event(NOTIFY_GENERIC, "del", store_dest.as_ref());
@@ -5031,7 +5009,8 @@ pub fn execute_local_command(
                         write_resp_integer(out, 0);
                     } else {
                         if db.del(store_dest) {
-                            record_change!(&Command::Del(smallvec::smallvec![store_dest.clone()]));
+                            changelog
+                                .record(&Command::Del(smallvec::smallvec![store_dest.clone()]));
                         }
                         let mut zset_elements = Vec::with_capacity(results.len());
                         for item in &results {
@@ -5052,7 +5031,7 @@ pub fn execute_local_command(
                             zset_elements,
                             crate::table::ZAddFlags::default(),
                         );
-                        record_change!(&zadd);
+                        changelog.record(&zadd);
                         notify_set_key_events_local(prev_kind, "zset", store_dest.as_ref());
                         write_resp_integer(out, results.len() as i64);
                     }
@@ -5087,7 +5066,8 @@ pub fn execute_local_command(
                 if key_type == "none" {
                     if let Some(store_dest) = storekey {
                         if db.del(store_dest) {
-                            record_change!(&Command::Del(smallvec::smallvec![store_dest.clone()]));
+                            changelog
+                                .record(&Command::Del(smallvec::smallvec![store_dest.clone()]));
                         }
                         write_resp_integer(out, 0);
                         return true;
@@ -5113,7 +5093,8 @@ pub fn execute_local_command(
                     let prev_kind = db.type_of(store_dest.as_ref());
                     if results.is_empty() {
                         if db.del(store_dest) {
-                            record_change!(&Command::Del(smallvec::smallvec![store_dest.clone()]));
+                            changelog
+                                .record(&Command::Del(smallvec::smallvec![store_dest.clone()]));
                         }
                         if prev_kind != "none" {
                             notify_keyspace_event(NOTIFY_GENERIC, "del", store_dest.as_ref());
@@ -5121,7 +5102,8 @@ pub fn execute_local_command(
                         write_resp_integer(out, 0);
                     } else {
                         if db.del(store_dest) {
-                            record_change!(&Command::Del(smallvec::smallvec![store_dest.clone()]));
+                            changelog
+                                .record(&Command::Del(smallvec::smallvec![store_dest.clone()]));
                         }
                         let mut zset_elements = Vec::with_capacity(results.len());
                         for item in &results {
@@ -5142,7 +5124,7 @@ pub fn execute_local_command(
                             zset_elements,
                             crate::table::ZAddFlags::default(),
                         );
-                        record_change!(&zadd);
+                        changelog.record(&zadd);
                         notify_set_key_events_local(prev_kind, "zset", store_dest.as_ref());
                         write_resp_integer(out, results.len() as i64);
                     }
@@ -5240,7 +5222,7 @@ pub fn execute_local_command(
                 }
                 if key_type == "none" {
                     if db.del(dest) {
-                        record_change!(&Command::Del(smallvec::smallvec![dest.clone()]));
+                        changelog.record(&Command::Del(smallvec::smallvec![dest.clone()]));
                     }
                     write_resp_integer(out, 0);
                     return true;
@@ -5313,7 +5295,7 @@ pub fn execute_local_command(
                     notify_set_key_events_local(prev_kind, "zset", dest.as_ref());
                     write_resp_integer(out, results.len() as i64);
                 }
-                record_change!(cmd);
+                changelog.record(cmd);
                 false
             }
             // PROBABILISTIC COMMANDS
@@ -5328,7 +5310,7 @@ pub fn execute_local_command(
                     match crate::probabilistic::BloomFilter::try_new(*capacity, *error_rate) {
                         Ok(bf) => {
                             db.probabilistic_store.bloom_filters.insert(key.clone(), bf);
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             out.extend_from_slice(b"+OK\r\n");
                         }
                         Err(e) => out.extend_from_slice(format!("-ERR {e}\r\n").as_bytes()),
@@ -5344,7 +5326,7 @@ pub fn execute_local_command(
                     .or_insert_with(|| crate::probabilistic::BloomFilter::new(1000, 0.01));
                 let added = bf.add(item);
                 if added {
-                    record_change!(cmd);
+                    changelog.record(cmd);
                     out.extend_from_slice(b":1\r\n");
                 } else {
                     out.extend_from_slice(b":0\r\n");
@@ -5369,7 +5351,7 @@ pub fn execute_local_command(
                     }
                 }
                 if any_added {
-                    record_change!(cmd);
+                    changelog.record(cmd);
                 }
                 false
             }
@@ -5427,7 +5409,7 @@ pub fn execute_local_command(
                             db.probabilistic_store
                                 .cuckoo_filters
                                 .insert(key.clone(), cf);
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             out.extend_from_slice(b"+OK\r\n");
                         }
                         Err(e) => out.extend_from_slice(format!("-ERR {e}\r\n").as_bytes()),
@@ -5443,13 +5425,13 @@ pub fn execute_local_command(
                     .or_insert_with(|| crate::probabilistic::CuckooFilter::new(1000));
                 match cf.add(item) {
                     Ok(_) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         out.extend_from_slice(b":1\r\n");
                     }
                     Err(e) => {
                         // A failed insert has already kicked fingerprints
                         // around (and dropped one); replaying it does the same.
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         out.extend_from_slice(format!("-ERR {}\r\n", e).as_bytes());
                     }
                 }
@@ -5466,12 +5448,12 @@ pub fn execute_local_command(
                 } else {
                     match cf.add(item) {
                         Ok(_) => {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             out.extend_from_slice(b":1\r\n");
                         }
                         Err(e) => {
                             // As in CF.ADD, the failed insert changed the filter.
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             out.extend_from_slice(format!("-ERR {}\r\n", e).as_bytes());
                         }
                     }
@@ -5493,7 +5475,7 @@ pub fn execute_local_command(
             Command::CfDel { key, item } => {
                 if let Some(cf) = db.probabilistic_store.cuckoo_filters.get_mut(key) {
                     if cf.delete(item) {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         out.extend_from_slice(b":1\r\n");
                     } else {
                         out.extend_from_slice(b":0\r\n");
@@ -5521,7 +5503,7 @@ pub fn execute_local_command(
                 match crate::probabilistic::CountMinSketch::try_new(*width, *depth) {
                     Ok(cms) => {
                         db.probabilistic_store.cms_sketches.insert(key.clone(), cms);
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         out.extend_from_slice(b"+OK\r\n");
                     }
                     Err(e) => out.extend_from_slice(format!("-ERR {e}\r\n").as_bytes()),
@@ -5537,7 +5519,7 @@ pub fn execute_local_command(
                     key.clone(),
                     crate::probabilistic::CountMinSketch::from_prob(*error, *probability),
                 );
-                record_change!(cmd);
+                changelog.record(cmd);
                 out.extend_from_slice(b"+OK\r\n");
                 false
             }
@@ -5552,7 +5534,7 @@ pub fn execute_local_command(
                     let count = cms.incr_by(item, *delta);
                     write_resp_integer(out, count as i64);
                 }
-                record_change!(cmd);
+                changelog.record(cmd);
                 false
             }
             Command::CmsQuery { key, items } => {
@@ -5587,7 +5569,7 @@ pub fn execute_local_command(
                 db.probabilistic_store
                     .topk_trackers
                     .insert(key.clone(), crate::probabilistic::TopK::new(*topk));
-                record_change!(cmd);
+                changelog.record(cmd);
                 out.extend_from_slice(b"+OK\r\n");
                 false
             }
@@ -5605,7 +5587,7 @@ pub fn execute_local_command(
                         write_resp_null(out);
                     }
                 }
-                record_change!(cmd);
+                changelog.record(cmd);
                 false
             }
             Command::TopkQuery { key, items } => {
@@ -5652,7 +5634,7 @@ pub fn execute_local_command(
             Command::ProbRestore { kind, key, payload } => {
                 match db.probabilistic_store.restore(*kind, key.clone(), payload) {
                     Ok(()) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         out.extend_from_slice(b"+OK\r\n");
                     }
                     Err(e) => {
@@ -5795,7 +5777,7 @@ pub fn execute_local_command(
                 };
                 if should_del {
                     if db.del(key) {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         out.extend_from_slice(b":1\r\n");
                     } else {
                         out.extend_from_slice(b":0\r\n");
@@ -5807,7 +5789,7 @@ pub fn execute_local_command(
             }
             Command::CrdtSet { key, val } => {
                 let ts = db.crdt_set(key.clone(), val.clone());
-                record_crdt_effect!(db.crdt_store.register_payload(key));
+                changelog.crdt_effect(cmd, || db.crdt_store.register_payload(key));
                 let s = format!("+OK {}:{}:{}\r\n", ts.physical_ms, ts.logical, ts.node_id);
                 out.extend_from_slice(s.as_bytes());
                 false
@@ -5823,7 +5805,7 @@ pub fn execute_local_command(
             Command::CrdtDel(key) => {
                 let removed = db.crdt_del(key);
                 if removed {
-                    record_crdt_effect!(db.crdt_store.register_payload(key));
+                    changelog.crdt_effect(cmd, || db.crdt_store.register_payload(key));
                     write_resp_integer(out, 1);
                 } else {
                     write_resp_integer(out, 0);
@@ -5833,7 +5815,7 @@ pub fn execute_local_command(
             Command::CrdtIncrby { key, delta } => {
                 match db.crdt_incrby(key.clone(), *delta) {
                     Ok(val) => {
-                        record_crdt_effect!(db.crdt_store.counter_payload(key));
+                        changelog.crdt_effect(cmd, || db.crdt_store.counter_payload(key));
                         write_resp_integer(out, val);
                     }
                     // Refused: the counter is unchanged, so nothing is logged.
@@ -5844,7 +5826,7 @@ pub fn execute_local_command(
             Command::CrdtSadd { key, member } => {
                 // Even a re-add changes the set: it adds another tag.
                 let added = db.crdt_sadd(key.clone(), member.clone());
-                record_crdt_effect!(db.crdt_store.set_member_payload(key, member));
+                changelog.crdt_effect(cmd, || db.crdt_store.set_member_payload(key, member));
                 write_resp_integer(out, i64::from(added));
                 false
             }
@@ -5859,7 +5841,9 @@ pub fn execute_local_command(
             Command::CrdtSrem { key, member } => {
                 let removed = db.crdt_srem(key, member);
                 if !removed.is_empty() {
-                    record_crdt_effect!(crate::crdt::CrdtStore::set_removal_payload(key, &removed));
+                    changelog.crdt_effect(cmd, || {
+                        crate::crdt::CrdtStore::set_removal_payload(key, &removed)
+                    });
                     write_resp_integer(out, 1);
                 } else {
                     write_resp_integer(out, 0);
@@ -5876,7 +5860,7 @@ pub fn execute_local_command(
                     Ok(count) => {
                         // Merging is a pure function of the payload and the
                         // current state, so it is logged as issued.
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         write_resp_integer(out, count as i64);
                     }
                     Err(e) => {
@@ -5926,7 +5910,7 @@ pub fn execute_local_command(
                     *tokens,
                 ) {
                     Ok(()) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         out.extend_from_slice(b"+OK\r\n");
                     }
                     Err(e) => {
@@ -5979,14 +5963,14 @@ pub fn execute_local_command(
             Command::SemanticDel { namespace, ids } => {
                 let removed = db.semantic_del(namespace, ids);
                 if removed > 0 {
-                    record_change!(cmd);
+                    changelog.record(cmd);
                 }
                 write_resp_integer(out, removed as i64);
                 false
             }
             Command::SemanticFlush(namespace) => {
                 db.semantic_flush(namespace);
-                record_change!(cmd);
+                changelog.record(cmd);
                 out.extend_from_slice(b"+OK\r\n");
                 false
             }
@@ -6037,7 +6021,7 @@ pub fn execute_local_command(
                     meta.clone(),
                 ) {
                     Ok(id) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         write_resp_integer(out, id as i64);
                     }
                     Err(e) => write_resp_err(out, &e),
@@ -6099,7 +6083,7 @@ pub fn execute_local_command(
                 ) {
                     Ok(compacted) => {
                         if compacted > 0 {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                         }
                         write_resp_integer(out, compacted as i64);
                     }
@@ -6130,7 +6114,7 @@ pub fn execute_local_command(
             Command::AgentMemClear(session) => {
                 let cleared = db.agent_mem_clear(session);
                 if cleared {
-                    record_change!(cmd);
+                    changelog.record(cmd);
                 }
                 write_resp_integer(out, i64::from(cleared));
                 false
@@ -6196,7 +6180,7 @@ pub fn execute_local_command(
                     state.clone(),
                     meta.clone(),
                 );
-                record_change!(cmd);
+                changelog.record(cmd);
                 write_resp_integer(out, seq as i64);
                 false
             }
@@ -6261,7 +6245,7 @@ pub fn execute_local_command(
             } => {
                 let res = db.agent_tool_claim(key.clone(), call_id.clone(), *ttl_ms, input.clone());
                 if res.state == crate::agent::ToolClaimState::Claimed {
-                    record_change!(cmd);
+                    changelog.record(cmd);
                 }
                 write_resp_array_header(out, 3);
                 let status_str = match res.state {
@@ -6285,7 +6269,7 @@ pub fn execute_local_command(
             } => {
                 let created =
                     db.agent_tool_complete(key.clone(), call_id.clone(), output.clone(), *ttl_ms);
-                record_change!(cmd);
+                changelog.record(cmd);
                 write_resp_integer(out, i64::from(created));
                 false
             }
@@ -6322,7 +6306,7 @@ pub fn execute_local_command(
                     *is_redis_vset,
                 ) {
                     Ok(added) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_key_invalidation(db.port, key.as_ref(), 0);
                         notify_key_invalidation(db.port, element.as_ref(), 0);
                         if *is_redis_vset {
@@ -6467,7 +6451,7 @@ pub fn execute_local_command(
                 let index = String::from_utf8_lossy(key);
                 let removed = db.vdel(&index, element);
                 if removed {
-                    record_change!(cmd);
+                    changelog.record(cmd);
                     notify_key_invalidation(db.port, key.as_ref(), 0);
                     write_resp_integer(out, 1);
                 } else {
@@ -6657,7 +6641,7 @@ pub fn execute_local_command(
                 match db.vsetattr(&index, element, attr.clone()) {
                     Ok(updated) => {
                         if updated {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_key_invalidation(db.port, key.as_ref(), 0);
                         }
                         write_resp_integer(out, i64::from(updated));
@@ -6765,7 +6749,7 @@ pub fn execute_local_command(
                     .hexpire(key, *expire_ms, *is_at, *condition, fields)
                 {
                     Ok(res) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         notify_hexpire_result(db, key, fields, &res);
                         write_resp_array_header(out, res.len());
                         for code in res {
@@ -6796,7 +6780,7 @@ pub fn execute_local_command(
             Command::Hpersist { key, fields } => {
                 match db.table.hpersist(key, fields) {
                     Ok(res) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         if res.contains(&1) {
                             notify_hpersist_result(key, fields, &res);
                         }
@@ -6817,7 +6801,7 @@ pub fn execute_local_command(
                 match db.table.hgetex(key, *expire, fields) {
                     Ok((vals, event)) => {
                         if let Some((event, changed)) = event {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_hash_event_then_del(db, key, event, &changed);
                         }
                         write_resp_array_header(out, vals.len());
@@ -6845,7 +6829,7 @@ pub fn execute_local_command(
                 {
                     Ok(applied) => {
                         if applied {
-                            record_change!(cmd);
+                            changelog.record(cmd);
                             notify_hsetex_applied(db, key, expire, pairs);
                             write_resp_integer(out, 1);
                         } else {
@@ -6898,7 +6882,7 @@ pub fn execute_local_command(
                             crate::snapshot::note_changes(props.len() as u64);
                         }
                         for p in &props {
-                            record_change!(p);
+                            changelog.record(p);
                         }
                         write_resp_array_header(out, outcome.claimed.len());
                         for (sid, fields) in outcome.claimed {
@@ -6947,7 +6931,7 @@ pub fn execute_local_command(
                             crate::snapshot::note_changes(props.len() as u64);
                         }
                         for p in &props {
-                            record_change!(p);
+                            changelog.record(p);
                         }
                         write_resp_array_header(out, 3);
                         write_resp_bulk(out, next_cursor.as_bytes());
@@ -6980,7 +6964,7 @@ pub fn execute_local_command(
             Command::FunctionLoad { replace, code } => {
                 match crate::scripting::load_function(&String::from_utf8_lossy(code), *replace) {
                     Ok(lib_name) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         write_resp_bulk(out, lib_name.as_bytes());
                     }
                     Err(err) => write_resp_err(out, err),
@@ -6989,7 +6973,7 @@ pub fn execute_local_command(
             }
             Command::FunctionDelete(lib) => {
                 if crate::scripting::delete_function(lib) {
-                    record_change!(cmd);
+                    changelog.record(cmd);
                     out.extend_from_slice(b"+OK\r\n");
                 } else {
                     write_resp_err(out, "ERR Library not found");
@@ -6998,14 +6982,14 @@ pub fn execute_local_command(
             }
             Command::FunctionFlush => {
                 crate::scripting::flush_functions();
-                record_change!(cmd);
+                changelog.record(cmd);
                 out.extend_from_slice(b"+OK\r\n");
                 false
             }
             Command::FunctionRestore { payload, policy } => {
                 match crate::scripting::restore_functions(payload, policy) {
                     Ok(()) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         out.extend_from_slice(b"+OK\r\n");
                     }
                     Err(e) => write_resp_err(out, e),
@@ -7029,7 +7013,7 @@ pub fn execute_local_command(
                     fields: fields.clone(),
                     schema_fields: schema_fields.clone(),
                 });
-                record_change!(cmd);
+                changelog.record(cmd);
                 out.extend_from_slice(b"+OK\r\n");
                 false
             }
@@ -7040,7 +7024,7 @@ pub fn execute_local_command(
             } => {
                 match db.alter_search_index(index, fields.clone(), schema_fields.clone()) {
                     Ok(()) => {
-                        record_change!(cmd);
+                        changelog.record(cmd);
                         out.extend_from_slice(b"+OK\r\n");
                     }
                     Err(e) => write_resp_err(out, format!("ERR {}", e)),
@@ -7050,7 +7034,7 @@ pub fn execute_local_command(
             Command::FtDropIndex { index, .. } => {
                 let dropped = db.drop_search_index(index);
                 if crate::search::drop_search_index(index).is_ok() || dropped {
-                    record_change!(cmd);
+                    changelog.record(cmd);
                     out.extend_from_slice(b"+OK\r\n");
                 } else {
                     write_resp_err(out, format!("ERR Unknown Index name: {}", index));
@@ -7108,4 +7092,54 @@ pub fn execute_local_command(
     })();
     db.drain_dropped_tier();
     ret
+}
+
+/// Where `execute_local_command` reports a change: the AOF, the replicas and
+/// the clients watching or tracking the changed keys.
+#[derive(Clone, Copy)]
+pub(super) struct ChangeLog<'a> {
+    pub(super) aof: Option<&'a RefCell<crate::aof::AofWriter>>,
+    pub(super) port: u16,
+    pub(super) shard_id: usize,
+    /// The client the command runs for (0 for internal work), which its
+    /// own tracking invalidations skip.
+    pub(super) cid: u64,
+}
+
+impl ChangeLog<'_> {
+    /// Records `changed`: invalidates its keys for WATCH and client
+    /// tracking, and logs it to the AOF and the replicas (reporting a change
+    /// `command_to_resp` cannot encode, which would never reach them).
+    #[inline]
+    pub(super) fn record(self, changed: &Command) {
+        self.record_with(changed, true);
+    }
+
+    #[inline]
+    fn record_with(self, changed: &Command, warn: bool) {
+        if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed)
+            || HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            for_each_cmd_key(changed, |k| {
+                notify_key_invalidation(self.port, k, self.cid);
+            });
+        }
+        log_change(changed, self.aof, self.port, self.shard_id, warn);
+    }
+
+    /// CRDT writes are logged as their effect, a CRDT.MERGE of the changed
+    /// state: their HLC timestamps (and the counter's node id) would differ
+    /// if the command itself were replayed. `cmd`'s keys are still
+    /// invalidated; `cmd` itself is not logged.
+    #[inline]
+    pub(super) fn crdt_effect<P: Into<bytes::Bytes>>(
+        self,
+        cmd: &Command,
+        payload: impl FnOnce() -> P,
+    ) {
+        self.record_with(cmd, false);
+        crate::replication::log_shard_mutation(self.port, self.shard_id, self.aof, || {
+            Command::CrdtMerge(payload().into())
+        });
+    }
 }
