@@ -1,16 +1,110 @@
 use crate::resp::*;
 
+/// The trimming options XADD and XTRIM share, and their checks.
+struct StreamTrimOpts {
+    maxlen: Option<usize>,
+    minid: Option<crate::table::StreamId>,
+    approx: bool,
+    limit: Option<usize>,
+    trim_strategy: crate::table::StreamTrimStrategy,
+    trim_strategy_seen: bool,
+}
+
+impl StreamTrimOpts {
+    fn new() -> Self {
+        StreamTrimOpts {
+            maxlen: None,
+            minid: None,
+            approx: false,
+            limit: None,
+            trim_strategy: crate::table::StreamTrimStrategy::KeepRef,
+            trim_strategy_seen: false,
+        }
+    }
+
+    /// Takes `opt` (upper case, at `args[*i]`) and its arguments if it is a
+    /// trimming option, advancing `*i` past them; `Ok(false)` otherwise.
+    fn take_option(&mut self, opt: &str, args: &[Bytes], i: &mut usize) -> Result<bool, String> {
+        match opt {
+            "MAXLEN" | "MINID" => {
+                *i += 1;
+                if *i < args.len() {
+                    if args[*i].as_ref() == b"=" {
+                        *i += 1;
+                    } else if args[*i].as_ref() == b"~" {
+                        self.approx = true;
+                        *i += 1;
+                    }
+                }
+                if *i >= args.len() {
+                    return Err(errors::SYNTAX.to_string());
+                }
+                if opt == "MAXLEN" {
+                    let len: usize = std::str::from_utf8(&args[*i])
+                        .map_err(|_| errors::NOT_INTEGER)?
+                        .parse()
+                        .map_err(|_| errors::NOT_INTEGER)?;
+                    self.maxlen = Some(len);
+                } else {
+                    let id_str = std::str::from_utf8(&args[*i])
+                        .map_err(|_| "Invalid stream ID specified as stream command argument")?;
+                    self.minid = Some(
+                        crate::table::StreamId::parse_exact(id_str).map_err(|e| e.to_string())?,
+                    );
+                }
+                *i += 1;
+            }
+            "LIMIT" => {
+                if *i + 1 >= args.len() {
+                    return Err(errors::SYNTAX.to_string());
+                }
+                let l_str = std::str::from_utf8(&args[*i + 1]).map_err(|_| errors::NOT_INTEGER)?;
+                let l: i64 = l_str.parse().map_err(|_| errors::NOT_INTEGER)?;
+                if l < 0 {
+                    return Err("ERR The LIMIT argument must be >= 0.".to_string());
+                }
+                self.limit = Some(l as usize);
+                *i += 2;
+            }
+            "ACKED" | "DELREF" | "KEEPREF" => {
+                if self.trim_strategy_seen {
+                    return Err(errors::SYNTAX.to_string());
+                }
+                self.trim_strategy = match opt {
+                    "ACKED" => crate::table::StreamTrimStrategy::Acked,
+                    "DELREF" => crate::table::StreamTrimStrategy::DelRef,
+                    _ => crate::table::StreamTrimStrategy::KeepRef,
+                };
+                self.trim_strategy_seen = true;
+                *i += 1;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// LIMIT needs a trimming strategy and `~`.
+    fn check(&self) -> Result<(), String> {
+        if self.limit.is_some() && self.maxlen.is_none() && self.minid.is_none() {
+            return Err(
+                "syntax error, LIMIT cannot be used without specifying a trimming strategy"
+                    .to_string(),
+            );
+        }
+        if self.limit.is_some() && !self.approx {
+            return Err(
+                "syntax error, LIMIT cannot be used without the special ~ option".to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
 pub(in crate::resp) fn parse_xadd(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 4, "xadd")?;
     let key = args[1].clone();
     let mut nomkstream = false;
-    let mut maxlen = None;
-    let mut minid = None;
-    let mut approx = false;
-    let mut limit = None;
-    let mut limit_seen = false;
-    let mut trim_strategy = crate::table::StreamTrimStrategy::KeepRef;
-    let mut trim_strategy_seen = false;
+    let mut trim = StreamTrimOpts::new();
     let mut idmp = None;
     let mut i = 2;
     while i < args.len() {
@@ -18,83 +112,6 @@ pub(in crate::resp) fn parse_xadd(args: Vec<Bytes>) -> Result<Option<Command>, S
         match opt.as_str() {
             "NOMKSTREAM" => {
                 nomkstream = true;
-                i += 1;
-            }
-            "MAXLEN" => {
-                i += 1;
-                if i < args.len() {
-                    if args[i].as_ref() == b"=" {
-                        i += 1;
-                    } else if args[i].as_ref() == b"~" {
-                        approx = true;
-                        i += 1;
-                    }
-                }
-                if i >= args.len() {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                let len: usize = std::str::from_utf8(&args[i])
-                    .map_err(|_| errors::NOT_INTEGER)?
-                    .parse()
-                    .map_err(|_| errors::NOT_INTEGER)?;
-                maxlen = Some(len);
-                i += 1;
-            }
-            "MINID" => {
-                i += 1;
-                if i < args.len() {
-                    if args[i].as_ref() == b"=" {
-                        i += 1;
-                    } else if args[i].as_ref() == b"~" {
-                        approx = true;
-                        i += 1;
-                    }
-                }
-                if i >= args.len() {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                let id_str = std::str::from_utf8(&args[i])
-                    .map_err(|_| "Invalid stream ID specified as stream command argument")?;
-                let parsed_id =
-                    crate::table::StreamId::parse_exact(id_str).map_err(|e| e.to_string())?;
-                minid = Some(parsed_id);
-                i += 1;
-            }
-            "LIMIT" => {
-                if i + 1 >= args.len() {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                let l_str = std::str::from_utf8(&args[i + 1]).map_err(|_| errors::NOT_INTEGER)?;
-                let l: i64 = l_str.parse().map_err(|_| errors::NOT_INTEGER)?;
-                if l < 0 {
-                    return Err("ERR The LIMIT argument must be >= 0.".to_string());
-                }
-                limit = Some(l as usize);
-                limit_seen = true;
-                i += 2;
-            }
-            "ACKED" => {
-                if trim_strategy_seen {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                trim_strategy = crate::table::StreamTrimStrategy::Acked;
-                trim_strategy_seen = true;
-                i += 1;
-            }
-            "DELREF" => {
-                if trim_strategy_seen {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                trim_strategy = crate::table::StreamTrimStrategy::DelRef;
-                trim_strategy_seen = true;
-                i += 1;
-            }
-            "KEEPREF" => {
-                if trim_strategy_seen {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                trim_strategy = crate::table::StreamTrimStrategy::KeepRef;
-                trim_strategy_seen = true;
                 i += 1;
             }
             "IDMP" => {
@@ -129,17 +146,14 @@ pub(in crate::resp) fn parse_xadd(args: Vec<Bytes>) -> Result<Option<Command>, S
                 idmp = Some(crate::table::StreamIdmpOption::Auto { producer });
                 i += 2;
             }
-            _ => break,
+            other => {
+                if !trim.take_option(other, &args, &mut i)? {
+                    break;
+                }
+            }
         }
     }
-    if limit_seen && maxlen.is_none() && minid.is_none() {
-        return Err(
-            "syntax error, LIMIT cannot be used without specifying a trimming strategy".to_string(),
-        );
-    }
-    if limit_seen && !approx {
-        return Err("syntax error, LIMIT cannot be used without the special ~ option".to_string());
-    }
+    trim.check()?;
     if i >= args.len() {
         return Err(arity_error("xadd"));
     }
@@ -162,14 +176,14 @@ pub(in crate::resp) fn parse_xadd(args: Vec<Bytes>) -> Result<Option<Command>, S
     Ok(Some(Command::Xadd {
         key,
         nomkstream,
-        maxlen,
-        minid,
-        approx,
-        trim_strategy,
+        maxlen: trim.maxlen,
+        minid: trim.minid,
+        approx: trim.approx,
+        trim_strategy: trim.trim_strategy,
         idmp: idmp.map(Box::new),
         id,
         fields,
-        limit,
+        limit: trim.limit,
     }))
 }
 
@@ -342,114 +356,22 @@ pub(in crate::resp) fn parse_xdel(args: Vec<Bytes>) -> Result<Option<Command>, S
 pub(in crate::resp) fn parse_xtrim(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 4, "xtrim")?;
     let key = args[1].clone();
-    let mut maxlen = None;
-    let mut minid = None;
-    let mut approx = false;
-    let mut limit = None;
-    let mut limit_seen = false;
-    let mut trim_strategy = crate::table::StreamTrimStrategy::KeepRef;
-    let mut trim_strategy_seen = false;
+    let mut trim = StreamTrimOpts::new();
     let mut i = 2;
     while i < args.len() {
         let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
-        match opt.as_str() {
-            "MAXLEN" => {
-                i += 1;
-                if i < args.len() {
-                    if args[i].as_ref() == b"=" {
-                        i += 1;
-                    } else if args[i].as_ref() == b"~" {
-                        approx = true;
-                        i += 1;
-                    }
-                }
-                if i >= args.len() {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                let len: usize = std::str::from_utf8(&args[i])
-                    .map_err(|_| errors::NOT_INTEGER)?
-                    .parse()
-                    .map_err(|_| errors::NOT_INTEGER)?;
-                maxlen = Some(len);
-                i += 1;
-            }
-            "MINID" => {
-                i += 1;
-                if i < args.len() {
-                    if args[i].as_ref() == b"=" {
-                        i += 1;
-                    } else if args[i].as_ref() == b"~" {
-                        approx = true;
-                        i += 1;
-                    }
-                }
-                if i >= args.len() {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                let id_str = std::str::from_utf8(&args[i])
-                    .map_err(|_| "Invalid stream ID specified as stream command argument")?;
-                let parsed_id =
-                    crate::table::StreamId::parse_exact(id_str).map_err(|e| e.to_string())?;
-                minid = Some(parsed_id);
-                i += 1;
-            }
-            "LIMIT" => {
-                if i + 1 >= args.len() {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                let l_str = std::str::from_utf8(&args[i + 1]).map_err(|_| errors::NOT_INTEGER)?;
-                let l: i64 = l_str.parse().map_err(|_| errors::NOT_INTEGER)?;
-                if l < 0 {
-                    return Err("ERR The LIMIT argument must be >= 0.".to_string());
-                }
-                limit = Some(l as usize);
-                limit_seen = true;
-                i += 2;
-            }
-            "ACKED" => {
-                if trim_strategy_seen {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                trim_strategy = crate::table::StreamTrimStrategy::Acked;
-                trim_strategy_seen = true;
-                i += 1;
-            }
-            "DELREF" => {
-                if trim_strategy_seen {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                trim_strategy = crate::table::StreamTrimStrategy::DelRef;
-                trim_strategy_seen = true;
-                i += 1;
-            }
-            "KEEPREF" => {
-                if trim_strategy_seen {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                trim_strategy = crate::table::StreamTrimStrategy::KeepRef;
-                trim_strategy_seen = true;
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
+        if !trim.take_option(&opt, &args, &mut i)? {
+            i += 1;
         }
     }
-    if limit_seen && maxlen.is_none() && minid.is_none() {
-        return Err(
-            "syntax error, LIMIT cannot be used without specifying a trimming strategy".to_string(),
-        );
-    }
-    if limit_seen && !approx {
-        return Err("syntax error, LIMIT cannot be used without the special ~ option".to_string());
-    }
+    trim.check()?;
     Ok(Some(Command::Xtrim {
         key,
-        maxlen,
-        minid,
-        approx,
-        trim_strategy,
-        limit,
+        maxlen: trim.maxlen,
+        minid: trim.minid,
+        approx: trim.approx,
+        trim_strategy: trim.trim_strategy,
+        limit: trim.limit,
     }))
 }
 
