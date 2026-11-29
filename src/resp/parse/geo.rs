@@ -75,24 +75,111 @@ pub(in crate::resp) fn parse_geodist(args: Vec<Bytes>) -> Result<Option<Command>
     Ok(Some(Command::Geodist { key, m1, m2, unit }))
 }
 
+/// The options GEORADIUS and GEORADIUSBYMEMBER share: everything after
+/// the center, radius and unit.
+struct GeoRadiusOpts {
+    withcoord: bool,
+    withdist: bool,
+    withhash: bool,
+    count: Option<usize>,
+    any: bool,
+    asc: Option<bool>,
+    store: Option<Bytes>,
+    storedist: Option<Bytes>,
+}
+
+/// A radius and its unit (`args[i]`, `args[i + 1]`).
+fn geo_radius(args: &[Bytes], i: usize) -> Result<(f64, crate::geo::GeoUnit), String> {
+    let radius = geo_float(&args[i])?;
+    if radius < 0.0 {
+        return Err("radius cannot be negative".to_string());
+    }
+    Ok((
+        radius,
+        crate::geo::GeoUnit::parse(&String::from_utf8_lossy(&args[i + 1]))?,
+    ))
+}
+
+/// COUNT's argument at `args[*idx + 1]`, and a following ANY; leaves
+/// `*idx` on the last argument taken.
+fn geo_count(args: &[Bytes], idx: &mut usize, any: &mut bool) -> Result<usize, String> {
+    if *idx + 1 >= args.len() {
+        return Err(errors::SYNTAX.to_string());
+    }
+    *idx += 1;
+    let c: usize = std::str::from_utf8(&args[*idx])
+        .map_err(|_| errors::NOT_INTEGER)?
+        .parse()
+        .map_err(|_| errors::NOT_INTEGER)?;
+    if c == 0 {
+        return Err("COUNT must be > 0".to_string());
+    }
+    if *idx + 1 < args.len() && args[*idx + 1].eq_ignore_ascii_case(b"ANY") {
+        *any = true;
+        *idx += 1;
+    }
+    Ok(c)
+}
+
+/// Parses `args[start..]` as GEORADIUS / GEORADIUSBYMEMBER options; the
+/// `_RO` forms (`read_only`) refuse STORE and STOREDIST.
+fn parse_georadius_opts(
+    args: &[Bytes],
+    start: usize,
+    read_only: bool,
+) -> Result<GeoRadiusOpts, String> {
+    let mut o = GeoRadiusOpts {
+        withcoord: false,
+        withdist: false,
+        withhash: false,
+        count: None,
+        any: false,
+        asc: None,
+        store: None,
+        storedist: None,
+    };
+    let mut idx = start;
+    while idx < args.len() {
+        let opt = String::from_utf8_lossy(&args[idx]).to_uppercase();
+        match opt.as_str() {
+            "WITHCOORD" => o.withcoord = true,
+            "WITHDIST" => o.withdist = true,
+            "WITHHASH" => o.withhash = true,
+            "ANY" => o.any = true,
+            "ASC" => o.asc = Some(true),
+            "DESC" => o.asc = Some(false),
+            "COUNT" => o.count = Some(geo_count(args, &mut idx, &mut o.any)?),
+            "STORE" | "STOREDIST" => {
+                if read_only || idx + 1 >= args.len() {
+                    return Err(errors::SYNTAX.to_string());
+                }
+                idx += 1;
+                let target = Some(args[idx].clone());
+                if opt == "STORE" {
+                    o.store = target;
+                } else {
+                    o.storedist = target;
+                }
+            }
+            _ => return Err(errors::SYNTAX.to_string()),
+        }
+        idx += 1;
+    }
+    if o.any && o.count.is_none() {
+        return Err("the ANY argument requires COUNT argument".to_string());
+    }
+    if (o.store.is_some() || o.storedist.is_some()) && (o.withdist || o.withhash || o.withcoord) {
+        return Err("STORE option in GEORADIUS is not compatible with WITHDIST, WITHHASH and WITHCOORD options".to_string());
+    }
+    Ok(o)
+}
+
 pub(in crate::resp) fn parse_georadius(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     let is_ro = args[0].eq_ignore_ascii_case(b"GEORADIUS_RO");
-    if args.len() < 6 {
-        return Err(arity_error(if is_ro {
-            "georadius_ro"
-        } else {
-            "georadius"
-        }));
-    }
+    arity_min(&args, 6, if is_ro { "georadius_ro" } else { "georadius" })?;
     let key = args[1].clone();
-    let lon: f64 = std::str::from_utf8(&args[2])
-        .map_err(|_| errors::NOT_FLOAT)?
-        .parse()
-        .map_err(|_| errors::NOT_FLOAT)?;
-    let lat: f64 = std::str::from_utf8(&args[3])
-        .map_err(|_| errors::NOT_FLOAT)?
-        .parse()
-        .map_err(|_| errors::NOT_FLOAT)?;
+    let lon = geo_float(&args[2])?;
+    let lat = geo_float(&args[3])?;
     if lon < crate::geo::GEO_LON_MIN
         || lon > crate::geo::GEO_LON_MAX
         || lat < crate::geo::GEO_LAT_MIN
@@ -103,88 +190,22 @@ pub(in crate::resp) fn parse_georadius(args: Vec<Bytes>) -> Result<Option<Comman
             lon, lat
         ));
     }
-    let radius: f64 = std::str::from_utf8(&args[4])
-        .map_err(|_| errors::NOT_FLOAT)?
-        .parse()
-        .map_err(|_| errors::NOT_FLOAT)?;
-    if radius < 0.0 {
-        return Err("radius cannot be negative".to_string());
-    }
-    let unit = crate::geo::GeoUnit::parse(&String::from_utf8_lossy(&args[5]))?;
-    let mut withcoord = false;
-    let mut withdist = false;
-    let mut withhash = false;
-    let mut any = false;
-    let mut count = None;
-    let mut asc = None;
-    let mut store = None;
-    let mut storedist = None;
-    let mut idx = 6;
-    while idx < args.len() {
-        let opt = String::from_utf8_lossy(&args[idx]).to_uppercase();
-        match opt.as_str() {
-            "WITHCOORD" => withcoord = true,
-            "WITHDIST" => withdist = true,
-            "WITHHASH" => withhash = true,
-            "ANY" => any = true,
-            "ASC" => asc = Some(true),
-            "DESC" => asc = Some(false),
-            "COUNT" => {
-                if idx + 1 >= args.len() {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                idx += 1;
-                let c: usize = std::str::from_utf8(&args[idx])
-                    .map_err(|_| errors::NOT_INTEGER)?
-                    .parse()
-                    .map_err(|_| errors::NOT_INTEGER)?;
-                if c == 0 {
-                    return Err("COUNT must be > 0".to_string());
-                }
-                count = Some(c);
-                if idx + 1 < args.len() && args[idx + 1].eq_ignore_ascii_case(b"ANY") {
-                    any = true;
-                    idx += 1;
-                }
-            }
-            "STORE" => {
-                if is_ro || idx + 1 >= args.len() {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                idx += 1;
-                store = Some(args[idx].clone());
-            }
-            "STOREDIST" => {
-                if is_ro || idx + 1 >= args.len() {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                idx += 1;
-                storedist = Some(args[idx].clone());
-            }
-            _ => return Err(errors::SYNTAX.to_string()),
-        }
-        idx += 1;
-    }
-    if any && count.is_none() {
-        return Err("the ANY argument requires COUNT argument".to_string());
-    }
-    if (store.is_some() || storedist.is_some()) && (withdist || withhash || withcoord) {
-        return Err("STORE option in GEORADIUS is not compatible with WITHDIST, WITHHASH and WITHCOORD options".to_string());
-    }
+    let (radius, unit) = geo_radius(&args, 4)?;
+    let o = parse_georadius_opts(&args, 6, is_ro)?;
     Ok(Some(Command::Georadius {
         key,
         lon,
         lat,
         radius,
         unit,
-        withcoord,
-        withdist,
-        withhash,
-        count,
-        any,
-        asc,
-        store,
-        storedist,
+        withcoord: o.withcoord,
+        withdist: o.withdist,
+        withhash: o.withhash,
+        count: o.count,
+        any: o.any,
+        asc: o.asc,
+        store: o.store,
+        storedist: o.storedist,
     }))
 }
 
@@ -192,99 +213,32 @@ pub(in crate::resp) fn parse_georadiusbymember(
     args: Vec<Bytes>,
 ) -> Result<Option<Command>, String> {
     let is_ro = args[0].eq_ignore_ascii_case(b"GEORADIUSBYMEMBER_RO");
-    if args.len() < 5 {
-        return Err(format!(
-            "wrong number of arguments for '{}' command",
-            if is_ro {
-                "georadiusbymember_ro"
-            } else {
-                "georadiusbymember"
-            }
-        ));
-    }
+    arity_min(
+        &args,
+        5,
+        if is_ro {
+            "georadiusbymember_ro"
+        } else {
+            "georadiusbymember"
+        },
+    )?;
     let key = args[1].clone();
     let member = args[2].clone();
-    let radius: f64 = std::str::from_utf8(&args[3])
-        .map_err(|_| errors::NOT_FLOAT)?
-        .parse()
-        .map_err(|_| errors::NOT_FLOAT)?;
-    if radius < 0.0 {
-        return Err("radius cannot be negative".to_string());
-    }
-    let unit = crate::geo::GeoUnit::parse(&String::from_utf8_lossy(&args[4]))?;
-    let mut withcoord = false;
-    let mut withdist = false;
-    let mut withhash = false;
-    let mut any = false;
-    let mut count = None;
-    let mut asc = None;
-    let mut store = None;
-    let mut storedist = None;
-    let mut idx = 5;
-    while idx < args.len() {
-        let opt = String::from_utf8_lossy(&args[idx]).to_uppercase();
-        match opt.as_str() {
-            "WITHCOORD" => withcoord = true,
-            "WITHDIST" => withdist = true,
-            "WITHHASH" => withhash = true,
-            "ANY" => any = true,
-            "ASC" => asc = Some(true),
-            "DESC" => asc = Some(false),
-            "COUNT" => {
-                if idx + 1 >= args.len() {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                idx += 1;
-                let c: usize = std::str::from_utf8(&args[idx])
-                    .map_err(|_| errors::NOT_INTEGER)?
-                    .parse()
-                    .map_err(|_| errors::NOT_INTEGER)?;
-                if c == 0 {
-                    return Err("COUNT must be > 0".to_string());
-                }
-                count = Some(c);
-                if idx + 1 < args.len() && args[idx + 1].eq_ignore_ascii_case(b"ANY") {
-                    any = true;
-                    idx += 1;
-                }
-            }
-            "STORE" => {
-                if is_ro || idx + 1 >= args.len() {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                idx += 1;
-                store = Some(args[idx].clone());
-            }
-            "STOREDIST" => {
-                if is_ro || idx + 1 >= args.len() {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                idx += 1;
-                storedist = Some(args[idx].clone());
-            }
-            _ => return Err(errors::SYNTAX.to_string()),
-        }
-        idx += 1;
-    }
-    if any && count.is_none() {
-        return Err("the ANY argument requires COUNT argument".to_string());
-    }
-    if (store.is_some() || storedist.is_some()) && (withdist || withhash || withcoord) {
-        return Err("STORE option in GEORADIUS is not compatible with WITHDIST, WITHHASH and WITHCOORD options".to_string());
-    }
+    let (radius, unit) = geo_radius(&args, 3)?;
+    let o = parse_georadius_opts(&args, 5, is_ro)?;
     Ok(Some(Command::Georadiusbymember {
         key,
         member,
         radius,
         unit,
-        withcoord,
-        withdist,
-        withhash,
-        count,
-        any,
-        asc,
-        store,
-        storedist,
+        withcoord: o.withcoord,
+        withdist: o.withdist,
+        withhash: o.withhash,
+        count: o.count,
+        any: o.any,
+        asc: o.asc,
+        store: o.store,
+        storedist: o.storedist,
     }))
 }
 
@@ -358,13 +312,8 @@ fn parse_geosearch_opts(
                 if o.by_box.is_some() || o.by_radius.is_some() || idx + 2 >= args.len() {
                     return Err(errors::SYNTAX.to_string());
                 }
-                let rad = geo_float(&args[idx + 1])?;
-                if rad < 0.0 {
-                    return Err("radius cannot be negative".to_string());
-                }
-                let u = crate::geo::GeoUnit::parse(&String::from_utf8_lossy(&args[idx + 2]))?;
+                o.by_radius = Some(geo_radius(args, idx + 1)?);
                 idx += 2;
-                o.by_radius = Some((rad, u));
             }
             "BYBOX" => {
                 if o.by_radius.is_some() || o.by_box.is_some() || idx + 3 >= args.len() {
@@ -382,24 +331,7 @@ fn parse_geosearch_opts(
             "ASC" => o.asc = Some(true),
             "DESC" => o.asc = Some(false),
             "ANY" => o.any = true,
-            "COUNT" => {
-                if idx + 1 >= args.len() {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                idx += 1;
-                let c: usize = std::str::from_utf8(&args[idx])
-                    .map_err(|_| errors::NOT_INTEGER)?
-                    .parse()
-                    .map_err(|_| errors::NOT_INTEGER)?;
-                if c == 0 {
-                    return Err("COUNT must be > 0".to_string());
-                }
-                o.count = Some(c);
-                if idx + 1 < args.len() && args[idx + 1].eq_ignore_ascii_case(b"ANY") {
-                    o.any = true;
-                    idx += 1;
-                }
-            }
+            "COUNT" => o.count = Some(geo_count(args, &mut idx, &mut o.any)?),
             other => {
                 if !extra(other)? {
                     return Err(errors::SYNTAX.to_string());
