@@ -4581,95 +4581,12 @@ pub(super) async fn execute_command_inner(
             where_from,
             count,
         } => {
-            let mut popped: Option<(Bytes, Vec<Bytes>)> = None;
-            for k in &keys {
-                let target = router.target_shard(k);
-                if target == router.shard_id {
-                    let mut db = router.local_db.borrow_mut();
-                    if !db.exists(k) {
-                        continue;
-                    }
-                    let res = match where_from {
-                        crate::table::ListDirection::Left => db.lpop(k, count),
-                        crate::table::ListDirection::Right => db.rpop(k, count),
-                    };
-                    match res {
-                        Ok(vals) => {
-                            if !vals.is_empty() {
-                                let rep_cmd = match where_from {
-                                    crate::table::ListDirection::Left => Command::Lpop {
-                                        key: k.clone(),
-                                        count: Some(vals.len()),
-                                    },
-                                    crate::table::ListDirection::Right => Command::Rpop {
-                                        key: k.clone(),
-                                        count: Some(vals.len()),
-                                    },
-                                };
-                                if let Some(bytes) = crate::aof::command_to_resp(&rep_cmd) {
-                                    if let Some(aof_w) = &router.aof() {
-                                        aof_w.borrow_mut().append(&bytes);
-                                    }
-                                    if crate::replication::has_connected_replicas(router.base_port) {
-                                        crate::replication::propagate_shard_bytes(
-                                            router.base_port,
-                                            router.shard_id,
-                                            &bytes,
-                                        );
-                                    }
-                                }
-                                popped = Some((k.clone(), vals));
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            write_resp_err(out, err);
-                            return false;
-                        }
-                    }
-                } else {
-                    let remote_cmd = match where_from {
-                        crate::table::ListDirection::Left => Command::Lpop {
-                            key: k.clone(),
-                            count: Some(count),
-                        },
-                        crate::table::ListDirection::Right => Command::Rpop {
-                            key: k.clone(),
-                            count: Some(count),
-                        },
-                    };
-                    let remote_res = router.execute_remote(target, remote_cmd).await;
-                    if remote_res.starts_with(b"-WRONGTYPE") {
-                        out.extend_from_slice(&remote_res);
-                        return false;
-                    }
-                    if remote_res.starts_with(b"*")
-                        && !remote_res.starts_with(b"*-1")
-                        && !remote_res.starts_with(b"*0")
-                        && let Some(vals) = parse_array_from_resp(&remote_res)
-                        && !vals.is_empty()
-                    {
-                        popped = Some((k.clone(), vals));
-                        break;
-                    }
-                }
-            }
-
+            let popped = match lmpop_first_nonempty(router, &keys, where_from, count, out).await {
+                Ok(p) => p,
+                Err(()) => return false,
+            };
             if let Some((k, vals)) = popped {
-                out.extend_from_slice(b"*2\r\n$");
-                out.extend_from_slice(k.len().to_string().as_bytes());
-                out.extend_from_slice(b"\r\n");
-                out.extend_from_slice(&k);
-                out.extend_from_slice(b"\r\n*");
-                out.extend_from_slice(vals.len().to_string().as_bytes());
-                out.extend_from_slice(b"\r\n");
-                for v in &vals {
-                    out.extend_from_slice(b"$");
-                    out.extend_from_slice(v.len().to_string().as_bytes());
-                    out.extend_from_slice(b"\r\n");
-                    out.extend_from_slice(v);
-                    out.extend_from_slice(b"\r\n");
-                }
+                write_key_and_values(out, &k, &vals);
             } else {
                 write_resp_null_array(out);
             }
@@ -4681,95 +4598,12 @@ pub(super) async fn execute_command_inner(
             where_from,
             count,
         } => {
-            let mut popped: Option<(Bytes, Vec<Bytes>)> = None;
-            for k in &keys {
-                let target = router.target_shard(k);
-                if target == router.shard_id {
-                    let mut db = router.local_db.borrow_mut();
-                    if !db.exists(k) {
-                        continue;
-                    }
-                    let res = match where_from {
-                        crate::table::ListDirection::Left => db.lpop(k, count),
-                        crate::table::ListDirection::Right => db.rpop(k, count),
-                    };
-                    match res {
-                        Ok(vals) => {
-                            if !vals.is_empty() {
-                                let rep_cmd = match where_from {
-                                    crate::table::ListDirection::Left => Command::Lpop {
-                                        key: k.clone(),
-                                        count: Some(vals.len()),
-                                    },
-                                    crate::table::ListDirection::Right => Command::Rpop {
-                                        key: k.clone(),
-                                        count: Some(vals.len()),
-                                    },
-                                };
-                                if let Some(bytes) = crate::aof::command_to_resp(&rep_cmd) {
-                                    if let Some(aof_w) = &router.aof() {
-                                        aof_w.borrow_mut().append(&bytes);
-                                    }
-                                    if crate::replication::has_connected_replicas(router.base_port) {
-                                        crate::replication::propagate_shard_bytes(
-                                            router.base_port,
-                                            router.shard_id,
-                                            &bytes,
-                                        );
-                                    }
-                                }
-                                popped = Some((k.clone(), vals));
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            write_resp_err(out, err);
-                            return false;
-                        }
-                    }
-                } else {
-                    let remote_cmd = match where_from {
-                        crate::table::ListDirection::Left => Command::Lpop {
-                            key: k.clone(),
-                            count: Some(count),
-                        },
-                        crate::table::ListDirection::Right => Command::Rpop {
-                            key: k.clone(),
-                            count: Some(count),
-                        },
-                    };
-                    let remote_res = router.execute_remote(target, remote_cmd).await;
-                    if remote_res.starts_with(b"-WRONGTYPE") {
-                        out.extend_from_slice(&remote_res);
-                        return false;
-                    }
-                    if remote_res.starts_with(b"*")
-                        && !remote_res.starts_with(b"*-1")
-                        && !remote_res.starts_with(b"*0")
-                        && let Some(vals) = parse_array_from_resp(&remote_res)
-                        && !vals.is_empty()
-                    {
-                        popped = Some((k.clone(), vals));
-                        break;
-                    }
-                }
-            }
-
+            let popped = match lmpop_first_nonempty(router, &keys, where_from, count, out).await {
+                Ok(p) => p,
+                Err(()) => return false,
+            };
             if let Some((k, vals)) = popped {
-                out.extend_from_slice(b"*2\r\n$");
-                out.extend_from_slice(k.len().to_string().as_bytes());
-                out.extend_from_slice(b"\r\n");
-                out.extend_from_slice(&k);
-                out.extend_from_slice(b"\r\n*");
-                out.extend_from_slice(vals.len().to_string().as_bytes());
-                out.extend_from_slice(b"\r\n");
-                for v in &vals {
-                    out.extend_from_slice(b"$");
-                    out.extend_from_slice(v.len().to_string().as_bytes());
-                    out.extend_from_slice(b"\r\n");
-                    out.extend_from_slice(v);
-                    out.extend_from_slice(b"\r\n");
-                }
+                write_key_and_values(out, &k, &vals);
                 return false;
             }
 
@@ -8479,4 +8313,105 @@ pub(super) async fn execute_command_inner(
         record_reply_error_stat(out, error_stat_start, cmd_stat_guard.name);
     }
     ret
+}
+
+/// LMPOP / BLMPOP: pops up to `count` items from the first of `keys` that
+/// holds a non-empty list (logging it as the LPOP / RPOP of what was
+/// popped). `Err` when an error reply was written to `out`.
+async fn lmpop_first_nonempty(
+    router: &Router,
+    keys: &[Bytes],
+    where_from: crate::table::ListDirection,
+    count: usize,
+    out: &mut Vec<u8>,
+) -> Result<Option<(Bytes, Vec<Bytes>)>, ()> {
+    for k in keys {
+        let target = router.target_shard(k);
+        if target == router.shard_id {
+            let mut db = router.local_db.borrow_mut();
+            if !db.exists(k) {
+                continue;
+            }
+            let res = match where_from {
+                crate::table::ListDirection::Left => db.lpop(k, count),
+                crate::table::ListDirection::Right => db.rpop(k, count),
+            };
+            match res {
+                Ok(vals) => {
+                    if !vals.is_empty() {
+                        let rep_cmd = match where_from {
+                            crate::table::ListDirection::Left => Command::Lpop {
+                                key: k.clone(),
+                                count: Some(vals.len()),
+                            },
+                            crate::table::ListDirection::Right => Command::Rpop {
+                                key: k.clone(),
+                                count: Some(vals.len()),
+                            },
+                        };
+                        if let Some(bytes) = crate::aof::command_to_resp(&rep_cmd) {
+                            if let Some(aof_w) = &router.aof() {
+                                aof_w.borrow_mut().append(&bytes);
+                            }
+                            if crate::replication::has_connected_replicas(router.base_port) {
+                                crate::replication::propagate_shard_bytes(
+                                    router.base_port,
+                                    router.shard_id,
+                                    &bytes,
+                                );
+                            }
+                        }
+                        return Ok(Some((k.clone(), vals)));
+                    }
+                }
+                Err(err) => {
+                    write_resp_err(out, err);
+                    return Err(());
+                }
+            }
+        } else {
+            let remote_cmd = match where_from {
+                crate::table::ListDirection::Left => Command::Lpop {
+                    key: k.clone(),
+                    count: Some(count),
+                },
+                crate::table::ListDirection::Right => Command::Rpop {
+                    key: k.clone(),
+                    count: Some(count),
+                },
+            };
+            let remote_res = router.execute_remote(target, remote_cmd).await;
+            if remote_res.starts_with(b"-WRONGTYPE") {
+                out.extend_from_slice(&remote_res);
+                return Err(());
+            }
+            if remote_res.starts_with(b"*")
+                && !remote_res.starts_with(b"*-1")
+                && !remote_res.starts_with(b"*0")
+                && let Some(vals) = parse_array_from_resp(&remote_res)
+                && !vals.is_empty()
+            {
+                return Ok(Some((k.clone(), vals)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The `[key, [value, ...]]` reply of LMPOP / BLMPOP.
+fn write_key_and_values(out: &mut Vec<u8>, k: &[u8], vals: &[Bytes]) {
+    out.extend_from_slice(b"*2\r\n$");
+    out.extend_from_slice(k.len().to_string().as_bytes());
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(k);
+    out.extend_from_slice(b"\r\n*");
+    out.extend_from_slice(vals.len().to_string().as_bytes());
+    out.extend_from_slice(b"\r\n");
+    for v in vals {
+        out.extend_from_slice(b"$");
+        out.extend_from_slice(v.len().to_string().as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(v);
+        out.extend_from_slice(b"\r\n");
+    }
 }
