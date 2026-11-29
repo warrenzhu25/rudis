@@ -6487,7 +6487,10 @@ fn test_atomic_slot_migration_dumps_in_steps_under_writes_e2e() {
         })
     };
     thread::sleep(Duration::from_millis(200));
-    let task = cmd(b, &["CLUSTER", "MIGRATION", "IMPORT", "0", "8191"]);
+    // Half of a's slots: a node left with none becomes a replica of the
+    // node that took them (cluster-allow-replica-migration) and then
+    // answers -LOADING while it syncs, which the prober would see.
+    let task = cmd(b, &["CLUSTER", "MIGRATION", "IMPORT", "0", "4095"]);
     let task_id = task.lines().nth(1).unwrap_or_default().to_string();
     assert_eq!(task_id.len(), 40, "{task}");
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
