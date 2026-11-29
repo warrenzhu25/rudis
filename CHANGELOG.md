@@ -25,6 +25,9 @@ or the persistence format; such changes are called out under **Breaking**.
 
 ### Fixed
 
+- `FT.ALTER ... SCHEMA ADD` checks vector fields as `FT.CREATE` does (algorithm, `DIM` > 0, a known
+  `DISTANCE_METRIC` and `TYPE`, all three required); it took bad or missing values and used
+  defaults.
 - A CONFIG SET of `maxmemory-policy` or `appendfsync` with a rejected value containing CR/LF
   replied an error followed by whatever came after the line break, as an extra reply, putting the
   client out of step with the server; the value is now quoted with CR/LF as spaces.
