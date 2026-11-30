@@ -259,7 +259,7 @@ pub(super) fn exec_lpos(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> b
                     write_resp_null(out);
                 }
             } else {
-                out.extend_from_slice(format!("*{}\r\n", indices.len()).as_bytes());
+                write_resp_array_header(out, indices.len());
                 for idx in indices {
                     write_resp_integer(out, idx as i64);
                 }

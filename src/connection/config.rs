@@ -1156,8 +1156,8 @@ pub(super) fn write_config_get_reply(router: &Router, patterns: &[Bytes], out: &
 
     write_resp_map_len(out, matched.len());
     for (k, v) in matched {
-        out.extend_from_slice(format!("${}\r\n{}\r\n", k.len(), k).as_bytes());
-        out.extend_from_slice(format!("${}\r\n{}\r\n", v.len(), v).as_bytes());
+        write_resp_bulk(out, k.as_bytes());
+        write_resp_bulk(out, v.as_bytes());
     }
 }
 

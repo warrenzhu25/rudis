@@ -183,14 +183,14 @@ pub(super) fn exec_zpopmin(
                     write_resp_score(out, *s);
                 }
             } else if CURRENT_CLIENT_RESP3.get() {
-                out.extend_from_slice(format!("*{}\r\n", popped.len()).as_bytes());
+                write_resp_array_header(out, popped.len());
                 for (m, s) in &popped {
                     out.extend_from_slice(b"*2\r\n");
                     write_resp_bulk(out, m);
                     write_resp_score(out, *s);
                 }
             } else {
-                out.extend_from_slice(format!("*{}\r\n", popped.len() * 2).as_bytes());
+                write_resp_array_header(out, popped.len() * 2);
                 for (m, s) in &popped {
                     write_resp_bulk(out, m);
                     write_resp_score(out, *s);
@@ -235,14 +235,14 @@ pub(super) fn exec_zpopmax(
                     write_resp_score(out, *s);
                 }
             } else if CURRENT_CLIENT_RESP3.get() {
-                out.extend_from_slice(format!("*{}\r\n", popped.len()).as_bytes());
+                write_resp_array_header(out, popped.len());
                 for (m, s) in &popped {
                     out.extend_from_slice(b"*2\r\n");
                     write_resp_bulk(out, m);
                     write_resp_score(out, *s);
                 }
             } else {
-                out.extend_from_slice(format!("*{}\r\n", popped.len() * 2).as_bytes());
+                write_resp_array_header(out, popped.len() * 2);
                 for (m, s) in &popped {
                     write_resp_bulk(out, m);
                     write_resp_score(out, *s);
@@ -469,7 +469,7 @@ pub(super) fn exec_zmscore(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -
     };
     match db.zmscore(key, members) {
         Ok(scores) => {
-            out.extend_from_slice(format!("*{}\r\n", scores.len()).as_bytes());
+            write_resp_array_header(out, scores.len());
             for s in scores {
                 match s {
                     Some(val) => write_resp_score(out, val),
@@ -507,14 +507,14 @@ pub(super) fn exec_zrandmember(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8
                 }
             } else if *with_scores {
                 if CURRENT_CLIENT_RESP3.get() {
-                    out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+                    write_resp_array_header(out, items.len());
                     for (m, s) in items {
                         out.extend_from_slice(b"*2\r\n");
                         write_resp_bulk(out, &m);
                         write_resp_score(out, s);
                     }
                 } else {
-                    out.extend_from_slice(format!("*{}\r\n", items.len() * 2).as_bytes());
+                    write_resp_array_header(out, items.len() * 2);
                     for (m, s) in items {
                         write_resp_bulk(out, &m);
                         let formatted = format_score(s);
@@ -522,7 +522,7 @@ pub(super) fn exec_zrandmember(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8
                     }
                 }
             } else {
-                out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+                write_resp_array_header(out, items.len());
                 for (m, _) in items {
                     write_resp_bulk(out, &m);
                 }
@@ -661,7 +661,7 @@ pub(super) fn exec_zscan(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> 
             out.extend_from_slice(b"*2\r\n");
             let cur_str = next_cursor.to_string();
             write_resp_bulk(out, cur_str.as_bytes());
-            out.extend_from_slice(format!("*{}\r\n", entries.len() * 2).as_bytes());
+            write_resp_array_header(out, entries.len() * 2);
             for (m, s) in entries {
                 write_resp_bulk(out, &m);
                 let formatted = format_score(s);
@@ -684,21 +684,21 @@ pub(super) fn exec_zscan(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> 
 fn write_zset_items(out: &mut Vec<u8>, items: Vec<(Bytes, f64)>, with_scores: bool) {
     if with_scores {
         if CURRENT_CLIENT_RESP3.get() {
-            out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+            write_resp_array_header(out, items.len());
             for (m, s) in items {
                 out.extend_from_slice(b"*2\r\n");
                 write_resp_bulk(out, &m);
                 write_resp_score(out, s);
             }
         } else {
-            out.extend_from_slice(format!("*{}\r\n", items.len() * 2).as_bytes());
+            write_resp_array_header(out, items.len() * 2);
             for (m, s) in items {
                 write_resp_bulk(out, &m);
                 write_resp_score(out, s);
             }
         }
     } else {
-        out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+        write_resp_array_header(out, items.len());
         for (m, _) in items {
             out.extend_from_slice(format!("${}\r\n", m.len()).as_bytes());
             out.extend_from_slice(&m);

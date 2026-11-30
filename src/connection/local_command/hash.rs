@@ -153,7 +153,7 @@ pub(super) fn exec_hkeys(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> 
     };
     match db.hkeys(key) {
         Ok(keys) => {
-            out.extend_from_slice(format!("*{}\r\n", keys.len()).as_bytes());
+            write_resp_array_header(out, keys.len());
             for k in keys {
                 out.extend_from_slice(format!("${}\r\n", k.len()).as_bytes());
                 out.extend_from_slice(&k);
@@ -173,7 +173,7 @@ pub(super) fn exec_hvals(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> 
     };
     match db.hvals(key) {
         Ok(vals) => {
-            out.extend_from_slice(format!("*{}\r\n", vals.len()).as_bytes());
+            write_resp_array_header(out, vals.len());
             for v in vals {
                 out.extend_from_slice(format!("${}\r\n", v.len()).as_bytes());
                 out.extend_from_slice(&v);
@@ -217,7 +217,7 @@ pub(super) fn exec_hgetdel(
                 changelog.record(cmd);
                 notify_hash_event_then_del(db, key, "hdel", &deleted_fields);
             }
-            out.extend_from_slice(format!("*{}\r\n", vals.len()).as_bytes());
+            write_resp_array_header(out, vals.len());
             for v in vals {
                 match v {
                     Some(val) => {
@@ -328,14 +328,14 @@ pub(super) fn exec_hrandfield(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>
                 }
             } else if *with_values && CURRENT_CLIENT_RESP3.get() {
                 let num_pairs = items.len() / 2;
-                out.extend_from_slice(format!("*{}\r\n", num_pairs).as_bytes());
+                write_resp_array_header(out, num_pairs);
                 for chunk in items.chunks(2) {
                     out.extend_from_slice(b"*2\r\n");
                     write_resp_bulk(out, &chunk[0]);
                     write_resp_bulk(out, &chunk[1]);
                 }
             } else {
-                out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+                write_resp_array_header(out, items.len());
                 for item in items {
                     write_resp_bulk(out, &item);
                 }
@@ -374,7 +374,7 @@ pub(super) fn exec_hscan(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> 
             out.extend_from_slice(b"*2\r\n");
             let cur_str = next_cursor.to_string();
             write_resp_bulk(out, cur_str.as_bytes());
-            out.extend_from_slice(format!("*{}\r\n", entries.len()).as_bytes());
+            write_resp_array_header(out, entries.len());
             for item in entries {
                 write_resp_bulk(out, &item);
             }

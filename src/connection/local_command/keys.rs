@@ -236,7 +236,7 @@ pub(super) fn exec_keys(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> b
         unreachable!()
     };
     let keys = db.keys(pattern);
-    out.extend_from_slice(format!("*{}\r\n", keys.len()).as_bytes());
+    write_resp_array_header(out, keys.len());
     for k in keys {
         out.extend_from_slice(format!("${}\r\n", k.len()).as_bytes());
         out.extend_from_slice(&k);
@@ -719,7 +719,7 @@ pub(super) fn exec_sort(
             out.extend_from_slice(format!(":{}\r\n", count).as_bytes());
         }
     } else {
-        out.extend_from_slice(format!("*{}\r\n", results.len()).as_bytes());
+        write_resp_array_header(out, results.len());
         for res in results {
             match res {
                 Some(b) => write_resp_bulk(out, &b),
@@ -817,9 +817,9 @@ pub(super) fn exec_increx(
             out.extend_from_slice(b"*2\r\n");
             if out_res.is_float {
                 let s_val = out_res.val_float.to_string();
-                out.extend_from_slice(format!("${}\r\n{}\r\n", s_val.len(), s_val).as_bytes());
+                write_resp_bulk(out, s_val.as_bytes());
                 let s_delta = out_res.delta_float.to_string();
-                out.extend_from_slice(format!("${}\r\n{}\r\n", s_delta.len(), s_delta).as_bytes());
+                write_resp_bulk(out, s_delta.as_bytes());
             } else {
                 let s_val = out_res.val_int.to_string();
                 out.extend_from_slice(format!(":{}\r\n", s_val).as_bytes());

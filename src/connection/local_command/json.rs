@@ -252,7 +252,7 @@ pub(super) fn exec_json_obj_keys(cmd: &Command, db: &mut ShardDb, out: &mut Vec<
     };
     match db.json_store.json_objkeys(key, path.as_deref()) {
         Some(keys) => {
-            out.extend_from_slice(format!("*{}\r\n", keys.len()).as_bytes());
+            write_resp_array_header(out, keys.len());
             for k in keys {
                 write_resp_bulk(out, k.as_bytes());
             }

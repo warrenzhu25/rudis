@@ -856,7 +856,7 @@ pub fn command_to_monitor_argv(cmd: &Command) -> Vec<Bytes> {
 
 /// Serialize Slowlog entries into RESP2 format
 pub fn write_slowlog_entries_resp(entries: &[SlowlogEntry], out: &mut Vec<u8>) {
-    out.extend_from_slice(format!("*{}\r\n", entries.len()).as_bytes());
+    crate::connection::write_resp_array_header(out, entries.len());
     for e in entries {
         // Redis 7.2 returns 7 elements: [id, timestamp, duration_us, argv, client_addr, client_name, original_argc]
         out.extend_from_slice(b"*7\r\n");
@@ -867,20 +867,16 @@ pub fn write_slowlog_entries_resp(entries: &[SlowlogEntry], out: &mut Vec<u8>) {
         // 2. Duration (us)
         out.extend_from_slice(format!(":{}\r\n", e.duration_us).as_bytes());
         // 3. Arguments Array
-        out.extend_from_slice(format!("*{}\r\n", e.argv.len()).as_bytes());
+        crate::connection::write_resp_array_header(out, e.argv.len());
         for arg in &e.argv {
             out.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
             out.extend_from_slice(arg);
             out.extend_from_slice(b"\r\n");
         }
         // 4. Client Address
-        out.extend_from_slice(
-            format!("${}\r\n{}\r\n", e.client_addr.len(), e.client_addr).as_bytes(),
-        );
+        crate::connection::write_resp_bulk(out, e.client_addr.as_bytes());
         // 5. Client Name
-        out.extend_from_slice(
-            format!("${}\r\n{}\r\n", e.client_name.len(), e.client_name).as_bytes(),
-        );
+        crate::connection::write_resp_bulk(out, e.client_name.as_bytes());
         // 6. Original Argc
         out.extend_from_slice(format!(":{}\r\n", e.original_argc).as_bytes());
     }
@@ -1108,9 +1104,9 @@ pub fn handle_commandlog(args: &[Bytes], out: &mut Vec<u8>) {
                 "HELP",
                 "    Return top-level help about COMMANDLOG subcommands.",
             ];
-            out.extend_from_slice(format!("*{}\r\n", help_lines.len()).as_bytes());
+            crate::connection::write_resp_array_header(out, help_lines.len());
             for line in help_lines {
-                out.extend_from_slice(format!("${}\r\n{}\r\n", line.len(), line).as_bytes());
+                crate::connection::write_resp_bulk(out, line.as_bytes());
             }
         }
         b"len" => {
@@ -1243,7 +1239,7 @@ pub fn handle_lolwut(args: &[Bytes], out: &mut Vec<u8>) {
          Redis ver. 7.2.4\n",
         version
     );
-    out.extend_from_slice(format!("${}\r\n{}\r\n", body.len(), body).as_bytes());
+    crate::connection::write_resp_bulk(out, body.as_bytes());
 }
 
 /// Executes `SENTINEL ...` on a non-Sentinel server instance, matching Redis/Valkey behavior.

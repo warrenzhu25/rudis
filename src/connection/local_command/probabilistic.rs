@@ -70,7 +70,7 @@ pub(super) fn exec_bf_madd(
         .bloom_filters
         .entry(key.clone())
         .or_insert_with(|| crate::probabilistic::BloomFilter::new(1000, 0.01));
-    out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+    write_resp_array_header(out, items.len());
     let mut any_added = false;
     for it in items {
         let added = bf.add(it);
@@ -107,7 +107,7 @@ pub(super) fn exec_bf_mexists(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>
     let Command::BfMexists { key, items } = cmd else {
         unreachable!()
     };
-    out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+    write_resp_array_header(out, items.len());
     if let Some(bf) = db.probabilistic_store.bloom_filters.get(key) {
         for it in items {
             if bf.contains(it) {
@@ -321,7 +321,7 @@ pub(super) fn exec_cms_incrby(
         .cms_sketches
         .entry(key.clone())
         .or_insert_with(|| crate::probabilistic::CountMinSketch::new(2000, 5));
-    out.extend_from_slice(format!("*{}\r\n", pairs.len()).as_bytes());
+    write_resp_array_header(out, pairs.len());
     for (item, delta) in pairs {
         let count = cms.incr_by(item, *delta);
         write_resp_integer(out, count as i64);
@@ -334,7 +334,7 @@ pub(super) fn exec_cms_query(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>)
     let Command::CmsQuery { key, items } = cmd else {
         unreachable!()
     };
-    out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+    write_resp_array_header(out, items.len());
     if let Some(cms) = db.probabilistic_store.cms_sketches.get(key) {
         for it in items {
             let count = cms.query(it);
@@ -380,7 +380,7 @@ pub(super) fn exec_topk_add(
         .topk_trackers
         .entry(key.clone())
         .or_insert_with(|| crate::probabilistic::TopK::new(50));
-    out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+    write_resp_array_header(out, items.len());
     for it in items {
         if let Some(evicted) = tk.add(it.clone(), 1) {
             write_resp_bulk(out, &evicted);
@@ -396,7 +396,7 @@ pub(super) fn exec_topk_query(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>
     let Command::TopkQuery { key, items } = cmd else {
         unreachable!()
     };
-    out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+    write_resp_array_header(out, items.len());
     if let Some(tk) = db.probabilistic_store.topk_trackers.get(key) {
         for it in items {
             if tk.query(it) {
@@ -419,7 +419,7 @@ pub(super) fn exec_topk_list(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>)
     };
     if let Some(tk) = db.probabilistic_store.topk_trackers.get(key) {
         let items = tk.list();
-        out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+        write_resp_array_header(out, items.len());
         for (item, _) in items {
             write_resp_bulk(out, &item);
         }

@@ -127,7 +127,7 @@ pub(super) fn exec_lcs(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> bo
         }
 
         out.extend_from_slice(b"*4\r\n$7\r\nmatches\r\n");
-        out.extend_from_slice(format!("*{}\r\n", matches.len()).as_bytes());
+        write_resp_array_header(out, matches.len());
         for ((s1_idx, e1_idx), (s2_idx, e2_idx), match_len) in matches {
             if *with_match_len {
                 out.extend_from_slice(

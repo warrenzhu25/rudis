@@ -212,7 +212,7 @@ pub fn write_client_tracking_info(port: u16, client_id: u64, is_resp3: bool, out
     if is_resp3 {
         out.extend_from_slice(format!("~{}\r\n", flags.len()).as_bytes());
     } else {
-        out.extend_from_slice(format!("*{}\r\n", flags.len()).as_bytes());
+        write_resp_array_header(out, flags.len());
     }
     for f in flags {
         write_resp_bulk(out, f.as_bytes());
@@ -220,7 +220,7 @@ pub fn write_client_tracking_info(port: u16, client_id: u64, is_resp3: bool, out
     write_resp_bulk(out, b"redirect");
     write_resp_integer(out, redirect);
     write_resp_bulk(out, b"prefixes");
-    out.extend_from_slice(format!("*{}\r\n", prefixes.len()).as_bytes());
+    write_resp_array_header(out, prefixes.len());
     for p in prefixes {
         write_resp_bulk(out, &p);
     }

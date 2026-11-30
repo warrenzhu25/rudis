@@ -72,7 +72,7 @@ pub(super) fn exec_vquery(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) ->
     };
     let index = String::from_utf8_lossy(key);
     let results = db.vquery(&index, query, *k, *rerank);
-    out.extend_from_slice(format!("*{}\r\n", results.len() * 2).as_bytes());
+    write_resp_array_header(out, results.len() * 2);
     for (elem, dist) in results {
         write_resp_bulk(out, &elem);
         let s = format!("{:.6}", dist);
