@@ -523,12 +523,21 @@ pub(in crate::resp) fn parse_xcfgset(args: Vec<Bytes>) -> Result<Option<Command>
     }))
 }
 
-pub(in crate::resp) fn parse_xdelex(args: Vec<Bytes>) -> Result<Option<Command>, String> {
-    arity_min(&args, 4, "xdelex")?;
-    let key = args[1].clone();
+/// XDELEX / XACKDEL's `[KEEPREF | DELREF | ACKED] IDS numids id ...`,
+/// from `args[start..]`.
+fn parse_stream_ref_ids(
+    args: &[Bytes],
+    start: usize,
+) -> Result<
+    (
+        crate::table::StreamTrimStrategy,
+        Vec<crate::table::StreamId>,
+    ),
+    String,
+> {
     let mut strategy = crate::table::StreamTrimStrategy::KeepRef;
     let mut strategy_seen = false;
-    let mut i = 2;
+    let mut i = start;
     while i < args.len() {
         let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
         match opt.as_str() {
@@ -589,6 +598,13 @@ pub(in crate::resp) fn parse_xdelex(args: Vec<Bytes>) -> Result<Option<Command>,
         let id = crate::table::StreamId::parse_exact(s).map_err(|e| e.to_string())?;
         ids.push(id);
     }
+    Ok((strategy, ids))
+}
+
+pub(in crate::resp) fn parse_xdelex(args: Vec<Bytes>) -> Result<Option<Command>, String> {
+    arity_min(&args, 4, "xdelex")?;
+    let key = args[1].clone();
+    let (strategy, ids) = parse_stream_ref_ids(&args, 2)?;
     Ok(Some(Command::Xdelex { key, strategy, ids }))
 }
 
@@ -596,69 +612,7 @@ pub(in crate::resp) fn parse_xackdel(args: Vec<Bytes>) -> Result<Option<Command>
     arity_min(&args, 4, "xackdel")?;
     let key = args[1].clone();
     let group = args[2].clone();
-    let mut strategy = crate::table::StreamTrimStrategy::KeepRef;
-    let mut strategy_seen = false;
-    let mut i = 3;
-    while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
-        match opt.as_str() {
-            "KEEPREF" => {
-                if strategy_seen {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                strategy = crate::table::StreamTrimStrategy::KeepRef;
-                strategy_seen = true;
-                i += 1;
-            }
-            "DELREF" => {
-                if strategy_seen {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                strategy = crate::table::StreamTrimStrategy::DelRef;
-                strategy_seen = true;
-                i += 1;
-            }
-            "ACKED" => {
-                if strategy_seen {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                strategy = crate::table::StreamTrimStrategy::Acked;
-                strategy_seen = true;
-                i += 1;
-            }
-            "IDS" => {
-                i += 1;
-                break;
-            }
-            _ => return Err(errors::SYNTAX.to_string()),
-        }
-    }
-    if i >= args.len() {
-        return Err(errors::SYNTAX.to_string());
-    }
-    let numids_i: i64 = std::str::from_utf8(&args[i])
-        .map_err(|_| "ERR Number of IDs must be a positive integer")?
-        .parse()
-        .map_err(|_| "ERR Number of IDs must be a positive integer")?;
-    if numids_i <= 0 {
-        return Err("ERR Number of IDs must be a positive integer".to_string());
-    }
-    let numids = numids_i as usize;
-    i += 1;
-    let remaining = args.len() - i;
-    if numids > remaining {
-        return Err("ERR The `numids` parameter must match the number of arguments".to_string());
-    }
-    if numids < remaining {
-        return Err(errors::SYNTAX.to_string());
-    }
-    let mut ids = Vec::with_capacity(numids);
-    for arg in &args[i..] {
-        let s = std::str::from_utf8(arg)
-            .map_err(|_| "Invalid stream ID specified as stream command argument")?;
-        let id = crate::table::StreamId::parse_exact(s).map_err(|e| e.to_string())?;
-        ids.push(id);
-    }
+    let (strategy, ids) = parse_stream_ref_ids(&args, 3)?;
     Ok(Some(Command::Xackdel {
         key,
         group,
