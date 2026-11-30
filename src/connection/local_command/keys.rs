@@ -1,6 +1,7 @@
 //! `execute_local_command` for this command group.
 
 use super::*;
+use std::sync::atomic;
 
 pub(super) fn exec_persist(
     cmd: &Command,
@@ -14,10 +15,10 @@ pub(super) fn exec_persist(
     let res = db.persist(key);
     if res {
         changelog.record(cmd);
-        if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+        if HAS_WATCHED_KEYS.load(atomic::Ordering::Relaxed) {
             touch_watched_key(db.port, key.as_ref());
         }
-        if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+        if HAS_TRACKING_CLIENTS.load(atomic::Ordering::Relaxed) {
             notify_key_invalidation(db.port, key.as_ref(), 0);
         }
         notify_keyspace_event(NOTIFY_GENERIC, "persist", key);
@@ -41,7 +42,7 @@ pub(super) fn exec_object(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) ->
             }
         }
         crate::resp::ObjectSubcommand::Freq(key) => {
-            if !crate::table::LFU_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+            if !crate::table::LFU_ACTIVE.load(atomic::Ordering::Relaxed) {
                 out.extend_from_slice(b"-ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.\r\n");
             } else if let Some(freq) = db.lfu_freq(key) {
                 write_resp_integer(out, freq as i64);
@@ -50,7 +51,7 @@ pub(super) fn exec_object(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) ->
             }
         }
         crate::resp::ObjectSubcommand::Idletime(_)
-            if crate::table::LFU_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) =>
+            if crate::table::LFU_ACTIVE.load(atomic::Ordering::Relaxed) =>
         {
             out.extend_from_slice(b"-ERR An LFU maxmemory policy is selected, idle time not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.\r\n");
         }

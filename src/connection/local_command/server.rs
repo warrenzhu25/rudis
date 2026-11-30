@@ -1,6 +1,7 @@
 //! `execute_local_command` for this command group.
 
 use super::*;
+use std::sync::atomic::Ordering;
 
 pub(super) fn exec_slowlog(cmd: &Command, out: &mut Vec<u8>) -> bool {
     let Command::Slowlog(args) = cmd else {
@@ -63,7 +64,7 @@ pub(super) fn exec_flushdb(
 ) -> bool {
     let is_all = matches!(cmd, Command::Flushall);
     let cur_db = db.current_db;
-    if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
         let watched_keys_for_port: Vec<(usize, Bytes)> = {
             let map = WATCHED_KEYS.read();
             map.get(&db.port)
@@ -107,7 +108,7 @@ pub(super) fn exec_swapdb(
         return false;
     }
     let (d1, d2) = (*db1 as usize, *db2 as usize);
-    if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
         // As `touch_live_watched_keys_on_swapdb`.
         let keys: Vec<(usize, Bytes)> = WATCHED_KEYS
             .read()
@@ -209,12 +210,12 @@ pub(super) fn exec_debug(
             }
         } else if sub.eq_ignore_ascii_case(b"pause-cron") {
             let flag = args.get(1).map(|v| v.as_ref() == b"1").unwrap_or(false);
-            PAUSE_CRON.store(flag, std::sync::atomic::Ordering::Relaxed);
+            PAUSE_CRON.store(flag, Ordering::Relaxed);
             out.extend_from_slice(b"+OK\r\n");
             return false;
         } else if sub.eq_ignore_ascii_case(b"set-allow-access-expired") {
             let flag = args.get(1).map(|v| v.as_ref() == b"1").unwrap_or(false);
-            ALLOW_ACCESS_EXPIRED.store(flag, std::sync::atomic::Ordering::Relaxed);
+            ALLOW_ACCESS_EXPIRED.store(flag, Ordering::Relaxed);
             out.extend_from_slice(b"+OK\r\n");
             return false;
         } else if sub.eq_ignore_ascii_case(b"set-active-expire") {

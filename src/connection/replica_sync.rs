@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::Ordering;
 
 /// Refuses a (P)SYNC while our own master link is down, like Redis.
 pub(super) async fn no_master_link(writer: &mut monoio::net::tcp::TcpOwnedWriteHalf, name: &str) {
@@ -586,8 +587,7 @@ pub(super) async fn run_master_replica_stream(
             } else {
                 crate::log_notice!("Full resync requested by replica {}", name);
             }
-            let delay = crate::replication::REPL_DISKLESS_SYNC_DELAY
-                .load(std::sync::atomic::Ordering::Relaxed);
+            let delay = crate::replication::REPL_DISKLESS_SYNC_DELAY.load(Ordering::Relaxed);
             if delay > 0 && !hub.replica_takes_dual_channel(client_id) {
                 monoio::time::sleep(std::time::Duration::from_secs(delay)).await;
             }

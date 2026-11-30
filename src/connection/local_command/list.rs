@@ -1,6 +1,7 @@
 //! `execute_local_command` for this command group.
 
 use super::*;
+use std::sync::atomic::Ordering;
 
 pub(super) fn exec_lpushx(
     cmd: &Command,
@@ -152,8 +153,7 @@ pub(super) fn exec_ltrim(
     let Command::Ltrim { key, start, stop } = cmd else {
         unreachable!()
     };
-    let existed =
-        NOTIFY_KEYSPACE_FLAGS.load(std::sync::atomic::Ordering::Relaxed) != 0 && db.exists(key);
+    let existed = NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) != 0 && db.exists(key);
     match db.ltrim(key, *start, *stop) {
         Ok(()) => {
             changelog.record(cmd);

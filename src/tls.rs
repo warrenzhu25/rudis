@@ -17,6 +17,7 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use bytes::{Bytes, BytesMut};
 use monoio::buf::IoBuf;
@@ -518,7 +519,7 @@ impl TlsTransport {
     async fn read_wire(&mut self) -> io::Result<Option<usize>> {
         let wire = std::mem::take(&mut self.wire_in);
         if !crate::connection::has_monitor_clients()
-            && !crate::connection::HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed)
+            && !crate::connection::HAS_TRACKING_CLIENTS.load(Ordering::Relaxed)
         {
             let (res, wire) = self.stream.read(wire).await;
             self.wire_in = wire;

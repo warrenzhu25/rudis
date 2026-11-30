@@ -1,6 +1,7 @@
 use crate::errors;
 use bytes::{Buf, Bytes, BytesMut};
 use smallvec::{SmallVec, smallvec};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Time left until the absolute Unix time `ts_ms` (milliseconds), measured
@@ -2573,11 +2574,11 @@ pub fn get_proto_max_bulk_len() -> usize {
     if let Some(v) = TEST_PROTO_MAX_BULK_LEN.with(|c| c.get()) {
         return v;
     }
-    PROTO_MAX_BULK_LEN.load(std::sync::atomic::Ordering::Relaxed)
+    PROTO_MAX_BULK_LEN.load(Ordering::Relaxed)
 }
 
 pub fn set_proto_max_bulk_len(val: usize) {
-    PROTO_MAX_BULK_LEN.store(val, std::sync::atomic::Ordering::Relaxed);
+    PROTO_MAX_BULK_LEN.store(val, Ordering::Relaxed);
 }
 
 /// Sets `skipped` instead of returning when the frame is an empty array.
@@ -3212,11 +3213,11 @@ static EXPERIMENTAL_COMMANDS: std::sync::atomic::AtomicBool =
 
 /// Enables the experimental command families (`enable-experimental-commands`).
 pub fn set_experimental_commands(enabled: bool) {
-    EXPERIMENTAL_COMMANDS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    EXPERIMENTAL_COMMANDS.store(enabled, Ordering::Relaxed);
 }
 
 pub fn experimental_commands_enabled() -> bool {
-    EXPERIMENTAL_COMMANDS.load(std::sync::atomic::Ordering::Relaxed)
+    EXPERIMENTAL_COMMANDS.load(Ordering::Relaxed)
 }
 
 /// Command families that are off unless `enable-experimental-commands` is

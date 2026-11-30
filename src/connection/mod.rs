@@ -6,6 +6,7 @@ use smallvec::smallvec;
 use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::resp::{
@@ -125,7 +126,7 @@ impl ClientInfo {
     pub fn effective_qbuf(&self, idle_secs: u64) -> (usize, usize) {
         if self.qbuf_cap == 0 && self.qbuf_len == 0 {
             (0, 0)
-        } else if !PAUSE_CRON.load(std::sync::atomic::Ordering::Relaxed) && idle_secs >= 2 {
+        } else if !PAUSE_CRON.load(Ordering::Relaxed) && idle_secs >= 2 {
             (self.qbuf_len, 0)
         } else {
             (self.qbuf_len, self.qbuf_cap.saturating_sub(self.qbuf_len))
@@ -230,7 +231,7 @@ pub static PUBSUB_BUFFER_LIMIT: parking_lot::RwLock<BufferLimit> =
 pub fn get_client_output_buffer_limit(class: ClientClass) -> BufferLimit {
     match class {
         ClientClass::Normal => {
-            if !HAS_CUSTOM_BUFFER_LIMIT.load(std::sync::atomic::Ordering::Relaxed) {
+            if !HAS_CUSTOM_BUFFER_LIMIT.load(Ordering::Relaxed) {
                 return BufferLimit::new(0, 0, 0);
             }
             *NORMAL_BUFFER_LIMIT.read()
@@ -319,7 +320,7 @@ pub fn set_client_output_buffer_limit_str(val: &str) -> Result<(), &'static str>
                 *NORMAL_BUFFER_LIMIT.write() = limit;
                 HAS_CUSTOM_BUFFER_LIMIT.store(
                     limit.hard_limit > 0 || limit.soft_limit > 0,
-                    std::sync::atomic::Ordering::Relaxed,
+                    Ordering::Relaxed,
                 );
             }
             ClientClass::Replica => *SLAVE_BUFFER_LIMIT.write() = limit,
@@ -590,7 +591,7 @@ pub fn set_current_router(router: std::rc::Rc<Router>) {
 /// existence check only runs when notifications are enabled.
 #[inline]
 fn notify_del_if_emptied(db: &mut ShardDb, key: &[u8]) {
-    if NOTIFY_KEYSPACE_FLAGS.load(std::sync::atomic::Ordering::Relaxed) != 0 && !db.exists(key) {
+    if NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) != 0 && !db.exists(key) {
         notify_keyspace_event(NOTIFY_GENERIC, "del", key);
     }
 }
@@ -1216,7 +1217,7 @@ pub async fn wait_for_stream_result(
 /// INFO clients' `watching_clients` (clients watching at least one key)
 /// and `total_watched_keys` (keys watched, by database and name).
 fn watch_counts(port: u16) -> (usize, usize) {
-    if !HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
         return (0, 0);
     }
     let map = WATCHED_KEYS.read();
@@ -1339,7 +1340,7 @@ pub(crate) fn format_client_line(
 /// Client `id`'s CLIENT TRACKING prefixes: how many, and their bytes
 /// (part of `tot-mem`, as in Redis).
 pub(crate) fn client_tracking_mem(id: u64) -> (usize, usize) {
-    if !HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
         return (0, 0);
     }
     let map = TRACKING_CLIENTS.read();
@@ -1352,7 +1353,7 @@ pub(crate) fn client_tracking_mem(id: u64) -> (usize, usize) {
 
 /// The keys client `id` watches: how many, and their bytes.
 pub(crate) fn client_watch_mem(port: u16, id: u64) -> (usize, usize) {
-    if !HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
         return (0, 0);
     }
     let map = WATCHED_KEYS.read();
@@ -1365,7 +1366,7 @@ pub(crate) fn client_watch_mem(port: u16, id: u64) -> (usize, usize) {
 
 /// CLIENT LIST/INFO `watch=`: how many keys client `id` is watching.
 pub(crate) fn client_watch_count(port: u16, id: u64) -> usize {
-    if !HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
         return 0;
     }
     let map = WATCHED_KEYS.read();
@@ -1382,11 +1383,7 @@ fn active_clients(router: &Router) -> usize {
         .iter()
         .filter(|((p, _), e)| {
             is_server_client_port(router, *p)
-                && now.saturating_sub(
-                    e.stats
-                        .last_read_ms
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                ) < 512
+                && now.saturating_sub(e.stats.last_read_ms.load(Ordering::Relaxed)) < 512
         })
         .count()
 }
@@ -1452,11 +1449,11 @@ static CROSS_SHARD_STRICT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_cross_shard_strict(on: bool) {
-    CROSS_SHARD_STRICT.store(on, std::sync::atomic::Ordering::Relaxed);
+    CROSS_SHARD_STRICT.store(on, Ordering::Relaxed);
 }
 
 pub fn cross_shard_strict() -> bool {
-    CROSS_SHARD_STRICT.load(std::sync::atomic::Ordering::Relaxed)
+    CROSS_SHARD_STRICT.load(Ordering::Relaxed)
 }
 
 /// Whether `keys` live on more than one of `num_shards` shards.
@@ -1540,7 +1537,7 @@ pub static MIN_REPLICAS_MAX_LAG: std::sync::atomic::AtomicU64 =
 /// is set, this is a master, and fewer replicas than that acked within
 /// `min-replicas-max-lag` seconds (Redis's NOREPLICAS).
 pub fn not_enough_good_replicas(port: u16) -> bool {
-    let min = MIN_REPLICAS_TO_WRITE.load(std::sync::atomic::Ordering::Relaxed);
+    let min = MIN_REPLICAS_TO_WRITE.load(Ordering::Relaxed);
     if min == 0 {
         return false;
     }
@@ -1548,7 +1545,7 @@ pub fn not_enough_good_replicas(port: u16) -> bool {
     if hub.is_slave() {
         return false;
     }
-    let lag = MIN_REPLICAS_MAX_LAG.load(std::sync::atomic::Ordering::Relaxed);
+    let lag = MIN_REPLICAS_MAX_LAG.load(Ordering::Relaxed);
     hub.good_replicas(lag) < min
 }
 
@@ -1745,7 +1742,7 @@ pub fn stat_cmd_name(cmd: &Command) -> &'static str {
 }
 
 pub fn record_latency_event(event: &str, latency_ms: u64) {
-    let thresh = LATENCY_MONITOR_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+    let thresh = LATENCY_MONITOR_THRESHOLD.load(Ordering::Relaxed);
     if thresh <= 0 || latency_ms < thresh as u64 {
         return;
     }
@@ -1942,7 +1939,7 @@ pub(crate) fn persistence_misconf(router: &Router) -> Option<String> {
         return Some(e);
     }
     if crate::snapshot::any_save_failing()
-        && STOP_WRITES_ON_BGSAVE_ERROR.load(std::sync::atomic::Ordering::Relaxed)
+        && STOP_WRITES_ON_BGSAVE_ERROR.load(Ordering::Relaxed)
         && !crate::snapshot::state(router.base_port).last_save_ok()
         && !crate::config::save_points(router.base_port).is_empty()
     {
@@ -1989,8 +1986,8 @@ pub(crate) fn masterdown_refuses(router: &Router, cmd: &Command) -> Option<&'sta
 /// down with `replica-serve-stale-data no`: only commands flagged `stale`
 /// (and scripts flagged `allow-stale`) may run.
 pub(crate) fn serving_stale_data(base_port: u16) -> bool {
-    if REPLICA_SERVE_STALE_DATA.load(std::sync::atomic::Ordering::Relaxed)
-        || !crate::replication::HAS_SLAVE_INSTANCE.load(std::sync::atomic::Ordering::Relaxed)
+    if REPLICA_SERVE_STALE_DATA.load(Ordering::Relaxed)
+        || !crate::replication::HAS_SLAVE_INSTANCE.load(Ordering::Relaxed)
     {
         return false;
     }
@@ -2019,8 +2016,8 @@ pub static REPLICA_IGNORE_MAXMEMORY: std::sync::atomic::AtomicBool =
 /// a replica and `replica-ignore-maxmemory` is on.
 #[inline]
 pub fn maxmemory_ignored_as_replica(port: u16) -> bool {
-    REPLICA_IGNORE_MAXMEMORY.load(std::sync::atomic::Ordering::Relaxed)
-        && crate::replication::HAS_SLAVE_INSTANCE.load(std::sync::atomic::Ordering::Relaxed)
+    REPLICA_IGNORE_MAXMEMORY.load(Ordering::Relaxed)
+        && crate::replication::HAS_SLAVE_INSTANCE.load(Ordering::Relaxed)
         && crate::replication::cached_hub(port).is_slave()
 }
 
@@ -2028,7 +2025,7 @@ pub fn maxmemory_ignored_as_replica(port: u16) -> bool {
 /// anetKeepAlive: probes start after the idle time and are sent every third
 /// of it, three times, before the peer is considered dead.
 pub fn apply_tcp_keepalive(fd: std::os::unix::io::RawFd) {
-    let secs = TCP_KEEPALIVE_SECS.load(std::sync::atomic::Ordering::Relaxed);
+    let secs = TCP_KEEPALIVE_SECS.load(Ordering::Relaxed);
     if secs == 0 {
         return;
     }
@@ -2060,7 +2057,7 @@ fn idle_read_limit(
     client_id: u64,
     registry: &RefCell<hashbrown::HashMap<u64, ClientInfo>>,
 ) -> Option<std::time::Duration> {
-    let secs = CLIENT_IDLE_TIMEOUT_SECS.load(std::sync::atomic::Ordering::Relaxed);
+    let secs = CLIENT_IDLE_TIMEOUT_SECS.load(Ordering::Relaxed);
     if secs == 0 {
         return None;
     }
@@ -2097,21 +2094,21 @@ pub fn set_client_pause(timeout_ms: u64, write_only: bool) {
     }
     let now = now_epoch_ms();
     let new_deadline = now.saturating_add(timeout_ms);
-    let old_deadline = PAUSE_DEADLINE_MS.load(std::sync::atomic::Ordering::SeqCst);
+    let old_deadline = PAUSE_DEADLINE_MS.load(Ordering::SeqCst);
     if old_deadline > now {
-        let old_write_only = PAUSE_WRITE_ONLY.load(std::sync::atomic::Ordering::SeqCst);
+        let old_write_only = PAUSE_WRITE_ONLY.load(Ordering::SeqCst);
         let merged_write_only = old_write_only && write_only;
         let merged_deadline = old_deadline.max(new_deadline);
-        PAUSE_WRITE_ONLY.store(merged_write_only, std::sync::atomic::Ordering::SeqCst);
-        PAUSE_DEADLINE_MS.store(merged_deadline, std::sync::atomic::Ordering::SeqCst);
+        PAUSE_WRITE_ONLY.store(merged_write_only, Ordering::SeqCst);
+        PAUSE_DEADLINE_MS.store(merged_deadline, Ordering::SeqCst);
     } else {
-        PAUSE_WRITE_ONLY.store(write_only, std::sync::atomic::Ordering::SeqCst);
-        PAUSE_DEADLINE_MS.store(new_deadline, std::sync::atomic::Ordering::SeqCst);
+        PAUSE_WRITE_ONLY.store(write_only, Ordering::SeqCst);
+        PAUSE_DEADLINE_MS.store(new_deadline, Ordering::SeqCst);
     }
 }
 
 pub fn unpause_clients() -> usize {
-    PAUSE_DEADLINE_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+    PAUSE_DEADLINE_MS.store(0, Ordering::SeqCst);
     let mut list = PAUSED_CLIENTS.lock();
     let woken = list.len();
     for (_, _, tx) in list.drain(..) {
@@ -2122,7 +2119,7 @@ pub fn unpause_clients() -> usize {
 
 #[inline]
 pub fn is_client_paused() -> Option<(u64, bool)> {
-    let dl = PAUSE_DEADLINE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    let dl = PAUSE_DEADLINE_MS.load(Ordering::Relaxed);
     if dl == 0 {
         return None;
     }
@@ -2133,7 +2130,7 @@ pub fn is_client_paused() -> Option<(u64, bool)> {
         let _ = unpause_clients();
         return None;
     }
-    let write_only = PAUSE_WRITE_ONLY.load(std::sync::atomic::Ordering::Relaxed);
+    let write_only = PAUSE_WRITE_ONLY.load(Ordering::Relaxed);
     Some((dl - now + 1, write_only))
 }
 
@@ -2226,7 +2223,7 @@ static NEXT_WRITE_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 
 thread_local! {
     static MY_WRITE_SLOT: usize =
-        NEXT_WRITE_SLOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % WRITE_SLOTS;
+        NEXT_WRITE_SLOT.fetch_add(1, Ordering::Relaxed) % WRITE_SLOTS;
 }
 
 /// Counts a write as running (see [`writes_running`]) while it lives.
@@ -2241,7 +2238,7 @@ impl WriteRunning {
             return Self(None);
         }
         let slot = MY_WRITE_SLOT.with(|s| *s);
-        WRITES_RUNNING[slot].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        WRITES_RUNNING[slot].fetch_add(1, Ordering::SeqCst);
         Self(Some(slot))
     }
 }
@@ -2249,7 +2246,7 @@ impl WriteRunning {
 impl Drop for WriteRunning {
     fn drop(&mut self) {
         if let Some(slot) = self.0 {
-            WRITES_RUNNING[slot].fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            WRITES_RUNNING[slot].fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -2261,7 +2258,7 @@ impl Drop for WriteRunning {
 pub fn writes_running() -> usize {
     WRITES_RUNNING
         .iter()
-        .map(|c| c.0.load(std::sync::atomic::Ordering::SeqCst))
+        .map(|c| c.0.load(Ordering::SeqCst))
         .sum()
 }
 
@@ -2340,7 +2337,7 @@ pub async fn wait_if_client_paused(port: u16, client_id: u64, cmd: &Command) -> 
         )
         .await;
         drop(_guard);
-        if now_epoch_ms() > PAUSE_DEADLINE_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        if now_epoch_ms() > PAUSE_DEADLINE_MS.load(Ordering::Relaxed) {
             let _ = unpause_clients();
         }
     }
@@ -2381,7 +2378,7 @@ pub async fn wait_if_tx_paused(port: u16, client_id: u64, tx_queue: &[Command]) 
         )
         .await;
         drop(_guard);
-        if now_epoch_ms() > PAUSE_DEADLINE_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        if now_epoch_ms() > PAUSE_DEADLINE_MS.load(Ordering::Relaxed) {
             let _ = unpause_clients();
         }
     }
@@ -2440,10 +2437,10 @@ const ERROR_STATS_NUMBER: usize = 128;
 static ERRORSTATS_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 pub fn record_error_stat(prefix: &str, cmd_name: Option<&str>) {
-    TOTAL_ERROR_REPLIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if ERRORSTATS_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+    TOTAL_ERROR_REPLIES.fetch_add(1, Ordering::Relaxed);
+    if ERRORSTATS_ENABLED.load(Ordering::Relaxed) {
         let mut map = ERROR_STATS.write();
-        if !ERRORSTATS_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        if !ERRORSTATS_ENABLED.load(Ordering::Relaxed) {
             // Disabled by another thread while we waited for the lock.
         } else if map.len() >= ERROR_STATS_NUMBER && !map.contains_key(prefix) {
             let mut codes: Vec<&str> = map.keys().map(String::as_str).collect();
@@ -2455,7 +2452,7 @@ pub fn record_error_stat(prefix: &str, cmd_name: Option<&str>) {
             crate::log_warning!("Current errors code list: {}", codes.join(", "));
             map.clear();
             map.insert("ERRORSTATS_DISABLED".to_string(), 1);
-            ERRORSTATS_ENABLED.store(false, std::sync::atomic::Ordering::Relaxed);
+            ERRORSTATS_ENABLED.store(false, Ordering::Relaxed);
         } else {
             bump_stat(&mut map, prefix, false);
         }
@@ -2466,11 +2463,11 @@ pub fn record_error_stat(prefix: &str, cmd_name: Option<&str>) {
 }
 
 pub fn reset_error_stats() {
-    TOTAL_ERROR_REPLIES.store(0, std::sync::atomic::Ordering::Relaxed);
+    TOTAL_ERROR_REPLIES.store(0, Ordering::Relaxed);
     {
         let mut map = ERROR_STATS.write();
         map.clear();
-        ERRORSTATS_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+        ERRORSTATS_ENABLED.store(true, Ordering::Relaxed);
     }
     {
         let mut map = FAILED_CMD_STATS.write();
@@ -2509,11 +2506,11 @@ pub fn watch_keys(port: u16, client_id: u64, keys: &[Bytes]) {
     // clears the flag under the same lock when the map is empty, so setting
     // it before taking the lock let a concurrent UNWATCH clear it while this
     // key was watched, and later writes then skipped the WATCH taint check.
-    HAS_WATCHED_KEYS.store(true, std::sync::atomic::Ordering::Relaxed);
+    HAS_WATCHED_KEYS.store(true, Ordering::Relaxed);
 }
 
 pub fn unwatch_keys(port: u16, client_id: u64) {
-    if !HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
         return;
     }
     let port = node_port(port);
@@ -2530,12 +2527,12 @@ pub fn unwatch_keys(port: u16, client_id: u64) {
     }
     CLIENT_WATCH_TAINTED.write().remove(&(port, client_id));
     if map.values().all(|pm| pm.values().all(|s| s.is_empty())) {
-        HAS_WATCHED_KEYS.store(false, std::sync::atomic::Ordering::Relaxed);
+        HAS_WATCHED_KEYS.store(false, Ordering::Relaxed);
     }
 }
 
 pub fn is_watch_tainted(port: u16, client_id: u64) -> bool {
-    if !HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
         return false;
     }
     let port = node_port(port);
@@ -2548,14 +2545,14 @@ pub fn is_watch_tainted(port: u16, client_id: u64) -> bool {
 
 #[inline(always)]
 pub fn touch_watched_key(port: u16, key: &[u8]) {
-    if !HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
         return;
     }
     touch_watched_key_in_db(port, CURRENT_DB.get(), key);
 }
 
 pub fn touch_watched_key_in_db(port: u16, db: usize, key: &[u8]) {
-    if !HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
         return;
     }
     let port = node_port(port);
@@ -2575,7 +2572,7 @@ pub fn touch_watched_key_in_db(port: u16, db: usize, key: &[u8]) {
 
 /// The keys `client_id` watches, with their database.
 pub fn watched_keys_of(port: u16, client_id: u64) -> Vec<(usize, Bytes)> {
-    if !HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
         return Vec::new();
     }
     let port = node_port(port);
@@ -2608,7 +2605,7 @@ async fn expire_if_needed(router: &Router, db: usize, key: &Bytes) {
 /// has it live, since swapping keys that don't exist or have expired
 /// changes nothing the client watched. Checking expires stale keys.
 async fn touch_live_watched_keys_on_swapdb(router: &Router, db1: usize, db2: usize) {
-    if db1 == db2 || !HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    if db1 == db2 || !HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
         return;
     }
     let keys: Vec<(usize, Bytes)> = WATCHED_KEYS
@@ -2646,10 +2643,7 @@ async fn touch_live_watched_keys_on_swapdb(router: &Router, db1: usize, db2: usi
 /// `maxmemory` (evicting first under an eviction policy), as `execute_command`
 /// checks it. For MULTI, which checks when queueing, as Redis does.
 async fn oom_refuses(router: &Router, cmd: &Command, client_id: u64, out: &mut Vec<u8>) -> bool {
-    let max_mem = router
-        .tier_stats
-        .max_memory
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let max_mem = router.tier_stats.max_memory.load(Ordering::Relaxed);
     if max_mem == 0
         || maxmemory_ignored_as_replica(router.base_port)
         || !cmd.is_write_command()
@@ -2692,7 +2686,7 @@ async fn watch_failed(router: &Router, client_id: u64) -> bool {
 }
 
 pub fn touch_watched_keys_on_swapdb(port: u16, db1: usize, db2: usize) {
-    if db1 == db2 || !HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    if db1 == db2 || !HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
         return;
     }
     let port = node_port(port);
@@ -2710,7 +2704,7 @@ pub fn touch_watched_keys_on_swapdb(port: u16, db1: usize, db2: usize) {
 }
 
 pub fn touch_watched_keys_on_flushdb(port: u16, db: usize) {
-    if !HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
         return;
     }
     let port = node_port(port);
@@ -2728,7 +2722,7 @@ pub fn touch_watched_keys_on_flushdb(port: u16, db: usize) {
 }
 
 pub fn touch_watched_keys_on_flushall(port: u16) {
-    if !HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
         return;
     }
     let port = node_port(port);
@@ -2745,7 +2739,7 @@ pub fn touch_watched_keys_on_flushall(port: u16) {
 
 #[inline(always)]
 pub fn touch_watched_key_any_port(key: &[u8]) {
-    if !HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
         return;
     }
     let cur_db = CURRENT_DB.get();
@@ -2809,10 +2803,7 @@ pub fn inc_active_client_tot_cmds(port: u16) {
     if cid > 0
         && let Some(entry) = GLOBAL_CLIENTS.read().get(&(port, cid))
     {
-        entry
-            .stats
-            .tot_cmds
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        entry.stats.tot_cmds.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -2825,7 +2816,7 @@ static MONITOR_CLIENTS: std::sync::LazyLock<
 
 #[inline(always)]
 pub fn has_monitor_clients() -> bool {
-    HAS_MONITOR_CLIENTS.load(std::sync::atomic::Ordering::Relaxed)
+    HAS_MONITOR_CLIENTS.load(Ordering::Relaxed)
 }
 
 /// Shard port -> the node's base port, for registries that are the node's
@@ -2853,7 +2844,7 @@ pub fn register_monitor_client(port: u16, client_id: u64, push: crate::transport
     if !list.iter().any(|(p, id, _)| *p == port && *id == client_id) {
         list.push((port, client_id, push));
     }
-    HAS_MONITOR_CLIENTS.store(!list.is_empty(), std::sync::atomic::Ordering::Release);
+    HAS_MONITOR_CLIENTS.store(!list.is_empty(), Ordering::Release);
 }
 
 pub fn unregister_monitor_client(port: u16, client_id: u64) {
@@ -2865,7 +2856,7 @@ pub fn unregister_monitor_client(port: u16, client_id: u64) {
     let prev_len = list.len();
     list.retain(|(p, id, _)| !(*p == port && *id == client_id));
     if list.len() != prev_len {
-        HAS_MONITOR_CLIENTS.store(!list.is_empty(), std::sync::atomic::Ordering::Release);
+        HAS_MONITOR_CLIENTS.store(!list.is_empty(), Ordering::Release);
     }
 }
 
@@ -3300,7 +3291,7 @@ pub static ALLOW_ACCESS_EXPIRED: std::sync::atomic::AtomicBool =
 /// ([`REPLAYING_WRITES`]).
 #[inline]
 pub fn access_expired_allowed() -> bool {
-    ALLOW_ACCESS_EXPIRED.load(std::sync::atomic::Ordering::Relaxed) || REPLAYING_WRITES.get()
+    ALLOW_ACCESS_EXPIRED.load(Ordering::Relaxed) || REPLAYING_WRITES.get()
 }
 
 /// Sets [`REPLAYING_WRITES`] for this thread until dropped.
@@ -3348,7 +3339,7 @@ fn parse_client_default_resp(v: &str) -> Result<bool, String> {
 
 #[inline]
 fn client_default_resp3() -> bool {
-    CLIENT_DEFAULT_RESP3.load(std::sync::atomic::Ordering::Relaxed)
+    CLIENT_DEFAULT_RESP3.load(Ordering::Relaxed)
 }
 /// `DEBUG CROSS-SHARD-PUSH-DELAY <microseconds>` (a test knob): how long
 /// the destination shard of a cross-shard LMOVE / SMOVE stalls before it
@@ -3380,7 +3371,7 @@ fn maxmemory_samples_arg(val: &str) -> Result<u64, String> {
 /// `maxmemory-samples`: how many keys eviction compares to pick its victim.
 pub fn maxmemory_samples() -> usize {
     CONFIG_MAXMEMORY_SAMPLES
-        .load(std::sync::atomic::Ordering::Relaxed)
+        .load(Ordering::Relaxed)
         .clamp(1, 64) as usize
 }
 static CONFIG_CLIENT_QUERY_BUFFER_LIMIT: std::sync::atomic::AtomicU64 =
@@ -3395,8 +3386,7 @@ const MIN_CLIENT_QUERY_BUFFER_LIMIT: u64 = 1024 * 1024;
 /// one) before it is disconnected. Read once per batch of input.
 #[inline]
 fn client_query_buffer_limit() -> usize {
-    usize::try_from(CONFIG_CLIENT_QUERY_BUFFER_LIMIT.load(std::sync::atomic::Ordering::Relaxed))
-        .unwrap_or(usize::MAX)
+    usize::try_from(CONFIG_CLIENT_QUERY_BUFFER_LIMIT.load(Ordering::Relaxed)).unwrap_or(usize::MAX)
 }
 
 /// Whether the incomplete command left in a client's query buffer after
@@ -3436,9 +3426,7 @@ fn client_query_limit_reached(client_id: u64, qbuf: usize) {
 /// adds, like Redis (which uses it to make loads observable in tests).
 /// Values <= 0 mean no pause.
 pub fn key_load_delay_us() -> u64 {
-    CONFIG_KEY_LOAD_DELAY
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .max(0) as u64
+    CONFIG_KEY_LOAD_DELAY.load(Ordering::Relaxed).max(0) as u64
 }
 static CONFIG_LUA_TIME_LIMIT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(5000);
@@ -3446,7 +3434,7 @@ static CONFIG_LUA_TIME_LIMIT: std::sync::atomic::AtomicU64 =
 /// `busy-reply-threshold` (alias `lua-time-limit`) in milliseconds: how long
 /// a script runs before other clients get `-BUSY` (0: never).
 pub fn busy_reply_threshold_ms() -> u64 {
-    CONFIG_LUA_TIME_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+    CONFIG_LUA_TIME_LIMIT.load(Ordering::Relaxed)
 }
 static CONFIG_OOM_SCORE_ADJ: std::sync::LazyLock<parking_lot::RwLock<String>> =
     std::sync::LazyLock::new(|| parking_lot::RwLock::new("no".to_string()));
@@ -3482,8 +3470,8 @@ fn parse_maxmemory_clients(val: &str) -> Result<(u64, u64), String> {
 /// The client memory limit `maxmemory-clients` sets on the server at
 /// `port`, in bytes; 0 when off (also a percentage while maxmemory is 0).
 pub fn maxmemory_clients_limit(port: u16) -> u64 {
-    match MAXMEMORY_CLIENTS_PCT.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => MAXMEMORY_CLIENTS_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+    match MAXMEMORY_CLIENTS_PCT.load(Ordering::Relaxed) {
+        0 => MAXMEMORY_CLIENTS_BYTES.load(Ordering::Relaxed),
         pct => crate::tiering::get_max_memory(port).saturating_mul(pct) / 100,
     }
 }
@@ -3498,10 +3486,9 @@ pub fn measure_client_memory(
     let now = Instant::now();
     for c in registry.borrow().values() {
         let idle = now.duration_since(c.last_active).as_secs();
-        c.stats.tot_mem.store(
-            client_tot_mem(c, idle, port, pubsub),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        c.stats
+            .tot_mem
+            .store(client_tot_mem(c, idle, port, pubsub), Ordering::Relaxed);
     }
 }
 
@@ -3614,17 +3601,12 @@ fn evict_client(port: u16, id: u64, mem: usize) -> bool {
     if entry
         .stats
         .killed
-        .compare_exchange(
-            false,
-            true,
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-        )
+        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
         .is_err()
     {
         return false;
     }
-    ACTIVE_CLIENTS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    ACTIVE_CLIENTS.fetch_sub(1, Ordering::Relaxed);
     crate::server_stats::add(crate::server_stats::Stat::EvictedClients, 1);
     crate::log_verbose!(
         "Evicting client: id={} addr={} tot-mem={} (maxmemory-clients)",
@@ -3716,7 +3698,7 @@ static CONFIG_SLAVEOF: std::sync::LazyLock<parking_lot::RwLock<String>> =
     std::sync::LazyLock::new(|| parking_lot::RwLock::new(String::new()));
 
 pub fn set_max_clients(limit: usize) {
-    MAX_CLIENTS.store(limit, std::sync::atomic::Ordering::Relaxed);
+    MAX_CLIENTS.store(limit, Ordering::Relaxed);
 }
 
 /// When this process started, for INFO uptime.
@@ -3788,11 +3770,11 @@ fn info_cpu_section() -> String {
 }
 
 pub fn get_max_clients() -> usize {
-    MAX_CLIENTS.load(std::sync::atomic::Ordering::Relaxed)
+    MAX_CLIENTS.load(Ordering::Relaxed)
 }
 
 pub fn get_active_clients() -> usize {
-    ACTIVE_CLIENTS.load(std::sync::atomic::Ordering::Relaxed)
+    ACTIVE_CLIENTS.load(Ordering::Relaxed)
 }
 
 /// INFO `connected_clients`: connections other than replicas, as Redis
@@ -3814,7 +3796,7 @@ pub fn set_max_memory_policy(policy: &str) {
     {
         let mut lock = MAX_MEMORY_POLICY.write();
         *lock = policy.to_lowercase();
-        crate::table::LFU_ACTIVE.store(lock.contains("lfu"), std::sync::atomic::Ordering::Relaxed);
+        crate::table::LFU_ACTIVE.store(lock.contains("lfu"), Ordering::Relaxed);
     }
     crate::tiering::bump_maxmemory_epoch();
 }
@@ -3995,7 +3977,7 @@ pub fn set_notify_keyspace_events_str(s: &str) {
             _ => {}
         }
     }
-    NOTIFY_KEYSPACE_FLAGS.store(flags, std::sync::atomic::Ordering::Relaxed);
+    NOTIFY_KEYSPACE_FLAGS.store(flags, Ordering::Relaxed);
     {
         let mut lock = NOTIFY_KEYSPACE_STR.write();
         *lock = notify_keyspace_flags_to_string(flags);
@@ -4013,7 +3995,7 @@ pub fn notify_keyspace_event_sync_in_db(
     event: &str,
     key: &[u8],
 ) {
-    let flags = NOTIFY_KEYSPACE_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+    let flags = NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed);
     if flags == 0 || (flags & event_type == 0) {
         return;
     }
@@ -4063,7 +4045,7 @@ pub fn notify_keyspace_event_sync_in_db(
 /// command touched, so with subkey notifications off nothing is collected.
 #[inline(always)]
 pub fn subkey_notify_enabled(event_type: u32) -> bool {
-    let flags = NOTIFY_KEYSPACE_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+    let flags = NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed);
     flags & NOTIFY_SUBKEY_CHANNELS != 0 && flags & event_type != 0
 }
 
@@ -4131,7 +4113,7 @@ pub fn notify_subkey_event_sync_in_db<F: AsRef<[u8]>>(
     key: &[u8],
     fields: &[F],
 ) {
-    let flags = NOTIFY_KEYSPACE_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+    let flags = NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed);
     if flags & NOTIFY_SUBKEY_CHANNELS == 0 || flags & event_type == 0 || fields.is_empty() {
         return;
     }
@@ -4411,10 +4393,7 @@ fn log_oom_rejection(max_mem: u64, policy: &str) {
 /// used memory alone did not always show them (a 2 MB channel name under a
 /// 2 MB limit was sometimes accepted).
 async fn subscribe_over_maxmemory(router: &Router, client_id: u64, incoming: usize) -> bool {
-    let max_mem = router
-        .tier_stats
-        .max_memory
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let max_mem = router.tier_stats.max_memory.load(Ordering::Relaxed);
     if max_mem == 0 || maxmemory_ignored_as_replica(router.base_port) {
         return false;
     }
@@ -4445,12 +4424,12 @@ pub static ISOLATED_PANICS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 
 #[inline]
 pub fn inc_isolated_panics() {
-    ISOLATED_PANICS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ISOLATED_PANICS.fetch_add(1, Ordering::Relaxed);
 }
 
 #[inline]
 pub fn get_isolated_panics() -> u64 {
-    ISOLATED_PANICS.load(std::sync::atomic::Ordering::Relaxed)
+    ISOLATED_PANICS.load(Ordering::Relaxed)
 }
 
 /// The cluster redirect (or -CLUSTERDOWN / -ASK) `cmd`'s key gets on this
@@ -4494,9 +4473,7 @@ async fn cluster_redirects(
                     // `cluster::update_cluster_state`).
                     if hub.is_down()
                         && (cmd.is_write_command()
-                            || !hub
-                                .allow_reads_when_down
-                                .load(std::sync::atomic::Ordering::Relaxed))
+                            || !hub.allow_reads_when_down.load(Ordering::Relaxed))
                     {
                         out.extend_from_slice(b"-CLUSTERDOWN The cluster is down\r\n");
                         return true;
@@ -4684,9 +4661,7 @@ async fn execute_tx_step_inner(
                 record_failed_stat("MULTI");
                 record_error_stat("ERR", None);
                 if let Some(c) = client_registry.borrow().get(&client_id) {
-                    c.stats
-                        .tot_cmds
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    c.stats.tot_cmds.fetch_add(1, Ordering::Relaxed);
                 }
                 out_buf.extend_from_slice(b"-ERR MULTI calls can not be nested\r\n");
                 false
@@ -4696,9 +4671,7 @@ async fn execute_tx_step_inner(
                 record_failed_stat("WATCH");
                 record_error_stat("ERR", None);
                 if let Some(c) = client_registry.borrow().get(&client_id) {
-                    c.stats
-                        .tot_cmds
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    c.stats.tot_cmds.fetch_add(1, Ordering::Relaxed);
                 }
                 out_buf.extend_from_slice(b"-ERR WATCH inside MULTI is not allowed\r\n");
                 false
@@ -4706,9 +4679,7 @@ async fn execute_tx_step_inner(
             Command::Unwatch => {
                 record_cmd_stat("UNWATCH");
                 if let Some(c) = client_registry.borrow().get(&client_id) {
-                    c.stats
-                        .tot_cmds
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    c.stats.tot_cmds.fetch_add(1, Ordering::Relaxed);
                 }
                 out_buf.extend_from_slice(b"+OK\r\n");
                 false
@@ -4716,9 +4687,7 @@ async fn execute_tx_step_inner(
             Command::Discard => {
                 record_cmd_stat("DISCARD");
                 if let Some(c) = client_registry.borrow().get(&client_id) {
-                    c.stats
-                        .tot_cmds
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    c.stats.tot_cmds.fetch_add(1, Ordering::Relaxed);
                 }
                 *in_multi = false;
                 tx_queue.clear();
@@ -4738,9 +4707,7 @@ async fn execute_tx_step_inner(
                     c.is_resp3 = client_default_resp3();
                     c.db = 0;
                     c.is_monitor = false;
-                    c.stats
-                        .tot_cmds
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    c.stats.tot_cmds.fetch_add(1, Ordering::Relaxed);
                 }
                 CURRENT_DB.set(0);
                 router.local_db.borrow_mut().select_db(0);
@@ -4787,9 +4754,7 @@ async fn execute_tx_step_inner(
                     None
                 };
                 if let Some(c) = client_registry.borrow().get(&client_id) {
-                    c.stats
-                        .tot_cmds
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    c.stats.tot_cmds.fetch_add(1, Ordering::Relaxed);
                 }
                 *in_multi = false;
                 // EXEC itself is refused while a script runs past its time
@@ -4817,13 +4782,12 @@ async fn execute_tx_step_inner(
                     Some(down)
                 } else if !tx_writes {
                     None
-                } else if crate::replication::HAS_SLAVE_INSTANCE
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    && REPLICA_READ_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+                } else if crate::replication::HAS_SLAVE_INSTANCE.load(Ordering::Relaxed)
+                    && REPLICA_READ_ONLY.load(Ordering::Relaxed)
                     && crate::replication::cached_hub(router.base_port).is_slave()
                 {
                     Some(b"READONLY You can't write against a read only replica.\r\n")
-                } else if MIN_REPLICAS_TO_WRITE.load(std::sync::atomic::Ordering::Relaxed) > 0
+                } else if MIN_REPLICAS_TO_WRITE.load(Ordering::Relaxed) > 0
                     && not_enough_good_replicas(router.base_port)
                 {
                     Some(b"NOREPLICAS Not enough good replicas to write.\r\n")
@@ -5049,7 +5013,7 @@ async fn execute_tx_step_inner(
                     );
                     return false;
                 }
-                if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                     enforce_tracking_max_keys(router.port);
                 }
                 tx_queue.push(cmd);
@@ -5062,9 +5026,7 @@ async fn execute_tx_step_inner(
             Command::Multi => {
                 record_cmd_stat("MULTI");
                 if let Some(c) = client_registry.borrow().get(&client_id) {
-                    c.stats
-                        .tot_cmds
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    c.stats.tot_cmds.fetch_add(1, Ordering::Relaxed);
                 }
                 *in_multi = true;
                 tx_queue.clear();
@@ -5077,9 +5039,7 @@ async fn execute_tx_step_inner(
                 record_failed_stat("DISCARD");
                 record_error_stat("ERR", None);
                 if let Some(c) = client_registry.borrow().get(&client_id) {
-                    c.stats
-                        .tot_cmds
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    c.stats.tot_cmds.fetch_add(1, Ordering::Relaxed);
                 }
                 out_buf.extend_from_slice(b"-ERR DISCARD without MULTI\r\n");
                 false
@@ -5089,9 +5049,7 @@ async fn execute_tx_step_inner(
                 record_failed_stat("EXEC");
                 record_error_stat("ERR", None);
                 if let Some(c) = client_registry.borrow().get(&client_id) {
-                    c.stats
-                        .tot_cmds
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    c.stats.tot_cmds.fetch_add(1, Ordering::Relaxed);
                 }
                 out_buf.extend_from_slice(b"-ERR EXEC without MULTI\r\n");
                 false
@@ -5099,9 +5057,7 @@ async fn execute_tx_step_inner(
             Command::Watch(keys) => {
                 record_cmd_stat("WATCH");
                 if let Some(c) = client_registry.borrow().get(&client_id) {
-                    c.stats
-                        .tot_cmds
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    c.stats.tot_cmds.fetch_add(1, Ordering::Relaxed);
                 }
                 watch_command(router, client_id, &keys).await;
                 out_buf.extend_from_slice(b"+OK\r\n");
@@ -5110,9 +5066,7 @@ async fn execute_tx_step_inner(
             Command::Unwatch => {
                 record_cmd_stat("UNWATCH");
                 if let Some(c) = client_registry.borrow().get(&client_id) {
-                    c.stats
-                        .tot_cmds
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    c.stats.tot_cmds.fetch_add(1, Ordering::Relaxed);
                 }
                 unwatch_keys(router.port, client_id);
                 out_buf.extend_from_slice(b"+OK\r\n");
@@ -5241,10 +5195,10 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
     client_registry: Rc<RefCell<hashbrown::HashMap<u64, ClientInfo>>>,
     router: Rc<Router>,
 ) {
-    let current_clients = ACTIVE_CLIENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let max_c = MAX_CLIENTS.load(std::sync::atomic::Ordering::Relaxed);
+    let current_clients = ACTIVE_CLIENTS.fetch_add(1, Ordering::Relaxed) + 1;
+    let max_c = MAX_CLIENTS.load(Ordering::Relaxed);
     if max_c > 0 && current_clients > max_c {
-        ACTIVE_CLIENTS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        ACTIVE_CLIENTS.fetch_sub(1, Ordering::Relaxed);
         crate::server_stats::add(crate::server_stats::Stat::RejectedConnections, 1);
         let err_msg = b"-ERR max number of clients reached\r\n";
         let _ = transport.write_all(err_msg.to_vec()).await;
@@ -5307,12 +5261,8 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
     }
     impl Drop for ClientCleanup {
         fn drop(&mut self) {
-            if !self
-                .stats
-                .killed
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
-            {
-                ACTIVE_CLIENTS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            if !self.stats.killed.swap(true, Ordering::Relaxed) {
+                ACTIVE_CLIENTS.fetch_sub(1, Ordering::Relaxed);
             }
             flush_local_cmd_stats();
             self.registry.borrow_mut().remove(&self.client_id);
@@ -5373,7 +5323,7 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
         .is_auth_required_for_default();
     let mut auth_user = "default".to_string();
     let mut soft_limit_start: Option<Instant> = None;
-    let mut aof_appends_seen = crate::aof::AOF_APPENDS.load(std::sync::atomic::Ordering::Relaxed);
+    let mut aof_appends_seen = crate::aof::AOF_APPENDS.load(Ordering::Relaxed);
     // AOF write-through before replies (see `aof_reply_barrier`): only with
     // an AOF, and only for batches that write.
     let aof_on = router.aof().is_some();
@@ -5421,21 +5371,16 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
             Ok(read) => {
                 let n = read.unwrap_or(0);
                 if read.is_some() {
+                    stats.read_events.fetch_add(1, Ordering::Relaxed);
                     stats
-                        .read_events
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    stats.last_read_ms.store(
-                        crate::table::coarse_now_ms(),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
+                        .last_read_ms
+                        .store(crate::table::coarse_now_ms(), Ordering::Relaxed);
                 }
-                stats
-                    .tot_net_in
-                    .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                stats.tot_net_in.fetch_add(n as u64, Ordering::Relaxed);
                 crate::server_stats::add(crate::server_stats::Stat::NetInputBytes, n as u64);
 
                 let batch_bytes = buf.len();
-                let pause_cron = PAUSE_CRON.load(std::sync::atomic::Ordering::Relaxed);
+                let pause_cron = PAUSE_CRON.load(Ordering::Relaxed);
                 if batch_bytes > 16384 {
                     if let Some(c) = client_registry.borrow_mut().get_mut(&client_id) {
                         c.qbuf_cap = if pause_cron {
@@ -5522,10 +5467,9 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
                                 {
                                     c.qbuf_cap = c.qbuf_cap.max(buf.len());
                                 }
-                                stats.tot_net_in.fetch_add(
-                                    drain_n as u64,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
+                                stats
+                                    .tot_net_in
+                                    .fetch_add(drain_n as u64, Ordering::Relaxed);
                                 crate::server_stats::add(
                                     crate::server_stats::Stat::NetInputBytes,
                                     drain_n as u64,
@@ -5540,7 +5484,7 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
                                 // evicts from these readings at once).
                                 c.stats.tot_mem.store(
                                     client_tot_mem(c, 0, router.port, &router.pubsub.borrow()),
-                                    std::sync::atomic::Ordering::Relaxed,
+                                    Ordering::Relaxed,
                                 );
                             }
                             break;
@@ -5548,10 +5492,9 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
                         Err(err) => {
                             if err.starts_with("Protocol error:") {
                                 write_resp_err(&mut out_buf, &err);
-                                stats.tot_net_out.fetch_add(
-                                    out_buf.len() as u64,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
+                                stats
+                                    .tot_net_out
+                                    .fetch_add(out_buf.len() as u64, Ordering::Relaxed);
                                 crate::server_stats::add(
                                     crate::server_stats::Stat::NetOutputBytes,
                                     out_buf.len() as u64,
@@ -5639,7 +5582,7 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
                         CLIENT_BASE_MEM
                             + batch_in_bytes.max(batch_bytes).max(c.qbuf_cap)
                             + c.omem_now()
-                            + c.stats.multi_mem.load(std::sync::atomic::Ordering::Relaxed)
+                            + c.stats.multi_mem.load(Ordering::Relaxed)
                     });
                     if client_evicted_for_memory(router.base_port, client_id, my_mem) {
                         qbuf_overflow = true;
@@ -5680,10 +5623,8 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
                 if !commands.is_empty() {
                     stats
                         .pipeline_len_sum
-                        .fetch_add(commands.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                    stats
-                        .pipeline_len_cnt
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        .fetch_add(commands.len() as u64, Ordering::Relaxed);
+                    stats.pipeline_len_cnt.fetch_add(1, Ordering::Relaxed);
                 }
 
                 // 2. Commands that hand the connection to a dedicated loop (pub/sub,
@@ -5722,7 +5663,7 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
                         .await;
                         stats
                             .tot_net_out
-                            .fetch_add(out_buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                            .fetch_add(out_buf.len() as u64, Ordering::Relaxed);
                         crate::server_stats::add(
                             crate::server_stats::Stat::NetOutputBytes,
                             out_buf.len() as u64,
@@ -5750,9 +5691,7 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
                         // on a master with replicas sat out its whole drain
                         // timeout).
                         batch_guard.take();
-                        stats
-                            .is_replica
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        stats.is_replica.store(true, Ordering::Relaxed);
                         if let Some(c) = client_registry.borrow_mut().get_mut(&client_id) {
                             c.last_cmd = get_cmd_name(&switch_cmd);
                         }
@@ -5873,7 +5812,7 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
                                 should_quit = true;
                                 break;
                             }
-                            if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                            if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                 while let Ok(inval) = track_rx.try_recv() {
                                     out_buf.extend_from_slice(&inval);
                                 }
@@ -5881,7 +5820,7 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
                         }
                     } else if batch_paused
                         || is_client_paused().is_some()
-                        || HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed)
+                        || HAS_TRACKING_CLIENTS.load(Ordering::Relaxed)
                         || has_monitor_clients()
                         || crate::slot_stats::accounting(router.cluster_enabled)
                         || crate::hotkeys::active()
@@ -5951,10 +5890,9 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
                                     &aof_progress,
                                 )
                                 .await;
-                                stats.tot_net_out.fetch_add(
-                                    out_buf.len() as u64,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
+                                stats
+                                    .tot_net_out
+                                    .fetch_add(out_buf.len() as u64, Ordering::Relaxed);
                                 crate::server_stats::add(
                                     crate::server_stats::Stat::NetOutputBytes,
                                     out_buf.len() as u64,
@@ -5989,7 +5927,7 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
                             .await;
                             slot_acct
                                 .after(ss_slot, out_buf.len().saturating_sub(ss_before) as u64);
-                            if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                            if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                 while let Ok(inval) = track_rx.try_recv() {
                                     out_buf.extend_from_slice(&inval);
                                 }
@@ -6035,12 +5973,11 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
                         // LRANGEs) were built first, several times the limit.
                         // Doubling keeps the overshoot near the limit and the
                         // squashing; with no limit (the default) it is one call.
-                        let hard =
-                            if HAS_CUSTOM_BUFFER_LIMIT.load(std::sync::atomic::Ordering::Relaxed) {
-                                get_client_output_buffer_limit(ClientClass::Normal).hard_limit
-                            } else {
-                                0
-                            };
+                        let hard = if HAS_CUSTOM_BUFFER_LIMIT.load(Ordering::Relaxed) {
+                            get_client_output_buffer_limit(ClientClass::Normal).hard_limit
+                        } else {
+                            0
+                        };
                         let mut rest = if hard > 0 {
                             std::mem::take(&mut commands)
                         } else {
@@ -6078,10 +6015,9 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
                         // Applied and replicated: no longer running.
                         drop(batch_running.take());
                         // Those run through `execute_command` counted themselves.
-                        stats.tot_cmds.fetch_add(
-                            cmd_cnt.saturating_sub(fallbacks),
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
+                        stats
+                            .tot_cmds
+                            .fetch_add(cmd_cnt.saturating_sub(fallbacks), Ordering::Relaxed);
                     }
                     commands.clear();
                 }
@@ -6095,13 +6031,12 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
                 }
 
                 // 4. Batch flush all accumulated responses: direct non-blocking send with io_uring fallback
-                if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                     while let Ok(inval) = track_rx.try_recv() {
                         out_buf.extend_from_slice(&inval);
                     }
                 }
-                let has_custom_limit =
-                    HAS_CUSTOM_BUFFER_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+                let has_custom_limit = HAS_CUSTOM_BUFFER_LIMIT.load(Ordering::Relaxed);
                 if has_custom_limit {
                     if let Some(c) = client_registry.borrow_mut().get_mut(&client_id) {
                         c.omem = out_buf.len();
@@ -6134,9 +6069,7 @@ async fn handle_client_loop<T: crate::transport::ClientTransport>(
                     aof_reply_barrier(&router, &mut aof_appends_seen, batch_writes, &aof_progress)
                         .await;
                     let len = out_buf.len();
-                    stats
-                        .tot_net_out
-                        .fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+                    stats.tot_net_out.fetch_add(len as u64, Ordering::Relaxed);
                     crate::server_stats::add(crate::server_stats::Stat::NetOutputBytes, len as u64);
                     let flushed = transport
                         .flush(&mut out_buf, |omem| {
@@ -6361,14 +6294,10 @@ async fn run_pubsub_loop<T: crate::transport::ClientTransport>(
                 .client_registry
                 .borrow()
                 .get(&self.client_id)
-                .map(|c| {
-                    c.stats
-                        .killed
-                        .swap(true, std::sync::atomic::Ordering::Relaxed)
-                })
+                .map(|c| c.stats.killed.swap(true, Ordering::Relaxed))
                 .unwrap_or(false);
             if !already_killed {
-                ACTIVE_CLIENTS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                ACTIVE_CLIENTS.fetch_sub(1, Ordering::Relaxed);
             }
             flush_local_cmd_stats();
             self.client_registry.borrow_mut().remove(&self.client_id);
@@ -7331,15 +7260,10 @@ pub fn close_client_over_output_limit(port: u16, client_id: u64, omem: usize) {
         if entry
             .stats
             .killed
-            .compare_exchange(
-                false,
-                true,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            )
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
         {
-            ACTIVE_CLIENTS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            ACTIVE_CLIENTS.fetch_sub(1, Ordering::Relaxed);
         }
         // SAFETY: shutdown(2) takes no pointers. The entry is read under the
         // GLOBAL_CLIENTS read lock and the connection removes its registry
@@ -8236,7 +8160,7 @@ fn hdel_event_and_fields(
     key: &[u8],
     fields: &[Bytes],
 ) -> (&'static str, Vec<Bytes>) {
-    if NOTIFY_KEYSPACE_FLAGS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+    if NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0 {
         return ("hdel", Vec::new());
     }
     let event = if !db.table.hash_field_expires.is_empty()
@@ -8329,7 +8253,7 @@ fn notify_hset_fields(key: &[u8], pairs: &[(Bytes, Bytes)]) {
 /// UNLINK under `lazyfree-lazy-server-del`, as in Redis.
 fn server_del_cmd(key: &Bytes) -> Command {
     let keys = smallvec![key.clone()];
-    if crate::table::LAZYFREE_LAZY_SERVER_DEL.load(std::sync::atomic::Ordering::Relaxed) {
+    if crate::table::LAZYFREE_LAZY_SERVER_DEL.load(Ordering::Relaxed) {
         Command::Unlink(keys)
     } else {
         Command::Del(keys)
@@ -8357,16 +8281,14 @@ thread_local! {
 /// Takes the cached connection to `target`, if any and not idle too long.
 fn migrate_cache_take(target: &[u8]) -> Option<TcpStream> {
     let (stream, last) = MIGRATE_CACHE.with(|c| c.borrow_mut().remove(target))?;
-    MIGRATE_CACHED_SOCKETS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    MIGRATE_CACHED_SOCKETS.fetch_sub(1, Ordering::Relaxed);
     (last.elapsed() < MIGRATE_SOCKET_CACHE_TTL).then_some(stream)
 }
 
 /// Caches `stream` to `target` for the next MIGRATE, unless the cache is
 /// full.
 fn migrate_cache_put(target: Vec<u8>, stream: TcpStream) {
-    if MIGRATE_CACHED_SOCKETS.load(std::sync::atomic::Ordering::Relaxed)
-        >= MIGRATE_SOCKET_CACHE_ITEMS
-    {
+    if MIGRATE_CACHED_SOCKETS.load(Ordering::Relaxed) >= MIGRATE_SOCKET_CACHE_ITEMS {
         return;
     }
     let old = MIGRATE_CACHE.with(|c| {
@@ -8374,7 +8296,7 @@ fn migrate_cache_put(target: Vec<u8>, stream: TcpStream) {
             .insert(target, (stream, std::time::Instant::now()))
     });
     if old.is_none() {
-        MIGRATE_CACHED_SOCKETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        MIGRATE_CACHED_SOCKETS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -8385,13 +8307,13 @@ pub fn migrate_cache_prune() {
         let mut c = c.borrow_mut();
         let before = c.len();
         c.retain(|_, (_, last)| last.elapsed() < MIGRATE_SOCKET_CACHE_TTL);
-        MIGRATE_CACHED_SOCKETS.fetch_sub(before - c.len(), std::sync::atomic::Ordering::Relaxed);
+        MIGRATE_CACHED_SOCKETS.fetch_sub(before - c.len(), Ordering::Relaxed);
     });
 }
 
 /// INFO `migrate_cached_sockets`.
 pub fn migrate_cached_sockets() -> usize {
-    MIGRATE_CACHED_SOCKETS.load(std::sync::atomic::Ordering::Relaxed)
+    MIGRATE_CACHED_SOCKETS.load(Ordering::Relaxed)
 }
 
 /// Moves `keys` to the node at `host:port` the way Redis MIGRATE does:
@@ -10301,9 +10223,7 @@ pub fn acl_denied_in_context(
     cmd: &Command,
     explicit_ctx: Option<(&str, &str)>,
 ) -> Option<Vec<u8>> {
-    if !crate::acl::HAS_CUSTOM_ACL.load(std::sync::atomic::Ordering::Relaxed)
-        && auth_user == "default"
-    {
+    if !crate::acl::HAS_CUSTOM_ACL.load(Ordering::Relaxed) && auth_user == "default" {
         return None;
     }
     let acl_name = acl_cmd_name(cmd);
@@ -10406,15 +10326,10 @@ fn kill_registered_client(port: u16, cid: u64, entry: &GlobalClientEntry) {
     if entry
         .stats
         .killed
-        .compare_exchange(
-            false,
-            true,
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-        )
+        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
         .is_ok()
     {
-        ACTIVE_CLIENTS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        ACTIVE_CLIENTS.fetch_sub(1, Ordering::Relaxed);
     }
     // SAFETY: shutdown(2) takes no pointers; the caller holds the
     // GLOBAL_CLIENTS lock, under which raw_fd is the client's open socket.
@@ -10515,18 +10430,17 @@ static ANY_BLOCKED_REJECTED: std::sync::atomic::AtomicBool =
 /// [`BLOCKED_REJECTED`]).
 fn note_blocked_rejected(port: u16, cid: u64) {
     BLOCKED_REJECTED.lock().push((port, cid));
-    ANY_BLOCKED_REJECTED.store(true, std::sync::atomic::Ordering::Release);
+    ANY_BLOCKED_REJECTED.store(true, Ordering::Release);
 }
 
 /// Whether client `cid`'s blocked command was refused (the note stays).
 fn blocked_rejected_pending(port: u16, cid: u64) -> bool {
-    ANY_BLOCKED_REJECTED.load(std::sync::atomic::Ordering::Acquire)
-        && BLOCKED_REJECTED.lock().contains(&(port, cid))
+    ANY_BLOCKED_REJECTED.load(Ordering::Acquire) && BLOCKED_REJECTED.lock().contains(&(port, cid))
 }
 
 /// Whether client `cid`'s blocked command was refused; clears the note.
 fn take_blocked_rejected(port: u16, cid: u64) -> bool {
-    if !ANY_BLOCKED_REJECTED.load(std::sync::atomic::Ordering::Acquire) {
+    if !ANY_BLOCKED_REJECTED.load(Ordering::Acquire) {
         return false;
     }
     let mut v = BLOCKED_REJECTED.lock();
@@ -10535,7 +10449,7 @@ fn take_blocked_rejected(port: u16, cid: u64) -> bool {
     };
     v.swap_remove(i);
     if v.is_empty() {
-        ANY_BLOCKED_REJECTED.store(false, std::sync::atomic::Ordering::Release);
+        ANY_BLOCKED_REJECTED.store(false, Ordering::Release);
     }
     true
 }
@@ -10544,7 +10458,7 @@ fn take_blocked_rejected(port: u16, cid: u64) -> bool {
 /// for the block hub's checks: `None` when no ACL beyond the default
 /// all-access user exists (nothing to check).
 fn blocked_client_user(port: u16, cid: u64) -> Option<String> {
-    if !crate::acl::HAS_CUSTOM_ACL.load(std::sync::atomic::Ordering::Relaxed) {
+    if !crate::acl::HAS_CUSTOM_ACL.load(Ordering::Relaxed) {
         return None;
     }
     GLOBAL_CLIENTS
@@ -10648,10 +10562,10 @@ async fn aof_reply_barrier(
 }
 
 async fn aof_always_barrier(router: &Router, seen: &mut u64) {
-    if !crate::aof::APPENDFSYNC_ALWAYS_ANY.load(std::sync::atomic::Ordering::Relaxed) {
+    if !crate::aof::APPENDFSYNC_ALWAYS_ANY.load(Ordering::Relaxed) {
         return;
     }
-    let now = crate::aof::AOF_APPENDS.load(std::sync::atomic::Ordering::Relaxed);
+    let now = crate::aof::AOF_APPENDS.load(Ordering::Relaxed);
     if now != *seen {
         *seen = now;
         if crate::aof::appendfsync_is_always(router.base_port) {
@@ -10675,9 +10589,7 @@ fn mode_switch_denied(
     if !authenticated {
         return Some(b"-NOAUTH Authentication required.\r\n".to_vec());
     }
-    if !crate::acl::HAS_CUSTOM_ACL.load(std::sync::atomic::Ordering::Relaxed)
-        && auth_user == "default"
-    {
+    if !crate::acl::HAS_CUSTOM_ACL.load(Ordering::Relaxed) && auth_user == "default" {
         return None;
     }
     let name = acl_cmd_name(cmd);
@@ -10981,8 +10893,8 @@ async fn execute_command(
 /// writable replica (`replica-read-only no`), which the replica must
 /// expire itself; `None` otherwise (the usual case: one atomic load).
 fn writable_replica_write_keys(router: &Router, cmd: &Command) -> Option<Vec<Bytes>> {
-    if !crate::replication::HAS_SLAVE_INSTANCE.load(std::sync::atomic::Ordering::Relaxed)
-        || REPLICA_READ_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+    if !crate::replication::HAS_SLAVE_INSTANCE.load(Ordering::Relaxed)
+        || REPLICA_READ_ONLY.load(Ordering::Relaxed)
         || !cmd.is_write_command()
         || !crate::replication::cached_hub(router.base_port).is_slave()
     {
@@ -11629,9 +11541,7 @@ pub fn apply_replicated_command(
     let name = stat_cmd_name(cmd);
     let nanos = start.elapsed().as_nanos() as u64;
     record_cmd_stats(name, 1, nanos);
-    if crate::slot_stats::accounting(
-        crate::cluster::HAS_ACTIVE_CLUSTER.load(std::sync::atomic::Ordering::Relaxed),
-    ) {
+    if crate::slot_stats::accounting(crate::cluster::HAS_ACTIVE_CLUSTER.load(Ordering::Relaxed)) {
         crate::slot_stats::record_cpu(command_slot(cmd), nanos);
     }
     if out.first() == Some(&b'-') {
@@ -11834,8 +11744,8 @@ async fn execute_commands_squashed_inner(
     // On a read-only replica `execute_command` answers writes -READONLY;
     // batched, pipelined writes were applied (and the replica diverged).
     if can_squash
-        && crate::replication::HAS_SLAVE_INSTANCE.load(std::sync::atomic::Ordering::Relaxed)
-        && REPLICA_READ_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+        && crate::replication::HAS_SLAVE_INSTANCE.load(Ordering::Relaxed)
+        && REPLICA_READ_ONLY.load(Ordering::Relaxed)
         && crate::replication::cached_hub(router.base_port).is_slave()
         && batch_has_writes(commands)
     {
@@ -11844,8 +11754,8 @@ async fn execute_commands_squashed_inner(
     // On a writable replica, `execute_command` notes the keys clients
     // write so the replica can expire them (batched writes would skip it).
     if can_squash
-        && crate::replication::HAS_SLAVE_INSTANCE.load(std::sync::atomic::Ordering::Relaxed)
-        && !REPLICA_READ_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+        && crate::replication::HAS_SLAVE_INSTANCE.load(Ordering::Relaxed)
+        && !REPLICA_READ_ONLY.load(Ordering::Relaxed)
         && crate::replication::cached_hub(router.base_port).is_slave()
         && batch_has_writes(commands)
     {
@@ -11863,13 +11773,11 @@ async fn execute_commands_squashed_inner(
     }
     // With keyspace notifications on, a pipeline is batched only if every
     // command emits its events the same way when batched.
-    if can_squash && NOTIFY_KEYSPACE_FLAGS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+    if can_squash && NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) != 0 {
         can_squash = commands.iter().all(notifies_same_when_batched);
     }
     if can_squash {
-        let acl = if crate::acl::HAS_CUSTOM_ACL.load(std::sync::atomic::Ordering::Relaxed)
-            || auth_user != "default"
-        {
+        let acl = if crate::acl::HAS_CUSTOM_ACL.load(Ordering::Relaxed) || auth_user != "default" {
             Some(crate::acl::get_acl_for_port(router.port))
         } else {
             None
@@ -12070,7 +11978,7 @@ async fn execute_commands_squashed_inner(
     // any of those is needed, writes go through `execute_local_command`.
     let write_fast_path = router.aof().is_none()
         && !crate::replication::has_connected_replicas(router.base_port)
-        && NOTIFY_KEYSPACE_FLAGS.load(std::sync::atomic::Ordering::Relaxed) == 0;
+        && NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0;
     let mut local_db = router.local_db.borrow_mut();
     local_db.select_db(CURRENT_DB.get());
     // Commands handed to `execute_command` below record their own stats; the
@@ -12098,7 +12006,7 @@ async fn execute_commands_squashed_inner(
             if target == router.shard_id {
                 let slow_t0 = slow_threshold.map(|_| crate::cycleclock::now());
                 'local: {
-                    if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                    if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                         for_each_read_key(&cmd, |k| record_client_read(router.port, client_id, k));
                     }
                     // The fast paths below write straight to the table: a
@@ -12142,10 +12050,10 @@ async fn execute_commands_squashed_inner(
                         } = cmd
                     {
                         has_local_writes = true;
-                        if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                        if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                             touch_watched_key(router.port, key.as_ref());
                         }
-                        if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                        if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                             notify_key_invalidation(router.port, key.as_ref(), client_id);
                         }
                         // Borrowed, not moved: the command stays whole for the
@@ -12162,10 +12070,10 @@ async fn execute_commands_squashed_inner(
                         has_local_writes = true;
                         match local_db.table.incr_by_slice_with_hash(key, key_hash, delta) {
                             Ok(val) => {
-                                if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                                if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                                     touch_watched_key(router.port, key.as_ref());
                                 }
-                                if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                                if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                     notify_key_invalidation(router.port, key.as_ref(), client_id);
                                 }
                                 if val == 1 {
@@ -12215,10 +12123,10 @@ async fn execute_commands_squashed_inner(
                                 crate::table::add_lazyfreed_objects(1);
                             }
                             has_local_writes = true;
-                            if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                            if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                                 touch_watched_key(router.port, keys[0].as_ref());
                             }
-                            if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                            if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                 notify_key_invalidation(router.port, keys[0].as_ref(), client_id);
                             }
                             responses[idx] = crate::shard::CompactResp::INT_1;
@@ -12277,10 +12185,10 @@ async fn execute_commands_squashed_inner(
                         };
                         match res {
                             Ok(count) => {
-                                if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                                if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                                     touch_watched_key(router.port, key.as_ref());
                                 }
-                                if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                                if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                     notify_key_invalidation(router.port, key.as_ref(), client_id);
                                 }
                                 if count == 1 {
@@ -12369,10 +12277,10 @@ async fn execute_commands_squashed_inner(
                         };
                         match res {
                             Ok(count) => {
-                                if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                                if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                                     touch_watched_key(router.port, key.as_ref());
                                 }
-                                if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                                if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                     notify_key_invalidation(router.port, key.as_ref(), client_id);
                                 }
                                 if count == 1 {
@@ -12403,10 +12311,10 @@ async fn execute_commands_squashed_inner(
                             .zadd_slice_with_hash(key, key_hash, elements, flags)
                         {
                             Ok((count, incr_score)) => {
-                                if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                                if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                                     touch_watched_key(router.port, key.as_ref());
                                 }
-                                if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                                if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                     notify_key_invalidation(router.port, key.as_ref(), client_id);
                                 }
                                 if flags.incr {
@@ -12441,10 +12349,10 @@ async fn execute_commands_squashed_inner(
                         has_local_writes = true;
                         match local_db.table.lpush_slice_with_hash(key, key_hash, values) {
                             Ok(len) => {
-                                if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                                if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                                     touch_watched_key(router.port, key.as_ref());
                                 }
-                                if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                                if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                     notify_key_invalidation(router.port, key.as_ref(), client_id);
                                 }
                                 if len == 1 {
@@ -12471,10 +12379,10 @@ async fn execute_commands_squashed_inner(
                         has_local_writes = true;
                         match local_db.table.rpush_slice_with_hash(key, key_hash, values) {
                             Ok(len) => {
-                                if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                                if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                                     touch_watched_key(router.port, key.as_ref());
                                 }
-                                if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                                if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                     notify_key_invalidation(router.port, key.as_ref(), client_id);
                                 }
                                 responses[idx] =
@@ -12494,10 +12402,10 @@ async fn execute_commands_squashed_inner(
                         match local_db.table.spop_one_with_hash(key.as_ref(), key_hash) {
                             Ok(Some(v)) => {
                                 has_local_writes = true;
-                                if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                                if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                                     touch_watched_key(router.port, key.as_ref());
                                 }
-                                if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                                if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                     notify_key_invalidation(router.port, key.as_ref(), client_id);
                                 }
                                 responses[idx] = CompactResp::from_owned_bulk(v);
@@ -12522,12 +12430,10 @@ async fn execute_commands_squashed_inner(
                             Ok(popped) => {
                                 if let Some((m, s)) = popped.into_iter().next() {
                                     has_local_writes = true;
-                                    if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                                    if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                                         touch_watched_key(router.port, key.as_ref());
                                     }
-                                    if HAS_TRACKING_CLIENTS
-                                        .load(std::sync::atomic::Ordering::Relaxed)
-                                    {
+                                    if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                         notify_key_invalidation(
                                             router.port,
                                             key.as_ref(),
@@ -12571,12 +12477,10 @@ async fn execute_commands_squashed_inner(
                             Ok(count) => {
                                 if count > 0 {
                                     has_local_writes = true;
-                                    if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                                    if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                                         touch_watched_key(router.port, key.as_ref());
                                     }
-                                    if HAS_TRACKING_CLIENTS
-                                        .load(std::sync::atomic::Ordering::Relaxed)
-                                    {
+                                    if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                         notify_key_invalidation(
                                             router.port,
                                             key.as_ref(),
@@ -12597,12 +12501,10 @@ async fn execute_commands_squashed_inner(
                             match local_db.table.lpop_one_with_hash(key.as_ref(), key_hash) {
                                 Ok(Some(v)) => {
                                     has_local_writes = true;
-                                    if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                                    if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                                         touch_watched_key(router.port, key.as_ref());
                                     }
-                                    if HAS_TRACKING_CLIENTS
-                                        .load(std::sync::atomic::Ordering::Relaxed)
-                                    {
+                                    if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                         notify_key_invalidation(
                                             router.port,
                                             key.as_ref(),
@@ -12630,14 +12532,10 @@ async fn execute_commands_squashed_inner(
                                 Ok(has_pop) => {
                                     if has_pop {
                                         has_local_writes = true;
-                                        if HAS_WATCHED_KEYS
-                                            .load(std::sync::atomic::Ordering::Relaxed)
-                                        {
+                                        if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                                             touch_watched_key(router.port, key.as_ref());
                                         }
-                                        if HAS_TRACKING_CLIENTS
-                                            .load(std::sync::atomic::Ordering::Relaxed)
-                                        {
+                                        if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                             notify_key_invalidation(
                                                 router.port,
                                                 key.as_ref(),
@@ -12689,12 +12587,10 @@ async fn execute_commands_squashed_inner(
                             match local_db.table.rpop_one_with_hash(key.as_ref(), key_hash) {
                                 Ok(Some(v)) => {
                                     has_local_writes = true;
-                                    if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                                    if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                                         touch_watched_key(router.port, key.as_ref());
                                     }
-                                    if HAS_TRACKING_CLIENTS
-                                        .load(std::sync::atomic::Ordering::Relaxed)
-                                    {
+                                    if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                         notify_key_invalidation(
                                             router.port,
                                             key.as_ref(),
@@ -12722,14 +12618,10 @@ async fn execute_commands_squashed_inner(
                                 Ok(has_pop) => {
                                     if has_pop {
                                         has_local_writes = true;
-                                        if HAS_WATCHED_KEYS
-                                            .load(std::sync::atomic::Ordering::Relaxed)
-                                        {
+                                        if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                                             touch_watched_key(router.port, key.as_ref());
                                         }
-                                        if HAS_TRACKING_CLIENTS
-                                            .load(std::sync::atomic::Ordering::Relaxed)
-                                        {
+                                        if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                             notify_key_invalidation(
                                                 router.port,
                                                 key.as_ref(),
@@ -12779,7 +12671,7 @@ async fn execute_commands_squashed_inner(
             // own slot after the pipeline's slots; the array is assembled once
             // every batch has replied. Per-shard FIFO keeps earlier writes of
             // this pipeline visible, so no flush is needed first.
-            if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+            if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                 for key in &keys {
                     record_client_read(router.port, client_id, key.as_ref());
                 }
@@ -12807,7 +12699,7 @@ async fn execute_commands_squashed_inner(
             folded_mgets.push((idx, start, responses.len() - start));
         } else if let Command::Exists(keys) = cmd {
             stat_run.note("EXISTS");
-            if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+            if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                 for key in &keys {
                     record_client_read(router.port, client_id, key.as_ref());
                 }
@@ -12875,16 +12767,16 @@ async fn execute_commands_squashed_inner(
                             crate::table::add_lazyfreed_objects(1);
                         }
                         has_local_writes = true;
-                        if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                        if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                             touch_watched_key(router.port, key.as_ref());
                         }
-                        if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                        if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                             notify_key_invalidation(router.port, key.as_ref(), client_id);
                         }
                         responses[slot] = CompactResp::INT_1;
                     }
                 } else {
-                    if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                    if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                         notify_key_invalidation(router.port, key.as_ref(), client_id);
                     }
                     let single_cmd = if is_unlink {
@@ -12898,8 +12790,8 @@ async fn execute_commands_squashed_inner(
             folded_int_sums.push((idx, start, responses.len() - start));
         } else if write_fast_path && let Command::Mset(pairs) = cmd {
             stat_run.note("MSET");
-            let watched = HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed);
-            let tracking = HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed);
+            let watched = HAS_WATCHED_KEYS.load(Ordering::Relaxed);
+            let tracking = HAS_TRACKING_CLIENTS.load(Ordering::Relaxed);
             for (key, value) in pairs {
                 let (target, key_hash) = router.target_shard_and_hash(key.as_ref());
                 if target == router.shard_id {
@@ -12947,7 +12839,7 @@ async fn execute_commands_squashed_inner(
                 stat_run.restart();
             }
             stat_run.note("MSET");
-            if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+            if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                 for (key, _) in &pairs {
                     notify_key_invalidation(router.port, key.as_ref(), client_id);
                 }
@@ -13196,7 +13088,7 @@ fn write_mget_reply(out: &mut Vec<u8>, items: &[CompactResp], is_resp3: bool) {
 /// The SLOWLOG threshold in microseconds, or `None` when logging is off.
 #[inline(always)]
 pub(crate) fn batch_slow_threshold() -> Option<u64> {
-    let t = crate::slowlog::SLOWLOG_LOG_SLOWER_THAN.load(std::sync::atomic::Ordering::Relaxed);
+    let t = crate::slowlog::SLOWLOG_LOG_SLOWER_THAN.load(Ordering::Relaxed);
     (t >= 0).then_some(t as u64)
 }
 
@@ -13416,7 +13308,7 @@ pub(crate) fn move_element_from_source(
         CURRENT_CLIENT_ID.set(prev_cid);
         format!("-TRYAGAIN cross-shard move {why}; nothing was moved\r\n").into_bytes()
     };
-    let delay = CROSS_SHARD_MOVE_DELAY_US.load(std::sync::atomic::Ordering::Relaxed);
+    let delay = CROSS_SHARD_MOVE_DELAY_US.load(Ordering::Relaxed);
     if delay > 0 {
         std::thread::sleep(std::time::Duration::from_micros(delay));
     }
@@ -13443,7 +13335,7 @@ pub(crate) fn move_element_from_source(
         crate::log_warning!("cross-shard move: shard {} is not reachable", dst_shard);
         return undo_pop("failed: the destination shard is not reachable");
     }
-    let timeout_ms = CROSS_SHARD_MOVE_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    let timeout_ms = CROSS_SHARD_MOVE_TIMEOUT_MS.load(Ordering::Relaxed);
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     let mut waited_out = false;
     while responder.try_take().is_none() {

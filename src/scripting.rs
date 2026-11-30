@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
+use std::sync::atomic;
 
 static SCRIPT_CACHE: LazyLock<RwLock<HashMap<String, String>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
@@ -47,7 +48,7 @@ pub fn script_exists(shas: &[Bytes]) -> Vec<bool> {
 
 pub fn flush_scripts() {
     SCRIPT_CACHE.write().clear();
-    SCRIPT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    SCRIPT_GENERATION.fetch_add(1, atomic::Ordering::AcqRel);
 }
 
 pub fn cached_scripts_count() -> usize {
@@ -118,8 +119,7 @@ impl RunningScript {
 
     /// Whether the hook ended (or is ending) the script.
     fn was_stopped(&self) -> bool {
-        self.killed.load(std::sync::atomic::Ordering::Relaxed)
-            || crate::shutdown::is_shutting_down()
+        self.killed.load(atomic::Ordering::Relaxed) || crate::shutdown::is_shutting_down()
     }
 
     fn mark_busy(&self) {
@@ -175,9 +175,7 @@ impl ScriptRunGuard {
         let slot = keys
             .first()
             .map_or(SLOT_UNSET, |k| i32::from(crate::router::key_slot(k)));
-        self.0
-            .slot
-            .store(slot, std::sync::atomic::Ordering::Relaxed);
+        self.0.slot.store(slot, atomic::Ordering::Relaxed);
     }
 }
 
@@ -312,7 +310,7 @@ fn script_denies(cmd: &Command) -> bool {
     if matches!(cmd, Command::Cluster(_)) {
         return true;
     }
-    !DENY_SCRIPTS_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
+    !DENY_SCRIPTS_DISABLED.load(atomic::Ordering::Relaxed)
         && crate::command_info::noscript(crate::connection::acl_cmd_name(cmd))
 }
 
@@ -320,7 +318,7 @@ fn script_denies(cmd: &Command) -> bool {
 fn note_script_write() {
     CURRENT_SCRIPT.with(|c| {
         if let Some(run) = c.borrow().as_ref() {
-            run.wrote.store(true, std::sync::atomic::Ordering::Relaxed);
+            run.wrote.store(true, atomic::Ordering::Relaxed);
         }
     });
 }
@@ -332,7 +330,7 @@ fn note_script_write() {
 fn note_script_call() {
     CURRENT_SCRIPT.with(|c| {
         if let Some(run) = c.borrow().as_ref()
-            && !run.busy.load(std::sync::atomic::Ordering::Relaxed)
+            && !run.busy.load(atomic::Ordering::Relaxed)
         {
             let limit_ms = crate::connection::busy_reply_threshold_ms();
             if limit_ms != 0 && run.start.elapsed().as_millis() >= limit_ms as u128 {
@@ -523,14 +521,14 @@ impl ScriptThreadState {
 /// past `busy-reply-threshold`, if any (callers exempt the commands Redis
 /// flags `allow-busy`).
 pub fn busy_script_reply(port: u16) -> Option<&'static [u8]> {
-    if BUSY_SCRIPTS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+    if BUSY_SCRIPTS.load(atomic::Ordering::Relaxed) == 0 {
         return None;
     }
     let port = crate::connection::node_port(port);
     let scripts = RUNNING_SCRIPTS.lock();
     let run = scripts
         .iter()
-        .find(|r| r.port == port && r.busy.load(std::sync::atomic::Ordering::Relaxed))?;
+        .find(|r| r.port == port && r.busy.load(atomic::Ordering::Relaxed))?;
     Some(busy_error(run.is_eval))
 }
 
@@ -568,7 +566,7 @@ pub fn kill_running_script(port: u16, is_eval: bool) -> &'static [u8] {
 pub fn stop_running_scripts(port: u16) {
     let port = crate::connection::node_port(port);
     for run in RUNNING_SCRIPTS.lock().iter().filter(|r| r.port == port) {
-        run.killed.store(true, std::sync::atomic::Ordering::Relaxed);
+        run.killed.store(true, atomic::Ordering::Relaxed);
     }
 }
 
@@ -1524,7 +1522,7 @@ impl ScriptVm {
             evals: RefCell::new(HashMap::new()),
             functions: RefCell::new(HashMap::new()),
             loaded_libs: RefCell::new(HashMap::new()),
-            script_generation: SCRIPT_GENERATION.load(std::sync::atomic::Ordering::Acquire),
+            script_generation: SCRIPT_GENERATION.load(atomic::Ordering::Acquire),
             in_use: std::cell::Cell::new(false),
         })
     }
@@ -2183,7 +2181,7 @@ fn setup_redis_lua_env(lua: &Lua, ctx: &Rc<ScriptCtx>) -> Result<(), String> {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos() as u64;
-    let seed = nanos ^ SEED_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let seed = nanos ^ SEED_COUNTER.fetch_add(1, atomic::Ordering::Relaxed);
     let _ = lua.load(format!("math.randomseed({})", seed)).exec();
 
     let table_mod: mlua::Table = real_g.get("table").map_err(|e| e.to_string())?;
@@ -3311,7 +3309,7 @@ fn register_redis_module(
                 "ERR This Redis command is not allowed from script".to_string(),
             ));
         }
-        if crate::connection::MIN_REPLICAS_TO_WRITE.load(std::sync::atomic::Ordering::Relaxed) > 0
+        if crate::connection::MIN_REPLICAS_TO_WRITE.load(atomic::Ordering::Relaxed) > 0
             && cmd.is_write_command()
             && crate::connection::not_enough_good_replicas(port)
         {
@@ -3503,7 +3501,7 @@ fn register_redis_module(
             tbl.set("err", "ERR This Redis command is not allowed from script")?;
             return Ok(Value::Table(tbl));
         }
-        if crate::connection::MIN_REPLICAS_TO_WRITE.load(std::sync::atomic::Ordering::Relaxed) > 0
+        if crate::connection::MIN_REPLICAS_TO_WRITE.load(atomic::Ordering::Relaxed) > 0
             && cmd.is_write_command()
             && crate::connection::not_enough_good_replicas(port)
         {
@@ -4561,7 +4559,7 @@ mod tests {
         while !RUNNING_SCRIPTS
             .lock()
             .iter()
-            .any(|r| r.port == port && r.wrote.load(std::sync::atomic::Ordering::Relaxed))
+            .any(|r| r.port == port && r.wrote.load(atomic::Ordering::Relaxed))
         {
             assert!(
                 std::time::Instant::now() < deadline,

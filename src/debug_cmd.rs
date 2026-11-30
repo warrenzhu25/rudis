@@ -4,6 +4,7 @@
 
 use bytes::Bytes;
 use std::cell::RefCell;
+use std::sync::atomic::Ordering;
 
 use crate::shard::ShardDb;
 
@@ -394,7 +395,7 @@ pub fn execute_shard_debug(
         out.extend_from_slice(b"+OK\r\n");
     } else if sub.eq_ignore_ascii_case(b"set-disable-deny-scripts") && args.len() == 2 {
         let on = args[1].as_ref() != b"0";
-        crate::scripting::DENY_SCRIPTS_DISABLED.store(on, std::sync::atomic::Ordering::Relaxed);
+        crate::scripting::DENY_SCRIPTS_DISABLED.store(on, Ordering::Relaxed);
         out.extend_from_slice(b"+OK\r\n");
     } else if is_ok_subcommand(sub) {
         out.extend_from_slice(b"+OK\r\n");

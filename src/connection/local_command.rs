@@ -1,5 +1,6 @@
 use super::*;
 use crate::errors;
+use std::sync::atomic::Ordering;
 
 mod agent;
 mod bitmap;
@@ -49,7 +50,7 @@ pub fn execute_local_command(
     }
     impl<'a> Drop for ReadTrackGuard<'a> {
         fn drop(&mut self) {
-            if self.cid != 0 && HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+            if self.cid != 0 && HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                 for_each_read_key(self.cmd, |k| record_client_read(self.port, self.cid, k));
             }
         }
@@ -116,10 +117,10 @@ pub fn execute_local_command(
                         };
                         if let Some((event, change)) = ttl_change {
                             changelog.record(&change);
-                            if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                            if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                                 touch_watched_key(db.port, key.as_ref());
                             }
-                            if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                            if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                                 notify_key_invalidation(db.port, key.as_ref(), 0);
                             }
                             notify_keyspace_event(NOTIFY_GENERIC, event, key);
@@ -389,10 +390,10 @@ pub fn execute_local_command(
                 let res = db.expire(key, *duration, *opts);
                 if res {
                     changelog.record(cmd);
-                    if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                    if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                         touch_watched_key(db.port, key.as_ref());
                     }
-                    if HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+                    if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                         notify_key_invalidation(db.port, key.as_ref(), 0);
                     }
                     notify_keyspace_event(NOTIFY_GENERIC, "expire", key);
@@ -1340,8 +1341,7 @@ impl ChangeLog<'_> {
 
     #[inline]
     fn record_with(self, changed: &Command, warn: bool) {
-        if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed)
-            || HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed)
+        if HAS_WATCHED_KEYS.load(Ordering::Relaxed) || HAS_TRACKING_CLIENTS.load(Ordering::Relaxed)
         {
             for_each_cmd_key(changed, |k| {
                 notify_key_invalidation(self.port, k, self.cid);

@@ -1,5 +1,6 @@
 use crate::errors;
 use bytes::Bytes;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::resp::Command;
@@ -3013,10 +3014,10 @@ impl ShardDb {
             }
             n += 1;
             self.delete_document_local(&String::from_utf8_lossy(&key));
-            if crate::connection::HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+            if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                 crate::connection::touch_watched_key_any_port(&key);
             }
-            if crate::connection::HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+            if crate::connection::HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                 crate::connection::notify_key_invalidation_any_port(&key, 0);
             }
             crate::connection::notify_stream_or_defer(self, &key);
@@ -3594,8 +3595,8 @@ impl ShardDb {
         // and an Arc clone/drop is two atomic RMWs on a counter all shards
         // share (3.5% of server time in a pipelined ZPOPMIN profile).
         let stats = &tm.stats;
-        if stats.tiered_keys.load(std::sync::atomic::Ordering::Relaxed) == 0
-            && stats.cooled_keys.load(std::sync::atomic::Ordering::Relaxed) == 0
+        if stats.tiered_keys.load(Ordering::Relaxed) == 0
+            && stats.cooled_keys.load(Ordering::Relaxed) == 0
         {
             return;
         }
@@ -3624,16 +3625,8 @@ impl ShardDb {
         let Some(tm) = self.tier_manager.as_ref() else {
             return;
         };
-        if tm
-            .stats
-            .tiered_keys
-            .load(std::sync::atomic::Ordering::Relaxed)
-            == 0
-            && tm
-                .stats
-                .cooled_keys
-                .load(std::sync::atomic::Ordering::Relaxed)
-                == 0
+        if tm.stats.tiered_keys.load(Ordering::Relaxed) == 0
+            && tm.stats.cooled_keys.load(Ordering::Relaxed) == 0
         {
             return;
         }
@@ -5252,7 +5245,7 @@ impl SyncImageHeld {
         // Usually unchanged (a replica's buffer between growths): skip the
         // write to the counter every shard shares.
         if bytes != self.0 {
-            SYNC_IMAGE_BYTES.fetch_add(bytes - self.0, std::sync::atomic::Ordering::Relaxed);
+            SYNC_IMAGE_BYTES.fetch_add(bytes - self.0, Ordering::Relaxed);
             self.0 = bytes;
         }
     }

@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::Ordering;
 
 pub(super) fn parse_config_num<T: std::str::FromStr>(name: &str, val: &str) -> Result<T, String> {
     val.trim()
@@ -547,14 +548,14 @@ type ConfigGetter = fn(&Router) -> String;
 /// A getter reporting an atomic's value.
 macro_rules! get_num {
     ($a:expr) => {
-        (|_: &Router| $a.load(std::sync::atomic::Ordering::Relaxed).to_string()) as ConfigGetter
+        (|_: &Router| $a.load(Ordering::Relaxed).to_string()) as ConfigGetter
     };
 }
 
 /// A getter reporting an atomic flag as `yes`/`no`.
 macro_rules! get_flag {
     ($a:expr) => {
-        (|_: &Router| yes_no($a.load(std::sync::atomic::Ordering::Relaxed))) as ConfigGetter
+        (|_: &Router| yes_no($a.load(Ordering::Relaxed))) as ConfigGetter
     };
 }
 
@@ -590,7 +591,7 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
         get_with!(|r| yes_no(
             crate::cluster::get_cluster_hub(r.base_port)
                 .allow_reads_when_down
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .load(Ordering::Relaxed)
         )),
     ),
     (
@@ -615,7 +616,7 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
         "cluster-replica-validity-factor",
         get_with!(|r| crate::cluster::get_cluster_hub(r.base_port)
             .replica_validity_factor
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string()),
     ),
     (
@@ -623,7 +624,7 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
         get_with!(|r| yes_no(
             crate::cluster::get_cluster_hub(r.base_port)
                 .allow_replica_migration
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .load(Ordering::Relaxed)
         )),
     ),
     (
@@ -635,7 +636,7 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
         get_with!(|r| yes_no(
             crate::cluster::get_cluster_hub(r.base_port)
                 .require_full_coverage
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .load(Ordering::Relaxed)
         )),
     ),
     (
@@ -681,7 +682,7 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
         "cluster-node-timeout",
         get_with!(|r| crate::cluster::get_cluster_hub(r.base_port)
             .node_timeout_ms
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string()),
     ),
     (
@@ -697,21 +698,21 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
         get_with!(|r| yes_no(
             crate::cluster::get_cluster_hub(r.base_port)
                 .tls
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .load(Ordering::Relaxed)
         )),
     ),
     (
         "cluster-announce-port",
         get_with!(|r| crate::cluster::get_cluster_hub(r.base_port)
             .announce_port
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string()),
     ),
     (
         "cluster-announce-bus-port",
         get_with!(|r| crate::cluster::get_cluster_hub(r.base_port)
             .announce_bus_port
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string()),
     ),
     (
@@ -801,14 +802,14 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
         "auto-aof-rewrite-percentage",
         get_with!(|r| crate::aof::auto_rewrite_config(r.base_port)
             .percentage
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string()),
     ),
     (
         "auto-aof-rewrite-min-size",
         get_with!(|r| crate::aof::auto_rewrite_config(r.base_port)
             .min_size
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string()),
     ),
     ("lfu-log-factor", get_num!(crate::table::LFU_LOG_FACTOR)),
@@ -1099,7 +1100,7 @@ static HIDDEN_CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
 fn replica_priority(r: &Router) -> String {
     crate::replication::cached_hub(r.base_port)
         .replica_priority
-        .load(std::sync::atomic::Ordering::Relaxed)
+        .load(Ordering::Relaxed)
         .to_string()
 }
 
@@ -1114,7 +1115,7 @@ fn replica_announce_ip(r: &Router) -> String {
 fn replica_announce_port(r: &Router) -> String {
     crate::replication::cached_hub(r.base_port)
         .announce_port
-        .load(std::sync::atomic::Ordering::Relaxed)
+        .load(Ordering::Relaxed)
         .to_string()
 }
 

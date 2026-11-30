@@ -1,6 +1,7 @@
 //! `execute_local_command` for this command group.
 
 use super::*;
+use std::sync::atomic::Ordering;
 
 pub(super) fn exec_setbit(
     cmd: &Command,
@@ -99,7 +100,7 @@ pub(super) fn exec_bitfield(
         Ok((results, changes)) => {
             if changes > 0 && !*readonly {
                 crate::snapshot::note_changes(changes as u64);
-                if HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                     touch_watched_key(db.port, key.as_ref());
                 }
                 let need_aof = aof.is_some();

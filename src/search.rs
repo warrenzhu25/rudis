@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic;
 use std::sync::{Arc, LazyLock};
 
 pub type DocId = u32;
@@ -1190,7 +1191,7 @@ static SEARCH_INDICES_COUNT: std::sync::atomic::AtomicUsize =
 
 #[inline(always)]
 pub fn has_active_search_indices() -> bool {
-    SEARCH_INDICES_COUNT.load(std::sync::atomic::Ordering::Relaxed) > 0
+    SEARCH_INDICES_COUNT.load(atomic::Ordering::Relaxed) > 0
 }
 
 pub fn get_search_index(name: &str) -> Option<Arc<RwLock<InvertedIndex>>> {
@@ -1206,7 +1207,7 @@ pub fn create_search_index(schema: IndexSchema) -> Result<(), String> {
     let name = schema.name.clone();
     let idx = Arc::new(RwLock::new(InvertedIndex::new(schema)));
     registry.insert(name, idx);
-    SEARCH_INDICES_COUNT.store(registry.len(), std::sync::atomic::Ordering::Relaxed);
+    SEARCH_INDICES_COUNT.store(registry.len(), atomic::Ordering::Relaxed);
     Ok(())
 }
 
@@ -1215,7 +1216,7 @@ pub fn reset_search_index(schema: IndexSchema) {
     let name = schema.name.clone();
     let idx = Arc::new(RwLock::new(InvertedIndex::new(schema)));
     registry.insert(name, idx);
-    SEARCH_INDICES_COUNT.store(registry.len(), std::sync::atomic::Ordering::Relaxed);
+    SEARCH_INDICES_COUNT.store(registry.len(), atomic::Ordering::Relaxed);
 }
 
 /// Registers `schema` in the global registry unless an index with the same
@@ -1235,13 +1236,13 @@ pub fn ensure_search_index(schema: &IndexSchema) {
     }
     let idx = Arc::new(RwLock::new(InvertedIndex::new(schema.clone())));
     registry.insert(schema.name.clone(), idx);
-    SEARCH_INDICES_COUNT.store(registry.len(), std::sync::atomic::Ordering::Relaxed);
+    SEARCH_INDICES_COUNT.store(registry.len(), atomic::Ordering::Relaxed);
 }
 
 pub fn drop_search_index(name: &str) -> Result<(), String> {
     let mut registry = SEARCH_INDICES.write();
     if registry.remove(name).is_some() {
-        SEARCH_INDICES_COUNT.store(registry.len(), std::sync::atomic::Ordering::Relaxed);
+        SEARCH_INDICES_COUNT.store(registry.len(), atomic::Ordering::Relaxed);
         Ok(())
     } else {
         Err(format!("Unknown index name: {}", name))

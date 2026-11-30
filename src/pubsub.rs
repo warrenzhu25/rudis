@@ -388,7 +388,7 @@ pub struct QueueGauge(std::sync::Arc<SubscriberState>);
 
 impl QueueGauge {
     pub fn queued(&self) -> usize {
-        self.0.queued.load(std::sync::atomic::Ordering::Relaxed)
+        self.0.queued.load(Ordering::Relaxed)
     }
 }
 
@@ -418,9 +418,7 @@ impl SubscriberTx {
 
     /// Queues a reply to the subscriber's own command (always; counted).
     pub fn send(&self, data: Bytes) -> Result<(), flume::SendError<Bytes>> {
-        self.state
-            .queued
-            .fetch_add(data.len(), std::sync::atomic::Ordering::Relaxed);
+        self.state.queued.fetch_add(data.len(), Ordering::Relaxed);
         self.tx.send(data)
     }
 
@@ -463,16 +461,17 @@ impl SubscriberTx {
 
     /// The writer sent `n` queued bytes to the socket.
     pub fn written(&self, n: usize) {
-        let _ = self.state.queued.try_update(
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-            |q| Some(q.saturating_sub(n)),
-        );
+        let _ = self
+            .state
+            .queued
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |q| {
+                Some(q.saturating_sub(n))
+            });
     }
 
     /// Bytes queued and not yet written.
     pub fn queued(&self) -> usize {
-        self.state.queued.load(std::sync::atomic::Ordering::Relaxed)
+        self.state.queued.load(Ordering::Relaxed)
     }
 
     /// Reads [`Self::queued`] without holding the channel open.
