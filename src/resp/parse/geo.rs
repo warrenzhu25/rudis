@@ -8,7 +8,7 @@ pub(in crate::resp) fn parse_geoadd(args: Vec<Bytes>) -> Result<Option<Command>,
     let mut ch = false;
     let mut idx = 2;
     while idx < args.len() {
-        let opt = String::from_utf8_lossy(&args[idx]).to_uppercase();
+        let opt = UpperArg::new(&args[idx]);
         if opt == "NX" {
             nx = true;
             idx += 1;
@@ -140,7 +140,7 @@ fn parse_georadius_opts(
     };
     let mut idx = start;
     while idx < args.len() {
-        let opt = String::from_utf8_lossy(&args[idx]).to_uppercase();
+        let opt = UpperArg::new(&args[idx]);
         match opt.as_str() {
             "WITHCOORD" => o.withcoord = true,
             "WITHDIST" => o.withdist = true,
@@ -280,7 +280,7 @@ fn parse_geosearch_opts(
     };
     let mut idx = start;
     while idx < args.len() {
-        let opt = String::from_utf8_lossy(&args[idx]).to_uppercase();
+        let opt = UpperArg::new(&args[idx]);
         match opt.as_str() {
             "FROMMEMBER" => {
                 if o.from_lonlat.is_some() || o.from_member.is_some() || idx + 1 >= args.len() {

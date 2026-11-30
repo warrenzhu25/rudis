@@ -2249,7 +2249,7 @@ pub(super) async fn execute_command_inner(
 
                         let mut i = 0;
                         while i < args.len() {
-                            let k = String::from_utf8_lossy(&args[i]).to_uppercase();
+                            let k = crate::resp::UpperArg::new(&args[i]);
                             let v = String::from_utf8_lossy(&args[i + 1]);
                             match k.as_str() {
                                 "ID" => match v.parse::<i64>() {

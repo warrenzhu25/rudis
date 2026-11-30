@@ -3184,7 +3184,7 @@ fn parse_lmovem_trailer(args: &[Bytes]) -> Result<(LmovemMode, usize, LmovemOrde
     if args.len() != 3 {
         return Err(errors::SYNTAX.to_string());
     }
-    let mode_str = String::from_utf8_lossy(&args[0]).to_uppercase();
+    let mode_str = UpperArg::new(&args[0]);
     let mode = match mode_str.as_str() {
         "COUNT" => LmovemMode::Count,
         "EXACTLY" => LmovemMode::Exactly,
@@ -3198,7 +3198,7 @@ fn parse_lmovem_trailer(args: &[Bytes]) -> Result<(LmovemMode, usize, LmovemOrde
     if count_num <= 0 {
         return Err("count should be greater than 0".to_string());
     }
-    let order_str = String::from_utf8_lossy(&args[2]).to_uppercase();
+    let order_str = UpperArg::new(&args[2]);
     let ordering = match order_str.as_str() {
         "OBO" => LmovemOrdering::Obo,
         "BULK" => LmovemOrdering::Bulk,
@@ -3260,6 +3260,69 @@ fn parse_random_count(arg: &[u8]) -> Result<i64, String> {
         return Err("value is out of range".to_string());
     }
     Ok(c)
+}
+
+/// An argument upper-cased for matching keywords, without allocating for
+/// short ASCII ones (every option name): `UpperArg::new(&args[i])` matches
+/// as `UpperArg::new(&args[i])` did.
+pub struct UpperArg {
+    buf: [u8; 32],
+    len: u8,
+    heap: Option<String>,
+}
+
+impl UpperArg {
+    #[inline]
+    pub fn new(arg: &[u8]) -> Self {
+        let mut u = UpperArg {
+            buf: [0; 32],
+            len: 0,
+            heap: None,
+        };
+        if arg.len() <= 32 && arg.is_ascii() {
+            for (d, s) in u.buf.iter_mut().zip(arg) {
+                *d = s.to_ascii_uppercase();
+            }
+            u.len = arg.len() as u8;
+        } else {
+            u.heap = Some(String::from_utf8_lossy(arg).to_uppercase());
+        }
+        u
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match &self.heap {
+            Some(h) => h,
+            // ASCII by construction.
+            None => std::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or_default(),
+        }
+    }
+}
+
+impl std::ops::Deref for UpperArg {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for UpperArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq<&str> for UpperArg {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for UpperArg {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
 }
 
 /// Redis's arity error for command (or `container|sub`) `cmd`.
@@ -3598,7 +3661,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "DEFRAG" | "ACTIVE-DEFRAG" => Ok(Some(Command::Memory(MemorySubcommand::Defrag))),
         "MODULE" => {
             arity_min(&args, 2, "module")?;
-            let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+            let sub = UpperArg::new(&args[1]);
             Ok(Some(Command::Unknown(format!("MODULE {}", sub))))
         }
         "HOTKEYS" => {
@@ -4191,7 +4254,7 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "FT.DROPINDEX" => {
             arity_min(&args, 2, "ft.dropindex")?;
             let index = String::from_utf8_lossy(&args[1]).to_string();
-            let dd = args.len() >= 3 && String::from_utf8_lossy(&args[2]).to_uppercase() == "DD";
+            let dd = args.len() >= 3 && UpperArg::new(&args[2]) == "DD";
             Ok(Some(Command::FtDropIndex { index, dd }))
         }
         "FT.EXPLAIN" => {

@@ -6,7 +6,7 @@ pub(in crate::resp) fn parse_zadd(args: Vec<Bytes>) -> Result<Option<Command>, S
     let mut i = 2;
     let mut flags = crate::table::ZAddFlags::default();
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "NX" => {
                 flags.nx = true;
@@ -141,7 +141,7 @@ pub(in crate::resp) fn parse_zrange(args: Vec<Bytes>) -> Result<Option<Command>,
 
     let mut i = 4;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "BYSCORE" => {
                 by_score = true;
@@ -275,7 +275,7 @@ pub(in crate::resp) fn parse_zrangebyscore(args: Vec<Bytes>) -> Result<Option<Co
     let mut count = None;
     let mut i = 4;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "WITHSCORES" => {
                 with_scores = true;
@@ -326,7 +326,7 @@ pub(in crate::resp) fn parse_zrevrangebyscore(args: Vec<Bytes>) -> Result<Option
     let mut count = None;
     let mut i = 4;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "WITHSCORES" => {
                 with_scores = true;
@@ -377,7 +377,7 @@ pub(in crate::resp) fn parse_zrangebylex(args: Vec<Bytes>) -> Result<Option<Comm
     let mut offset = 0;
     let mut count = None;
     if args.len() == 7 {
-        let opt = String::from_utf8_lossy(&args[4]).to_uppercase();
+        let opt = UpperArg::new(&args[4]);
         if opt != "LIMIT" {
             return Err(errors::SYNTAX.to_string());
         }
@@ -414,7 +414,7 @@ pub(in crate::resp) fn parse_zrevrangebylex(args: Vec<Bytes>) -> Result<Option<C
     let mut offset = 0;
     let mut count = None;
     if args.len() == 7 {
-        let opt = String::from_utf8_lossy(&args[4]).to_uppercase();
+        let opt = UpperArg::new(&args[4]);
         if opt != "LIMIT" {
             return Err(errors::SYNTAX.to_string());
         }
@@ -454,7 +454,7 @@ pub(in crate::resp) fn parse_zrangestore(args: Vec<Bytes>) -> Result<Option<Comm
 
     let mut i = 5;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "BYSCORE" => {
                 by_score = true;
@@ -615,7 +615,7 @@ pub(in crate::resp) fn parse_zmpop(args: Vec<Bytes>) -> Result<Option<Command>, 
         return Err(errors::SYNTAX.to_string());
     }
     let keys = args[2..2 + numkeys].to_vec();
-    let where_str = String::from_utf8_lossy(&args[2 + numkeys]).to_uppercase();
+    let where_str = UpperArg::new(&args[2 + numkeys]);
     let is_min = match where_str.as_str() {
         "MIN" => true,
         "MAX" => false,
@@ -670,7 +670,7 @@ pub(in crate::resp) fn parse_bzmpop(args: Vec<Bytes>) -> Result<Option<Command>,
         return Err(errors::SYNTAX.to_string());
     }
     let keys = args[3..3 + numkeys].to_vec();
-    let where_str = String::from_utf8_lossy(&args[3 + numkeys]).to_uppercase();
+    let where_str = UpperArg::new(&args[3 + numkeys]);
     let is_min = match where_str.as_str() {
         "MIN" => true,
         "MAX" => false,
@@ -730,7 +730,7 @@ pub(in crate::resp) fn parse_zunionstore(
     let mut aggregate = crate::table::Aggregate::Sum;
     let mut i = 3 + numkeys;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         if opt == "WEIGHTS" {
             i += 1;
             for _ in 0..numkeys {
@@ -748,7 +748,7 @@ pub(in crate::resp) fn parse_zunionstore(
             if i + 1 >= args.len() {
                 return Err(errors::SYNTAX.to_string());
             }
-            let agg_str = String::from_utf8_lossy(&args[i + 1]).to_uppercase();
+            let agg_str = UpperArg::new(&args[i + 1]);
             aggregate = match agg_str.as_str() {
                 "SUM" => crate::table::Aggregate::Sum,
                 "MIN" => crate::table::Aggregate::Min,
@@ -812,7 +812,7 @@ pub(in crate::resp) fn parse_zdiff(args: Vec<Bytes>) -> Result<Option<Command>, 
     let keys = args[2..2 + numkeys].to_vec();
     let mut with_scores = false;
     if args.len() > 2 + numkeys {
-        let opt = String::from_utf8_lossy(&args[2 + numkeys]).to_uppercase();
+        let opt = UpperArg::new(&args[2 + numkeys]);
         if opt == "WITHSCORES" {
             with_scores = true;
         } else {
@@ -850,7 +850,7 @@ pub(in crate::resp) fn parse_zunion(
     let mut with_scores = false;
     let mut i = 2 + numkeys;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         if opt == "WEIGHTS" {
             i += 1;
             for _ in 0..numkeys {
@@ -868,7 +868,7 @@ pub(in crate::resp) fn parse_zunion(
             if i + 1 >= args.len() {
                 return Err(errors::SYNTAX.to_string());
             }
-            let agg_str = String::from_utf8_lossy(&args[i + 1]).to_uppercase();
+            let agg_str = UpperArg::new(&args[i + 1]);
             aggregate = match agg_str.as_str() {
                 "SUM" => crate::table::Aggregate::Sum,
                 "MIN" => crate::table::Aggregate::Min,
@@ -918,7 +918,7 @@ pub(in crate::resp) fn parse_zintercard(args: Vec<Bytes>) -> Result<Option<Comma
     let mut limit = 0;
     let mut i = 2 + numkeys;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         if opt == "LIMIT" {
             if i + 1 >= args.len() {
                 return Err(errors::SYNTAX.to_string());
@@ -1030,7 +1030,7 @@ pub(in crate::resp) fn parse_zscan(args: Vec<Bytes>) -> Result<Option<Command>, 
     let mut count = None;
     let mut i = 3;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "MATCH" => {
                 if i + 1 >= args.len() {

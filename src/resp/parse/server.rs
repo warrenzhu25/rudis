@@ -2,7 +2,7 @@ use crate::resp::*;
 
 pub(in crate::resp) fn parse_acl(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 2, "acl")?;
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "LIST" => {
             arity_exact(&args, 2, "acl|list")?;
@@ -119,7 +119,7 @@ pub(in crate::resp) fn parse_acl(args: Vec<Bytes>) -> Result<Option<Command>, St
 
 pub(in crate::resp) fn parse_memory(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 2, "memory")?;
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "USAGE" => {
             arity_min(&args, 3, "memory|usage")?;
@@ -152,7 +152,7 @@ pub(in crate::resp) fn parse_swapdb(args: Vec<Bytes>) -> Result<Option<Command>,
 
 pub(in crate::resp) fn parse_latency(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 2, "latency")?;
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "LATEST" => Ok(Some(Command::Latency(LatencySubcommand::Latest))),
         "HISTORY" => {
@@ -201,7 +201,7 @@ pub(in crate::resp) fn parse_command(args: Vec<Bytes>) -> Result<Option<Command>
         // COMMAND is COMMAND INFO for every command.
         Ok(Some(Command::CommandInfo(Vec::new())))
     } else {
-        let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+        let sub = UpperArg::new(&args[1]);
         match sub.as_str() {
             "COUNT" => {
                 arity_exact(&args, 2, "command|count")?;
@@ -307,7 +307,7 @@ pub(in crate::resp) fn parse_psync(args: Vec<Bytes>) -> Result<Option<Command>, 
 
 pub(in crate::resp) fn parse_tier(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 2, "tier")?;
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "SPILL" => {
             arity_exact(&args, 3, "tier|spill")?;
@@ -344,7 +344,7 @@ pub(in crate::resp) fn parse_tier(args: Vec<Bytes>) -> Result<Option<Command>, S
 
 pub(in crate::resp) fn parse_config(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 2, "config")?;
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "GET" => {
             arity_min(&args, 3, "config|get")?;
@@ -412,11 +412,11 @@ pub(in crate::resp) fn parse_shutdown(args: Vec<Bytes>) -> Result<Option<Command
 
 pub(in crate::resp) fn parse_xdp_rule(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 2, "xdp.rule")?;
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "ADD" => {
             arity_min(&args, 4, "xdp.rule add")?;
-            let action_str = String::from_utf8_lossy(&args[2]).to_uppercase();
+            let action_str = UpperArg::new(&args[2]);
             let action = match action_str.as_str() {
                 "DROP" => crate::xdp::XdpAction::Drop,
                 "PASS" => crate::xdp::XdpAction::Pass,

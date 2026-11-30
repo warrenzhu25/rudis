@@ -39,7 +39,7 @@ pub(in crate::resp) fn parse_sintercard(
     let mut limit = 0;
     let mut i = 2 + numkeys;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         if opt == "LIMIT" {
             if i + 1 >= args.len() {
                 return Err(errors::SYNTAX.to_string());
@@ -91,7 +91,7 @@ pub(in crate::resp) fn parse_sscan(args: Vec<Bytes>) -> Result<Option<Command>, 
     let mut count = None;
     let mut i = 3;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "MATCH" => {
                 if i + 1 >= args.len() {

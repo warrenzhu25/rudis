@@ -108,7 +108,7 @@ pub(in crate::resp) fn parse_xadd(args: Vec<Bytes>) -> Result<Option<Command>, S
     let mut idmp = None;
     let mut i = 2;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "NOMKSTREAM" => {
                 nomkstream = true;
@@ -196,7 +196,7 @@ pub(in crate::resp) fn parse_xrange(args: Vec<Bytes>) -> Result<Option<Command>,
     let end = String::from_utf8_lossy(&args[3]).to_string();
     let mut count = None;
     if args.len() == 6 {
-        let opt = String::from_utf8_lossy(&args[4]).to_uppercase();
+        let opt = UpperArg::new(&args[4]);
         if opt != "COUNT" {
             return Err(errors::SYNTAX.to_string());
         }
@@ -225,7 +225,7 @@ pub(in crate::resp) fn parse_xrevrange(args: Vec<Bytes>) -> Result<Option<Comman
     let start = String::from_utf8_lossy(&args[3]).to_string();
     let mut count = None;
     if args.len() == 6 {
-        let opt = String::from_utf8_lossy(&args[4]).to_uppercase();
+        let opt = UpperArg::new(&args[4]);
         if opt != "COUNT" {
             return Err(errors::SYNTAX.to_string());
         }
@@ -253,7 +253,7 @@ pub(in crate::resp) fn parse_xread(args: Vec<Bytes>) -> Result<Option<Command>, 
     let mut block_ms = None;
     let mut i = 1;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "COUNT" => {
                 if i + 1 >= args.len() {
@@ -359,7 +359,7 @@ pub(in crate::resp) fn parse_xtrim(args: Vec<Bytes>) -> Result<Option<Command>, 
     let mut trim = StreamTrimOpts::new();
     let mut i = 2;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         if !trim.take_option(&opt, &args, &mut i)? {
             i += 1;
         }
@@ -387,7 +387,7 @@ pub(in crate::resp) fn parse_xsetid(args: Vec<Bytes>) -> Result<Option<Command>,
     let mut i = 3;
     while i < args.len() {
         let moreargs = (args.len() - 1) - i;
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         if opt == "ENTRIESADDED" && moreargs > 0 {
             let ea_str = std::str::from_utf8(&args[i + 1]).map_err(|_| errors::NOT_INTEGER)?;
             let ea_i: i64 = ea_str.parse().map_err(|_| errors::NOT_INTEGER)?;
@@ -419,7 +419,7 @@ pub(in crate::resp) fn parse_xsetid(args: Vec<Bytes>) -> Result<Option<Command>,
 
 pub(in crate::resp) fn parse_xgroup(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 2, "xgroup")?;
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "CREATE" => {
             arity_min(&args, 5, "xgroup|create")?;
@@ -430,7 +430,7 @@ pub(in crate::resp) fn parse_xgroup(args: Vec<Bytes>) -> Result<Option<Command>,
             let mut entries_read = None;
             let mut i = 5;
             while i < args.len() {
-                let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+                let opt = UpperArg::new(&args[i]);
                 match opt.as_str() {
                     "MKSTREAM" => {
                         mkstream = true;
@@ -550,7 +550,7 @@ pub(in crate::resp) fn parse_xreadgroup(args: Vec<Bytes>) -> Result<Option<Comma
     let mut claim = None;
     let mut i = 1;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "GROUP" => {
                 if i + 2 >= args.len() {
@@ -767,7 +767,7 @@ pub(in crate::resp) fn parse_xclaim(args: Vec<Bytes>) -> Result<Option<Command>,
     let mut lastid = None;
     while i < args.len() {
         let more = i + 1 < args.len();
-        let tok = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let tok = UpperArg::new(&args[i]);
         match tok.as_str() {
             "FORCE" => force = true,
             "JUSTID" => justid = true,
@@ -842,7 +842,7 @@ pub(in crate::resp) fn parse_xautoclaim(args: Vec<Bytes>) -> Result<Option<Comma
     let mut justid = false;
     let mut i = 6;
     while i < args.len() {
-        let tok = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let tok = UpperArg::new(&args[i]);
         match tok.as_str() {
             "COUNT" => {
                 if i + 1 >= args.len() {
@@ -877,7 +877,7 @@ pub(in crate::resp) fn parse_xautoclaim(args: Vec<Bytes>) -> Result<Option<Comma
 
 pub(in crate::resp) fn parse_xinfo(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 2, "xinfo")?;
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "STREAM" => {
             arity_min(&args, 3, "xinfo|stream")?;

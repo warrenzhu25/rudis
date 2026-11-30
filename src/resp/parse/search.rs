@@ -7,7 +7,7 @@ pub(in crate::resp) fn parse_ft_create(args: Vec<Bytes>) -> Result<Option<Comman
     let mut prefixes = Vec::new();
     let mut i = 2;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         if opt == "ON" && i + 1 < args.len() {
             on_type = String::from_utf8_lossy(&args[i + 1]).to_uppercase();
             i += 2;
@@ -44,7 +44,7 @@ pub(in crate::resp) fn parse_ft_search(args: Vec<Bytes>) -> Result<Option<Comman
 
     let mut i = 3;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         if opt == "NOCONTENT" {
             options.nocontent = true;
             i += 1;
@@ -80,7 +80,7 @@ pub(in crate::resp) fn parse_ft_search(args: Vec<Bytes>) -> Result<Option<Comman
             options.linear_weights = Some((alpha, beta));
             options.rrf_k = None;
         } else if opt == "SCORER" && i + 1 < args.len() {
-            let scorer = String::from_utf8_lossy(&args[i + 1]).to_uppercase();
+            let scorer = UpperArg::new(&args[i + 1]);
             i += 2;
             if scorer == "RRF" {
                 let mut k_val = 60.0;
@@ -98,7 +98,7 @@ pub(in crate::resp) fn parse_ft_search(args: Vec<Bytes>) -> Result<Option<Comman
                 let mut alpha = 0.5;
                 let mut beta = 0.5;
                 while i + 1 < args.len() {
-                    let sub = String::from_utf8_lossy(&args[i]).to_uppercase();
+                    let sub = UpperArg::new(&args[i]);
                     if sub == "ALPHA"
                         && let Ok(a) = String::from_utf8_lossy(&args[i + 1]).parse::<f64>()
                     {
@@ -125,7 +125,7 @@ pub(in crate::resp) fn parse_ft_search(args: Vec<Bytes>) -> Result<Option<Comman
             let mut asc = true;
             i += 2;
             if i < args.len() {
-                let dir = String::from_utf8_lossy(&args[i]).to_uppercase();
+                let dir = UpperArg::new(&args[i]);
                 if dir == "DESC" {
                     asc = false;
                     i += 1;
@@ -182,7 +182,7 @@ pub(in crate::resp) fn parse_ft_aggregate(args: Vec<Bytes>) -> Result<Option<Com
 
     let mut i = 3;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         if opt == "LOAD" && i + 1 < args.len() {
             let nargs: usize = String::from_utf8_lossy(&args[i + 1]).parse().unwrap_or(0);
             i += 2;
@@ -199,12 +199,12 @@ pub(in crate::resp) fn parse_ft_aggregate(args: Vec<Bytes>) -> Result<Option<Com
                 .collect();
             i += num_fields;
             let mut reducers = Vec::new();
-            while i < args.len() && String::from_utf8_lossy(&args[i]).to_uppercase() == "REDUCE" {
+            while i < args.len() && UpperArg::new(&args[i]) == "REDUCE" {
                 i += 1;
                 if i >= args.len() {
                     break;
                 }
-                let func = String::from_utf8_lossy(&args[i]).to_uppercase();
+                let func = UpperArg::new(&args[i]);
                 i += 1;
                 let nargs: usize = if i < args.len() {
                     String::from_utf8_lossy(&args[i]).parse().unwrap_or(0)
@@ -218,7 +218,7 @@ pub(in crate::resp) fn parse_ft_aggregate(args: Vec<Bytes>) -> Result<Option<Com
                     .collect();
                 i += nargs;
                 let mut alias = func.to_lowercase();
-                if i + 1 < args.len() && String::from_utf8_lossy(&args[i]).to_uppercase() == "AS" {
+                if i + 1 < args.len() && UpperArg::new(&args[i]) == "AS" {
                     alias = String::from_utf8_lossy(&args[i + 1]).to_string();
                     i += 2;
                 }
@@ -253,7 +253,7 @@ pub(in crate::resp) fn parse_ft_aggregate(args: Vec<Bytes>) -> Result<Option<Com
             let expr = String::from_utf8_lossy(&args[i + 1]).to_string();
             i += 2;
             let mut alias = expr.clone();
-            if i + 1 < args.len() && String::from_utf8_lossy(&args[i]).to_uppercase() == "AS" {
+            if i + 1 < args.len() && UpperArg::new(&args[i]) == "AS" {
                 alias = String::from_utf8_lossy(&args[i + 1]).to_string();
                 i += 2;
             }
@@ -274,7 +274,7 @@ pub(in crate::resp) fn parse_ft_aggregate(args: Vec<Bytes>) -> Result<Option<Com
                 count += 1;
                 let mut asc = true;
                 if count < nargs && i < args.len() {
-                    let dir = String::from_utf8_lossy(&args[i]).to_uppercase();
+                    let dir = UpperArg::new(&args[i]);
                     if dir == "DESC" {
                         asc = false;
                         i += 1;
@@ -328,7 +328,7 @@ pub(in crate::resp) fn parse_ft_add(args: Vec<Bytes>) -> Result<Option<Command>,
     let mut fields = Vec::new();
     let mut i = 4;
     while i < args.len() {
-        if String::from_utf8_lossy(&args[i]).to_uppercase() == "FIELDS" {
+        if UpperArg::new(&args[i]) == "FIELDS" {
             i += 1;
             break;
         }
@@ -353,7 +353,7 @@ pub(in crate::resp) fn parse_ft_alter(args: Vec<Bytes>) -> Result<Option<Command
     let index = String::from_utf8_lossy(&args[1]).to_string();
     let mut i = 2;
     while i < args.len() {
-        let tok = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let tok = UpperArg::new(&args[i]);
         if tok == "SCHEMA" {
             i += 1;
             if i < args.len() && String::from_utf8_lossy(&args[i]).eq_ignore_ascii_case("ADD") {
@@ -384,7 +384,7 @@ pub(in crate::resp) fn parse_ft_profile(args: Vec<Bytes>) -> Result<Option<Comma
     let mut i = 2;
     let mut query_opt = None;
     while i < args.len() {
-        let tok = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let tok = UpperArg::new(&args[i]);
         if tok == "QUERY" && i + 1 < args.len() {
             query_opt = Some(String::from_utf8_lossy(&args[i + 1]).to_string());
             i += 2;
@@ -396,7 +396,7 @@ pub(in crate::resp) fn parse_ft_profile(args: Vec<Bytes>) -> Result<Option<Comma
         query_opt.ok_or_else(|| "syntax error in 'ft.profile': missing QUERY".to_string())?;
     let mut options = crate::search::SearchOptions::default();
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         if opt == "NOCONTENT" {
             options.nocontent = true;
             i += 1;
@@ -447,7 +447,7 @@ pub(in crate::resp) fn parse_ft_hybrid(args: Vec<Bytes>) -> Result<Option<Comman
     };
     let mut i = 4;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         if opt == "NOCONTENT" {
             options.nocontent = true;
             i += 1;
@@ -483,7 +483,7 @@ pub(in crate::resp) fn parse_ft_hybrid(args: Vec<Bytes>) -> Result<Option<Comman
             options.linear_weights = Some((alpha, beta));
             options.rrf_k = None;
         } else if opt == "SCORER" && i + 1 < args.len() {
-            let scorer = String::from_utf8_lossy(&args[i + 1]).to_uppercase();
+            let scorer = UpperArg::new(&args[i + 1]);
             i += 2;
             if scorer == "RRF" {
                 let mut k_val = 60.0;
@@ -507,7 +507,7 @@ pub(in crate::resp) fn parse_ft_hybrid(args: Vec<Bytes>) -> Result<Option<Comman
                 let mut alpha = 0.5;
                 let mut beta = 0.5;
                 while i + 1 < args.len() {
-                    let sub = String::from_utf8_lossy(&args[i]).to_uppercase();
+                    let sub = UpperArg::new(&args[i]);
                     if sub == "ALPHA"
                         && let Ok(a) = String::from_utf8_lossy(&args[i + 1]).parse::<f64>()
                     {
@@ -578,7 +578,7 @@ fn parse_schema_fields(
             break;
         }
         let mut alias = identifier.clone();
-        if i < args.len() && String::from_utf8_lossy(&args[i]).to_uppercase() == "AS" {
+        if i < args.len() && UpperArg::new(&args[i]) == "AS" {
             if i + 1 < args.len() {
                 alias = String::from_utf8_lossy(&args[i + 1]).to_string();
                 i += 2;
@@ -595,7 +595,7 @@ fn parse_schema_fields(
             break;
         }
 
-        let ftype_str = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let ftype_str = UpperArg::new(&args[i]);
         i += 1;
         let field_type = match ftype_str.as_str() {
             "TEXT" => {
@@ -603,7 +603,7 @@ fn parse_schema_fields(
                 let mut sortable = false;
                 let mut nostem = false;
                 while i < args.len() {
-                    let sub_opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+                    let sub_opt = UpperArg::new(&args[i]);
                     if sub_opt == "WEIGHT" && i + 1 < args.len() {
                         weight = String::from_utf8_lossy(&args[i + 1]).parse().unwrap_or(1.0);
                         i += 2;
@@ -625,8 +625,7 @@ fn parse_schema_fields(
             }
             "NUMERIC" => {
                 let mut sortable = false;
-                if i < args.len() && String::from_utf8_lossy(&args[i]).to_uppercase() == "SORTABLE"
-                {
+                if i < args.len() && UpperArg::new(&args[i]) == "SORTABLE" {
                     sortable = true;
                     i += 1;
                 }
@@ -636,7 +635,7 @@ fn parse_schema_fields(
                 let mut separator = ',';
                 let mut casesensitive = false;
                 while i < args.len() {
-                    let sub_opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+                    let sub_opt = UpperArg::new(&args[i]);
                     if sub_opt == "SEPARATOR" && i + 1 < args.len() {
                         separator = String::from_utf8_lossy(&args[i + 1])
                             .chars()
@@ -698,7 +697,7 @@ fn parse_schema_fields(
                     )
                 };
                 while i + 1 < args.len() && (nargs.is_none() || i < end) {
-                    let attr = String::from_utf8_lossy(&args[i]).to_uppercase();
+                    let attr = UpperArg::new(&args[i]);
                     let val = String::from_utf8_lossy(&args[i + 1]).to_string();
                     let parse_usize = |v: &str| v.parse::<usize>().map_err(|_| bad(&attr));
                     match attr.as_str() {
