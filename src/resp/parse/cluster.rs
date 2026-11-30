@@ -2,7 +2,7 @@ use crate::resp::*;
 
 pub(in crate::resp) fn parse_cluster(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 2, "cluster")?;
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "KEYSLOT" => {
             arity_min(&args, 3, "cluster|keyslot")?;
@@ -59,7 +59,7 @@ pub(in crate::resp) fn parse_cluster(args: Vec<Bytes>) -> Result<Option<Command>
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
-            let action = String::from_utf8_lossy(&args[3]).to_uppercase();
+            let action = UpperArg::new(&args[3]);
             match action.as_str() {
                 "MIGRATING" => {
                     arity_min(&args, 5, "cluster setslot migrating")?;
@@ -205,7 +205,7 @@ pub(in crate::resp) fn parse_cluster(args: Vec<Bytes>) -> Result<Option<Command>
 
             let mut i = 2;
             while i < args.len() {
-                let token = String::from_utf8_lossy(&args[i]).to_uppercase();
+                let token = UpperArg::new(&args[i]);
                 if token == "SIMULATE" {
                     simulate = true;
                     i += 1;

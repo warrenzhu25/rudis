@@ -137,7 +137,7 @@ pub(in crate::resp) fn parse_lmpop(args: Vec<Bytes>) -> Result<Option<Command>, 
         return Err(errors::SYNTAX.to_string());
     }
     let keys = args[2..2 + numkeys].to_vec();
-    let dir_str = String::from_utf8_lossy(&args[2 + numkeys]).to_uppercase();
+    let dir_str = UpperArg::new(&args[2 + numkeys]);
     let where_from = match dir_str.as_str() {
         "LEFT" => crate::table::ListDirection::Left,
         "RIGHT" => crate::table::ListDirection::Right,
@@ -192,7 +192,7 @@ pub(in crate::resp) fn parse_blmpop(args: Vec<Bytes>) -> Result<Option<Command>,
         return Err(errors::SYNTAX.to_string());
     }
     let keys = args[3..3 + numkeys].to_vec();
-    let dir_str = String::from_utf8_lossy(&args[3 + numkeys]).to_uppercase();
+    let dir_str = UpperArg::new(&args[3 + numkeys]);
     let where_from = match dir_str.as_str() {
         "LEFT" => crate::table::ListDirection::Left,
         "RIGHT" => crate::table::ListDirection::Right,
@@ -274,7 +274,7 @@ pub(in crate::resp) fn parse_lpos(args: Vec<Bytes>) -> Result<Option<Command>, S
     let mut maxlen = None;
     let mut i = 3;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "RANK" => {
                 if i + 1 >= args.len() {
@@ -329,7 +329,7 @@ pub(in crate::resp) fn parse_lpos(args: Vec<Bytes>) -> Result<Option<Command>, S
 
 pub(in crate::resp) fn parse_linsert(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_exact(&args, 5, "linsert")?;
-    let dir_str = String::from_utf8_lossy(&args[2]).to_uppercase();
+    let dir_str = UpperArg::new(&args[2]);
     let before = match dir_str.as_str() {
         "BEFORE" => true,
         "AFTER" => false,
@@ -345,13 +345,13 @@ pub(in crate::resp) fn parse_linsert(args: Vec<Bytes>) -> Result<Option<Command>
 
 pub(in crate::resp) fn parse_lmove(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_exact(&args, 5, "lmove")?;
-    let from_str = String::from_utf8_lossy(&args[3]).to_uppercase();
+    let from_str = UpperArg::new(&args[3]);
     let where_from = match from_str.as_str() {
         "LEFT" => crate::table::ListDirection::Left,
         "RIGHT" => crate::table::ListDirection::Right,
         _ => return Err(errors::SYNTAX.to_string()),
     };
-    let to_str = String::from_utf8_lossy(&args[4]).to_uppercase();
+    let to_str = UpperArg::new(&args[4]);
     let where_to = match to_str.as_str() {
         "LEFT" => crate::table::ListDirection::Left,
         "RIGHT" => crate::table::ListDirection::Right,
@@ -368,13 +368,13 @@ pub(in crate::resp) fn parse_lmove(args: Vec<Bytes>) -> Result<Option<Command>, 
 
 pub(in crate::resp) fn parse_blmove(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_exact(&args, 6, "blmove")?;
-    let from_str = String::from_utf8_lossy(&args[3]).to_uppercase();
+    let from_str = UpperArg::new(&args[3]);
     let where_from = match from_str.as_str() {
         "LEFT" => crate::table::ListDirection::Left,
         "RIGHT" => crate::table::ListDirection::Right,
         _ => return Err(errors::SYNTAX.to_string()),
     };
-    let to_str = String::from_utf8_lossy(&args[4]).to_uppercase();
+    let to_str = UpperArg::new(&args[4]);
     let where_to = match to_str.as_str() {
         "LEFT" => crate::table::ListDirection::Left,
         "RIGHT" => crate::table::ListDirection::Right,

@@ -2,7 +2,7 @@ use crate::resp::*;
 
 pub(in crate::resp) fn parse_pubsub(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 2, "pubsub")?;
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "CHANNELS" => {
             let pat = if args.len() > 2 {

@@ -4,7 +4,7 @@ pub(in crate::resp) fn parse_dflycluster(args: Vec<Bytes>) -> Result<Option<Comm
     if args.len() < 2 {
         return Err("ERR wrong number of arguments for 'dflycluster' command".to_string());
     }
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "MYID" => Ok(Some(Command::DflyCluster(DflyClusterSubcommand::MyId))),
         "CONFIG" => {
@@ -74,7 +74,7 @@ pub(in crate::resp) fn parse_dfly(args: Vec<Bytes>) -> Result<Option<Command>, S
     if args.len() < 2 {
         return Err("ERR wrong number of arguments for 'dfly' command".to_string());
     }
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     if sub == "FLOW" {
         if args.len() < 5 {
             return Err("ERR wrong number of arguments for 'dfly|flow' command".to_string());
@@ -104,7 +104,7 @@ pub(in crate::resp) fn parse_dflymigrate(args: Vec<Bytes>) -> Result<Option<Comm
     if args.len() < 2 {
         return Err("ERR wrong number of arguments for 'dflymigrate' command".to_string());
     }
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "INIT" => {
             if args.len() < 5 {

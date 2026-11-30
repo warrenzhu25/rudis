@@ -56,7 +56,7 @@ pub(in crate::resp) fn parse_waitaof(args: Vec<Bytes>) -> Result<Option<Command>
 
 pub(in crate::resp) fn parse_object(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 2, "object")?;
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "ENCODING" => {
             arity_min(&args, 3, "object|encoding")?;
@@ -168,7 +168,7 @@ pub(in crate::resp) fn parse_migrate(args: Vec<Bytes>) -> Result<Option<Command>
     let mut keys = Vec::new();
     let mut i = 6;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "COPY" => {
                 copy = true;
@@ -355,7 +355,7 @@ pub(in crate::resp) fn parse_scan(args: Vec<Bytes>) -> Result<Option<Command>, S
     let mut key_type = None;
     let mut i = 2;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "MATCH" => {
                 if i + 1 >= args.len() {
@@ -413,7 +413,7 @@ pub(in crate::resp) fn parse_restore(
     let mut freq = None;
     let mut i = 4;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "REPLACE" => {
                 replace = true;
@@ -475,7 +475,7 @@ pub(in crate::resp) fn parse_xcfgset(args: Vec<Bytes>) -> Result<Option<Command>
     let mut maxsize = None;
     let mut i = 2;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "IDMP-DURATION" => {
                 if i + 1 >= args.len() {
@@ -539,7 +539,7 @@ fn parse_stream_ref_ids(
     let mut strategy_seen = false;
     let mut i = start;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "KEEPREF" => {
                 if strategy_seen {
@@ -646,7 +646,7 @@ pub(in crate::resp) fn parse_xnack(args: Vec<Bytes>) -> Result<Option<Command>, 
 
     let mut i = 3;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "SILENT" => {
                 if mode.is_some() {
@@ -766,13 +766,13 @@ pub(in crate::resp) fn parse_lmovem(args: Vec<Bytes>) -> Result<Option<Command>,
     if args.len() != 5 && args.len() != 8 {
         return Err(errors::SYNTAX.to_string());
     }
-    let from_str = String::from_utf8_lossy(&args[3]).to_uppercase();
+    let from_str = UpperArg::new(&args[3]);
     let where_from = match from_str.as_str() {
         "LEFT" => crate::table::ListDirection::Left,
         "RIGHT" => crate::table::ListDirection::Right,
         _ => return Err(errors::SYNTAX.to_string()),
     };
-    let to_str = String::from_utf8_lossy(&args[4]).to_uppercase();
+    let to_str = UpperArg::new(&args[4]);
     let where_to = match to_str.as_str() {
         "LEFT" => crate::table::ListDirection::Left,
         "RIGHT" => crate::table::ListDirection::Right,
@@ -811,13 +811,13 @@ pub(in crate::resp) fn parse_blmovem(args: Vec<Bytes>) -> Result<Option<Command>
     if args.len() != 6 && args.len() != 9 {
         return Err(errors::SYNTAX.to_string());
     }
-    let from_str = String::from_utf8_lossy(&args[3]).to_uppercase();
+    let from_str = UpperArg::new(&args[3]);
     let where_from = match from_str.as_str() {
         "LEFT" => crate::table::ListDirection::Left,
         "RIGHT" => crate::table::ListDirection::Right,
         _ => return Err(errors::SYNTAX.to_string()),
     };
-    let to_str = String::from_utf8_lossy(&args[4]).to_uppercase();
+    let to_str = UpperArg::new(&args[4]);
     let where_to = match to_str.as_str() {
         "LEFT" => crate::table::ListDirection::Left,
         "RIGHT" => crate::table::ListDirection::Right,
@@ -863,7 +863,7 @@ pub(in crate::resp) fn parse_sort(
     let mut get = Vec::new();
     let mut i = 2;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "ASC" => {
                 desc = false;
@@ -953,7 +953,7 @@ pub(in crate::resp) fn parse_increx(args: Vec<Bytes>) -> Result<Option<Command>,
 
     let mut i = 2;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "BYINT" => {
                 if seen_byint || seen_byfloat {

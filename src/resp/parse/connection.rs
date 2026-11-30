@@ -33,14 +33,14 @@ pub(in crate::resp) fn parse_ping(args: Vec<Bytes>) -> Result<Option<Command>, S
 
 pub(in crate::resp) fn parse_client(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 2, "client")?;
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "LIST" => {
             let mut ids = Vec::new();
             let mut ty = None;
             let mut i = 2;
             while i < args.len() {
-                let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+                let opt = UpperArg::new(&args[i]);
                 if opt == "ID" {
                     // Like Redis, every argument after ID is an id.
                     i += 1;
@@ -89,7 +89,7 @@ pub(in crate::resp) fn parse_client(args: Vec<Bytes>) -> Result<Option<Command>,
         )))),
         "TRACKING" => {
             arity_min(&args, 3, "client|tracking")?;
-            let state = String::from_utf8_lossy(&args[2]).to_uppercase();
+            let state = UpperArg::new(&args[2]);
             let enabled = match state.as_str() {
                 "ON" => true,
                 "OFF" => false,
@@ -103,7 +103,7 @@ pub(in crate::resp) fn parse_client(args: Vec<Bytes>) -> Result<Option<Command>,
             let mut noloop = false;
             let mut i = 3;
             while i < args.len() {
-                let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+                let opt = UpperArg::new(&args[i]);
                 match opt.as_str() {
                     "REDIRECT" if i + 1 < args.len() => {
                         let id_str = String::from_utf8_lossy(&args[i + 1]);
@@ -161,7 +161,7 @@ pub(in crate::resp) fn parse_client(args: Vec<Bytes>) -> Result<Option<Command>,
         }
         "CACHING" => {
             arity_exact(&args, 3, "client|caching")?;
-            let state = String::from_utf8_lossy(&args[2]).to_uppercase();
+            let state = UpperArg::new(&args[2]);
             let flag = match state.as_str() {
                 "YES" => Some(true),
                 "NO" => Some(false),
@@ -190,7 +190,7 @@ pub(in crate::resp) fn parse_client(args: Vec<Bytes>) -> Result<Option<Command>,
                 .parse()
                 .map_err(|_| errors::NOT_INTEGER.to_string())?;
             let unblock_type = if args.len() == 4 {
-                let opt = String::from_utf8_lossy(&args[3]).to_uppercase();
+                let opt = UpperArg::new(&args[3]);
                 match opt.as_str() {
                     "TIMEOUT" => crate::block::ClientUnblockType::Timeout,
                     "ERROR" => crate::block::ClientUnblockType::Error,
@@ -217,7 +217,7 @@ pub(in crate::resp) fn parse_client(args: Vec<Bytes>) -> Result<Option<Command>,
             }
             let timeout = timeout_i64 as u64;
             let write_only = if args.len() == 4 {
-                let mode = String::from_utf8_lossy(&args[3]).to_uppercase();
+                let mode = UpperArg::new(&args[3]);
                 if mode == "WRITE" {
                     true
                 } else if mode == "ALL" {
@@ -235,7 +235,7 @@ pub(in crate::resp) fn parse_client(args: Vec<Bytes>) -> Result<Option<Command>,
         "UNPAUSE" => Ok(Some(Command::Client(ClientSubcommand::Unpause))),
         "NO-TOUCH" => {
             arity_exact(&args, 3, "client|no-touch")?;
-            let opt = String::from_utf8_lossy(&args[2]).to_uppercase();
+            let opt = UpperArg::new(&args[2]);
             let enabled = match opt.as_str() {
                 "ON" | "YES" | "1" => true,
                 "OFF" | "NO" | "0" => false,
@@ -245,7 +245,7 @@ pub(in crate::resp) fn parse_client(args: Vec<Bytes>) -> Result<Option<Command>,
         }
         "NO-EVICT" => {
             arity_exact(&args, 3, "client|no-evict")?;
-            let opt = String::from_utf8_lossy(&args[2]).to_uppercase();
+            let opt = UpperArg::new(&args[2]);
             let enabled = match opt.as_str() {
                 "ON" => true,
                 "OFF" => false,
@@ -255,7 +255,7 @@ pub(in crate::resp) fn parse_client(args: Vec<Bytes>) -> Result<Option<Command>,
         }
         "REPLY" => {
             arity_min(&args, 3, "client|reply")?;
-            let mode_str = String::from_utf8_lossy(&args[2]).to_uppercase();
+            let mode_str = UpperArg::new(&args[2]);
             let mode = match mode_str.as_str() {
                 "ON" => ClientReplyMode::On,
                 "OFF" => ClientReplyMode::Off,
@@ -297,7 +297,7 @@ pub(in crate::resp) fn parse_hello(args: Vec<Bytes>) -> Result<Option<Command>, 
         }
     }
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "AUTH" => {
                 if i + 2 >= args.len() {

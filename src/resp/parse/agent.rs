@@ -13,7 +13,7 @@ pub(in crate::resp) fn parse_semantic_set(args: Vec<Bytes>) -> Result<Option<Com
     let mut tokens = None;
     let mut i = 5;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "VECTOR" => {
                 if i + 1 >= args.len() {
@@ -115,7 +115,7 @@ pub(in crate::resp) fn parse_semantic_get(args: Vec<Bytes>) -> Result<Option<Com
     let mut with_id = false;
     let mut i = 2;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "VECTOR" => {
                 if i + 1 >= args.len() {
@@ -206,7 +206,7 @@ pub(in crate::resp) fn parse_agent_mem_add(args: Vec<Bytes>) -> Result<Option<Co
     let mut meta = None;
     let mut i = 4;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "TOKENS" if i + 1 < args.len() => {
                 let n: u64 = std::str::from_utf8(&args[i + 1])
@@ -270,7 +270,7 @@ pub(in crate::resp) fn parse_agent_mem_context(
     let mut recall_k = 0usize;
     let mut i = 2;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "MAX_TOKENS" | "MAXTOKENS" if i + 1 < args.len() => {
                 max_tokens = std::str::from_utf8(&args[i + 1])
@@ -338,7 +338,7 @@ pub(in crate::resp) fn parse_agent_mem_compact(
     let mut vector = None;
     let mut i = 2;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "KEEP_RECENT" | "KEEP" if i + 1 < args.len() => {
                 let k: usize = std::str::from_utf8(&args[i + 1])
@@ -416,7 +416,7 @@ pub(in crate::resp) fn parse_llm_quota_reserve(
     let mut window_ms = None;
     let mut i = 2;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "RPM" if i + 1 < args.len() => {
                 let v: usize = std::str::from_utf8(&args[i + 1])
@@ -484,10 +484,7 @@ pub(in crate::resp) fn parse_llm_quota_settle(args: Vec<Bytes>) -> Result<Option
             .parse()
             .map_err(|_| errors::NOT_INTEGER.to_string())?
     } else if args.len() == 5
-        && matches!(
-            String::from_utf8_lossy(&args[3]).to_uppercase().as_str(),
-            "ACTUAL_TOKENS" | "TOKENS"
-        )
+        && matches!(UpperArg::new(&args[3]).as_str(), "ACTUAL_TOKENS" | "TOKENS")
     {
         std::str::from_utf8(&args[4])
             .map_err(|_| errors::NOT_INTEGER.to_string())?
@@ -514,7 +511,7 @@ pub(in crate::resp) fn parse_agent_checkpoint_put(
     let mut meta: Option<Bytes> = None;
     let mut i = 3;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "PARENT" if i + 1 < args.len() => {
                 parent_id = Some(args[i + 1].clone());
@@ -573,7 +570,7 @@ pub(in crate::resp) fn parse_agent_checkpoint_history(
     let mut limit: usize = 50;
     let mut i = 2;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "FROM" | "STEP" if i + 1 < args.len() => {
                 from_step = Some(args[i + 1].clone());
@@ -605,7 +602,7 @@ pub(in crate::resp) fn parse_agent_tool_claim(args: Vec<Bytes>) -> Result<Option
     let mut input: Option<Bytes> = None;
     let mut i = 3;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "TTL" | "PX" if i + 1 < args.len() => {
                 let v: u64 = std::str::from_utf8(&args[i + 1])
@@ -640,7 +637,7 @@ pub(in crate::resp) fn parse_agent_tool_complete(
     let mut ttl_ms: Option<u64> = None;
     let mut i = 3;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "OUTPUT" if i + 1 < args.len() => {
                 output = Some(args[i + 1].clone());

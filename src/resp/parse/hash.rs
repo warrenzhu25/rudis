@@ -101,7 +101,7 @@ pub(in crate::resp) fn parse_hexpire(
         if args[idx].eq_ignore_ascii_case(b"FIELDS") {
             break;
         }
-        let tok = String::from_utf8_lossy(&args[idx]).to_uppercase();
+        let tok = UpperArg::new(&args[idx]);
         match tok.as_str() {
             "NX" => {
                 if has_cond {
@@ -273,7 +273,7 @@ pub(in crate::resp) fn parse_hgetex(args: Vec<Bytes>) -> Result<Option<Command>,
     let mut has_exp_opt = false;
 
     let mut parse_opt = |idx: &mut usize| -> Result<(), String> {
-        let opt = String::from_utf8_lossy(&args[*idx]).to_uppercase();
+        let opt = UpperArg::new(&args[*idx]);
         match opt.as_str() {
             "PERSIST" => {
                 if has_exp_opt {
@@ -387,7 +387,7 @@ pub(in crate::resp) fn parse_hsetex(args: Vec<Bytes>) -> Result<Option<Command>,
     let mut has_exp_opt = false;
 
     let mut parse_opt = |idx: &mut usize| -> Result<(), String> {
-        let opt = String::from_utf8_lossy(&args[*idx]).to_uppercase();
+        let opt = UpperArg::new(&args[*idx]);
         match opt.as_str() {
             "FNX" => {
                 if has_cond {
@@ -530,7 +530,7 @@ pub(in crate::resp) fn parse_hscan(args: Vec<Bytes>) -> Result<Option<Command>, 
     let mut no_values = false;
     let mut i = 3;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "MATCH" => {
                 if i + 1 >= args.len() {

@@ -2,7 +2,7 @@ use crate::resp::*;
 
 pub(in crate::resp) fn parse_pfdebug(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 2, "pfdebug")?;
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "GETREG" => {
             arity_exact(&args, 3, "pfdebug")?;

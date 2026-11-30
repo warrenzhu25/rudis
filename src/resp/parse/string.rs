@@ -7,7 +7,7 @@ pub(in crate::resp) fn parse_getex(args: Vec<Bytes>) -> Result<Option<Command>, 
     let mut persist = false;
     let mut i = 2;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "EX" => {
                 if i + 1 >= args.len() {
@@ -126,7 +126,7 @@ pub(in crate::resp) fn parse_set(args: Vec<Bytes>) -> Result<Option<Command>, St
 
     let mut i = 3;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "NX" => {
                 if condition != SetCondition::None {
@@ -442,7 +442,7 @@ pub(in crate::resp) fn parse_lcs(args: Vec<Bytes>) -> Result<Option<Command>, St
 
     let mut i = 3;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        let opt = UpperArg::new(&args[i]);
         match opt.as_str() {
             "LEN" => {
                 len_only = true;

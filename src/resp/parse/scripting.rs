@@ -1,7 +1,7 @@
 use crate::resp::*;
 
 pub(in crate::resp) fn parse_eval(args: Vec<Bytes>) -> Result<Option<Command>, String> {
-    let cmd_name = String::from_utf8_lossy(&args[0]).to_uppercase();
+    let cmd_name = UpperArg::new(&args[0]);
     let read_only = cmd_name == "EVAL_RO";
     if args.len() < 3 {
         return Err(arity_error(&cmd_name.to_lowercase()));
@@ -30,7 +30,7 @@ pub(in crate::resp) fn parse_eval(args: Vec<Bytes>) -> Result<Option<Command>, S
 }
 
 pub(in crate::resp) fn parse_evalsha(args: Vec<Bytes>) -> Result<Option<Command>, String> {
-    let cmd_name = String::from_utf8_lossy(&args[0]).to_uppercase();
+    let cmd_name = UpperArg::new(&args[0]);
     let read_only = cmd_name == "EVALSHA_RO";
     if args.len() < 3 {
         return Err(arity_error(&cmd_name.to_lowercase()));
@@ -60,7 +60,7 @@ pub(in crate::resp) fn parse_evalsha(args: Vec<Bytes>) -> Result<Option<Command>
 
 pub(in crate::resp) fn parse_script(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 2, "script")?;
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "LOAD" => {
             arity_exact(&args, 3, "script|load")?;
@@ -82,14 +82,14 @@ pub(in crate::resp) fn parse_script(args: Vec<Bytes>) -> Result<Option<Command>,
 
 pub(in crate::resp) fn parse_function(args: Vec<Bytes>) -> Result<Option<Command>, String> {
     arity_min(&args, 2, "function")?;
-    let sub = String::from_utf8_lossy(&args[1]).to_uppercase();
+    let sub = UpperArg::new(&args[1]);
     match sub.as_str() {
         "LOAD" => {
             arity_min(&args, 3, "function|load")?;
             let (replace, code) = if args.len() == 3 {
                 (false, args[2].clone())
             } else if args.len() == 4 {
-                let opt = String::from_utf8_lossy(&args[2]).to_uppercase();
+                let opt = UpperArg::new(&args[2]);
                 if opt == "REPLACE" {
                     (true, args[3].clone())
                 } else {
@@ -160,7 +160,7 @@ pub(in crate::resp) fn parse_function(args: Vec<Bytes>) -> Result<Option<Command
                 return Err("ERR unknown subcommand or wrong number of arguments for 'flush'. Try FUNCTION HELP.".to_string());
             }
             if args.len() == 3 {
-                let mode = String::from_utf8_lossy(&args[2]).to_uppercase();
+                let mode = UpperArg::new(&args[2]);
                 if mode != "ASYNC" && mode != "SYNC" {
                     return Err("ERR FUNCTION FLUSH only supports SYNC|ASYNC option".to_string());
                 }
@@ -183,7 +183,7 @@ pub(in crate::resp) fn parse_function(args: Vec<Bytes>) -> Result<Option<Command
 }
 
 pub(in crate::resp) fn parse_fcall(args: Vec<Bytes>) -> Result<Option<Command>, String> {
-    let cmd_name = String::from_utf8_lossy(&args[0]).to_uppercase();
+    let cmd_name = UpperArg::new(&args[0]);
     let read_only = cmd_name == "FCALL_RO";
     if args.len() < 3 {
         return Err(arity_error(&cmd_name.to_lowercase()));
