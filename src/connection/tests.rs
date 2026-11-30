@@ -4665,6 +4665,51 @@ const ALL_VARIANTS: &[&str] = &[
     "Unknown",
 ];
 
+/// A command's WRITE flag (`Command::spec`) is the Valkey command table's
+/// @write category for its ACL name, so a new command can't be left out of
+/// replication, the AOF or the replicas' read-only check by mistake.
+#[test]
+fn test_spec_write_flag_matches_command_table() {
+    let write_bit = crate::acl_categories::CATEGORIES
+        .iter()
+        .position(|c| *c == "write")
+        .map(|i| 1u32 << i)
+        .unwrap();
+    let mut wrong = vec![];
+    for cmd in cmd_samples() {
+        if matches!(
+            cmd,
+            Command::Eval { .. } | Command::Evalsha { .. } | Command::Fcall { .. }
+        ) {
+            continue; // decided per script
+        }
+        let s = cmd.spec();
+        let in_table = crate::acl::command_index(s.acl)
+            .is_some_and(|i| crate::acl_categories::COMMANDS[i].cats & write_bit != 0);
+        let flagged = s.has(crate::resp::spec::WRITE);
+        if flagged == in_table {
+            continue;
+        }
+        // rudis's own families share one coarse ACL name tagged @write:
+        // their read-only subcommands aren't writes. XGROUP's subcommands
+        // are checked under the container name, which the table doesn't
+        // tag @write (its subcommands are), so they carry WRITE anyway.
+        let family_read = !flagged
+            && matches!(
+                s.acl,
+                "JSON" | "BF" | "CF" | "CMS" | "TOPK" | "FT" | "SEMANTIC" | "CRDT" | "HIMPORT"
+            );
+        let xgroup = flagged && s.acl == "XGROUP";
+        if !family_read && !xgroup {
+            wrong.push(format!("{} (WRITE {flagged}, @write {in_table})", s.name));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "WRITE flag disagrees with the command table: {wrong:?}"
+    );
+}
+
 #[test]
 fn test_cmd_samples_cover_every_variant() {
     let seen: std::collections::HashSet<_> = cmd_samples().iter().map(variant_name).collect();
