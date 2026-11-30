@@ -412,29 +412,7 @@ pub(super) fn exec_zdiff(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> 
     };
     match db.zdiff(keys, *with_scores) {
         Ok(items) => {
-            if *with_scores {
-                if CURRENT_CLIENT_RESP3.get() {
-                    out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
-                    for (m, s) in items {
-                        out.extend_from_slice(b"*2\r\n");
-                        write_resp_bulk(out, &m);
-                        write_resp_score(out, s);
-                    }
-                } else {
-                    out.extend_from_slice(format!("*{}\r\n", items.len() * 2).as_bytes());
-                    for (m, s) in items {
-                        write_resp_bulk(out, &m);
-                        write_resp_score(out, s);
-                    }
-                }
-            } else {
-                out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
-                for (m, _) in items {
-                    out.extend_from_slice(format!("${}\r\n", m.len()).as_bytes());
-                    out.extend_from_slice(&m);
-                    out.extend_from_slice(b"\r\n");
-                }
-            }
+            write_zset_items(out, items, *with_scores);
         }
         Err(err) => {
             write_resp_err(out, err);
@@ -455,29 +433,7 @@ pub(super) fn exec_zinter(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) ->
     };
     match db.zinter(keys, weights, *aggregate, *with_scores) {
         Ok(items) => {
-            if *with_scores {
-                if CURRENT_CLIENT_RESP3.get() {
-                    out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
-                    for (m, s) in items {
-                        out.extend_from_slice(b"*2\r\n");
-                        write_resp_bulk(out, &m);
-                        write_resp_score(out, s);
-                    }
-                } else {
-                    out.extend_from_slice(format!("*{}\r\n", items.len() * 2).as_bytes());
-                    for (m, s) in items {
-                        write_resp_bulk(out, &m);
-                        write_resp_score(out, s);
-                    }
-                }
-            } else {
-                out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
-                for (m, _) in items {
-                    out.extend_from_slice(format!("${}\r\n", m.len()).as_bytes());
-                    out.extend_from_slice(&m);
-                    out.extend_from_slice(b"\r\n");
-                }
-            }
+            write_zset_items(out, items, *with_scores);
         }
         Err(err) => {
             write_resp_err(out, err);
@@ -498,29 +454,7 @@ pub(super) fn exec_zunion(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) ->
     };
     match db.zunion(keys, weights, *aggregate, *with_scores) {
         Ok(items) => {
-            if *with_scores {
-                if CURRENT_CLIENT_RESP3.get() {
-                    out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
-                    for (m, s) in items {
-                        out.extend_from_slice(b"*2\r\n");
-                        write_resp_bulk(out, &m);
-                        write_resp_score(out, s);
-                    }
-                } else {
-                    out.extend_from_slice(format!("*{}\r\n", items.len() * 2).as_bytes());
-                    for (m, s) in items {
-                        write_resp_bulk(out, &m);
-                        write_resp_score(out, s);
-                    }
-                }
-            } else {
-                out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
-                for (m, _) in items {
-                    out.extend_from_slice(format!("${}\r\n", m.len()).as_bytes());
-                    out.extend_from_slice(&m);
-                    out.extend_from_slice(b"\r\n");
-                }
-            }
+            write_zset_items(out, items, *with_scores);
         }
         Err(err) => {
             write_resp_err(out, err);
@@ -743,4 +677,32 @@ pub(super) fn exec_zscan(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> 
         }
     }
     false
+}
+
+/// ZDIFF / ZINTER / ZUNION's reply: members, with their scores when asked
+/// (as pairs in RESP3, flat in RESP2).
+fn write_zset_items(out: &mut Vec<u8>, items: Vec<(Bytes, f64)>, with_scores: bool) {
+    if with_scores {
+        if CURRENT_CLIENT_RESP3.get() {
+            out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+            for (m, s) in items {
+                out.extend_from_slice(b"*2\r\n");
+                write_resp_bulk(out, &m);
+                write_resp_score(out, s);
+            }
+        } else {
+            out.extend_from_slice(format!("*{}\r\n", items.len() * 2).as_bytes());
+            for (m, s) in items {
+                write_resp_bulk(out, &m);
+                write_resp_score(out, s);
+            }
+        }
+    } else {
+        out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+        for (m, _) in items {
+            out.extend_from_slice(format!("${}\r\n", m.len()).as_bytes());
+            out.extend_from_slice(&m);
+            out.extend_from_slice(b"\r\n");
+        }
+    }
 }
