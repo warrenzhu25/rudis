@@ -3586,313 +3586,28 @@ pub(super) async fn execute_command_inner(
             close_conn
         }
         Command::Blpop { keys, timeout } => {
-            let mut popped: Option<(Bytes, Bytes)> = None;
-            let mut popped_locally = false;
-            for k in &keys {
-                let target = router.target_shard(k);
-                if target == router.shard_id {
-                    let mut db = router.local_db.borrow_mut();
-                    let exists = db.exists(k);
-                    if !exists {
-                        continue;
-                    }
-                    match db.lpop(k, 1) {
-                        Ok(mut vals) => {
-                            if let Some(v) = vals.pop() {
-                                popped = Some((k.clone(), v));
-                                popped_locally = true;
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            write_resp_err(out, err);
-                            return false;
-                        }
-                    }
-                } else {
-                    let remote_res = router
-                        .execute_remote(
-                            target,
-                            Command::Lpop {
-                                key: k.clone(),
-                                count: None,
-                            },
-                        )
-                        .await;
-                    if remote_res.starts_with(b"-") {
-                        out.extend_from_slice(&remote_res);
-                        return false;
-                    }
-                    if let Some(v) = parse_bulk_str_from_resp(&remote_res) {
-                        popped = Some((k.clone(), v));
-                        break;
-                    }
-                }
-            }
-
-            if let Some((k, v)) = popped {
-                // A remote pop was already logged and replicated by the owner
-                // shard's execute_local_command; only a local pop needs it here.
-                if popped_locally {
-                    let rep_cmd = Command::Lpop {
-                        key: k.clone(),
-                        count: None,
-                    };
-                    if let Some(bytes) = crate::aof::command_to_resp(&rep_cmd) {
-                        if let Some(aof_w) = &router.aof() {
-                            aof_w.borrow_mut().append(&bytes);
-                        }
-                        if crate::replication::has_connected_replicas(router.base_port) {
-                            crate::replication::propagate_shard_bytes(
-                                router.base_port,
-                                router.shard_id,
-                                &bytes,
-                            );
-                        }
-                    }
-                }
-                out.extend_from_slice(b"*2\r\n$");
-                out.extend_from_slice(k.len().to_string().as_bytes());
-                out.extend_from_slice(b"\r\n");
-                out.extend_from_slice(&k);
-                out.extend_from_slice(b"\r\n$");
-                out.extend_from_slice(v.len().to_string().as_bytes());
-                out.extend_from_slice(b"\r\n");
-                out.extend_from_slice(&v);
-                out.extend_from_slice(b"\r\n");
-                return false;
-            }
-
-            if in_tx(client_id) {
-                write_resp_null_array(out);
-                return false;
-            }
-
-            let _guard = BlockedClientGuard {
-                port: router.port,
+            blocking_list_pop(
+                crate::table::ListDirection::Left,
+                keys,
+                timeout,
+                router,
                 client_id,
-            };
-            let (tx, rx) = flume::bounded(1);
-            {
-                let hub_arc = crate::block::get_block_hub_for_port(router.port);
-                let mut hub = hub_arc.lock();
-                hub.register_blocked_client(client_id, tx.clone());
-                for k in &keys {
-                    hub.register_list_waiter(
-                        client_id,
-                        k.clone(),
-                        crate::block::ListPopType::Left,
-                        1,
-                        tx.clone(),
-                    );
-                }
-            }
-            recheck_blocking_keys(router, keys.iter());
-
-            let raw_fd = client_registry.borrow().get(&client_id).map(|c| c.raw_fd);
-            let (recv_res, client_disconnected) =
-                wait_for_blocked_result(&rx, timeout, raw_fd).await;
-            if client_disconnected {
-                return true;
-            }
-
-            match recv_res {
-                Some(crate::block::BlockedListResult::Popped(k, mut vals)) => {
-                    if let Some(v) = vals.pop() {
-                        out.extend_from_slice(b"*2\r\n$");
-                        out.extend_from_slice(k.len().to_string().as_bytes());
-                        out.extend_from_slice(b"\r\n");
-                        out.extend_from_slice(&k);
-                        out.extend_from_slice(b"\r\n$");
-                        out.extend_from_slice(v.len().to_string().as_bytes());
-                        out.extend_from_slice(b"\r\n");
-                        out.extend_from_slice(&v);
-                        out.extend_from_slice(b"\r\n");
-                    } else {
-                        write_resp_null_array(out);
-                    }
-                }
-                Some(crate::block::BlockedListResult::Unblocked(
-                    crate::block::ClientUnblockType::WrongType,
-                )) => {
-                    out.extend_from_slice(
-                        errors::WRONGTYPE_REPLY,
-                    );
-                }
-                Some(crate::block::BlockedListResult::Unblocked(
-                    crate::block::ClientUnblockType::NoPerm,
-                )) => {
-                    out.extend_from_slice(BLOCKED_NOPERM_REPLY);
-                }
-                Some(crate::block::BlockedListResult::Unblocked(
-                    crate::block::ClientUnblockType::Error,
-                )) => {
-                    out.extend_from_slice(b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n");
-                }
-                Some(crate::block::BlockedListResult::Unblocked(
-                    crate::block::ClientUnblockType::Moved(slot),
-                )) => {
-                    blocked_moved_reply(router, slot, out);
-                }
-                _ => {
-                    write_resp_null_array(out);
-                }
-            }
-            false
+                client_registry,
+                out,
+            )
+            .await
         }
         Command::Brpop { keys, timeout } => {
-            let mut popped: Option<(Bytes, Bytes)> = None;
-            let mut popped_locally = false;
-            for k in &keys {
-                let target = router.target_shard(k);
-                if target == router.shard_id {
-                    let mut db = router.local_db.borrow_mut();
-                    if !db.exists(k) {
-                        continue;
-                    }
-                    match db.rpop(k, 1) {
-                        Ok(mut vals) => {
-                            if let Some(v) = vals.pop() {
-                                popped = Some((k.clone(), v));
-                                popped_locally = true;
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            write_resp_err(out, err);
-                            return false;
-                        }
-                    }
-                } else {
-                    let remote_res = router
-                        .execute_remote(
-                            target,
-                            Command::Rpop {
-                                key: k.clone(),
-                                count: None,
-                            },
-                        )
-                        .await;
-                    if remote_res.starts_with(b"-") {
-                        out.extend_from_slice(&remote_res);
-                        return false;
-                    }
-                    if let Some(v) = parse_bulk_str_from_resp(&remote_res) {
-                        popped = Some((k.clone(), v));
-                        break;
-                    }
-                }
-            }
-
-            if let Some((k, v)) = popped {
-                // A remote pop was already logged and replicated by the owner
-                // shard's execute_local_command; only a local pop needs it here.
-                if popped_locally {
-                    let rep_cmd = Command::Rpop {
-                        key: k.clone(),
-                        count: None,
-                    };
-                    if let Some(bytes) = crate::aof::command_to_resp(&rep_cmd) {
-                        if let Some(aof_w) = &router.aof() {
-                            aof_w.borrow_mut().append(&bytes);
-                        }
-                        if crate::replication::has_connected_replicas(router.base_port) {
-                            crate::replication::propagate_shard_bytes(
-                                router.base_port,
-                                router.shard_id,
-                                &bytes,
-                            );
-                        }
-                    }
-                }
-                out.extend_from_slice(b"*2\r\n$");
-                out.extend_from_slice(k.len().to_string().as_bytes());
-                out.extend_from_slice(b"\r\n");
-                out.extend_from_slice(&k);
-                out.extend_from_slice(b"\r\n$");
-                out.extend_from_slice(v.len().to_string().as_bytes());
-                out.extend_from_slice(b"\r\n");
-                out.extend_from_slice(&v);
-                out.extend_from_slice(b"\r\n");
-                return false;
-            }
-
-            if in_tx(client_id) {
-                write_resp_null_array(out);
-                return false;
-            }
-
-            let _guard = BlockedClientGuard {
-                port: router.port,
+            blocking_list_pop(
+                crate::table::ListDirection::Right,
+                keys,
+                timeout,
+                router,
                 client_id,
-            };
-            let (tx, rx) = flume::bounded(1);
-            {
-                let hub_arc = crate::block::get_block_hub_for_port(router.port);
-                let mut hub = hub_arc.lock();
-                hub.register_blocked_client(client_id, tx.clone());
-                for k in &keys {
-                    hub.register_list_waiter(
-                        client_id,
-                        k.clone(),
-                        crate::block::ListPopType::Right,
-                        1,
-                        tx.clone(),
-                    );
-                }
-            }
-            recheck_blocking_keys(router, keys.iter());
-
-            let raw_fd = client_registry.borrow().get(&client_id).map(|c| c.raw_fd);
-            let (recv_res, client_disconnected) =
-                wait_for_blocked_result(&rx, timeout, raw_fd).await;
-            if client_disconnected {
-                return true;
-            }
-
-            match recv_res {
-                Some(crate::block::BlockedListResult::Popped(k, mut vals)) => {
-                    if let Some(v) = vals.pop() {
-                        out.extend_from_slice(b"*2\r\n$");
-                        out.extend_from_slice(k.len().to_string().as_bytes());
-                        out.extend_from_slice(b"\r\n");
-                        out.extend_from_slice(&k);
-                        out.extend_from_slice(b"\r\n$");
-                        out.extend_from_slice(v.len().to_string().as_bytes());
-                        out.extend_from_slice(b"\r\n");
-                        out.extend_from_slice(&v);
-                        out.extend_from_slice(b"\r\n");
-                    } else {
-                        write_resp_null_array(out);
-                    }
-                }
-                Some(crate::block::BlockedListResult::Unblocked(
-                    crate::block::ClientUnblockType::WrongType,
-                )) => {
-                    out.extend_from_slice(
-                        errors::WRONGTYPE_REPLY,
-                    );
-                }
-                Some(crate::block::BlockedListResult::Unblocked(
-                    crate::block::ClientUnblockType::NoPerm,
-                )) => {
-                    out.extend_from_slice(BLOCKED_NOPERM_REPLY);
-                }
-                Some(crate::block::BlockedListResult::Unblocked(
-                    crate::block::ClientUnblockType::Error,
-                )) => {
-                    out.extend_from_slice(b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n");
-                }
-                Some(crate::block::BlockedListResult::Unblocked(
-                    crate::block::ClientUnblockType::Moved(slot),
-                )) => {
-                    blocked_moved_reply(router, slot, out);
-                }
-                _ => {
-                    write_resp_null_array(out);
-                }
-            }
-            false
+                client_registry,
+                out,
+            )
+            .await
         }
         Command::Smove {
             ref source,
@@ -8357,4 +8072,162 @@ async fn zmpop_first_nonempty(
         }
     }
     Ok(None)
+}
+
+/// BLPOP / BRPOP: pops one item from the first of `keys` holding a
+/// non-empty list, or blocks until one can, or `timeout` passes.
+#[allow(clippy::too_many_arguments)]
+async fn blocking_list_pop(
+    from: crate::table::ListDirection,
+    keys: Vec<Bytes>,
+    timeout: f64,
+    router: &Router,
+    client_id: u64,
+    client_registry: &RefCell<hashbrown::HashMap<u64, ClientInfo>>,
+    out: &mut Vec<u8>,
+) -> bool {
+    let left = matches!(from, crate::table::ListDirection::Left);
+    let pop_local = |db: &mut ShardDb, k: &Bytes| if left { db.lpop(k, 1) } else { db.rpop(k, 1) };
+    let pop_cmd = |key: Bytes| {
+        if left {
+            Command::Lpop { key, count: None }
+        } else {
+            Command::Rpop { key, count: None }
+        }
+    };
+    let pop_type = if left {
+        crate::block::ListPopType::Left
+    } else {
+        crate::block::ListPopType::Right
+    };
+    let mut popped: Option<(Bytes, Bytes)> = None;
+    let mut popped_locally = false;
+    for k in &keys {
+        let target = router.target_shard(k);
+        if target == router.shard_id {
+            let mut db = router.local_db.borrow_mut();
+            let exists = db.exists(k);
+            if !exists {
+                continue;
+            }
+            match pop_local(&mut db, k) {
+                Ok(mut vals) => {
+                    if let Some(v) = vals.pop() {
+                        popped = Some((k.clone(), v));
+                        popped_locally = true;
+                        break;
+                    }
+                }
+                Err(err) => {
+                    write_resp_err(out, err);
+                    return false;
+                }
+            }
+        } else {
+            let remote_res = router.execute_remote(target, pop_cmd(k.clone())).await;
+            if remote_res.starts_with(b"-") {
+                out.extend_from_slice(&remote_res);
+                return false;
+            }
+            if let Some(v) = parse_bulk_str_from_resp(&remote_res) {
+                popped = Some((k.clone(), v));
+                break;
+            }
+        }
+    }
+
+    if let Some((k, v)) = popped {
+        // A remote pop was already logged and replicated by the owner
+        // shard's execute_local_command; only a local pop needs it here.
+        if popped_locally {
+            let rep_cmd = pop_cmd(k.clone());
+            if let Some(bytes) = crate::aof::command_to_resp(&rep_cmd) {
+                if let Some(aof_w) = &router.aof() {
+                    aof_w.borrow_mut().append(&bytes);
+                }
+                if crate::replication::has_connected_replicas(router.base_port) {
+                    crate::replication::propagate_shard_bytes(
+                        router.base_port,
+                        router.shard_id,
+                        &bytes,
+                    );
+                }
+            }
+        }
+        write_key_value(out, &k, &v);
+        return false;
+    }
+
+    if in_tx(client_id) {
+        write_resp_null_array(out);
+        return false;
+    }
+
+    let _guard = BlockedClientGuard {
+        port: router.port,
+        client_id,
+    };
+    let (tx, rx) = flume::bounded(1);
+    {
+        let hub_arc = crate::block::get_block_hub_for_port(router.port);
+        let mut hub = hub_arc.lock();
+        hub.register_blocked_client(client_id, tx.clone());
+        for k in &keys {
+            hub.register_list_waiter(client_id, k.clone(), pop_type, 1, tx.clone());
+        }
+    }
+    recheck_blocking_keys(router, keys.iter());
+
+    let raw_fd = client_registry.borrow().get(&client_id).map(|c| c.raw_fd);
+    let (recv_res, client_disconnected) = wait_for_blocked_result(&rx, timeout, raw_fd).await;
+    if client_disconnected {
+        return true;
+    }
+
+    match recv_res {
+        Some(crate::block::BlockedListResult::Popped(k, mut vals)) => {
+            if let Some(v) = vals.pop() {
+                write_key_value(out, &k, &v);
+            } else {
+                write_resp_null_array(out);
+            }
+        }
+        Some(crate::block::BlockedListResult::Unblocked(
+            crate::block::ClientUnblockType::WrongType,
+        )) => {
+            out.extend_from_slice(errors::WRONGTYPE_REPLY);
+        }
+        Some(crate::block::BlockedListResult::Unblocked(
+            crate::block::ClientUnblockType::NoPerm,
+        )) => {
+            out.extend_from_slice(BLOCKED_NOPERM_REPLY);
+        }
+        Some(crate::block::BlockedListResult::Unblocked(
+            crate::block::ClientUnblockType::Error,
+        )) => {
+            out.extend_from_slice(b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n");
+        }
+        Some(crate::block::BlockedListResult::Unblocked(
+            crate::block::ClientUnblockType::Moved(slot),
+        )) => {
+            blocked_moved_reply(router, slot, out);
+        }
+        _ => {
+            write_resp_null_array(out);
+        }
+    }
+    false
+}
+
+/// A `[key, value]` reply.
+fn write_key_value(out: &mut Vec<u8>, k: &[u8], v: &[u8]) {
+    out.extend_from_slice(b"*2\r\n$");
+    out.extend_from_slice(k.len().to_string().as_bytes());
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(k);
+    out.extend_from_slice(b"\r\n$");
+    out.extend_from_slice(v.len().to_string().as_bytes());
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(v);
+    out.extend_from_slice(b"\r\n");
 }
