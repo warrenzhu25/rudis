@@ -4522,19 +4522,10 @@ fn set_exec_argv(argv: Option<crate::resp::RawArgv>) {
 /// reconstruction that redacts them.
 fn shown_argv(argv: Option<&crate::resp::RawArgv>, cmd: &Command) -> Option<Vec<Bytes>> {
     let argv = argv?;
-    if matches!(
-        cmd,
-        Command::Auth { .. }
-            | Command::Hello { .. }
-            | Command::Migrate { .. }
-            | Command::Acl(_)
-            | Command::ConfigSet(_)
-            | Command::ConfigGet(_)
-            | Command::Sentinel(_)
-            | Command::Debug(_)
-    ) || !argv
-        .name()
-        .eq_ignore_ascii_case(get_cmd_name(cmd).as_bytes())
+    if cmd.spec().has(crate::resp::spec::REDACT)
+        || !argv
+            .name()
+            .eq_ignore_ascii_case(get_cmd_name(cmd).as_bytes())
     {
         return None;
     }

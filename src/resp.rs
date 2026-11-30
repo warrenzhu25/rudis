@@ -2009,6 +2009,8 @@ impl Command {
         }
     }
 
+    /// Whether it changes the dataset ([`spec::WRITE`]); scripts decide by
+    /// their flags or the function's declaration.
     pub fn is_write_command(&self) -> bool {
         match self {
             Command::Eval {
@@ -2052,157 +2054,9 @@ impl Command {
                 }
                 !crate::scripting::is_function_read_only(function)
             }
-            Command::Himport(sub) => matches!(sub, HimportSubcommand::Set { .. }),
-            Command::HimportSet { .. } => true,
-            _ => {
-                matches!(
-                    crate::connection::get_cmd_name(self),
-                    "SET"
-                        | "SETEX"
-                        | "PSETEX"
-                        | "SETNX"
-                        | "MSET"
-                        | "MSETNX"
-                        | "MSETEX"
-                        | "GETSET"
-                        | "GETDEL"
-                        | "APPEND"
-                        | "INCR"
-                        | "DECR"
-                        | "INCRBY"
-                        | "DECRBY"
-                        | "INCRBYFLOAT"
-                        | "DEL"
-                        | "UNLINK"
-                        | "EXPIRE"
-                        | "PEXPIRE"
-                        | "EXPIREAT"
-                        | "PEXPIREAT"
-                        | "PERSIST"
-                        | "HEXPIRE"
-                        | "HEXPIREAT"
-                        | "HPEXPIRE"
-                        | "HPEXPIREAT"
-                        | "HPERSIST"
-                        | "HSETEX"
-                        | "HSET"
-                        | "HSETNX"
-                        | "HMSET"
-                        | "HDEL"
-                        | "HINCRBY"
-                        | "HINCRBYFLOAT"
-                        | "LPUSH"
-                        | "RPUSH"
-                        | "LPUSHX"
-                        | "RPUSHX"
-                        | "LPOP"
-                        | "RPOP"
-                        | "LSET"
-                        | "LTRIM"
-                        | "LREM"
-                        | "LMOVE"
-                        | "BLMOVE"
-                        | "BLPOP"
-                        | "BRPOP"
-                        | "BRPOPLPUSH"
-                        | "LMPOP"
-                        | "BLMPOP"
-                        | "SADD"
-                        | "SREM"
-                        | "SPOP"
-                        | "SMOVE"
-                        | "ZADD"
-                        | "ZINCRBY"
-                        | "ZREM"
-                        | "ZREMRANGEBYRANK"
-                        | "ZREMRANGEBYSCORE"
-                        | "ZREMRANGEBYLEX"
-                        | "ZPOPMAX"
-                        | "ZPOPMIN"
-                        | "BZPOPMAX"
-                        | "BZPOPMIN"
-                        | "ZMPOP"
-                        | "BZMPOP"
-                        | "XADD"
-                        | "XDEL"
-                        | "XTRIM"
-                        | "XGROUP"
-                        | "XACK"
-                        | "XCLAIM"
-                        | "XAUTOCLAIM"
-                        | "FLUSHDB"
-                        | "FLUSHALL"
-                ) || {
-                    let name = crate::connection::acl_cmd_name(self);
-                    // rudis-only families (JSON, BF, FT, ...) share one
-                    // coarse name tagged @write for ACLs, so exclude their
-                    // read-only subcommands.
-                    is_write_in_command_table(name) && !self.is_family_read()
-                }
-            }
+            _ => self.spec().has(spec::WRITE),
         }
     }
-
-    /// Read-only subcommands of the rudis-only command families whose
-    /// shared `acl_cmd_name` is tagged @write (see EXTRA in
-    /// scripts/gen_acl_categories.py).
-    fn is_family_read(&self) -> bool {
-        matches!(
-            self,
-            Command::JsonGet { .. }
-                | Command::JsonType { .. }
-                | Command::JsonStrLen { .. }
-                | Command::JsonArrLen { .. }
-                | Command::JsonObjKeys { .. }
-                | Command::JsonObjLen { .. }
-                | Command::JsonMget { .. }
-                | Command::BfExists { .. }
-                | Command::BfMexists { .. }
-                | Command::BfInfo(_)
-                | Command::CfExists { .. }
-                | Command::CfInfo(_)
-                | Command::CmsQuery { .. }
-                | Command::CmsInfo(_)
-                | Command::TopkQuery { .. }
-                | Command::TopkList(_)
-                | Command::TopkInfo(_)
-                | Command::FtSearch { .. }
-                | Command::FtAggregate { .. }
-                | Command::FtInfo(_)
-                | Command::FtExplain { .. }
-                | Command::FtList
-                | Command::FtProfile { .. }
-                | Command::SemanticGet { .. }
-                | Command::SemanticInfo(_)
-                | Command::CrdtGet(_)
-                | Command::CrdtSmembers(_)
-                | Command::CrdtDump
-        )
-    }
-}
-
-/// Whether `name` (as returned by `acl_cmd_name`) is in the `@write`
-/// category of the command table generated from Valkey's, i.e. carries the
-/// WRITE flag. Cached per thread by the name's address, since every command
-/// goes through here.
-fn is_write_in_command_table(name: &'static str) -> bool {
-    thread_local! {
-        static CACHE: std::cell::RefCell<fxhash::FxHashMap<(usize, usize), bool>> =
-            std::cell::RefCell::new(fxhash::FxHashMap::default());
-    }
-    CACHE.with(|cache| {
-        *cache
-            .borrow_mut()
-            .entry((name.as_ptr() as usize, name.len()))
-            .or_insert_with(|| {
-                let write_bit = crate::acl_categories::CATEGORIES
-                    .iter()
-                    .position(|c| *c == "write")
-                    .map_or(0, |i| 1u32 << i);
-                crate::acl::command_index(name)
-                    .is_some_and(|i| crate::acl_categories::COMMANDS[i].cats & write_bit != 0)
-            })
-    })
 }
 
 fn parse_memcached_storage_command(buf: &mut BytesMut) -> Result<Option<Option<Command>>, String> {
@@ -3354,7 +3208,7 @@ fn arity_min(args: &[Bytes], n: usize, cmd: &str) -> Result<(), String> {
 }
 
 mod parse;
-mod spec;
+pub mod spec;
 pub use spec::CmdSpec;
 
 pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
