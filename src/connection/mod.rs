@@ -1553,31 +1553,9 @@ pub static LATENCY_EVENTS: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| parking_lot::RwLock::new(std::collections::BTreeMap::new()));
 
 /// Name a command is counted under in INFO commandstats and LATENCY
-/// HISTOGRAM: [`get_cmd_name`], with CONFIG split into its subcommands
-/// like Redis does.
+/// HISTOGRAM (the `stat` of [`crate::resp::CmdSpec`]).
 pub fn stat_cmd_name(cmd: &Command) -> &'static str {
-    use crate::resp::XinfoSubcommand as XI;
-    match cmd {
-        Command::XgroupCreate { .. } => "xgroup|create",
-        Command::XgroupDestroy { .. } => "xgroup|destroy",
-        Command::XgroupCreateConsumer { .. } => "xgroup|createconsumer",
-        Command::XgroupDelConsumer { .. } => "xgroup|delconsumer",
-        Command::XgroupSetId { .. } => "xgroup|setid",
-        Command::XgroupHelp => "xgroup|help",
-        Command::Xinfo(sub) => match sub {
-            XI::Stream(_) | XI::StreamFull { .. } => "xinfo|stream",
-            XI::Groups(_) => "xinfo|groups",
-            XI::Consumers { .. } => "xinfo|consumers",
-            XI::Help => "xinfo|help",
-        },
-        Command::ConfigGet(_) => "config|get",
-        Command::ConfigSet(pairs) => match pairs.first() {
-            Some((p, _)) if p.eq_ignore_ascii_case(b"resetstat") => "config|resetstat",
-            Some((p, _)) if p.eq_ignore_ascii_case(b"rewrite") => "config|rewrite",
-            _ => "config|set",
-        },
-        _ => get_cmd_name(cmd),
-    }
+    cmd.spec().stat
 }
 
 pub fn record_latency_event(event: &str, latency_ms: u64) {
