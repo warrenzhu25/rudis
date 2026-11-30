@@ -1023,7 +1023,7 @@ pub(in crate::resp) fn parse_increx(args: Vec<Bytes>) -> Result<Option<Command>,
                 }
                 seen_saturate = true;
             }
-            "EX" => {
+            "EX" | "PX" | "EXAT" | "PXAT" => {
                 if seen_expire || seen_persist {
                     return Err(errors::SYNTAX.to_string());
                 }
@@ -1040,64 +1040,13 @@ pub(in crate::resp) fn parse_increx(args: Vec<Bytes>) -> Result<Option<Command>,
                 if val <= 0 {
                     return Err("invalid expire time in 'increx' command".to_string());
                 }
-                expire_opt = Some(IncrexExpire::Ex(val as u64));
-            }
-            "PX" => {
-                if seen_expire || seen_persist {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                seen_expire = true;
-                i += 1;
-                if i >= args.len() {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                let s =
-                    std::str::from_utf8(&args[i]).map_err(|_| errors::NOT_INTEGER.to_string())?;
-                let val = s
-                    .parse::<i64>()
-                    .map_err(|_| errors::NOT_INTEGER.to_string())?;
-                if val <= 0 {
-                    return Err("invalid expire time in 'increx' command".to_string());
-                }
-                expire_opt = Some(IncrexExpire::Px(val as u64));
-            }
-            "EXAT" => {
-                if seen_expire || seen_persist {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                seen_expire = true;
-                i += 1;
-                if i >= args.len() {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                let s =
-                    std::str::from_utf8(&args[i]).map_err(|_| errors::NOT_INTEGER.to_string())?;
-                let val = s
-                    .parse::<i64>()
-                    .map_err(|_| errors::NOT_INTEGER.to_string())?;
-                if val <= 0 {
-                    return Err("invalid expire time in 'increx' command".to_string());
-                }
-                expire_opt = Some(IncrexExpire::Exat(val as u64));
-            }
-            "PXAT" => {
-                if seen_expire || seen_persist {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                seen_expire = true;
-                i += 1;
-                if i >= args.len() {
-                    return Err(errors::SYNTAX.to_string());
-                }
-                let s =
-                    std::str::from_utf8(&args[i]).map_err(|_| errors::NOT_INTEGER.to_string())?;
-                let val = s
-                    .parse::<i64>()
-                    .map_err(|_| errors::NOT_INTEGER.to_string())?;
-                if val <= 0 {
-                    return Err("invalid expire time in 'increx' command".to_string());
-                }
-                expire_opt = Some(IncrexExpire::Pxat(val as u64));
+                let at = val as u64;
+                expire_opt = Some(match opt.as_str() {
+                    "EX" => IncrexExpire::Ex(at),
+                    "PX" => IncrexExpire::Px(at),
+                    "EXAT" => IncrexExpire::Exat(at),
+                    _ => IncrexExpire::Pxat(at),
+                });
             }
             "PERSIST" => {
                 if seen_expire || seen_persist || seen_enx {
