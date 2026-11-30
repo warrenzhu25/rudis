@@ -1,5 +1,6 @@
 use bytes::BytesMut;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use crate::resp::Command;
 use crate::shard::ShardDb;
@@ -79,8 +80,7 @@ impl AofProgress {
     /// Whether some appended bytes are not yet written to the kernel.
     #[inline]
     pub fn pending(&self) -> bool {
-        self.written.load(std::sync::atomic::Ordering::Acquire)
-            < self.appended.load(std::sync::atomic::Ordering::Acquire)
+        self.written.load(Ordering::Acquire) < self.appended.load(Ordering::Acquire)
     }
 }
 
@@ -103,14 +103,14 @@ pub fn aof_progress(port: u16, shard: usize) -> std::sync::Arc<AofProgress> {
 /// would otherwise keep acknowledging writes it cannot persist. `None` when
 /// writes are allowed.
 pub fn aof_write_misconf(port: u16) -> Option<String> {
-    if AOF_SHARDS_IN_ERROR.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+    if AOF_SHARDS_IN_ERROR.load(Ordering::Relaxed) == 0 {
         return None;
     }
     let errno = AOF_PROGRESS
         .lock()
         .iter()
         .filter(|((p, _), _)| *p == port)
-        .map(|(_, pr)| pr.write_error.load(std::sync::atomic::Ordering::Relaxed))
+        .map(|(_, pr)| pr.write_error.load(Ordering::Relaxed))
         .find(|&e| e != 0)?;
     Some(format!(
         "-MISCONF Errors writing to the AOF file: {}\r\n",
@@ -217,10 +217,9 @@ pub struct AofWriter {
 impl Drop for AofWriter {
     fn drop(&mut self) {
         if let Some(account) = &self.account {
-            account.aof_buffer_bytes.fetch_sub(
-                self.counted_bytes as i64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            account
+                .aof_buffer_bytes
+                .fetch_sub(self.counted_bytes as i64, Ordering::Relaxed);
         }
     }
 }
@@ -316,17 +315,13 @@ impl AofWriter {
     /// now makes durable.
     #[inline]
     pub fn written_total(&self) -> u64 {
-        self.progress
-            .written
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.progress.written.load(Ordering::Acquire)
     }
 
     /// Records that an fsync made the first `upto` appended bytes durable.
     #[inline]
     pub fn mark_fsynced(&self, upto: u64) {
-        self.progress
-            .fsynced
-            .fetch_max(upto, std::sync::atomic::Ordering::Release);
+        self.progress.fsynced.fetch_max(upto, Ordering::Release);
     }
 
     /// With no chunk in flight, everything taken from the buffer is written.
@@ -335,7 +330,7 @@ impl AofWriter {
         if self.inflight == 0 {
             self.progress.written.store(
                 self.appended_total - self.buffer.len() as u64,
-                std::sync::atomic::Ordering::Release,
+                Ordering::Release,
             );
         }
     }
@@ -398,9 +393,9 @@ impl AofWriter {
         }
         self.progress
             .appended
-            .store(self.appended_total, std::sync::atomic::Ordering::Release);
-        if APPENDFSYNC_ALWAYS_ANY.load(std::sync::atomic::Ordering::Relaxed) {
-            AOF_APPENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .store(self.appended_total, Ordering::Release);
+        if APPENDFSYNC_ALWAYS_ANY.load(Ordering::Relaxed) {
+            AOF_APPENDS.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -421,10 +416,9 @@ impl AofWriter {
             + self.inflight_bytes;
         if now != self.counted_bytes {
             if let Some(account) = &self.account {
-                account.aof_buffer_bytes.fetch_add(
-                    now as i64 - self.counted_bytes as i64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                account
+                    .aof_buffer_bytes
+                    .fetch_add(now as i64 - self.counted_bytes as i64, Ordering::Relaxed);
             }
             self.counted_bytes = now;
         }
@@ -607,7 +601,7 @@ impl AofWriter {
             return Ok(());
         }
         loop {
-            if progress.written.load(std::sync::atomic::Ordering::Acquire) >= target {
+            if progress.written.load(Ordering::Acquire) >= target {
                 return Ok(());
             }
             let chunk = aof.borrow_mut().take_flush_chunk();
@@ -705,7 +699,7 @@ impl AofWriter {
         self.durable = durable;
         self.progress
             .written
-            .store(self.appended_total, std::sync::atomic::Ordering::Release);
+            .store(self.appended_total, Ordering::Release);
         if durable >= new_size {
             self.mark_fsynced(self.appended_total);
         }
@@ -738,7 +732,7 @@ impl AofWriter {
         // What was pending is in the rewritten file.
         self.progress
             .written
-            .store(self.appended_total, std::sync::atomic::Ordering::Release);
+            .store(self.appended_total, Ordering::Release);
         self.mark_fsynced(self.appended_total);
         self.drop_incremental_file();
         retire_replaced_file(old);
@@ -874,7 +868,7 @@ pub async fn rewrite_shard_aof_live(
         Ok(n) => Ok(n),
         Err(LiveRewriteError::Io(e)) => Err(e),
         Err(LiveRewriteError::Fallback(why)) => {
-            LIVE_REWRITE_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            LIVE_REWRITE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
             crate::log_warning!(
                 "[Shard {}] AOF rewrite: {}; rewriting in one blocking pass",
                 shard_id,
@@ -887,7 +881,7 @@ pub async fn rewrite_shard_aof_live(
 
 fn rewrite_tmp_path(dir: &Path, shard_id: usize) -> PathBuf {
     static TMP_LIVE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let tmp_id = TMP_LIVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_id = TMP_LIVE_COUNTER.fetch_add(1, Ordering::Relaxed);
     shard_aof_tmp_dir(dir).join(format!(
         "appendonly-{}.aof.tmp.{}_live{}",
         shard_id,
@@ -1040,7 +1034,7 @@ pub(crate) async fn rewrite_key_save_delay() {
 
 /// [`rewrite_key_save_delay`], ending at once when `stop()` turns true.
 pub(crate) async fn rewrite_key_save_delay_unless(stop: impl Fn() -> bool) {
-    let delay = || crate::connection::RDB_KEY_SAVE_DELAY.load(std::sync::atomic::Ordering::Relaxed);
+    let delay = || crate::connection::RDB_KEY_SAVE_DELAY.load(Ordering::Relaxed);
     let start = std::time::Instant::now();
     loop {
         let want = std::time::Duration::from_micros(delay());
@@ -1229,10 +1223,7 @@ async fn catch_up_and_swap(
     loop {
         let (written_end, appended_end) = {
             let w = aof.borrow();
-            let written = w
-                .progress
-                .written
-                .load(std::sync::atomic::Ordering::Acquire);
+            let written = w.progress.written.load(Ordering::Acquire);
             (
                 mark.file_pos + written.saturating_sub(mark.logical),
                 mark.file_pos + w.appended_total.saturating_sub(mark.logical),
@@ -1246,11 +1237,7 @@ async fn catch_up_and_swap(
             // that this one didn't cover (the switch would have to sync
             // them); a few rounds at most. Then catch up again with what
             // came in meanwhile.
-            let reported = aof
-                .borrow()
-                .progress
-                .fsynced
-                .load(std::sync::atomic::Ordering::Acquire);
+            let reported = aof.borrow().progress.fsynced.load(Ordering::Acquire);
             let uncovered = match presynced {
                 None => true,
                 Some(p) => reported > mark.logical + (p - out_base),
@@ -1299,10 +1286,7 @@ async fn catch_up_and_swap(
                 // Otherwise the next fsync of the new file does, as for
                 // any write under everysec.
                 let covered = mark.logical + (presynced - out_base);
-                let reported = w
-                    .progress
-                    .fsynced
-                    .load(std::sync::atomic::Ordering::Acquire);
+                let reported = w.progress.fsynced.load(Ordering::Acquire);
                 let durable = if fsync_always || reported > covered {
                     file.sync_data()?;
                     out_pos
@@ -1343,7 +1327,7 @@ pub fn note_unpropagated(cmd: &Command) {
     static WARNED: std::sync::OnceLock<
         parking_lot::Mutex<std::collections::HashSet<&'static str>>,
     > = std::sync::OnceLock::new();
-    UNPROPAGATED_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    UNPROPAGATED_CHANGES.fetch_add(1, Ordering::Relaxed);
     let name = crate::connection::get_cmd_name(cmd);
     if WARNED.get_or_init(Default::default).lock().insert(name) {
         crate::log_warning!(
@@ -1355,7 +1339,7 @@ pub fn note_unpropagated(cmd: &Command) {
 
 /// Changes that could not be propagated to replicas or the AOF.
 pub fn unpropagated_changes() -> u64 {
-    UNPROPAGATED_CHANGES.load(std::sync::atomic::Ordering::Relaxed)
+    UNPROPAGATED_CHANGES.load(Ordering::Relaxed)
 }
 
 /// Total size of the per-shard `appendonly-{i}.aof` files in `dir` (what
@@ -3825,11 +3809,11 @@ static AOF_LOAD_TRUNCATED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// `aof-load-truncated`: when true (Redis default), an AOF whose last command
 /// is incomplete is truncated to the last complete command and loaded.
 pub fn set_aof_load_truncated(v: bool) {
-    AOF_LOAD_TRUNCATED.store(v, std::sync::atomic::Ordering::Relaxed);
+    AOF_LOAD_TRUNCATED.store(v, Ordering::Relaxed);
 }
 
 pub fn aof_load_truncated() -> bool {
-    AOF_LOAD_TRUNCATED.load(std::sync::atomic::Ordering::Relaxed)
+    AOF_LOAD_TRUNCATED.load(Ordering::Relaxed)
 }
 
 /// Parses an `appendfsync` value into "fsync every second?" (`always`
@@ -3880,7 +3864,7 @@ pub fn fsync_always_flag(port: u16) -> std::sync::Arc<std::sync::atomic::AtomicB
 }
 
 pub fn set_fsync_every_sec(port: u16, every_sec: bool) {
-    fsync_every_sec_flag(port).store(every_sec, std::sync::atomic::Ordering::Relaxed);
+    fsync_every_sec_flag(port).store(every_sec, Ordering::Relaxed);
 }
 
 /// Sets the full `appendfsync` policy from its config value.
@@ -3926,24 +3910,24 @@ pub fn set_appendfsync(port: u16, value: &str) -> Result<(), String> {
     let every_sec = parse_appendfsync(value)?;
     let always = value.eq_ignore_ascii_case("always");
     set_fsync_every_sec(port, every_sec);
-    fsync_always_flag(port).store(always, std::sync::atomic::Ordering::Relaxed);
+    fsync_always_flag(port).store(always, Ordering::Relaxed);
     if always {
-        APPENDFSYNC_ALWAYS_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
+        APPENDFSYNC_ALWAYS_ANY.store(true, Ordering::Relaxed);
     }
     Ok(())
 }
 
 #[inline]
 pub fn appendfsync_is_always(port: u16) -> bool {
-    APPENDFSYNC_ALWAYS_ANY.load(std::sync::atomic::Ordering::Relaxed)
-        && fsync_always_flag(port).load(std::sync::atomic::Ordering::Relaxed)
+    APPENDFSYNC_ALWAYS_ANY.load(Ordering::Relaxed)
+        && fsync_always_flag(port).load(Ordering::Relaxed)
 }
 
 /// The `appendfsync` value reported by CONFIG GET.
 pub fn appendfsync_name(port: u16) -> &'static str {
     if appendfsync_is_always(port) {
         "always"
-    } else if fsync_every_sec_flag(port).load(std::sync::atomic::Ordering::Relaxed) {
+    } else if fsync_every_sec_flag(port).load(Ordering::Relaxed) {
         "everysec"
     } else {
         "no"
@@ -4475,8 +4459,7 @@ impl AofLayout {
     fn current(shards: usize) -> Self {
         Self {
             shards,
-            cluster_slots: crate::cluster::HAS_ACTIVE_CLUSTER
-                .load(std::sync::atomic::Ordering::Relaxed),
+            cluster_slots: crate::cluster::HAS_ACTIVE_CLUSTER.load(Ordering::Relaxed),
         }
     }
 
@@ -4998,7 +4981,7 @@ pub fn rewrite_shard_aof(
     shard_id: usize,
 ) -> std::io::Result<(usize, PathBuf)> {
     static TMP_REWRITE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let tmp_id = TMP_REWRITE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_id = TMP_REWRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = shard_aof_tmp_dir(dir).join(format!(
         "appendonly-{}.aof.tmp.{}_{}",
         shard_id,
@@ -5028,7 +5011,7 @@ pub fn rewrite_shard_aof_canonical(
     shard_id: usize,
 ) -> std::io::Result<usize> {
     static TMP_REWRITE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let tmp_id = TMP_REWRITE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_id = TMP_REWRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = dir.join(format!(
         "appendonly-{}.aof.tmp.{}_{}",
         shard_id,
@@ -6842,18 +6825,17 @@ mod tests {
         run(0, "CMS.INITBYDIM cms 100 4".to_string());
         run(0, "CF.RESERVE cf 10000".to_string());
         AofWriter::write_through(&aof).await.unwrap();
-        let fallbacks = LIVE_REWRITE_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
+        let fallbacks = LIVE_REWRITE_FALLBACKS.load(Ordering::Relaxed);
         // A short pause between image steps, so plenty of writes land while
         // the image is built however fast this build walks it (a release
         // build finished the walk within ~40 writes).
         struct SaveDelay;
         impl Drop for SaveDelay {
             fn drop(&mut self) {
-                crate::connection::RDB_KEY_SAVE_DELAY
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
+                crate::connection::RDB_KEY_SAVE_DELAY.store(0, Ordering::Relaxed);
             }
         }
-        crate::connection::RDB_KEY_SAVE_DELAY.store(200, std::sync::atomic::Ordering::Relaxed);
+        crate::connection::RDB_KEY_SAVE_DELAY.store(200, Ordering::Relaxed);
         let _save_delay = SaveDelay;
         let done = Rc::new(Cell::new(false));
         let task = {
@@ -6903,7 +6885,7 @@ mod tests {
             "writes while the image was built: {during_image}"
         );
         assert_eq!(
-            LIVE_REWRITE_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed),
+            LIVE_REWRITE_FALLBACKS.load(Ordering::Relaxed),
             fallbacks,
             "no blocking fallback"
         );
@@ -6998,12 +6980,7 @@ mod tests {
                 assert!(w.durable <= w.offset);
                 if always {
                     assert_eq!(w.durable, w.offset, "always: all synced at the switch");
-                    assert_eq!(
-                        w.progress
-                            .fsynced
-                            .load(std::sync::atomic::Ordering::Acquire),
-                        w.appended_total
-                    );
+                    assert_eq!(w.progress.fsynced.load(Ordering::Acquire), w.appended_total);
                 }
             }
             // Writes after the switch, then an fsync: all durable.
@@ -7011,12 +6988,7 @@ mod tests {
             AofWriter::sync_durable(&aof).await.unwrap();
             let w = aof.borrow();
             assert_eq!(w.durable, w.offset);
-            assert_eq!(
-                w.progress
-                    .fsynced
-                    .load(std::sync::atomic::Ordering::Acquire),
-                w.appended_total
-            );
+            assert_eq!(w.progress.fsynced.load(Ordering::Acquire), w.appended_total);
             drop(w);
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -7619,11 +7591,11 @@ mod tests {
         assert_eq!(appendfsync_name(port), "everysec");
         let flag = fsync_every_sec_flag(port);
         set_fsync_every_sec(port, false);
-        assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!flag.load(Ordering::Relaxed));
         assert_eq!(appendfsync_name(port), "no");
         assert_eq!(appendfsync_name(59_102), "everysec");
         set_fsync_every_sec(port, true);
-        assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(flag.load(Ordering::Relaxed));
     }
 
     const SET_A: &[u8] = b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n";

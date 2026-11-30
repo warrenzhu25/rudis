@@ -2,6 +2,7 @@ use bytes::Bytes;
 use flume::Sender;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +133,7 @@ static TOTAL_BLOCKED_WAITERS: std::sync::atomic::AtomicUsize =
 
 #[inline(always)]
 pub fn has_blocked_waiters(_port: u16) -> bool {
-    TOTAL_BLOCKED_WAITERS.load(std::sync::atomic::Ordering::Relaxed) > 0
+    TOTAL_BLOCKED_WAITERS.load(Ordering::Relaxed) > 0
 }
 
 /// Unblocks, with -MOVED, every client blocked on a key of a slot `lost`

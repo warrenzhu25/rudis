@@ -2,6 +2,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use clap::Parser;
+use std::sync::atomic::Ordering;
 use std::thread;
 
 use rudis::server::run_shard_worker;
@@ -340,11 +341,9 @@ fn main() {
         };
         hub.set_config_file(cfg_path.clone());
         if cluster_enabled {
-            hub.cluster_enabled
-                .store(true, std::sync::atomic::Ordering::Release);
-            rudis::cluster::HAS_ACTIVE_CLUSTER.store(true, std::sync::atomic::Ordering::Release);
-            hub.num_shards
-                .store(num_shards, std::sync::atomic::Ordering::Release);
+            hub.cluster_enabled.store(true, Ordering::Release);
+            rudis::cluster::HAS_ACTIVE_CLUSTER.store(true, Ordering::Release);
+            hub.num_shards.store(num_shards, Ordering::Release);
             match hub.load_config(&cfg_path) {
                 Ok(true) => {
                     // A cluster replica resumes replicating its master.
@@ -438,10 +437,8 @@ fn main() {
         };
     }
     rudis::replication::set_dual_channel_replication(server_config.dual_channel_replication);
-    rudis::replication::REPL_DISKLESS_SYNC.store(
-        server_config.repl_diskless_sync,
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    rudis::replication::REPL_DISKLESS_SYNC
+        .store(server_config.repl_diskless_sync, Ordering::Relaxed);
     rudis::config::set_save_points(port, server_config.save_points.clone());
     if let Some(p) = args.metrics_port {
         server_config.metrics_port = Some(p);

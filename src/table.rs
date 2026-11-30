@@ -2,6 +2,7 @@ use crate::errors;
 use bytes::Bytes;
 use fxhash::hash64;
 use hashbrown::HashMap;
+use std::sync::atomic;
 
 pub type RudisHashMap = crate::packedhash::PackedHash;
 
@@ -1180,7 +1181,7 @@ impl RudisStream {
 
     pub fn rebuild_nodes(&mut self) {
         let chunk_size = STREAM_NODE_MAX_ENTRIES
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(atomic::Ordering::Relaxed)
             .max(1);
         self.nodes.clear();
         let mut cur = Vec::new();
@@ -1197,7 +1198,7 @@ impl RudisStream {
 
     pub fn add_entry_to_nodes(&mut self, id: StreamId) {
         let chunk_size = STREAM_NODE_MAX_ENTRIES
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(atomic::Ordering::Relaxed)
             .max(1);
         if let Some(back) = self.nodes.back_mut()
             && back.len() < chunk_size
@@ -1295,12 +1296,12 @@ impl RudisStream {
 
     pub fn get_idmp_duration(&self) -> u64 {
         self.idmp_duration
-            .unwrap_or_else(|| STREAM_IDMP_DURATION.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or_else(|| STREAM_IDMP_DURATION.load(atomic::Ordering::Relaxed))
     }
 
     pub fn get_idmp_maxsize(&self) -> usize {
         self.idmp_maxsize
-            .unwrap_or_else(|| STREAM_IDMP_MAXSIZE.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or_else(|| STREAM_IDMP_MAXSIZE.load(atomic::Ordering::Relaxed))
     }
 
     pub fn purge_expired_idmp(&mut self, now_ms: u64) {
@@ -1513,7 +1514,7 @@ impl RudisValue {
 /// 4 KB..64 KB of listpack bytes, each entry taking its length plus about
 /// two bytes of framing), `quicklist` beyond.
 pub fn list_encoding(l: &crate::packedlist::PackedList) -> &'static str {
-    let fill = crate::connection::LIST_MAX_LISTPACK_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+    let fill = crate::connection::LIST_MAX_LISTPACK_SIZE.load(atomic::Ordering::Relaxed);
     let fits = if fill >= 0 {
         // Redis also caps a positive fill at its 8 KB safety limit.
         l.len() <= fill as usize && listpack_bytes(l, 8192) <= 8192
@@ -1840,7 +1841,7 @@ fn lfu_minutes() -> u8 {
 /// at ~45 days).
 pub fn lfu_decayed_counter(word: u16) -> u8 {
     let (last, counter) = ((word >> 8) as u8, word as u8);
-    let period = LFU_DECAY_TIME.load(std::sync::atomic::Ordering::Relaxed);
+    let period = LFU_DECAY_TIME.load(atomic::Ordering::Relaxed);
     if period == 0 {
         return counter;
     }
@@ -1865,7 +1866,7 @@ fn lfu_log_incr(counter: u8) -> u8 {
         (x >> 11) as f64 / (1u64 << 53) as f64
     });
     let base = counter.saturating_sub(LFU_INIT_VAL) as f64;
-    let factor = LFU_LOG_FACTOR.load(std::sync::atomic::Ordering::Relaxed) as f64;
+    let factor = LFU_LOG_FACTOR.load(atomic::Ordering::Relaxed) as f64;
     if r < 1.0 / (base * factor + 1.0) {
         counter + 1
     } else {
@@ -1876,7 +1877,7 @@ fn lfu_log_incr(counter: u8) -> u8 {
 /// The access word a key gets when it is created.
 #[inline(always)]
 pub fn access_word_new() -> u16 {
-    if LFU_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+    if LFU_ACTIVE.load(atomic::Ordering::Relaxed) {
         ((lfu_minutes() as u16) << 8) | LFU_INIT_VAL as u16
     } else {
         lru_now()
@@ -1886,7 +1887,7 @@ pub fn access_word_new() -> u16 {
 /// The access word after the key is accessed (Redis `updateLFU` / LRU clock).
 #[inline(always)]
 pub fn access_word_touched(old: u16) -> u16 {
-    if LFU_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+    if LFU_ACTIVE.load(atomic::Ordering::Relaxed) {
         let counter = lfu_log_incr(lfu_decayed_counter(old));
         ((lfu_minutes() as u16) << 8) | counter as u16
     } else {
@@ -3387,12 +3388,12 @@ static LAZYFREED_OBJECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 
 #[inline]
 pub fn add_lazyfreed_objects(n: u64) {
-    LAZYFREED_OBJECTS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    LAZYFREED_OBJECTS.fetch_add(n, atomic::Ordering::Relaxed);
 }
 
 #[inline]
 pub fn get_lazyfreed_objects() -> u64 {
-    LAZYFREED_OBJECTS.load(std::sync::atomic::Ordering::Relaxed)
+    LAZYFREED_OBJECTS.load(atomic::Ordering::Relaxed)
 }
 
 /// Keyspace events for hash fields removed because they expired (see
@@ -3435,24 +3436,24 @@ pub enum RestoreOutcome {
 
 #[inline]
 pub fn inc_expired_keys() {
-    EXPIRED_KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    EXPIRED_KEYS.fetch_add(1, atomic::Ordering::Relaxed);
     crate::connection::record_latency_event("expire-cycle", 25);
 }
 
 #[inline]
 pub fn get_expired_keys() -> u64 {
-    EXPIRED_KEYS.load(std::sync::atomic::Ordering::Relaxed)
+    EXPIRED_KEYS.load(atomic::Ordering::Relaxed)
 }
 
 #[inline]
 pub fn inc_expired_keys_active() {
-    EXPIRED_KEYS_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    EXPIRED_KEYS_ACTIVE.fetch_add(1, atomic::Ordering::Relaxed);
     crate::connection::record_latency_event("expire-cycle", 25);
 }
 
 #[inline]
 pub fn get_expired_keys_active() -> u64 {
-    EXPIRED_KEYS_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+    EXPIRED_KEYS_ACTIVE.load(atomic::Ordering::Relaxed)
 }
 
 /// Counts `n` hash fields deleted as expired: lazily, by active expiry,
@@ -3460,30 +3461,30 @@ pub fn get_expired_keys_active() -> u64 {
 /// Redis's expired_subkeys does).
 #[inline]
 pub fn add_expired_subkeys(n: usize) {
-    EXPIRED_SUBKEYS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    EXPIRED_SUBKEYS.fetch_add(n as u64, atomic::Ordering::Relaxed);
 }
 
 #[inline]
 pub fn get_expired_subkeys() -> u64 {
-    EXPIRED_SUBKEYS.load(std::sync::atomic::Ordering::Relaxed)
+    EXPIRED_SUBKEYS.load(atomic::Ordering::Relaxed)
 }
 
 #[inline]
 pub fn reset_expired_keys() {
-    EXPIRED_SUBKEYS.store(0, std::sync::atomic::Ordering::Relaxed);
-    EXPIRED_KEYS.store(0, std::sync::atomic::Ordering::Relaxed);
-    EXPIRED_KEYS_ACTIVE.store(0, std::sync::atomic::Ordering::Relaxed);
-    LAZYFREED_OBJECTS.store(0, std::sync::atomic::Ordering::Relaxed);
+    EXPIRED_SUBKEYS.store(0, atomic::Ordering::Relaxed);
+    EXPIRED_KEYS.store(0, atomic::Ordering::Relaxed);
+    EXPIRED_KEYS_ACTIVE.store(0, atomic::Ordering::Relaxed);
+    LAZYFREED_OBJECTS.store(0, atomic::Ordering::Relaxed);
 }
 
 #[inline]
 pub fn inc_evicted_keys() {
-    EVICTED_KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    EVICTED_KEYS.fetch_add(1, atomic::Ordering::Relaxed);
 }
 
 #[inline]
 pub fn get_evicted_keys() -> u64 {
-    EVICTED_KEYS.load(std::sync::atomic::Ordering::Relaxed)
+    EVICTED_KEYS.load(atomic::Ordering::Relaxed)
 }
 
 #[inline]
@@ -3768,12 +3769,12 @@ pub static LAZYFREE_LAZY_EXPIRE: std::sync::atomic::AtomicBool =
 
 #[inline]
 pub fn set_lazyfree_lazy_expire(val: bool) {
-    LAZYFREE_LAZY_EXPIRE.store(val, std::sync::atomic::Ordering::Relaxed);
+    LAZYFREE_LAZY_EXPIRE.store(val, atomic::Ordering::Relaxed);
 }
 
 #[inline]
 pub fn is_lazyfree_lazy_expire() -> bool {
-    LAZYFREE_LAZY_EXPIRE.load(std::sync::atomic::Ordering::Relaxed)
+    LAZYFREE_LAZY_EXPIRE.load(atomic::Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4156,10 +4157,10 @@ impl RudisTable {
             self.data_bytes = self.data_bytes.saturating_sub(freed);
             inc_expired_keys();
             crate::replication::log_expired_key(removed.key.as_ref());
-            if crate::connection::HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+            if crate::connection::HAS_WATCHED_KEYS.load(atomic::Ordering::Relaxed) {
                 crate::connection::touch_watched_key_any_port(removed.key.as_ref());
             }
-            if crate::connection::HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+            if crate::connection::HAS_TRACKING_CLIENTS.load(atomic::Ordering::Relaxed) {
                 crate::connection::notify_key_invalidation_any_port(removed.key.as_ref(), 0);
             }
             crate::connection::notify_keyspace_event(
@@ -4308,10 +4309,10 @@ impl RudisTable {
             self.data_bytes = self.data_bytes.saturating_sub(freed);
             inc_evicted_keys();
             on_evict(removed.key.as_ref());
-            if crate::connection::HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+            if crate::connection::HAS_WATCHED_KEYS.load(atomic::Ordering::Relaxed) {
                 crate::connection::touch_watched_key_any_port(removed.key.as_ref());
             }
-            if crate::connection::HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+            if crate::connection::HAS_TRACKING_CLIENTS.load(atomic::Ordering::Relaxed) {
                 crate::connection::notify_key_invalidation_any_port(removed.key.as_ref(), 0);
             }
             crate::connection::notify_keyspace_event(
@@ -5062,8 +5063,7 @@ impl RudisTable {
             let mut candidates: Vec<(usize, usize)> = Vec::with_capacity(self.table.len());
             // In cluster mode keys come slot by slot, as from Redis's
             // per-slot dictionaries: the slot leads the cursor value.
-            let by_slot =
-                crate::cluster::HAS_ACTIVE_CLUSTER.load(std::sync::atomic::Ordering::Relaxed);
+            let by_slot = crate::cluster::HAS_ACTIVE_CLUSTER.load(atomic::Ordering::Relaxed);
             for cur in 0..bound {
                 let idx = self.table.cursor_to_global_idx(cur);
                 if !self.check_expired_slot(idx)
@@ -5586,7 +5586,7 @@ impl RudisTable {
     /// back-date its access clock (capped at what the 16-bit clock holds).
     /// A value for the other kind of policy is ignored, as in Redis.
     pub fn set_lru_or_lfu(&mut self, key: &[u8], freq: Option<u8>, idle: Option<u64>) {
-        let lfu = LFU_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+        let lfu = LFU_ACTIVE.load(atomic::Ordering::Relaxed);
         let word = match (lfu, freq, idle) {
             (true, Some(f), _) => ((lfu_minutes() as u16) << 8) | f as u16,
             (false, _, Some(idle)) => lru_now().wrapping_sub(idle.min(u16::MAX as u64) as u16),
@@ -6649,10 +6649,8 @@ impl RudisTable {
         field: &Bytes,
         val: &Bytes,
     ) -> Result<usize, &'static str> {
-        let max_entries =
-            crate::connection::HASH_MAX_ENTRIES.load(std::sync::atomic::Ordering::Relaxed);
-        let max_value =
-            crate::connection::HASH_MAX_VALUE.load(std::sync::atomic::Ordering::Relaxed);
+        let max_entries = crate::connection::HASH_MAX_ENTRIES.load(atomic::Ordering::Relaxed);
+        let max_value = crate::connection::HASH_MAX_VALUE.load(atomic::Ordering::Relaxed);
         if let Some((idx, entry)) = self.table.find_entry_mut(key.as_ref(), h) {
             if self.num_expires > 0
                 && let Some(expire_at) = entry.expire_at()
@@ -6718,10 +6716,8 @@ impl RudisTable {
         _key_bytes: Option<&Bytes>, // unused: keys are copied into a CompactKey
         fields: &[(Bytes, Bytes)],
     ) -> Result<usize, &'static str> {
-        let max_entries =
-            crate::connection::HASH_MAX_ENTRIES.load(std::sync::atomic::Ordering::Relaxed);
-        let max_value =
-            crate::connection::HASH_MAX_VALUE.load(std::sync::atomic::Ordering::Relaxed);
+        let max_entries = crate::connection::HASH_MAX_ENTRIES.load(atomic::Ordering::Relaxed);
+        let max_value = crate::connection::HASH_MAX_VALUE.load(atomic::Ordering::Relaxed);
         if !self.hash_field_expires.is_empty() {
             self.purge_expired_hash_fields(key);
             if let Some(fmap) = self.hash_field_expires.get_mut(key) {
@@ -6826,10 +6822,8 @@ impl RudisTable {
         if !self.hash_field_expires.is_empty() {
             self.purge_expired_hash_fields(&key);
         }
-        let max_entries =
-            crate::connection::HASH_MAX_ENTRIES.load(std::sync::atomic::Ordering::Relaxed);
-        let max_value =
-            crate::connection::HASH_MAX_VALUE.load(std::sync::atomic::Ordering::Relaxed);
+        let max_entries = crate::connection::HASH_MAX_ENTRIES.load(atomic::Ordering::Relaxed);
+        let max_value = crate::connection::HASH_MAX_VALUE.load(atomic::Ordering::Relaxed);
         let h = hash_key(&key);
         let (existing, _) = self.table.find_or_prepare_insert(&key, h);
         if let Some(idx) = existing
@@ -8372,10 +8366,8 @@ impl RudisTable {
         if !self.hash_field_expires.is_empty() {
             self.purge_expired_hash_fields(&key);
         }
-        let max_entries =
-            crate::connection::HASH_MAX_ENTRIES.load(std::sync::atomic::Ordering::Relaxed);
-        let max_value =
-            crate::connection::HASH_MAX_VALUE.load(std::sync::atomic::Ordering::Relaxed);
+        let max_entries = crate::connection::HASH_MAX_ENTRIES.load(atomic::Ordering::Relaxed);
+        let max_value = crate::connection::HASH_MAX_VALUE.load(atomic::Ordering::Relaxed);
         let h = hash_key(&key);
         let (existing, _) = self.table.find_or_prepare_insert(&key, h);
         if let Some(idx) = existing
@@ -8449,10 +8441,8 @@ impl RudisTable {
         if !self.hash_field_expires.is_empty() {
             self.purge_expired_hash_fields(&key);
         }
-        let max_entries =
-            crate::connection::HASH_MAX_ENTRIES.load(std::sync::atomic::Ordering::Relaxed);
-        let max_value =
-            crate::connection::HASH_MAX_VALUE.load(std::sync::atomic::Ordering::Relaxed);
+        let max_entries = crate::connection::HASH_MAX_ENTRIES.load(atomic::Ordering::Relaxed);
+        let max_value = crate::connection::HASH_MAX_VALUE.load(atomic::Ordering::Relaxed);
         let h = hash_key(&key);
         let (existing, _) = self.table.find_or_prepare_insert(&key, h);
         if let Some(idx) = existing
@@ -12791,7 +12781,7 @@ impl RudisTable {
     /// and expired hash fields (`HEXPIRE`).
     pub fn active_expire_cycle(&mut self) -> usize {
         if crate::connection::is_client_paused().is_some()
-            || crate::connection::PAUSE_CRON.load(std::sync::atomic::Ordering::Relaxed)
+            || crate::connection::PAUSE_CRON.load(atomic::Ordering::Relaxed)
         {
             return 0;
         }
@@ -13875,7 +13865,7 @@ impl RudisTable {
         limit: Option<usize>,
     ) -> usize {
         let chunk_size = STREAM_NODE_MAX_ENTRIES
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(atomic::Ordering::Relaxed)
             .max(1);
         let max_limit = if approx {
             limit.unwrap_or_else(|| {
@@ -15627,7 +15617,7 @@ impl RudisTable {
         if !dump_crc_ok(
             &serialized[..data_len],
             expected_crc,
-            SKIP_DUMP_CHECKSUM.load(std::sync::atomic::Ordering::Relaxed),
+            SKIP_DUMP_CHECKSUM.load(atomic::Ordering::Relaxed),
         ) {
             return Err("DUMP payload version or checksum are wrong");
         }
@@ -17750,19 +17740,19 @@ mod tests {
             }
             l
         };
-        let saved = LIST_MAX_LISTPACK_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+        let saved = LIST_MAX_LISTPACK_SIZE.load(atomic::Ordering::Relaxed);
         // Default -2: 8 KB.
-        LIST_MAX_LISTPACK_SIZE.store(-2, std::sync::atomic::Ordering::Relaxed);
+        LIST_MAX_LISTPACK_SIZE.store(-2, atomic::Ordering::Relaxed);
         assert_eq!(list_encoding(&list(10, 6)), "listpack");
         assert_eq!(list_encoding(&list(100, 100)), "quicklist");
         // -1: 4 KB.
-        LIST_MAX_LISTPACK_SIZE.store(-1, std::sync::atomic::Ordering::Relaxed);
+        LIST_MAX_LISTPACK_SIZE.store(-1, atomic::Ordering::Relaxed);
         assert_eq!(list_encoding(&list(50, 100)), "quicklist");
         // Positive: entries.
-        LIST_MAX_LISTPACK_SIZE.store(4, std::sync::atomic::Ordering::Relaxed);
+        LIST_MAX_LISTPACK_SIZE.store(4, atomic::Ordering::Relaxed);
         assert_eq!(list_encoding(&list(4, 6)), "listpack");
         assert_eq!(list_encoding(&list(5, 6)), "quicklist");
-        LIST_MAX_LISTPACK_SIZE.store(saved, std::sync::atomic::Ordering::Relaxed);
+        LIST_MAX_LISTPACK_SIZE.store(saved, atomic::Ordering::Relaxed);
     }
     use std::thread;
 

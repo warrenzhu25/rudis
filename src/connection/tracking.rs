@@ -1,5 +1,6 @@
 use super::*;
 use crate::errors;
+use std::sync::atomic::Ordering;
 
 #[allow(clippy::too_many_arguments)]
 pub fn register_client_tracking(
@@ -71,7 +72,7 @@ pub fn register_client_tracking(
         existing.redirect_id = redirect_id;
         existing.broken_redirect = false;
         existing.noloop = noloop;
-        HAS_TRACKING_CLIENTS.store(true, std::sync::atomic::Ordering::Release);
+        HAS_TRACKING_CLIENTS.store(true, Ordering::Release);
         return Ok(());
     }
 
@@ -92,17 +93,17 @@ pub fn register_client_tracking(
             pending_bcast: Vec::new(),
         },
     );
-    HAS_TRACKING_CLIENTS.store(!map.is_empty(), std::sync::atomic::Ordering::Release);
+    HAS_TRACKING_CLIENTS.store(!map.is_empty(), Ordering::Release);
     Ok(())
 }
 
 pub fn unregister_client_tracking(port: u16, client_id: u64) {
-    if !HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
         return;
     }
     let mut map = TRACKING_CLIENTS.write();
     if map.remove(&(port, client_id)).is_some() {
-        HAS_TRACKING_CLIENTS.store(!map.is_empty(), std::sync::atomic::Ordering::Release);
+        HAS_TRACKING_CLIENTS.store(!map.is_empty(), Ordering::Release);
     }
 }
 
@@ -111,7 +112,7 @@ pub fn set_client_caching(
     client_id: u64,
     yes_opt: Option<bool>,
 ) -> Result<(), &'static str> {
-    if !HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
         return Err(
             "CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled",
         );
@@ -142,7 +143,7 @@ pub fn set_client_caching(
 
 #[inline(always)]
 pub fn reset_client_caching(port: u16, client_id: u64) {
-    if !HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
         return;
     }
     let mut map = TRACKING_CLIENTS.write();
@@ -152,7 +153,7 @@ pub fn reset_client_caching(port: u16, client_id: u64) {
 }
 
 pub fn get_client_redir(port: u16, client_id: u64) -> i64 {
-    if !HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
         return -1;
     }
     let map = TRACKING_CLIENTS.read();
@@ -226,7 +227,7 @@ pub fn write_client_tracking_info(port: u16, client_id: u64, is_resp3: bool, out
 }
 
 pub fn get_tracking_info_stats(port: u16) -> (usize, usize, usize, usize) {
-    if !HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
         return (0, 0, 0, 0);
     }
     let map = TRACKING_CLIENTS.read();
@@ -406,9 +407,7 @@ pub(super) fn can_tracker_read_key(
         .get(&(port, client_id))
         .map(|c| c.auth_user.as_str())
         .unwrap_or("default");
-    if !crate::acl::HAS_CUSTOM_ACL.load(std::sync::atomic::Ordering::Relaxed)
-        && user_name == "default"
-    {
+    if !crate::acl::HAS_CUSTOM_ACL.load(Ordering::Relaxed) && user_name == "default" {
         return true;
     }
     let acl = crate::acl::get_acl_for_port(port);
@@ -421,10 +420,10 @@ pub(super) fn can_tracker_read_key(
 }
 
 pub fn enforce_tracking_max_keys(port: u16) {
-    if !HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
         return;
     }
-    let max_keys = TRACKING_TABLE_MAX_KEYS.load(std::sync::atomic::Ordering::Relaxed);
+    let max_keys = TRACKING_TABLE_MAX_KEYS.load(Ordering::Relaxed);
     let mut map = TRACKING_CLIENTS.write();
     let clients = GLOBAL_CLIENTS.read();
 
@@ -457,7 +456,7 @@ pub fn enforce_tracking_max_keys(port: u16) {
 
 #[inline(always)]
 pub fn record_client_read(port: u16, client_id: u64, key: &[u8]) {
-    if !HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) || client_id == 0 {
+    if !HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) || client_id == 0 {
         return;
     }
     let needs_evict = {
@@ -472,7 +471,7 @@ pub fn record_client_read(port: u16, client_id: u64, key: &[u8]) {
                 return;
             }
             tracker.tracked_keys.insert(key.to_vec());
-            let max_keys = TRACKING_TABLE_MAX_KEYS.load(std::sync::atomic::Ordering::Relaxed);
+            let max_keys = TRACKING_TABLE_MAX_KEYS.load(Ordering::Relaxed);
             tracker.tracked_keys.len() > max_keys
         } else {
             false
@@ -489,7 +488,7 @@ pub fn notify_key_invalidation(port: u16, key: &[u8], sender_client_id: u64) {
 
 pub fn notify_key_invalidation_in_db(port: u16, db: usize, key: &[u8], sender_client_id: u64) {
     touch_watched_key_in_db(port, db, key);
-    if !HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
         return;
     }
     let defer_bcast = DEFER_BCAST_FLUSH.get();
@@ -536,7 +535,7 @@ pub fn notify_key_invalidation_in_db(port: u16, db: usize, key: &[u8], sender_cl
 }
 
 pub fn flush_pending_bcast(port: u16) {
-    if !HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
         return;
     }
     let mut map = TRACKING_CLIENTS.write();
@@ -553,7 +552,7 @@ pub fn flush_pending_bcast(port: u16) {
 }
 
 pub fn notify_key_invalidation_any_port(key: &[u8], sender_client_id: u64) {
-    if !HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
         return;
     }
     let ports: smallvec::SmallVec<[u16; 4]> = {
@@ -572,7 +571,7 @@ pub fn notify_key_invalidation_any_port(key: &[u8], sender_client_id: u64) {
 }
 
 pub fn notify_flush_invalidation(port: u16, sender_client_id: u64) {
-    if !HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
         return;
     }
     let mut map = TRACKING_CLIENTS.write();

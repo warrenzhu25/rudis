@@ -4,6 +4,7 @@ use smallvec::{SmallVec, smallvec};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic;
 use std::time::Duration;
 
 use crate::resp::Command;
@@ -120,7 +121,7 @@ pub fn shard_of_hash(hash: u64, num_shards: usize) -> usize {
 pub fn target_shard(key: &[u8], num_shards: usize) -> usize {
     if num_shards <= 1 {
         0
-    } else if crate::cluster::HAS_ACTIVE_CLUSTER.load(std::sync::atomic::Ordering::Relaxed) {
+    } else if crate::cluster::HAS_ACTIVE_CLUSTER.load(atomic::Ordering::Relaxed) {
         let slot = key_slot(key);
         slot_to_shard(slot, num_shards)
     } else {
@@ -134,7 +135,7 @@ pub fn target_shard_and_hash(key: &[u8], num_shards: usize) -> (usize, u64) {
     let key_hash = crate::table::hash_key(key);
     if num_shards <= 1 {
         (0, key_hash)
-    } else if crate::cluster::HAS_ACTIVE_CLUSTER.load(std::sync::atomic::Ordering::Relaxed) {
+    } else if crate::cluster::HAS_ACTIVE_CLUSTER.load(atomic::Ordering::Relaxed) {
         let slot = key_slot(key);
         (slot_to_shard(slot, num_shards), key_hash)
     } else {
@@ -1093,18 +1094,12 @@ impl Router {
 
         if let Some(k) = key {
             if let Some((_, freed)) = db.table.decommit_cooled_key(k) {
-                stats
-                    .cooled_keys
-                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                stats
-                    .tiered_keys
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                stats.cooled_keys.fetch_sub(1, atomic::Ordering::Relaxed);
+                stats.tiered_keys.fetch_add(1, atomic::Ordering::Relaxed);
                 stats
                     .ram_saved_bytes
-                    .fetch_add(freed as u64, std::sync::atomic::Ordering::Relaxed);
-                stats
-                    .decommit_count
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    .fetch_add(freed as u64, atomic::Ordering::Relaxed);
+                stats.decommit_count.fetch_add(1, atomic::Ordering::Relaxed);
                 1
             } else {
                 0
@@ -1113,23 +1108,23 @@ impl Router {
             // decommit_all_cooled walks the whole table, and this runs on
             // every over-budget write; skip it when nothing is cooled. The
             // counter is per port, so it is conservative for multi-shard.
-            if stats.cooled_keys.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            if stats.cooled_keys.load(atomic::Ordering::Relaxed) == 0 {
                 return 0;
             }
             let (count, freed) = db.table.decommit_all_cooled();
             if count > 0 {
                 stats
                     .cooled_keys
-                    .fetch_sub(count as u64, std::sync::atomic::Ordering::Relaxed);
+                    .fetch_sub(count as u64, atomic::Ordering::Relaxed);
                 stats
                     .tiered_keys
-                    .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+                    .fetch_add(count as u64, atomic::Ordering::Relaxed);
                 stats
                     .ram_saved_bytes
-                    .fetch_add(freed, std::sync::atomic::Ordering::Relaxed);
+                    .fetch_add(freed, atomic::Ordering::Relaxed);
                 stats
                     .decommit_count
-                    .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+                    .fetch_add(count as u64, atomic::Ordering::Relaxed);
             }
             count
         }
@@ -3559,11 +3554,7 @@ impl Router {
         let mut out = String::new();
         let now = std::time::Instant::now();
         for client in local_registry.borrow().values() {
-            if client
-                .stats
-                .killed
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
+            if client.stats.killed.load(atomic::Ordering::Relaxed) {
                 continue;
             }
             if !filter_ids.is_empty() && !filter_ids.contains(&client.id) {
@@ -5789,12 +5780,12 @@ impl Router {
             // `ReplicationHub::replica_batches_in_flight`).
             let hub = crate::replication::cached_hub(self.base_port);
             hub.replica_batches_in_flight
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                .fetch_add(1, atomic::Ordering::AcqRel);
             if self.senders[target].send(msg).is_ok() {
                 pending += 1;
             } else {
                 hub.replica_batches_in_flight
-                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    .fetch_sub(1, atomic::Ordering::AcqRel);
             }
         }
         ReplicaBatchInFlight { rx, pending }
@@ -8692,7 +8683,7 @@ mod tests {
         router
             .tier_stats
             .real_accounting
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(true, atomic::Ordering::Relaxed);
         for i in 0..20_000 {
             db.borrow_mut()
                 .rpush(

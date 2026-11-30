@@ -27,6 +27,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -2214,7 +2215,7 @@ pub static LAST_RDB_REPL_STREAM_DB: std::sync::atomic::AtomicUsize =
 
 #[inline]
 pub fn last_rdb_repl_stream_db() -> usize {
-    LAST_RDB_REPL_STREAM_DB.load(std::sync::atomic::Ordering::Relaxed)
+    LAST_RDB_REPL_STREAM_DB.load(atomic::Ordering::Relaxed)
 }
 
 /// Reads records until `OP_EOF` (returning true) or, when `chunk` is set,
@@ -2302,7 +2303,7 @@ fn load_records(r: &mut Reader<'_>, ctx: &mut LoadCtx<'_>, chunk: bool) -> RdbRe
                     && let Ok(d) = s.parse::<usize>()
                     && d < max_dbs
                 {
-                    LAST_RDB_REPL_STREAM_DB.store(d, std::sync::atomic::Ordering::Relaxed);
+                    LAST_RDB_REPL_STREAM_DB.store(d, atomic::Ordering::Relaxed);
                 }
             }
             OP_MODULE_AUX => {
@@ -2420,7 +2421,7 @@ pub fn load_file(
         data.len()
     };
     if shard_id == 0 {
-        LAST_RDB_REPL_STREAM_DB.store(0, std::sync::atomic::Ordering::Relaxed);
+        LAST_RDB_REPL_STREAM_DB.store(0, atomic::Ordering::Relaxed);
     }
     let mut r = Reader::new(&data[9..body_end]);
     let mut ctx = LoadCtx {
@@ -2498,7 +2499,7 @@ pub async fn load_file_async(
         data.len()
     };
     if shard_id == 0 {
-        LAST_RDB_REPL_STREAM_DB.store(0, std::sync::atomic::Ordering::Relaxed);
+        LAST_RDB_REPL_STREAM_DB.store(0, atomic::Ordering::Relaxed);
     }
     let key_load_delay = crate::connection::key_load_delay_us();
     let mut r = Reader::new(&data[9..body_end]);

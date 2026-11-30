@@ -89,7 +89,7 @@ fn test_move_element_from_source_waits_for_the_destination_push() {
                 other => panic!("pushed {other:?}"),
             }
             std::thread::sleep(std::time::Duration::from_millis(30));
-            answered.store(true, std::sync::atomic::Ordering::SeqCst);
+            answered.store(true, Ordering::SeqCst);
             responder.write_slot(0, crate::shard::CompactResp::from_slice(b":1\r\n"));
             responder.finish(items);
         })
@@ -110,7 +110,7 @@ fn test_move_element_from_source_waits_for_the_destination_push() {
         0,
     );
     // Returned only once the destination had pushed.
-    assert!(answered.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(answered.load(Ordering::SeqCst));
     assert_eq!(reply, b"$1\r\nb\r\n");
     dest.join().unwrap();
     // Nothing to move: no push is sent, the pop's reply comes back.
@@ -173,7 +173,7 @@ fn test_move_element_from_source_undoes_the_pop_when_the_push_is_not_taken() {
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!responder.claim(), "a withdrawn push must not run");
     });
-    let prev = CROSS_SHARD_MOVE_TIMEOUT_MS.swap(50, std::sync::atomic::Ordering::Relaxed);
+    let prev = CROSS_SHARD_MOVE_TIMEOUT_MS.swap(50, Ordering::Relaxed);
     let reply = move_element_from_source(
         &router,
         0,
@@ -189,7 +189,7 @@ fn test_move_element_from_source_undoes_the_pop_when_the_push_is_not_taken() {
         Bytes::from_static(b"LOGICAL"),
         0,
     );
-    CROSS_SHARD_MOVE_TIMEOUT_MS.store(prev, std::sync::atomic::Ordering::Relaxed);
+    CROSS_SHARD_MOVE_TIMEOUT_MS.store(prev, Ordering::Relaxed);
     dest.join().unwrap();
     assert!(
         reply.starts_with(b"-TRYAGAIN"),
@@ -604,12 +604,12 @@ fn test_client_default_resp_config_accepts_only_2_or_3() {
 
 #[test]
 fn test_client_query_buffer_limit_config_minimum() {
-    let before = CONFIG_CLIENT_QUERY_BUFFER_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    let before = CONFIG_CLIENT_QUERY_BUFFER_LIMIT.load(Ordering::Relaxed);
     assert!(apply_config_value(0, 0, "client-query-buffer-limit", "1000").is_err());
     assert!(apply_config_value(0, 0, "client-query-buffer-limit", "0").is_err());
     assert!(apply_config_value(0, 0, "client-query-buffer-limit", "bogus").is_err());
     assert_eq!(
-        CONFIG_CLIENT_QUERY_BUFFER_LIMIT.load(std::sync::atomic::Ordering::Relaxed),
+        CONFIG_CLIENT_QUERY_BUFFER_LIMIT.load(Ordering::Relaxed),
         before
     );
 }
@@ -814,7 +814,7 @@ fn test_tracking_clients_atomic_fast_path() {
     let port = 65432;
     let cid = 999999;
     register_client_tracking(port, cid, None, false, Vec::new(), false, false, false).unwrap();
-    assert!(HAS_TRACKING_CLIENTS.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(HAS_TRACKING_CLIENTS.load(Ordering::Relaxed));
 
     record_client_read(port, cid, b"test_key");
 
@@ -882,7 +882,7 @@ fn test_watched_keys_atomic_bypass() {
 
     // Watch a key -> HAS_WATCHED_KEYS becomes true
     watch_keys(port, cid, &[Bytes::from("watched_k")]);
-    assert!(HAS_WATCHED_KEYS.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(HAS_WATCHED_KEYS.load(Ordering::Relaxed));
     assert!(!is_watch_tainted(port, cid));
 
     // Mutate watched key -> marks client tainted
@@ -903,7 +903,7 @@ fn test_concurrent_unwatch_never_clears_the_watched_flag() {
     let churn = {
         let stop = stop.clone();
         std::thread::spawn(move || {
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            while !stop.load(Ordering::Relaxed) {
                 watch_keys(65433, 1, &[Bytes::from("churn")]);
                 unwatch_keys(65433, 1);
             }
@@ -918,7 +918,7 @@ fn test_concurrent_unwatch_never_clears_the_watched_flag() {
         );
         unwatch_keys(65432, 2);
     }
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
     churn.join().unwrap();
 }
 
@@ -1352,10 +1352,10 @@ fn test_conn_scratch_pool_reuse_and_inflight_responder_guard() {
 
     // 3. Scratch carrying an unharvested ready=true payload must also be rejected.
     let stale = take_conn_scratch(4);
-    stale.responders[1].state.0.store(
-        crate::mailbox::BATCH_COMPLETED,
-        std::sync::atomic::Ordering::Release,
-    );
+    stale.responders[1]
+        .state
+        .0
+        .store(crate::mailbox::BATCH_COMPLETED, Ordering::Release);
     recycle_conn_scratch(stale);
     CONN_SCRATCH_POOL.with(|p| {
         assert!(
@@ -1668,16 +1668,10 @@ async fn test_oom_refuses_memory_using_writes_over_the_limit() {
     let get = Command::Get(Bytes::from_static(b"k"));
     let mut out = Vec::new();
     assert!(!oom_refuses(&router, &set, 1, &mut out).await, "no limit");
-    router
-        .tier_stats
-        .max_memory
-        .store(1, std::sync::atomic::Ordering::Relaxed);
+    router.tier_stats.max_memory.store(1, Ordering::Relaxed);
     assert!(oom_refuses(&router, &set, 1, &mut out).await);
     assert!(!oom_refuses(&router, &get, 1, &mut out).await, "a read");
-    router
-        .tier_stats
-        .max_memory
-        .store(0, std::sync::atomic::Ordering::Relaxed);
+    router.tier_stats.max_memory.store(0, Ordering::Relaxed);
 }
 
 #[monoio::test]
@@ -2017,9 +2011,7 @@ fn test_global_client_entry_is_the_servers_own_not_a_same_id_one() {
             Instant::now(),
             "127.0.0.1:1".parse().unwrap(),
         ));
-        stats
-            .is_replica
-            .store(replica, std::sync::atomic::Ordering::Relaxed);
+        stats.is_replica.store(replica, Ordering::Relaxed);
         GlobalClientEntry {
             raw_fd: -1,
             push: crate::transport::PushTarget::Fd(-1),
@@ -2030,13 +2022,8 @@ fn test_global_client_entry_is_the_servers_own_not_a_same_id_one() {
             stats,
         }
     };
-    let is_rep = |e: Option<&GlobalClientEntry>| {
-        e.map(|e| {
-            e.stats
-                .is_replica
-                .load(std::sync::atomic::Ordering::Relaxed)
-        })
-    };
+    let is_rep =
+        |e: Option<&GlobalClientEntry>| e.map(|e| e.stats.is_replica.load(Ordering::Relaxed));
     // Two servers in one process gave out the same id 7.
     let mut map = hashbrown::HashMap::new();
     map.insert((16425, 7), entry(false));

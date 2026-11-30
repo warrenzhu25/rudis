@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 /// Production configuration for Rudis, compatible with redis.conf / rudis.conf
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -501,11 +502,11 @@ static NUM_DATABASES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 
 #[inline(always)]
 pub fn databases_count() -> usize {
-    NUM_DATABASES.load(std::sync::atomic::Ordering::Relaxed)
+    NUM_DATABASES.load(Ordering::Relaxed)
 }
 
 pub fn set_databases_count(n: usize) {
-    NUM_DATABASES.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+    NUM_DATABASES.store(n.max(1), Ordering::Relaxed);
 }
 
 pub fn validate_maxmemory_policy(policy: &str) -> Result<String, String> {
@@ -1042,61 +1043,61 @@ pub fn rewrite_config_file(port: u16) -> Result<(), String> {
     directives.insert(
         "slowlog-log-slower-than".to_string(),
         crate::slowlog::SLOWLOG_LOG_SLOWER_THAN
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string(),
     );
     directives.insert(
         "slowlog-max-len".to_string(),
         crate::slowlog::SLOWLOG_MAX_LEN
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string(),
     );
     directives.insert(
         "slowlog-entry-max-argc".to_string(),
         crate::slowlog::SLOWLOG_ENTRY_MAX_ARGC
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string(),
     );
     directives.insert(
         "slowlog-entry-max-string-len".to_string(),
         crate::slowlog::SLOWLOG_ENTRY_MAX_STRING_LEN
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string(),
     );
     directives.insert(
         "commandlog-execution-slower-than".to_string(),
         crate::slowlog::SLOWLOG_LOG_SLOWER_THAN
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string(),
     );
     directives.insert(
         "commandlog-slow-execution-max-len".to_string(),
         crate::slowlog::SLOWLOG_MAX_LEN
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string(),
     );
     directives.insert(
         "commandlog-request-larger-than".to_string(),
         crate::slowlog::COMMANDLOG_REQUEST_LARGER_THAN
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string(),
     );
     directives.insert(
         "commandlog-large-request-max-len".to_string(),
         crate::slowlog::COMMANDLOG_LARGE_REQUEST_MAX_LEN
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string(),
     );
     directives.insert(
         "commandlog-reply-larger-than".to_string(),
         crate::slowlog::COMMANDLOG_REPLY_LARGER_THAN
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string(),
     );
     directives.insert(
         "commandlog-large-reply-max-len".to_string(),
         crate::slowlog::COMMANDLOG_LARGE_REPLY_MAX_LEN
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string(),
     );
     directives.insert(
@@ -1113,13 +1114,13 @@ pub fn rewrite_config_file(port: u16) -> Result<(), String> {
     directives.insert(
         "repl-ping-replica-period".to_string(),
         crate::replication::REPL_PING_PERIOD
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string(),
     );
     directives.insert(
         "repl-timeout".to_string(),
         crate::replication::REPL_TIMEOUT_SECS
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
             .to_string(),
     );
     directives.insert(
@@ -1129,14 +1130,12 @@ pub fn rewrite_config_file(port: u16) -> Result<(), String> {
     let hub = crate::replication::get_replication_hub(port);
     directives.insert(
         "replica-priority".to_string(),
-        hub.replica_priority
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .to_string(),
+        hub.replica_priority.load(Ordering::Relaxed).to_string(),
     );
     if let Some(ann_ip) = hub.announce_ip.read().clone().filter(|s| !s.is_empty()) {
         directives.insert("replica-announce-ip".to_string(), ann_ip);
     }
-    let ann_port = hub.announce_port.load(std::sync::atomic::Ordering::Relaxed);
+    let ann_port = hub.announce_port.load(Ordering::Relaxed);
     if ann_port != 0 {
         directives.insert("replica-announce-port".to_string(), ann_port.to_string());
     }
@@ -1145,10 +1144,7 @@ pub fn rewrite_config_file(port: u16) -> Result<(), String> {
     if cluster_cfg_name != "nodes.conf" {
         directives.insert("cluster-config-file".to_string(), cluster_cfg_name);
     }
-    if cluster_hub
-        .cluster_enabled
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
+    if cluster_hub.cluster_enabled.load(Ordering::Relaxed) {
         // Set at runtime, kept across a restart, as Redis does; written
         // even when empty or default so an older line doesn't come back.
         let quoted = |v: String| if v.is_empty() { "\"\"".to_string() } else { v };
@@ -1172,19 +1168,15 @@ pub fn rewrite_config_file(port: u16) -> Result<(), String> {
             "cluster-replica-validity-factor".to_string(),
             cluster_hub
                 .replica_validity_factor
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .load(Ordering::Relaxed)
                 .to_string(),
         );
-        let migrate = cluster_hub
-            .allow_replica_migration
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let migrate = cluster_hub.allow_replica_migration.load(Ordering::Relaxed);
         directives.insert(
             "cluster-allow-replica-migration".to_string(),
             if migrate { "yes" } else { "no" }.to_string(),
         );
-        let full = cluster_hub
-            .require_full_coverage
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let full = cluster_hub.require_full_coverage.load(Ordering::Relaxed);
         directives.insert(
             "cluster-require-full-coverage".to_string(),
             if full { "yes" } else { "no" }.to_string(),
@@ -1229,8 +1221,8 @@ pub fn rewrite_config_file(port: u16) -> Result<(), String> {
     {
         whole.push(format!("replicaof {master_host} {master_port}"));
     }
-    let rewrite_users = crate::acl::HAS_CUSTOM_ACL.load(std::sync::atomic::Ordering::Relaxed)
-        && acl.read().aclfile.is_none();
+    let rewrite_users =
+        crate::acl::HAS_CUSTOM_ACL.load(Ordering::Relaxed) && acl.read().aclfile.is_none();
     if rewrite_users {
         for line in acl.read().list() {
             whole.push(line);
@@ -1758,12 +1750,10 @@ mod tests {
         fs::write(&cfg_path, "cluster-announce-ip 10.0.0.9\n").unwrap();
         *ACTIVE_CONFIG_FILE.write() = Some(cfg_path.clone());
         let hub = crate::cluster::get_cluster_hub(port);
-        hub.cluster_enabled
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        hub.cluster_enabled.store(true, Ordering::Relaxed);
         *hub.announce_hostname.write() = "node-1.example.com".to_string();
         *hub.announce_ip.write() = None;
-        hub.require_full_coverage
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        hub.require_full_coverage.store(false, Ordering::Relaxed);
 
         rewrite_config_file(port).unwrap();
         let content = fs::read_to_string(&cfg_path).unwrap();

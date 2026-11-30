@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::Ordering;
 
 /// MEMORY USAGE, sized on the shard that owns `key`: a GET from another
 /// shard only saw strings, so hashes, lists... there answered nil.
@@ -24,12 +25,12 @@ pub(crate) async fn info_reply(router: &Router, section: Option<Bytes>, out: &mu
         used_mem,
         not_counted,
         (
-            stats.peak_used.load(std::sync::atomic::Ordering::Relaxed),
-            stats.peak_time.load(std::sync::atomic::Ordering::Relaxed),
+            stats.peak_used.load(Ordering::Relaxed),
+            stats.peak_time.load(Ordering::Relaxed),
         ),
         max_mem,
-        stats.cooled_keys.load(std::sync::atomic::Ordering::Relaxed),
-        stats.tiered_keys.load(std::sync::atomic::Ordering::Relaxed),
+        stats.cooled_keys.load(Ordering::Relaxed),
+        stats.tiered_keys.load(Ordering::Relaxed),
     ) + &format!(
         "mem_total_replication_buffers:{}\r\n",
         hub.replication_buffer_bytes()
@@ -42,51 +43,28 @@ pub(crate) async fn info_reply(router: &Router, section: Option<Bytes>, out: &mu
         crate::tiering::format_bytes_human(max_mem),
         used_mem,
         crate::tiering::format_bytes_human(used_mem as u64),
-        stats.cooled_keys.load(std::sync::atomic::Ordering::Relaxed),
-        stats.tiered_keys.load(std::sync::atomic::Ordering::Relaxed),
-        stats
-            .tiered_bytes
-            .load(std::sync::atomic::Ordering::Relaxed),
-        stats
-            .ram_saved_bytes
-            .load(std::sync::atomic::Ordering::Relaxed),
-        stats.disk_reads.load(std::sync::atomic::Ordering::Relaxed),
-        stats.disk_writes.load(std::sync::atomic::Ordering::Relaxed),
-        stats.dead_bytes.load(std::sync::atomic::Ordering::Relaxed),
-        stats
-            .decommit_count
-            .load(std::sync::atomic::Ordering::Relaxed),
-        stats
-            .coalesced_reads
-            .load(std::sync::atomic::Ordering::Relaxed),
-        stats.bin_pages.load(std::sync::atomic::Ordering::Relaxed),
-        stats
-            .total_stashes
-            .load(std::sync::atomic::Ordering::Relaxed),
-        stats
-            .total_fetches
-            .load(std::sync::atomic::Ordering::Relaxed),
-        stats
-            .total_deletes
-            .load(std::sync::atomic::Ordering::Relaxed),
-        stats.ram_hits.load(std::sync::atomic::Ordering::Relaxed),
-        stats.ram_misses.load(std::sync::atomic::Ordering::Relaxed),
-        stats
-            .streaming_reads
-            .load(std::sync::atomic::Ordering::Relaxed),
-        stats
-            .offload_threshold_pct
-            .load(std::sync::atomic::Ordering::Relaxed),
-        stats
-            .upload_threshold_pct
-            .load(std::sync::atomic::Ordering::Relaxed),
+        stats.cooled_keys.load(Ordering::Relaxed),
+        stats.tiered_keys.load(Ordering::Relaxed),
+        stats.tiered_bytes.load(Ordering::Relaxed),
+        stats.ram_saved_bytes.load(Ordering::Relaxed),
+        stats.disk_reads.load(Ordering::Relaxed),
+        stats.disk_writes.load(Ordering::Relaxed),
+        stats.dead_bytes.load(Ordering::Relaxed),
+        stats.decommit_count.load(Ordering::Relaxed),
+        stats.coalesced_reads.load(Ordering::Relaxed),
+        stats.bin_pages.load(Ordering::Relaxed),
+        stats.total_stashes.load(Ordering::Relaxed),
+        stats.total_fetches.load(Ordering::Relaxed),
+        stats.total_deletes.load(Ordering::Relaxed),
+        stats.ram_hits.load(Ordering::Relaxed),
+        stats.ram_misses.load(Ordering::Relaxed),
+        stats.streaming_reads.load(Ordering::Relaxed),
+        stats.offload_threshold_pct.load(Ordering::Relaxed),
+        stats.upload_threshold_pct.load(Ordering::Relaxed),
     );
-    let slowlog_count =
-        crate::slowlog::SLOWLOG_COMMANDS_COUNT.load(std::sync::atomic::Ordering::Relaxed);
-    let slowlog_sum_us =
-        crate::slowlog::SLOWLOG_COMMANDS_TIME_US_SUM.load(std::sync::atomic::Ordering::Relaxed);
-    let slowlog_max_us =
-        crate::slowlog::SLOWLOG_COMMANDS_TIME_US_MAX.load(std::sync::atomic::Ordering::Relaxed);
+    let slowlog_count = crate::slowlog::SLOWLOG_COMMANDS_COUNT.load(Ordering::Relaxed);
+    let slowlog_sum_us = crate::slowlog::SLOWLOG_COMMANDS_TIME_US_SUM.load(Ordering::Relaxed);
+    let slowlog_max_us = crate::slowlog::SLOWLOG_COMMANDS_TIME_US_MAX.load(Ordering::Relaxed);
     let (tracking_clients, tracking_total_items, tracking_total_keys, tracking_total_prefixes) =
         get_tracking_info_stats(router.port);
     use crate::server_stats::{Stat, total};
@@ -116,7 +94,7 @@ pub(crate) async fn info_reply(router: &Router, section: Option<Bytes>, out: &mu
         pubsub_channels,
         pubsub_patterns,
         pubsubshard_channels,
-        TOTAL_ERROR_REPLIES.load(std::sync::atomic::Ordering::Relaxed),
+        TOTAL_ERROR_REPLIES.load(Ordering::Relaxed),
         slowlog_count,
         slowlog_sum_us as f64 / 1000.0,
         slowlog_max_us as f64 / 1000.0,
@@ -138,8 +116,7 @@ pub(crate) async fn info_reply(router: &Router, section: Option<Bytes>, out: &mu
         (
             hub.blocked_clients_count()
                 + paused_clients_count()
-                + crate::replication::WAIT_BLOCKED_CLIENTS
-                    .load(std::sync::atomic::Ordering::Relaxed),
+                + crate::replication::WAIT_BLOCKED_CLIENTS.load(Ordering::Relaxed),
             hub.blocking_keys_count(),
             hub.blocking_keys_on_nokey_count(),
         )
@@ -177,7 +154,7 @@ pub(crate) async fn info_reply(router: &Router, section: Option<Bytes>, out: &mu
         u8::from(crate::replication::is_async_loading(router.base_port)),
         snap.changes_since_last_save(),
         u8::from(
-            RDB_BGSAVE_IN_PROGRESS.load(std::sync::atomic::Ordering::Relaxed)
+            RDB_BGSAVE_IN_PROGRESS.load(Ordering::Relaxed)
                 || snap.in_progress()
                 || crate::replication::sending_snapshot(router.base_port)
         ),
@@ -191,8 +168,7 @@ pub(crate) async fn info_reply(router: &Router, section: Option<Bytes>, out: &mu
         // BGREWRITEAOF, waiting for a save to end.
         u8::from(
             (crate::aof::aof_enabling(router.base_port) && !aof_rw.in_progress())
-                || crate::snapshot::aof_rewrite_scheduled(router.base_port)
-                    .load(std::sync::atomic::Ordering::Relaxed)
+                || crate::snapshot::aof_rewrite_scheduled(router.base_port).load(Ordering::Relaxed)
         ),
         if aof_rw.last_ok() { "ok" } else { "err" },
         if crate::aof::aof_write_misconf(router.port).is_some() {
@@ -203,7 +179,7 @@ pub(crate) async fn info_reply(router: &Router, section: Option<Bytes>, out: &mu
         aof_rw.rewrites(),
         aof_rw.consecutive_failures(),
         // Live rewrites that had to fall back to a blocking pass.
-        crate::aof::LIVE_REWRITE_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed),
+        crate::aof::LIVE_REWRITE_FALLBACKS.load(Ordering::Relaxed),
         // Redis lists these only while the AOF is on. The current size
         // counts what the shards appended but haven't flushed yet: Redis
         // writes a command to the AOF before it replies, so a client sees
@@ -273,7 +249,7 @@ pub(crate) async fn info_reply(router: &Router, section: Option<Bytes>, out: &mu
         // Built from the same per-command histograms as LATENCY
         // HISTOGRAM (flushed by the commandstats step above).
         let mut s = String::from("# Latencystats\r\n");
-        if LATENCY_TRACKING.load(std::sync::atomic::Ordering::Relaxed) {
+        if LATENCY_TRACKING.load(Ordering::Relaxed) {
             let ps = latency_percentiles();
             let map = CMD_STATS.read();
             let mut entries: Vec<_> = map.iter().filter(|(_, st)| st.calls > 0).collect();

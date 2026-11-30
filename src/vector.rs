@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::atomic;
 
 /// Largest vector dimension accepted from clients (`FT.CREATE`/`FT.ALTER ... DIM`,
 /// `VADD`), the same limit as Redis vector sets (`VSET_MAX_VECTOR_DIM`).
@@ -1183,7 +1184,7 @@ impl HnswIndex {
             attributes: HashMap::new(),
             projection: None,
             input_dim: 0,
-            uid: NEXT_VSET_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            uid: NEXT_VSET_UID.fetch_add(1, atomic::Ordering::Relaxed),
             is_redis_vset: false,
             tier_path: None,
             tiered_bytes: 0,
