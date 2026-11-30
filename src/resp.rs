@@ -3354,6 +3354,8 @@ fn arity_min(args: &[Bytes], n: usize, cmd: &str) -> Result<(), String> {
 }
 
 mod parse;
+mod spec;
+pub use spec::CmdSpec;
 
 pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
     if args.is_empty() {
