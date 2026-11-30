@@ -2034,8 +2034,8 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         cross_shard_slot_states.borrow_mut().remove(&slot);
                         let mut owners = cross_shard_slot_owners.borrow_mut();
                         if owners.is_empty() {
-                            owners.reserve_exact(16384);
-                            for s in 0..16384 {
+                            owners.reserve_exact(crate::router::NUM_SLOTS);
+                            for s in 0..crate::router::NUM_SLOTS {
                                 owners.push(crate::router::slot_to_shard(s as u16, num_shards));
                             }
                         }

@@ -591,7 +591,7 @@ impl ClusterHub {
         if self.has_default_slots() {
             return true;
         }
-        let mut served = vec![false; 16384];
+        let mut served = vec![false; crate::router::NUM_SLOTS];
         let mut mark = |ranges: &[(u16, u16)]| {
             for &(s, e) in ranges {
                 served[s as usize..=e as usize].fill(true);
@@ -807,7 +807,7 @@ impl ClusterHub {
             // Slots someone else holds at this claim's epoch or newer: on
             // a tie the current holder keeps them, so a slot never has two
             // owners.
-            let mut newer = vec![false; 16384];
+            let mut newer = vec![false; crate::router::NUM_SLOTS];
             let mut mark = |ranges: &[(u16, u16)]| {
                 for &(s, e) in ranges {
                     newer[s as usize..=e as usize].fill(true);
@@ -1312,7 +1312,7 @@ impl ClusterHub {
         if self.allow_reads_when_down.load(Ordering::Relaxed) {
             return;
         }
-        let all: Vec<u16> = (0..16384).collect();
+        let all: Vec<u16> = (0..crate::router::NUM_SLOTS as u16).collect();
         self.unblock_lost_slots(&all);
     }
 
@@ -1320,7 +1320,7 @@ impl ClusterHub {
         if lost.is_empty() || !crate::block::has_blocked_waiters(self.port) {
             return;
         }
-        let mut set = vec![false; 16384];
+        let mut set = vec![false; crate::router::NUM_SLOTS];
         for &s in lost {
             set[s as usize] = true;
         }
@@ -1761,7 +1761,7 @@ impl ClusterHub {
         // of those, held by a master in PFAIL or FAIL (the rest are ok).
         // Every slot used to be reported assigned and ok, unassigned ones
         // included.
-        let mut slot_state = vec![0u8; 16384]; // 0 none, 1 ok, 2 pfail, 3 fail
+        let mut slot_state = vec![0u8; crate::router::NUM_SLOTS]; // 0 none, 1 ok, 2 pfail, 3 fail
         let mut mark = |ranges: &[(u16, u16)], st: u8| {
             for &(s, e) in ranges {
                 for v in &mut slot_state[s as usize..=e as usize] {
@@ -2186,11 +2186,11 @@ impl ClusterHub {
             let my_ip = self.my_ip();
             out.extend_from_slice(format!("*{}\r\n", num_shards).as_bytes());
             for s in 0..num_shards {
-                let start_slot = s * 16384 / num_shards;
+                let start_slot = s * crate::router::NUM_SLOTS / num_shards;
                 let end_slot = if s == num_shards - 1 {
                     16383
                 } else {
-                    (s + 1) * 16384 / num_shards - 1
+                    (s + 1) * crate::router::NUM_SLOTS / num_shards - 1
                 };
                 let node_id = format!("{:040x}", s + 1);
                 let shard_port = if self.cluster_enabled.load(Ordering::Relaxed) {
@@ -2327,7 +2327,9 @@ impl ClusterHub {
                 let mut end = e.end;
                 if e.master_shards > 1 {
                     let shard = crate::router::slot_to_shard(start, e.master_shards as usize);
-                    let shard_end = ((shard + 1) * 16384).div_ceil(e.master_shards as usize) - 1;
+                    let shard_end = ((shard + 1) * crate::router::NUM_SLOTS)
+                        .div_ceil(e.master_shards as usize)
+                        - 1;
                     end = end.min(shard_end as u16);
                     // div_ceil may overshoot the shard's last slot by one.
                     while crate::router::slot_to_shard(end, e.master_shards as usize) != shard {
@@ -2489,11 +2491,11 @@ impl ClusterHub {
                 shards.clear();
                 let num_shards = self.num_shards.load(Ordering::Relaxed).max(1);
                 for s in 0..num_shards {
-                    let start_slot = s * 16384 / num_shards;
+                    let start_slot = s * crate::router::NUM_SLOTS / num_shards;
                     let end_slot = if s == num_shards - 1 {
                         16383
                     } else {
-                        (s + 1) * 16384 / num_shards - 1
+                        (s + 1) * crate::router::NUM_SLOTS / num_shards - 1
                     };
                     let shard_port = self.my_port() + s as u16;
                     let node_id = if s == 0 {
@@ -2601,7 +2603,7 @@ impl ClusterHub {
     /// Who holds each slot in this node's view: `Some(true)` this node
     /// (its default slots don't count), `Some(false)` a peer, None nobody.
     fn slot_holders(&self) -> Vec<Option<bool>> {
-        let mut holders = vec![None; 16384];
+        let mut holders = vec![None; crate::router::NUM_SLOTS];
         // The slot list before the node table (lock order).
         if !self.has_default_slots() {
             for &(s, e) in self.my_slots.read().iter() {
@@ -2623,7 +2625,7 @@ impl ClusterHub {
     /// node holds already ("busy": two owners of one slot), a slot to
     /// delete that nobody holds.
     fn check_slot_args(&self, slots: &[u16], adding: bool) -> Result<(), String> {
-        let mut seen = vec![false; 16384];
+        let mut seen = vec![false; crate::router::NUM_SLOTS];
         for &s in slots {
             if std::mem::replace(&mut seen[s as usize], true) {
                 return Err(format!("ERR Slot {s} specified multiple times"));
@@ -2643,7 +2645,10 @@ impl ClusterHub {
     }
 
     pub fn cluster_addslots(&self, slots: &[u16]) -> Result<(), String> {
-        if let Some(&s) = slots.iter().find(|&&s| s >= 16384) {
+        if let Some(&s) = slots
+            .iter()
+            .find(|&&s| s >= crate::router::NUM_SLOTS as u16)
+        {
             return Err(format!("ERR Slot {s} out of range"));
         }
         self.check_slot_args(slots, true)?;
@@ -2675,7 +2680,7 @@ impl ClusterHub {
     fn expand_ranges(ranges: &[(u16, u16)]) -> Result<Vec<u16>, String> {
         let mut slots = Vec::new();
         for &(start, end) in ranges {
-            if start > end || end >= 16384 {
+            if start > end || end >= crate::router::NUM_SLOTS as u16 {
                 return Err(format!("ERR Invalid slot range {start}-{end}"));
             }
             slots.extend(start..=end);
@@ -2731,11 +2736,11 @@ impl ClusterHub {
         if is_cluster && nodes.is_empty() && num_shards > 1 {
             masters_count = num_shards;
             for s in 1..num_shards {
-                let peer_start = (s * 16384 / num_shards) as u16;
+                let peer_start = (s * crate::router::NUM_SLOTS / num_shards) as u16;
                 let peer_end = if s == num_shards - 1 {
                     16383
                 } else {
-                    ((s + 1) * 16384 / num_shards - 1) as u16
+                    ((s + 1) * crate::router::NUM_SLOTS / num_shards - 1) as u16
                 };
                 let peer_id = format!("{:040x}", s + 1);
                 for slot in peer_start..=peer_end {
@@ -2761,7 +2766,7 @@ impl ClusterHub {
         let mut duplicate_slots = Vec::new();
         let mut total_assigned = 0;
 
-        for slot in 0..16384u16 {
+        for slot in 0..crate::router::NUM_SLOTS as u16 {
             match slot_owners.get(&slot) {
                 None => open_slots.push(slot),
                 Some(owners) => {
@@ -2931,16 +2936,16 @@ impl ClusterHub {
 
         let mut target_slots: Vec<usize> = weights
             .iter()
-            .map(|&w| ((w / total_weight) * 16384.0).floor() as usize)
+            .map(|&w| ((w / total_weight) * crate::router::NUM_SLOTS as f64).floor() as usize)
             .collect();
         let allocated: usize = target_slots.iter().sum();
-        let mut remainder = 16384usize.saturating_sub(allocated);
+        let mut remainder = crate::router::NUM_SLOTS.saturating_sub(allocated);
 
         let mut remainders: Vec<(usize, f64)> = weights
             .iter()
             .enumerate()
             .map(|(i, &w)| {
-                let exact = (w / total_weight) * 16384.0;
+                let exact = (w / total_weight) * crate::router::NUM_SLOTS as f64;
                 (i, exact - exact.floor())
             })
             .collect();
@@ -2953,7 +2958,7 @@ impl ClusterHub {
             remainder -= 1;
         }
 
-        let avg_slots = 16384.0 / num_m as f64;
+        let avg_slots = crate::router::NUM_SLOTS as f64 / num_m as f64;
         let threshold_slots = ((options.threshold / 100.0) * avg_slots).ceil() as isize;
 
         let mut deltas: Vec<isize> = masters
@@ -3563,7 +3568,7 @@ pub fn parse_slot_ranges(repr: &str) -> Vec<(u16, u16)> {
         .filter_map(|r| {
             let (s, e) = r.split_once('-')?;
             let (s, e) = (s.parse::<u16>().ok()?, e.parse::<u16>().ok()?);
-            (s <= e && e < 16384).then_some((s, e))
+            (s <= e && e < crate::router::NUM_SLOTS as u16).then_some((s, e))
         })
         .collect();
     compact_slots(&mut ranges);

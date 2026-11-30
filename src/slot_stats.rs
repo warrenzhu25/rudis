@@ -90,7 +90,11 @@ static COUNTERS: std::sync::OnceLock<Box<[[std::sync::atomic::AtomicU64; 3]]>> =
     std::sync::OnceLock::new();
 
 fn counters_table() -> &'static [[std::sync::atomic::AtomicU64; 3]] {
-    COUNTERS.get_or_init(|| (0..16384).map(|_| Default::default()).collect())
+    COUNTERS.get_or_init(|| {
+        (0..crate::router::NUM_SLOTS)
+            .map(|_| Default::default())
+            .collect()
+    })
 }
 
 /// Adds a command's CPU time and network bytes to `slot`.
@@ -135,7 +139,7 @@ static LAST_OWNED: parking_lot::Mutex<Option<Vec<bool>>> = parking_lot::Mutex::n
 /// Resets the counters of every slot whose ownership changed since the
 /// last call, given the slots owned now.
 pub fn reset_changed_owners(owned: &[u16]) {
-    let mut now = vec![false; 16384];
+    let mut now = vec![false; crate::router::NUM_SLOTS];
     for &s in owned {
         now[s as usize & 16383] = true;
     }
@@ -403,7 +407,9 @@ pub fn parse_query(args: &[bytes::Bytes]) -> Result<Query, String> {
             let (Some(a), Some(b)) = (num(1), num(2)) else {
                 return Err(errors::NOT_INTEGER.into());
             };
-            if !(0..16384).contains(&a) || !(0..16384).contains(&b) {
+            if !(0..crate::router::NUM_SLOTS as i64).contains(&a)
+                || !(0..crate::router::NUM_SLOTS as i64).contains(&b)
+            {
                 return Err("Invalid or out of range slot".into());
             }
             if a > b {
@@ -425,7 +431,7 @@ pub fn parse_query(args: &[bytes::Bytes]) -> Result<Query, String> {
                 match s(i).as_deref() {
                     Some("LIMIT") => {
                         let n = num(i + 1).ok_or(errors::NOT_INTEGER)?;
-                        if !(1..=16384).contains(&n) {
+                        if !(1..=crate::router::NUM_SLOTS as i64).contains(&n) {
                             return Err("Limit has to lie in between 1 and 16384 (maximum number of slots).".into());
                         }
                         limit = n as usize;

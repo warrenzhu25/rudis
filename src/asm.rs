@@ -1076,7 +1076,7 @@ pub fn shard_cron(
         if d.table.is_empty() {
             return;
         }
-        (0..16384u16)
+        (0..crate::router::NUM_SLOTS as u16)
             .filter(|&s| !cluster.owns_slot(s) && d.table.slot_key_count(s) > 0)
             .collect()
     };
@@ -1268,7 +1268,9 @@ pub fn importing_slots() -> Vec<u16> {
     if !importing_any() {
         return Vec::new();
     }
-    (0..16384u16).filter(|&s| is_importing_slot(s)).collect()
+    (0..crate::router::NUM_SLOTS as u16)
+        .filter(|&s| is_importing_slot(s))
+        .collect()
 }
 
 /// A replica's handling of its master's `CLUSTER SYNCSLOTS IMPORTING
@@ -2553,7 +2555,7 @@ fn parse_slot(arg: &[u8]) -> Result<u16, String> {
     std::str::from_utf8(arg)
         .ok()
         .and_then(|s| s.parse::<i64>().ok())
-        .filter(|&n| (0..16384).contains(&n))
+        .filter(|&n| (0..crate::router::NUM_SLOTS as i64).contains(&n))
         .map(|n| n as u16)
         .ok_or_else(|| "ERR Invalid or out of range slot".to_string())
 }
@@ -2677,7 +2679,7 @@ pub fn parse_trimslots(args: &[bytes::Bytes]) -> Result<Vec<(u16, u16)>, String>
     let n = std::str::from_utf8(&args[1])
         .ok()
         .and_then(|s| s.parse::<i64>().ok())
-        .filter(|&n| n > 0 && n <= 16384)
+        .filter(|&n| n > 0 && n <= crate::router::NUM_SLOTS as i64)
         .ok_or_else(|| "ERR invalid number of ranges".to_string())?;
     if args.len() != 2 + 2 * n as usize {
         return Err("ERR invalid number of ranges".to_string());

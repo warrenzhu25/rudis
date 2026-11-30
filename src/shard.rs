@@ -2635,7 +2635,7 @@ impl ShardDb {
         }
         let mut s = String::new();
         let table = self.table_for_db_mut(0);
-        for slot in 0..16384u16 {
+        for slot in 0..crate::router::NUM_SLOTS as u16 {
             let keys = table.slot_key_count(slot) as u64;
             let m = mem.get(&slot).copied().unwrap_or(0);
             if keys | m != 0 {
@@ -2995,7 +2995,7 @@ impl ShardDb {
 
     /// Keys left in the slots of `slots` (a 16384-bit set).
     pub fn slot_set_key_count(&mut self, slots: &[u64; 256]) -> u64 {
-        (0..16384u16)
+        (0..crate::router::NUM_SLOTS as u16)
             .filter(|&s| slots[s as usize >> 6] >> (s & 63) & 1 == 1)
             .map(|s| self.table.slot_key_count(s) as u64)
             .sum()
