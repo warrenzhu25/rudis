@@ -78,7 +78,7 @@ pub fn write_digest(out: &mut Vec<u8>, d: &crate::digest::Digest20) {
 
 /// `DEBUG DIGEST-VALUE`'s reply: an array of status lines.
 pub fn write_digest_array(out: &mut Vec<u8>, digests: &[crate::digest::Digest20]) {
-    out.extend_from_slice(format!("*{}\r\n", digests.len()).as_bytes());
+    crate::connection::write_resp_array_header(out, digests.len());
     for d in digests {
         write_digest(out, d);
     }
@@ -141,7 +141,7 @@ const HELP: &[&str] = &[
 
 /// `DEBUG HELP`: an array of status lines, like Redis' `addReplyHelp`.
 pub fn write_help(out: &mut Vec<u8>) {
-    out.extend_from_slice(format!("*{}\r\n", HELP.len()).as_bytes());
+    crate::connection::write_resp_array_header(out, HELP.len());
     for line in HELP {
         write_status(out, line);
     }
@@ -180,7 +180,7 @@ pub fn write_protocol(out: &mut Vec<u8>, name: &[u8], resp3: bool) {
             if resp3 {
                 out.extend_from_slice(format!("({}\r\n", BIG).as_bytes());
             } else {
-                out.extend_from_slice(format!("${}\r\n{}\r\n", BIG.len(), BIG).as_bytes());
+                crate::connection::write_resp_bulk(out, BIG.as_bytes());
             }
         }
         b"null" => out.extend_from_slice(if resp3 { b"_\r\n" } else { b"$-1\r\n" }),
@@ -192,7 +192,7 @@ pub fn write_protocol(out: &mut Vec<u8>, name: &[u8], resp3: bool) {
         b"map" => {
             out.extend_from_slice(if resp3 { b"%3\r\n" } else { b"*6\r\n" });
             for j in 0..3 {
-                out.extend_from_slice(format!(":{}\r\n", j).as_bytes());
+                crate::connection::write_resp_integer(out, j);
                 bool_reply(out, j == 1);
             }
         }
@@ -223,7 +223,7 @@ pub fn write_protocol(out: &mut Vec<u8>, name: &[u8], resp3: bool) {
                     format!("={}\r\ntxt:{}\r\n", TEXT.len() + 4, TEXT).as_bytes(),
                 );
             } else {
-                out.extend_from_slice(format!("${}\r\n{}\r\n", TEXT.len(), TEXT).as_bytes());
+                crate::connection::write_resp_bulk(out, TEXT.as_bytes());
             }
         }
         _ => out.extend_from_slice(

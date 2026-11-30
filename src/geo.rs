@@ -431,7 +431,7 @@ pub struct GeoItemResult {
 }
 
 pub fn format_geo_results(out: &mut Vec<u8>, results: &[GeoItemResult], has_options: bool) {
-    out.extend_from_slice(format!("*{}\r\n", results.len()).as_bytes());
+    crate::connection::write_resp_array_header(out, results.len());
     for item in results {
         if !has_options {
             crate::connection::write_resp_bulk(out, &item.member);
@@ -447,7 +447,7 @@ pub fn format_geo_results(out: &mut Vec<u8>, results: &[GeoItemResult], has_opti
                 sub_count += 1;
             }
 
-            out.extend_from_slice(format!("*{}\r\n", sub_count).as_bytes());
+            crate::connection::write_resp_array_header(out, sub_count);
             crate::connection::write_resp_bulk(out, &item.member);
 
             if let Some(d) = item.dist {

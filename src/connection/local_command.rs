@@ -455,7 +455,7 @@ pub fn execute_local_command(
             Command::Hmget { key, fields } => {
                 match db.hmget(key, fields) {
                     Ok(vals) => {
-                        out.extend_from_slice(format!("*{}\r\n", vals.len()).as_bytes());
+                        write_resp_array_header(out, vals.len());
                         for v in vals {
                             match v {
                                 Some(val) => {
@@ -563,7 +563,7 @@ pub fn execute_local_command(
                             }
                         }
                         if !popped.is_empty() {
-                            out.extend_from_slice(format!("*{}\r\n", popped.len()).as_bytes());
+                            write_resp_array_header(out, popped.len());
                             for v in popped {
                                 write_resp_bulk(out, &v);
                             }
@@ -610,7 +610,7 @@ pub fn execute_local_command(
                             }
                         }
                         if !popped.is_empty() {
-                            out.extend_from_slice(format!("*{}\r\n", popped.len()).as_bytes());
+                            write_resp_array_header(out, popped.len());
                             for v in popped {
                                 write_resp_bulk(out, &v);
                             }
@@ -924,7 +924,7 @@ pub fn execute_local_command(
             Command::Randomkey => keys::exec_randomkey(db, out),
             Command::Expiretime(key, in_millis) => {
                 let ts = db.expiretime(key, *in_millis);
-                out.extend_from_slice(format!(":{}\r\n", ts).as_bytes());
+                write_resp_integer(out, ts);
                 false
             }
             Command::Multi => {
@@ -1154,7 +1154,7 @@ pub fn execute_local_command(
             }
             Command::CrdtSmembers(key) => {
                 let members = db.crdt_smembers(key);
-                out.extend_from_slice(format!("*{}\r\n", members.len()).as_bytes());
+                write_resp_array_header(out, members.len());
                 for m in members {
                     write_resp_bulk(out, &m);
                 }

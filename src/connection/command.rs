@@ -832,7 +832,7 @@ pub(super) async fn execute_command_inner(
                 }
 
                 out.extend_from_slice(b"*4\r\n$7\r\nmatches\r\n");
-                out.extend_from_slice(format!("*{}\r\n", matches.len()).as_bytes());
+                write_resp_array_header(out, matches.len());
                 for ((s1_idx, e1_idx), (s2_idx, e2_idx), match_len) in matches {
                     if with_match_len {
                         out.extend_from_slice(
@@ -1015,7 +1015,7 @@ pub(super) async fn execute_command_inner(
         Command::Ttl(key, in_millis) => {
             let res = router.ttl(key, in_millis).await;
             crate::server_stats::note_key_lookup(res != -2);
-            out.extend_from_slice(format!(":{}\r\n", res).as_bytes());
+            write_resp_integer(out, res);
             false
         }
         Command::Ping(msg) => {
@@ -1471,7 +1471,7 @@ pub(super) async fn execute_command_inner(
                             .upload_threshold_pct
                             .load(atomic::Ordering::Relaxed),
                     );
-                    out.extend_from_slice(format!("${}\r\n{}\r\n", info.len(), info).as_bytes());
+                    write_resp_bulk(out, info.as_bytes());
                 }
             }
             false
@@ -1583,7 +1583,7 @@ pub(super) async fn execute_command_inner(
                 }
                 ClusterSubcommand::GetKeysInSlot(slot, count) => {
                     let keys = router.get_keys_in_slot(slot, count).await;
-                    out.extend_from_slice(format!("*{}\r\n", keys.len()).as_bytes());
+                    write_resp_array_header(out, keys.len());
                     for k in keys {
                         out.extend_from_slice(format!("${}\r\n", k.len()).as_bytes());
                         out.extend_from_slice(&k);
@@ -1646,7 +1646,7 @@ pub(super) async fn execute_command_inner(
                 ClusterSubcommand::Replicas(id) => {
                     match crate::cluster::get_cluster_hub(router.base_port).cluster_replicas(&id) {
                         Ok(lines) => {
-                            out.extend_from_slice(format!("*{}\r\n", lines.len()).as_bytes());
+                            write_resp_array_header(out, lines.len());
                             for l in lines {
                                 write_resp_bulk(out, l.as_bytes());
                             }
@@ -1870,9 +1870,7 @@ pub(super) async fn execute_command_inner(
                                     );
                                 } else {
                                     let preview_count = plans.len().min(5);
-                                    out.extend_from_slice(
-                                        format!("*{}\r\n", preview_count).as_bytes(),
-                                    );
+                                    write_resp_array_header(out, preview_count);
                                     for p in plans.iter().take(preview_count) {
                                         let desc = format!(
                                             "Moving slot {} from {} ({}) to {} ({})",
@@ -2811,13 +2809,9 @@ pub(super) async fn execute_command_inner(
                         out.extend_from_slice(b"*2\r\n");
                         if is_float {
                             let s_val = val_float.to_string();
-                            out.extend_from_slice(
-                                format!("${}\r\n{}\r\n", s_val.len(), s_val).as_bytes(),
-                            );
+                            write_resp_bulk(out, s_val.as_bytes());
                             let s_delta = delta_float.to_string();
-                            out.extend_from_slice(
-                                format!("${}\r\n{}\r\n", s_delta.len(), s_delta).as_bytes(),
-                            );
+                            write_resp_bulk(out, s_delta.as_bytes());
                         } else {
                             let s_val = val_int.to_string();
                             out.extend_from_slice(format!(":{}\r\n", s_val).as_bytes());
@@ -2841,7 +2835,7 @@ pub(super) async fn execute_command_inner(
         }
         Command::JsonMget { keys, path } => {
             let results = router.json_mget(keys, &path).await;
-            out.extend_from_slice(format!("*{}\r\n", results.len()).as_bytes());
+            write_resp_array_header(out, results.len());
             for val in results {
                 match val {
                     Some(s) => write_resp_bulk(out, s.as_bytes()),
@@ -3281,24 +3275,20 @@ pub(super) async fn execute_command_inner(
             let mut close_conn = false;
             match subcmd {
                 crate::resp::AclSubcommand::WhoAmI => {
-                    out.extend_from_slice(
-                        format!("${}\r\n{}\r\n", auth_user.len(), auth_user).as_bytes(),
-                    );
+                    write_resp_bulk(out, auth_user.as_bytes());
                 }
                 crate::resp::AclSubcommand::Users => {
                     let users = acl.read().users();
-                    out.extend_from_slice(format!("*{}\r\n", users.len()).as_bytes());
+                    write_resp_array_header(out, users.len());
                     for u in users {
-                        out.extend_from_slice(format!("${}\r\n{}\r\n", u.len(), u).as_bytes());
+                        write_resp_bulk(out, u.as_bytes());
                     }
                 }
                 crate::resp::AclSubcommand::List => {
                     let list = acl.read().list();
-                    out.extend_from_slice(format!("*{}\r\n", list.len()).as_bytes());
+                    write_resp_array_header(out, list.len());
                     for line in list {
-                        out.extend_from_slice(
-                            format!("${}\r\n{}\r\n", line.len(), line).as_bytes(),
-                        );
+                        write_resp_bulk(out, line.as_bytes());
                     }
                 }
                 crate::resp::AclSubcommand::GetUser(username) => {
@@ -3315,32 +3305,24 @@ pub(super) async fn execute_command_inner(
                             .collect();
                         write_resp_set_len(out, flags.len());
                         for f in flags {
-                            out.extend_from_slice(format!("${}\r\n{}\r\n", f.len(), f).as_bytes());
+                            write_resp_bulk(out, f.as_bytes());
                         }
                         out.extend_from_slice(b"$9\r\npasswords\r\n");
                         // Redis reports SHA-256 hex digests, never plaintext.
-                        out.extend_from_slice(
-                            format!("*{}\r\n", user.password_hashes.len()).as_bytes(),
-                        );
+                        write_resp_array_header(out, user.password_hashes.len());
                         for h in &user.password_hashes {
                             let p = h.strip_prefix('#').unwrap_or(h);
-                            out.extend_from_slice(format!("${}\r\n{}\r\n", p.len(), p).as_bytes());
+                            write_resp_bulk(out, p.as_bytes());
                         }
                         out.extend_from_slice(b"$8\r\ncommands\r\n");
                         let cmd_str = user.commands_rule_string();
-                        out.extend_from_slice(
-                            format!("${}\r\n{}\r\n", cmd_str.len(), cmd_str).as_bytes(),
-                        );
+                        write_resp_bulk(out, cmd_str.as_bytes());
                         out.extend_from_slice(b"$4\r\nkeys\r\n");
                         let key_str = user.keys_rule_string();
-                        out.extend_from_slice(
-                            format!("${}\r\n{}\r\n", key_str.len(), key_str).as_bytes(),
-                        );
+                        write_resp_bulk(out, key_str.as_bytes());
                         out.extend_from_slice(b"$8\r\nchannels\r\n");
                         let chan_str = user.channels_rule_string();
-                        out.extend_from_slice(
-                            format!("${}\r\n{}\r\n", chan_str.len(), chan_str).as_bytes(),
-                        );
+                        write_resp_bulk(out, chan_str.as_bytes());
                         out.extend_from_slice(b"$9\r\nselectors\r\n*0\r\n");
                     } else {
                         write_resp_null(out);
@@ -3383,7 +3365,7 @@ pub(super) async fn execute_command_inner(
                     if let Some(cat) = cat_opt {
                         match crate::acl::commands_in_category(&cat) {
                             Some(cmds) => {
-                                out.extend_from_slice(format!("*{}\r\n", cmds.len()).as_bytes());
+                                write_resp_array_header(out, cmds.len());
                                 for c in cmds {
                                     write_resp_bulk(out, c.as_bytes());
                                 }
@@ -3396,11 +3378,9 @@ pub(super) async fn execute_command_inner(
                         }
                     } else {
                         let cats = crate::acl_categories::CATEGORIES;
-                        out.extend_from_slice(format!("*{}\r\n", cats.len()).as_bytes());
+                        write_resp_array_header(out, cats.len());
                         for cat in cats {
-                            out.extend_from_slice(
-                                format!("${}\r\n{}\r\n", cat.len(), cat).as_bytes(),
-                            );
+                            write_resp_bulk(out, cat.as_bytes());
                         }
                     }
                 }
@@ -3855,7 +3835,7 @@ pub(super) async fn execute_command_inner(
                     out.extend_from_slice(format!(":{}\r\n", count).as_bytes());
                 }
             } else {
-                out.extend_from_slice(format!("*{}\r\n", results.len()).as_bytes());
+                write_resp_array_header(out, results.len());
                 for res in results {
                     match res {
                         Some(b) => write_resp_bulk(out, &b),
@@ -5483,9 +5463,9 @@ pub(super) async fn execute_command_inner(
                     "HELP",
                     "    Return top-level help about SLOWLOG subcommands.",
                 ];
-                out.extend_from_slice(format!("*{}\r\n", help_lines.len()).as_bytes());
+                write_resp_array_header(out, help_lines.len());
                 for line in help_lines {
-                    out.extend_from_slice(format!("${}\r\n{}\r\n", line.len(), line).as_bytes());
+                    write_resp_bulk(out, line.as_bytes());
                 }
             } else {
                 let count = if args.len() > 1 {
@@ -6129,7 +6109,7 @@ pub(super) async fn execute_command_inner(
         }
         Command::PubsubChannels(pattern) => {
             let channels = router.pubsub_channels(pattern).await;
-            out.extend_from_slice(format!("*{}\r\n", channels.len()).as_bytes());
+            write_resp_array_header(out, channels.len());
             for ch in channels {
                 out.extend_from_slice(format!("${}\r\n", ch.len()).as_bytes());
                 out.extend_from_slice(&ch);
@@ -6139,7 +6119,7 @@ pub(super) async fn execute_command_inner(
         }
         Command::PubsubShardchannels(pattern) => {
             let channels = router.pubsub_shardchannels(pattern).await;
-            out.extend_from_slice(format!("*{}\r\n", channels.len()).as_bytes());
+            write_resp_array_header(out, channels.len());
             for ch in channels {
                 out.extend_from_slice(format!("${}\r\n", ch.len()).as_bytes());
                 out.extend_from_slice(&ch);
@@ -6149,7 +6129,7 @@ pub(super) async fn execute_command_inner(
         }
         Command::PubsubNumsub(channels) => {
             let counts = router.pubsub_numsub(channels).await;
-            out.extend_from_slice(format!("*{}\r\n", counts.len() * 2).as_bytes());
+            write_resp_array_header(out, counts.len() * 2);
             for (ch, cnt) in counts {
                 out.extend_from_slice(format!("${}\r\n", ch.len()).as_bytes());
                 out.extend_from_slice(&ch);
@@ -6160,7 +6140,7 @@ pub(super) async fn execute_command_inner(
         }
         Command::PubsubShardnumsub(channels) => {
             let counts = router.pubsub_shardnumsub(channels).await;
-            out.extend_from_slice(format!("*{}\r\n", counts.len() * 2).as_bytes());
+            write_resp_array_header(out, counts.len() * 2);
             for (ch, cnt) in counts {
                 out.extend_from_slice(format!("${}\r\n", ch.len()).as_bytes());
                 out.extend_from_slice(&ch);
@@ -6192,7 +6172,7 @@ pub(super) async fn execute_command_inner(
                 "HELP",
                 "    Print this help.",
             ];
-            out.extend_from_slice(format!("*{}\r\n", help_lines.len()).as_bytes());
+            write_resp_array_header(out, help_lines.len());
             for line in help_lines {
                 write_resp_status(out, line);
             }
@@ -6200,7 +6180,7 @@ pub(super) async fn execute_command_inner(
         }
         Command::Keys(pattern) => {
             let keys = router.keys(&pattern).await;
-            out.extend_from_slice(format!("*{}\r\n", keys.len()).as_bytes());
+            write_resp_array_header(out, keys.len());
             for k in keys {
                 out.extend_from_slice(format!("${}\r\n", k.len()).as_bytes());
                 out.extend_from_slice(&k);
@@ -6249,7 +6229,7 @@ pub(super) async fn execute_command_inner(
         Command::Expiretime(key, in_millis) => {
             let ts = router.expiretime(key, in_millis).await;
             crate::server_stats::note_key_lookup(ts != -2);
-            out.extend_from_slice(format!(":{}\r\n", ts).as_bytes());
+            write_resp_integer(out, ts);
             false
         }
         Command::Multi => {
@@ -6428,7 +6408,7 @@ pub(super) async fn execute_command_inner(
         }
         Command::ScriptExists(shas) => {
             let exists = crate::scripting::script_exists(&shas);
-            out.extend_from_slice(format!("*{}\r\n", exists.len()).as_bytes());
+            write_resp_array_header(out, exists.len());
             for b in exists {
                 if b {
                     out.extend_from_slice(b":1\r\n");
@@ -6611,7 +6591,7 @@ pub(super) async fn execute_command_inner(
             if let Some(pat) = library_name_pattern {
                 libs.retain(|lib| crate::pubsub::glob_match(pat.as_bytes(), lib.name.as_bytes()));
             }
-            out.extend_from_slice(format!("*{}\r\n", libs.len()).as_bytes());
+            write_resp_array_header(out, libs.len());
             for lib in libs {
                 if with_code {
                     out.extend_from_slice(b"*8\r\n");
@@ -6623,7 +6603,7 @@ pub(super) async fn execute_command_inner(
                 write_resp_bulk(out, b"engine");
                 write_resp_bulk(out, lib.engine.as_bytes());
                 write_resp_bulk(out, b"functions");
-                out.extend_from_slice(format!("*{}\r\n", lib.functions.len()).as_bytes());
+                write_resp_array_header(out, lib.functions.len());
                 for f in &lib.functions {
                     out.extend_from_slice(b"*6\r\n");
                     write_resp_bulk(out, b"name");
@@ -6636,7 +6616,7 @@ pub(super) async fn execute_command_inner(
                         write_resp_bulk(out, f.description.as_bytes());
                     }
                     write_resp_bulk(out, b"flags");
-                    out.extend_from_slice(format!("*{}\r\n", f.flags.len()).as_bytes());
+                    write_resp_array_header(out, f.flags.len());
                     for flag in &f.flags {
                         write_resp_bulk(out, flag.as_bytes());
                     }
@@ -6767,7 +6747,7 @@ pub(super) async fn execute_command_inner(
                             let s = format!("{:.6}", hit.score);
                             write_resp_bulk(out, s.as_bytes());
                         }
-                        out.extend_from_slice(format!("*{}\r\n", hit.fields.len() * 2).as_bytes());
+                        write_resp_array_header(out, hit.fields.len() * 2);
                         for (k, v) in hit.fields {
                             write_resp_bulk(out, k.as_bytes());
                             write_resp_bulk(out, v.as_bytes());
@@ -6790,7 +6770,7 @@ pub(super) async fn execute_command_inner(
                     format!("*{}\r\n:{}\r\n", 1 + rows.len(), rows.len()).as_bytes(),
                 );
                 for row in rows {
-                    out.extend_from_slice(format!("*{}\r\n", row.len() * 2).as_bytes());
+                    write_resp_array_header(out, row.len() * 2);
                     for (k, v) in row {
                         write_resp_bulk(out, k.as_bytes());
                         write_resp_bulk(out, v.as_bytes());
@@ -6819,14 +6799,12 @@ pub(super) async fn execute_command_inner(
                     write_resp_bulk(out, b"key_type");
                     write_resp_bulk(out, schema.on_type.as_bytes());
                     write_resp_bulk(out, b"prefixes");
-                    out.extend_from_slice(format!("*{}\r\n", schema.prefixes.len()).as_bytes());
+                    write_resp_array_header(out, schema.prefixes.len());
                     for p in &schema.prefixes {
                         write_resp_bulk(out, p.as_bytes());
                     }
                     write_resp_bulk(out, b"attributes");
-                    out.extend_from_slice(
-                        format!("*{}\r\n", schema.schema_fields.len()).as_bytes(),
-                    );
+                    write_resp_array_header(out, schema.schema_fields.len());
                     for sf in &schema.schema_fields {
                         match &sf.field_type {
                             crate::search::FieldType::Vector {
@@ -7013,7 +6991,7 @@ pub(super) async fn execute_command_inner(
                             let s = format!("{:.6}", hit.score);
                             write_resp_bulk(out, s.as_bytes());
                         }
-                        out.extend_from_slice(format!("*{}\r\n", hit.fields.len() * 2).as_bytes());
+                        write_resp_array_header(out, hit.fields.len() * 2);
                         for (k, v) in hit.fields {
                             write_resp_bulk(out, k.as_bytes());
                             write_resp_bulk(out, v.as_bytes());
@@ -7077,7 +7055,7 @@ pub(super) async fn execute_command_inner(
         #[cfg(feature = "xdp")]
         Command::XdpRuleList => {
             let rules = crate::xdp::get_xdp_engine().list_rules();
-            out.extend_from_slice(format!("*{}\r\n", rules.len()).as_bytes());
+            write_resp_array_header(out, rules.len());
             for r in rules {
                 let line = format!("id:{} action:{} cidr:{}", r.id, r.action, r.cidr);
                 write_resp_bulk(out, line.as_bytes());
@@ -7154,7 +7132,7 @@ pub(super) async fn execute_command_inner(
                     }
                 }
                 crate::resp::DflyClusterSubcommand::GetSlotInfo(slots) => {
-                    out.extend_from_slice(format!("*{}\r\n", slots.len()).as_bytes());
+                    write_resp_array_header(out, slots.len());
                     for s in slots {
                         let key_count = router.count_keys_in_slot(s).await;
                         let mem_bytes = key_count * 128;

@@ -464,7 +464,7 @@ pub fn run_migration_command(router: &crate::router::Router, cmd: MigrationCmd, 
     let port = router.base_port;
     let tasks = hub(port);
     let write_tasks = |out: &mut Vec<u8>, list: Vec<Task>| {
-        out.extend_from_slice(format!("*{}\r\n", list.len()).as_bytes());
+        crate::connection::write_resp_array_header(out, list.len());
         for t in &list {
             write_task(out, t);
         }

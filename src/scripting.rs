@@ -4104,7 +4104,7 @@ fn lua_val_to_resp_with_depth(
             if crate::connection::CURRENT_CLIENT_RESP3.get() && script_resp_ver == 3 {
                 out.extend_from_slice(format!(",{}\r\n", n).as_bytes());
             } else {
-                out.extend_from_slice(format!(":{}\r\n", *n as i64).as_bytes());
+                crate::connection::write_resp_integer(out, *n as i64);
             }
             Ok(())
         }
@@ -4213,7 +4213,7 @@ fn lua_val_to_resp_with_depth(
                         lua_val_to_resp_with_depth(&v, out, depth + 1, script_resp_ver)?;
                     }
                 } else {
-                    out.extend_from_slice(format!("*{}\r\n", pairs.len() * 2).as_bytes());
+                    crate::connection::write_resp_array_header(out, pairs.len() * 2);
                     for (k, v) in pairs {
                         lua_val_to_resp_with_depth(&k, out, depth + 1, script_resp_ver)?;
                         lua_val_to_resp_with_depth(&v, out, depth + 1, script_resp_ver)?;
@@ -4223,7 +4223,7 @@ fn lua_val_to_resp_with_depth(
             }
 
             let len = t.raw_len();
-            out.extend_from_slice(format!("*{}\r\n", len).as_bytes());
+            crate::connection::write_resp_array_header(out, len);
             for i in 1..=len {
                 let elem: Value = t.raw_get(i).unwrap_or(Value::Nil);
                 lua_val_to_resp_with_depth(&elem, out, depth + 1, script_resp_ver)?;

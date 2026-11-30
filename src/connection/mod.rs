@@ -898,7 +898,7 @@ pub fn write_resp_map_len(out: &mut Vec<u8>, pairs: usize) {
     if CURRENT_CLIENT_RESP3.get() {
         out.extend_from_slice(format!("%{pairs}\r\n").as_bytes());
     } else {
-        out.extend_from_slice(format!("*{}\r\n", pairs * 2).as_bytes());
+        write_resp_array_header(out, pairs * 2);
     }
 }
 
@@ -1047,7 +1047,7 @@ pub fn write_resp_score(out: &mut Vec<u8>, val: f64) {
 pub fn format_zmpop_response(out: &mut Vec<u8>, key: &Bytes, items: &[(Bytes, f64)]) {
     out.extend_from_slice(b"*2\r\n");
     write_resp_bulk(out, key);
-    out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+    write_resp_array_header(out, items.len());
     for (m, s) in items {
         out.extend_from_slice(b"*2\r\n");
         write_resp_bulk(out, m);
@@ -1899,7 +1899,7 @@ pub fn write_latency_response(sub: &LatencySubcommand, out: &mut Vec<u8>) {
                 "HELP",
                 "    Print this help.",
             ];
-            out.extend_from_slice(format!("*{}\r\n", help_lines.len()).as_bytes());
+            write_resp_array_header(out, help_lines.len());
             for line in help_lines {
                 write_resp_status(out, line);
             }
@@ -4910,7 +4910,7 @@ async fn execute_tx_step_inner(
                         None
                     };
                     let count = tx_queue.len();
-                    out_buf.extend_from_slice(format!("*{}\r\n", count).as_bytes());
+                    write_resp_array_header(out_buf, count);
                     let queued = std::mem::take(tx_queue);
                     let mut should_quit = false;
                     enter_tx(client_id);
@@ -6708,7 +6708,7 @@ async fn run_pubsub_loop<T: crate::transport::ClientTransport>(
                             }
                         }
                     }
-                    out.extend_from_slice(format!("*{}\r\n", exec_results.len()).as_bytes());
+                    write_resp_array_header(out, exec_results.len());
                     for res in exec_results {
                         out.extend_from_slice(&res);
                     }

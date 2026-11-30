@@ -30,9 +30,9 @@ pub(super) fn exec_slowlog(cmd: &Command, out: &mut Vec<u8>) -> bool {
             "HELP",
             "    Return top-level help about SLOWLOG subcommands.",
         ];
-        out.extend_from_slice(format!("*{}\r\n", help_lines.len()).as_bytes());
+        write_resp_array_header(out, help_lines.len());
         for line in help_lines {
-            out.extend_from_slice(format!("${}\r\n{}\r\n", line.len(), line).as_bytes());
+            write_resp_bulk(out, line.as_bytes());
         }
     } else {
         let count = if args.len() > 1 {

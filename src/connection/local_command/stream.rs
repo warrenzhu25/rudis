@@ -382,11 +382,11 @@ pub(super) fn exec_xadd(
             let s = generated_id.to_string();
             notify_stream_or_defer(db, key);
             notify_keyspace_event(NOTIFY_STREAM, "xadd", key);
-            out.extend_from_slice(format!("${}\r\n{}\r\n", s.len(), s).as_bytes());
+            write_resp_bulk(out, s.as_bytes());
         }
         Ok(crate::table::StreamAddResult::Duplicate(existing_id)) => {
             let s = existing_id.to_string();
-            out.extend_from_slice(format!("${}\r\n{}\r\n", s.len(), s).as_bytes());
+            write_resp_bulk(out, s.as_bytes());
         }
         Ok(crate::table::StreamAddResult::NoMkStream) => {
             write_resp_null(out);
@@ -429,7 +429,7 @@ pub(super) fn exec_xrange(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) ->
     };
     match db.xrange(key, start, end, *count) {
         Ok(items) => {
-            out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+            write_resp_array_header(out, items.len());
             for (id, fields) in items {
                 let id_str = id.to_string();
                 out.extend_from_slice(
@@ -470,7 +470,7 @@ pub(super) fn exec_xrevrange(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>)
     };
     match db.xrevrange(key, end, start, *count) {
         Ok(items) => {
-            out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+            write_resp_array_header(out, items.len());
             for (id, fields) in items {
                 let id_str = id.to_string();
                 out.extend_from_slice(
@@ -516,7 +516,7 @@ pub(super) fn exec_xread(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> 
             if streams.is_empty() {
                 write_resp_null(out);
             } else {
-                out.extend_from_slice(format!("*{}\r\n", streams.len()).as_bytes());
+                write_resp_array_header(out, streams.len());
                 for (stream_key, entries) in streams {
                     out.extend_from_slice(format!("*2\r\n${}\r\n", stream_key.len()).as_bytes());
                     out.extend_from_slice(&stream_key);
@@ -912,7 +912,7 @@ pub(super) fn exec_xreadgroup(
         }
     } else if all_results.is_empty() {
         if ids.iter().any(|id| id != ">") {
-            out.extend_from_slice(format!("*{}\r\n", keys.len()).as_bytes());
+            write_resp_array_header(out, keys.len());
             for k in keys {
                 out.extend_from_slice(format!("*2\r\n${}\r\n", k.len()).as_bytes());
                 out.extend_from_slice(k);
@@ -922,7 +922,7 @@ pub(super) fn exec_xreadgroup(
             write_resp_null(out);
         }
     } else {
-        out.extend_from_slice(format!("*{}\r\n", all_results.len()).as_bytes());
+        write_resp_array_header(out, all_results.len());
         for (stream_key, entries) in all_results {
             out.extend_from_slice(format!("*2\r\n${}\r\n", stream_key.len()).as_bytes());
             out.extend_from_slice(&stream_key);
@@ -997,17 +997,17 @@ pub(super) fn exec_xpending(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) 
                 out.extend_from_slice(format!(":{}\r\n", count).as_bytes());
                 if let Some(min) = min_id {
                     let s = min.to_string();
-                    out.extend_from_slice(format!("${}\r\n{}\r\n", s.len(), s).as_bytes());
+                    write_resp_bulk(out, s.as_bytes());
                 } else {
                     write_resp_null(out);
                 }
                 if let Some(max) = max_id {
                     let s = max.to_string();
-                    out.extend_from_slice(format!("${}\r\n{}\r\n", s.len(), s).as_bytes());
+                    write_resp_bulk(out, s.as_bytes());
                 } else {
                     write_resp_null(out);
                 }
-                out.extend_from_slice(format!("*{}\r\n", consumers.len()).as_bytes());
+                write_resp_array_header(out, consumers.len());
                 for (c_name, c_cnt) in consumers {
                     out.extend_from_slice(format!("*2\r\n${}\r\n", c_name.len()).as_bytes());
                     out.extend_from_slice(&c_name);
@@ -1035,7 +1035,7 @@ pub(super) fn exec_xpending(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) 
                 *min_idle,
             ) {
                 Ok(entries) => {
-                    out.extend_from_slice(format!("*{}\r\n", entries.len()).as_bytes());
+                    write_resp_array_header(out, entries.len());
                     for (id, c_name, idle, delivery_cnt) in entries {
                         let id_str = id.to_string();
                         out.extend_from_slice(

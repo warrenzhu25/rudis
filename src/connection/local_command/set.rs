@@ -239,7 +239,7 @@ pub(super) fn exec_smismember(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>
     };
     match db.smismember(key, members) {
         Ok(bools) => {
-            out.extend_from_slice(format!("*{}\r\n", bools.len()).as_bytes());
+            write_resp_array_header(out, bools.len());
             for b in bools {
                 write_resp_integer(out, i64::from(b));
             }
@@ -268,7 +268,7 @@ pub(super) fn exec_srandmember(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8
                     write_resp_null(out);
                 }
             } else {
-                out.extend_from_slice(format!("*{}\r\n", items.len()).as_bytes());
+                write_resp_array_header(out, items.len());
                 for item in items {
                     write_resp_bulk(out, &item);
                 }
@@ -344,7 +344,7 @@ pub(super) fn exec_sscan(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> 
             out.extend_from_slice(b"*2\r\n");
             let cur_str = next_cursor.to_string();
             write_resp_bulk(out, cur_str.as_bytes());
-            out.extend_from_slice(format!("*{}\r\n", entries.len()).as_bytes());
+            write_resp_array_header(out, entries.len());
             for item in entries {
                 write_resp_bulk(out, &item);
             }

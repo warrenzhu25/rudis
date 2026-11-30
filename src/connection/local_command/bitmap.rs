@@ -77,7 +77,7 @@ pub(super) fn exec_bitpos(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) ->
     };
     match db.bitpos(key, *bit, *start, *end, *is_bit) {
         Ok(pos) => {
-            out.extend_from_slice(format!(":{}\r\n", pos).as_bytes());
+            write_resp_integer(out, pos);
         }
         Err(err) => {
             write_resp_err(out, err);

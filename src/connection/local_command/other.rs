@@ -20,7 +20,7 @@ pub(super) fn exec_pubsub_help(out: &mut Vec<u8>) -> bool {
         "HELP",
         "    Print this help.",
     ];
-    out.extend_from_slice(format!("*{}\r\n", help_lines.len()).as_bytes());
+    write_resp_array_header(out, help_lines.len());
     for line in help_lines {
         write_resp_status(out, line);
     }

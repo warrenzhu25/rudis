@@ -2169,7 +2169,7 @@ impl ClusterHub {
             .as_bytes(),
         );
         if !meta.is_empty() {
-            out.extend_from_slice(format!("*{}\r\n", meta.len() * 2).as_bytes());
+            crate::connection::write_resp_array_header(out, meta.len() * 2);
             for (k, v) in meta {
                 out.extend_from_slice(
                     format!("${}\r\n{}\r\n${}\r\n{}\r\n", k.len(), k, v.len(), v).as_bytes(),
@@ -2184,7 +2184,7 @@ impl ClusterHub {
             // A lone node with its default slots: report them divided
             // across the local shards
             let my_ip = self.my_ip();
-            out.extend_from_slice(format!("*{}\r\n", num_shards).as_bytes());
+            crate::connection::write_resp_array_header(out, num_shards);
             for s in 0..num_shards {
                 let start_slot = s * crate::router::NUM_SLOTS / num_shards;
                 let end_slot = if s == num_shards - 1 {
@@ -2367,10 +2367,10 @@ impl ClusterHub {
         let mut entries = split;
         entries.sort_by_key(|e| e.start);
 
-        out.extend_from_slice(format!("*{}\r\n", entries.len()).as_bytes());
+        crate::connection::write_resp_array_header(out, entries.len());
         for entry in entries {
             let total_nodes = 1 + entry.replicas.len();
-            out.extend_from_slice(format!("*{}\r\n", 2 + total_nodes).as_bytes());
+            crate::connection::write_resp_array_header(out, 2 + total_nodes);
             out.extend_from_slice(format!(":{}\r\n:{}\r\n", entry.start, entry.end).as_bytes());
             // Master node tuple: [endpoint, port, id(, metadata)]
             self.write_slots_node(
@@ -2533,18 +2533,18 @@ impl ClusterHub {
             }
         }
 
-        out.extend_from_slice(format!("*{}\r\n", shards.len()).as_bytes());
+        crate::connection::write_resp_array_header(out, shards.len());
         for shard in shards {
             out.extend_from_slice(b"*4\r\n");
             // Field 1: slots
             out.extend_from_slice(b"$5\r\nslots\r\n");
-            out.extend_from_slice(format!("*{}\r\n", shard.slots.len() * 2).as_bytes());
+            crate::connection::write_resp_array_header(out, shard.slots.len() * 2);
             for (s, e) in shard.slots {
                 out.extend_from_slice(format!(":{}\r\n:{}\r\n", s, e).as_bytes());
             }
             // Field 2: nodes
             out.extend_from_slice(b"$5\r\nnodes\r\n");
-            out.extend_from_slice(format!("*{}\r\n", shard.nodes.len()).as_bytes());
+            crate::connection::write_resp_array_header(out, shard.nodes.len());
             for (id, port, ip, role, health, hostname) in shard.nodes {
                 // As in Redis: `endpoint` is the preferred endpoint, and
                 // `hostname` is listed when the node announces one.
@@ -2555,26 +2555,22 @@ impl ClusterHub {
                 let fields = if hostname.is_empty() { 14 } else { 16 };
                 out.extend_from_slice(format!("*{fields}\r\n").as_bytes());
                 out.extend_from_slice(b"$2\r\nid\r\n");
-                out.extend_from_slice(format!("${}\r\n{}\r\n", id.len(), id).as_bytes());
+                crate::connection::write_resp_bulk(out, id.as_bytes());
                 out.extend_from_slice(b"$4\r\nport\r\n");
                 out.extend_from_slice(format!(":{}\r\n", port).as_bytes());
                 out.extend_from_slice(b"$2\r\nip\r\n");
-                out.extend_from_slice(format!("${}\r\n{}\r\n", ip.len(), ip).as_bytes());
+                crate::connection::write_resp_bulk(out, ip.as_bytes());
                 out.extend_from_slice(b"$8\r\nendpoint\r\n");
-                out.extend_from_slice(
-                    format!("${}\r\n{}\r\n", endpoint.len(), endpoint).as_bytes(),
-                );
+                crate::connection::write_resp_bulk(out, endpoint.as_bytes());
                 if !hostname.is_empty() {
                     out.extend_from_slice(b"$8\r\nhostname\r\n");
-                    out.extend_from_slice(
-                        format!("${}\r\n{}\r\n", hostname.len(), hostname).as_bytes(),
-                    );
+                    crate::connection::write_resp_bulk(out, hostname.as_bytes());
                 }
                 out.extend_from_slice(b"$4\r\nrole\r\n");
-                out.extend_from_slice(format!("${}\r\n{}\r\n", role.len(), role).as_bytes());
+                crate::connection::write_resp_bulk(out, role.as_bytes());
                 out.extend_from_slice(b"$18\r\nreplication-offset\r\n:0\r\n");
                 out.extend_from_slice(b"$6\r\nhealth\r\n");
-                out.extend_from_slice(format!("${}\r\n{}\r\n", health.len(), health).as_bytes());
+                crate::connection::write_resp_bulk(out, health.as_bytes());
             }
         }
     }
@@ -2586,12 +2582,12 @@ impl ClusterHub {
             .unwrap_or_default()
             .as_millis() as u64;
 
-        out.extend_from_slice(format!("*{}\r\n", nodes.len()).as_bytes());
+        crate::connection::write_resp_array_header(out, nodes.len());
         for node in nodes.values() {
             out.extend_from_slice(b"*12\r\n");
             out.extend_from_slice(b"$9\r\ndirection\r\n$2\r\nto\r\n");
             out.extend_from_slice(b"$4\r\nnode\r\n");
-            out.extend_from_slice(format!("${}\r\n{}\r\n", node.id.len(), node.id).as_bytes());
+            crate::connection::write_resp_bulk(out, node.id.as_bytes());
             out.extend_from_slice(b"$11\r\ncreate-time\r\n");
             out.extend_from_slice(format!(":{}\r\n", now).as_bytes());
             out.extend_from_slice(b"$6\r\nevents\r\n$1\r\nr\r\n");
@@ -3378,11 +3374,9 @@ impl ClusterHub {
             Some(m) => {
                 out.extend_from_slice(b"*6\r\n");
                 out.extend_from_slice(b"$5\r\nstate\r\n");
-                out.extend_from_slice(format!("${}\r\n{}\r\n", m.state.len(), m.state).as_bytes());
+                crate::connection::write_resp_bulk(out, m.state.as_bytes());
                 out.extend_from_slice(b"$9\r\nsource_id\r\n");
-                out.extend_from_slice(
-                    format!("${}\r\n{}\r\n", m.source_id.len(), m.source_id).as_bytes(),
-                );
+                crate::connection::write_resp_bulk(out, m.source_id.as_bytes());
                 out.extend_from_slice(b"$13\r\nkeys_migrated\r\n");
                 out.extend_from_slice(format!(":{}\r\n", m.keys_migrated).as_bytes());
             }

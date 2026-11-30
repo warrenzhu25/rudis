@@ -208,7 +208,7 @@ pub fn run(port: u16, cluster_enabled: bool, args: &[Bytes], out: &mut Vec<u8>) 
                 "HELP",
                 "    Print this help.",
             ];
-            out.extend_from_slice(format!("*{}\r\n", lines.len()).as_bytes());
+            crate::connection::write_resp_array_header(out, lines.len());
             for line in lines {
                 out.extend_from_slice(format!("+{line}\r\n").as_bytes());
             }

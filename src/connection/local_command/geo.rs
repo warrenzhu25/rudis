@@ -89,7 +89,7 @@ pub(super) fn exec_geopos(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) ->
         out.extend_from_slice(errors::WRONGTYPE_REPLY);
         return false;
     }
-    out.extend_from_slice(format!("*{}\r\n", members.len()).as_bytes());
+    write_resp_array_header(out, members.len());
     for m in members {
         match db.zscore(key, m) {
             Ok(Some(score)) => {
@@ -115,7 +115,7 @@ pub(super) fn exec_geohash(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -
         out.extend_from_slice(errors::WRONGTYPE_REPLY);
         return false;
     }
-    out.extend_from_slice(format!("*{}\r\n", members.len()).as_bytes());
+    write_resp_array_header(out, members.len());
     for m in members {
         match db.zscore(key, m) {
             Ok(Some(score)) => {
