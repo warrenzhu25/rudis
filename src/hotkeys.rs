@@ -306,7 +306,7 @@ fn parse_start(port: u16, cluster_enabled: bool, args: &[Bytes]) -> Result<Sessi
                 let mut list = Vec::with_capacity(n);
                 for a in &args[i + 2..i + 2 + n] {
                     let s = int(Some(a))
-                        .filter(|&s| (0..16384).contains(&s))
+                        .filter(|&s| (0..crate::router::NUM_SLOTS as i64).contains(&s))
                         .ok_or("Invalid or out of range slot".to_string())?
                         as u16;
                     if list.contains(&s) {
@@ -333,7 +333,9 @@ fn parse_start(port: u16, cluster_enabled: bool, args: &[Bytes]) -> Result<Sessi
         None if cluster_enabled => {
             let owned: Vec<u16> = {
                 let cluster = crate::cluster::get_cluster_hub(port);
-                (0..16384u16).filter(|&s| cluster.owns_slot(s)).collect()
+                (0..crate::router::NUM_SLOTS as u16)
+                    .filter(|&s| cluster.owns_slot(s))
+                    .collect()
             };
             slots_to_ranges(&owned)
         }

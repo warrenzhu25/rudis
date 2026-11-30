@@ -22,10 +22,13 @@ pub fn extract_hash_tag(key: &[u8]) -> &[u8] {
 }
 
 /// Calculates the Redis Cluster 16384 slot for a given key.
+/// Hash slots in a Redis cluster: every key maps to one of them.
+pub const NUM_SLOTS: usize = 16384;
+
 #[inline]
 pub fn key_slot(key: &[u8]) -> u16 {
     let tag = extract_hash_tag(key);
-    crc16::State::<crc16::XMODEM>::calculate(tag) % 16384
+    crc16::State::<crc16::XMODEM>::calculate(tag) % NUM_SLOTS as u16
 }
 
 pub fn pattern_hash_slot(pattern: &[u8]) -> Option<u16> {
@@ -42,7 +45,7 @@ pub fn pattern_hash_slot(pattern: &[u8]) -> Option<u16> {
                 s = None;
             } else {
                 let tag = &pattern[start + 1..i];
-                return Some(crc16::State::<crc16::XMODEM>::calculate(tag) % 16384);
+                return Some(crc16::State::<crc16::XMODEM>::calculate(tag) % NUM_SLOTS as u16);
             }
         }
     }
@@ -88,7 +91,7 @@ pub fn slot_to_shard(slot: u16, num_shards: usize) -> usize {
     if num_shards <= 1 {
         0
     } else {
-        ((slot as usize) * num_shards) / 16384
+        ((slot as usize) * num_shards) / NUM_SLOTS
     }
 }
 
@@ -847,8 +850,8 @@ impl Router {
         {
             let mut owners = self.slot_owners.borrow_mut();
             if owners.is_empty() {
-                owners.reserve_exact(16384);
-                for s in 0..16384 {
+                owners.reserve_exact(NUM_SLOTS);
+                for s in 0..NUM_SLOTS {
                     owners.push(slot_to_shard(s as u16, self.num_shards));
                 }
             }
@@ -3962,7 +3965,7 @@ impl Router {
                     .filter_map(|v| v.parse().ok())
                     .collect();
                 if let [slot, keys, mem] = f[..]
-                    && slot < 16384
+                    && slot < NUM_SLOTS as u64
                 {
                     let e: &mut [u64; 5] = all.entry(slot as u16).or_default();
                     e[0] += keys;
@@ -3982,7 +3985,7 @@ impl Router {
             }
         }
         // CPU and network counters are global, not per shard.
-        for slot in 0..16384u16 {
+        for slot in 0..NUM_SLOTS as u16 {
             let [cpu, inb, outb] = crate::slot_stats::counters(slot);
             if cpu | inb | outb != 0 {
                 let e = all.entry(slot).or_default();
@@ -8460,7 +8463,7 @@ mod tests {
             }
         }
         let slot = crate::router::key_slot(&k0);
-        let mut owners = vec![0usize; 16384];
+        let mut owners = vec![0usize; NUM_SLOTS];
         owners[slot as usize] = 1;
         *router.slot_owners.borrow_mut() = owners;
 
@@ -8532,7 +8535,7 @@ mod tests {
             }
         }
         let slot = crate::router::key_slot(&ch0);
-        let mut owners = vec![0usize; 16384];
+        let mut owners = vec![0usize; NUM_SLOTS];
         owners[slot as usize] = 1;
         *router.slot_owners.borrow_mut() = owners;
 

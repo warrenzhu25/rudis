@@ -4425,7 +4425,7 @@ fn parse_cluster_slot(arg: &[u8]) -> Result<u16, String> {
     std::str::from_utf8(arg)
         .ok()
         .and_then(|v| v.parse::<i64>().ok())
-        .filter(|s| (0..16384).contains(s))
+        .filter(|s| (0..crate::router::NUM_SLOTS as i64).contains(s))
         .map(|s| s as u16)
         .ok_or_else(|| "Invalid or out of range slot".to_string())
 }

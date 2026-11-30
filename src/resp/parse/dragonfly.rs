@@ -54,7 +54,7 @@ pub(in crate::resp) fn parse_dflycluster(args: Vec<Bytes>) -> Result<Option<Comm
                     .ok()
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(|| "ERR Invalid end slot".to_string())?;
-                if s > e || e >= 16384 {
+                if s > e || e >= crate::router::NUM_SLOTS as u16 {
                     return Err("ERR Slot out of range".to_string());
                 }
                 ranges.push((s, e));

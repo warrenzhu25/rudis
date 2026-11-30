@@ -2597,7 +2597,7 @@ pub struct RudisFlatTable {
     dir_mask: usize,
     pub capacity: usize,
     pub items: usize,
-    pub slot_counts: Option<Box<[u32; 16384]>>,
+    pub slot_counts: Option<Box<[u32; crate::router::NUM_SLOTS]>>,
     /// Bumped when segments are renumbered (`clear`, `defrag` collapsing to
     /// one segment). Splits only append segments and in-place rebuilds keep
     /// a segment's entries in it, so walking segment ids in order sees every
@@ -2649,10 +2649,9 @@ impl RudisFlatTable {
         self.seg_heap_bytes
             + self.segments.capacity() * std::mem::size_of::<RawSegment>()
             + self.directory.capacity() * std::mem::size_of::<u32>()
-            + self
-                .slot_counts
-                .as_ref()
-                .map_or(0, |_| std::mem::size_of::<[u32; 16384]>())
+            + self.slot_counts.as_ref().map_or(0, |_| {
+                std::mem::size_of::<[u32; crate::router::NUM_SLOTS]>()
+            })
     }
 
     /// Compacts the entry arenas of up to `budget` segments (round robin)
@@ -2728,10 +2727,9 @@ impl RudisFlatTable {
             .sum::<usize>()
             + self.segments.capacity() * std::mem::size_of::<RawSegment>()
             + self.directory.capacity() * std::mem::size_of::<u32>()
-            + self
-                .slot_counts
-                .as_ref()
-                .map_or(0, |_| std::mem::size_of::<[u32; 16384]>())
+            + self.slot_counts.as_ref().map_or(0, |_| {
+                std::mem::size_of::<[u32; crate::router::NUM_SLOTS]>()
+            })
     }
 
     /// Bytes of entry arena allocated but not holding a live entry (holes
@@ -3019,8 +3017,11 @@ impl RudisFlatTable {
     /// populating `slot_counts` lazily on first cluster-slot query.
     pub fn slot_count(&mut self, slot: u16) -> u32 {
         let counts = self.slot_counts.get_or_insert_with(|| {
-            let mut boxed: Box<[u32; 16384]> =
-                vec![0u32; 16384].into_boxed_slice().try_into().unwrap();
+            let mut boxed: Box<[u32; crate::router::NUM_SLOTS]> =
+                vec![0u32; crate::router::NUM_SLOTS]
+                    .into_boxed_slice()
+                    .try_into()
+                    .unwrap();
             for seg in &self.segments {
                 for entry in seg.iter_entries() {
                     boxed[crate::router::key_slot(&entry.key) as usize] += 1;
