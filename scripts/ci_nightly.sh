@@ -34,8 +34,9 @@ if [ "$sha" = "$(git -C "$REPO" rev-parse origin/main)" ]; then
 fi
 log="$OUT/$(date +%F)-$short.log"
 if ! grep -q " $short PASSED" "$OUT/latest" 2>/dev/null; then
-    if ! "$REPO/scripts/ci_local.sh" "$sha" > "$log" 2>&1; then
-        say "$short FAILED (local full CI) $log"
+    if ! "$REPO/scripts/ci_local.sh" "$sha" > "$log" 2>&1 \
+        || ! "$REPO/scripts/ci_local.sh" --perf-ab origin/main "$sha" >> "$log" 2>&1; then
+        say "$short FAILED (local full CI / perf A/B) $log"
         tail -40 "$log" > "$OUT/FAILED-$short"
         exit 1
     fi
