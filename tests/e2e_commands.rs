@@ -13021,7 +13021,11 @@ fn test_timers_fire_during_live_rewrite_e2e() {
             format!("${}\r\nm{k}\r\n", 1 + k.to_string().len())
         );
     }
-    assert!(worst < Duration::from_millis(80), "an LPUSH took {worst:?}");
+    // A stalled rewrite blocks commands for the whole rewrite (400ms+); a
+    // busy 4-vCPU GitHub runner can preempt a thread for ~90ms during heavy
+    // I/O, which tripped a fixed 80ms bound.
+    let limit = common::latency_bound(200);
+    assert!(worst < limit, "an LPUSH took {worst:?} (limit {limit:?})");
     drop(srv);
     let _ = std::fs::remove_dir_all(&dir);
 }
