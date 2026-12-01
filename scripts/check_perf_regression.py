@@ -26,6 +26,12 @@ Validates that:
    of `docs/benchmarks/results/benchmark_live_baseline.json`, the host is too contended for a verdict: the gate
    fails as INCONCLUSIVE (rerun later, or `--allow-noisy`). `--self-test` checks that
    classification on synthetic data.
+8. With `--cpu` added to an A/B, compares the server's CPU time (user + sys) for a
+   fixed number of SET and GET requests instead of throughput: the least of three runs
+   per launch, rounds alternating like 7. Rounds continue (6 to 24) until the
+   per-round mean is two standard errors from `--max-cpu-increase-pct` (5%). Fails on a
+   larger increase; reports INCONCLUSIVE without failing if it stays too noisy to tell.
+   On a busy host this resolves about 2-3% where throughput swings 10-40% CV.
 
 Exit code 0 indicates all hardware counter, throughput, and latency thresholds are satisfied.
 """
@@ -592,6 +598,10 @@ def self_test():
         got = check_ab_host_health(slow, path)
         assert len(got) == 2 and all("recorded" in g for g in got), got
         assert check_ab_host_health(slow, None) == [], "no recorded baseline: no slowness check"
+        # CPU A/B: decided once the mean is two standard errors from the limit.
+        assert cpu_ab_verdict([1.00, 1.01, 0.99, 1.00, 1.01, 0.99], 3.0)[0] == "PASS"
+        assert cpu_ab_verdict([1.06, 1.07, 1.05, 1.06, 1.06, 1.07], 3.0)[0] == "FAIL"
+        assert cpu_ab_verdict([1.10, 0.92, 1.08, 0.95, 1.12, 0.90], 3.0)[0] is None
     finally:
         os.unlink(path)
     print("self-test OK")
@@ -618,6 +628,135 @@ def check_memtier_ab(samples, max_drop_pct):
             f"{delta:+.1f}% (cv {_cv(cand):.0f}/{_cv(base):.0f})", status,
         ))
     return regressions, rows
+
+
+# CPU A/B mode (--cpu with --baseline-rev/--baseline-bin): the server's CPU
+# time (user + sys) for a fixed number of requests, rather than requests per
+# second. Throughput on this host swings 10-40% CV while the continuous soak
+# or other tenants run, which failed the gate on commits that couldn't change
+# the measured path; the work a server does per request barely moves with
+# contention, so the same A/B reads within about 1% there.
+DEFAULT_MAX_CPU_INCREASE_PCT = 5.0
+# Requests per memtier connection per measured run (16 threads x 4
+# connections): about 1-2 s of server work per run.
+CPU_AB_REQUESTS = 40000
+CPU_AB_RUNS = 3
+CPU_AB_WORKLOADS = {
+    "SET": ["--ratio", "1:0", "-d", "64"],
+    "GET": ["--ratio", "0:1", "-d", "64"],
+}
+
+
+def proc_cpu_ms(pid):
+    """User + system CPU time of `pid` in milliseconds."""
+    with open(f"/proc/{pid}/stat") as f:
+        fields = f.read().split(")")[-1].split()
+    return (int(fields[11]) + int(fields[12])) * 1000 // os.sysconf("SC_CLK_TCK")
+
+
+def measure_cpu(binary, port, threads, memtier):
+    """One launch of `binary`: server CPU ms per workload, for a fixed number
+    of requests (after a warmup that also populates the keys GET reads)."""
+    server_cpus = f"16-{16 + threads - 1}"
+    client = ["taskset", "-c", "0-15", memtier, "-s", "127.0.0.1", "-p", str(port),
+              "-t", "16", "-c", "4", "--pipeline", "16",
+              "--key-maximum", str(MEMTIER_KEY_MAX), "--hide-histogram"]
+    workdir = tempfile.mkdtemp(prefix="rudis-perf-")
+    proc = subprocess.Popen(
+        ["taskset", "-c", server_cpus, *server_argv(binary, port, threads, workdir)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=workdir,
+    )
+    out = {}
+    try:
+        if not wait_ping(port, timeout=10.0):
+            return None
+        subprocess.run(client + ["-n", "4000", "--ratio", "1:1", "-d", "64"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for wl, args in CPU_AB_WORKLOADS.items():
+            # The least of a few runs: contention (another tenant on a
+            # server CPU's SMT sibling) only ever adds CPU time.
+            runs = []
+            for _ in range(CPU_AB_RUNS):
+                before = proc_cpu_ms(proc.pid)
+                r = subprocess.run(client + ["-n", str(CPU_AB_REQUESTS)] + args,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if r.returncode != 0:
+                    return None
+                runs.append(proc_cpu_ms(proc.pid) - before)
+            out[wl] = min(runs)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+            proc.wait()
+        shutil.rmtree(workdir, ignore_errors=True)
+    return out
+
+
+def cpu_ab_verdict(ratios, max_increase_pct):
+    """PASS / FAIL / None (undecided) for one workload's per-round
+    candidate/baseline CPU ratios: decided once the mean is at least two
+    standard errors away from the limit."""
+    deltas = [(r - 1) * 100 for r in ratios]
+    mean = statistics.mean(deltas)
+    se = statistics.stdev(deltas) / len(deltas) ** 0.5 if len(deltas) > 1 else float("inf")
+    if mean + 2 * se <= max_increase_pct:
+        return "PASS", mean, se
+    if mean - 2 * se > max_increase_pct:
+        return "FAIL", mean, se
+    return None, mean, se
+
+
+def run_cpu_ab(cand_bin, base_bin, port, threads, rounds, max_rounds, max_busy, max_increase_pct):
+    """Rounds of one launch each of candidate and baseline (order swapped each
+    round) until every workload's verdict is decided or `max_rounds` is
+    reached. Returns (regressions, rows, notes)."""
+    memtier = find_memtier()
+    if memtier is None:
+        return ["memtier_benchmark not found (set MEMTIER_BIN)"], [], []
+    for b in (cand_bin, base_bin):
+        if not os.path.exists(b):
+            return [f"Rudis binary not found: {b}"], [], []
+    ratios = {wl: [] for wl in CPU_AB_WORKLOADS}
+    notes = []
+    for r in range(max_rounds):
+        got = {}
+        order = (("cand", cand_bin), ("base", base_bin))
+        for tag, binary in (order if r % 2 == 0 else order[::-1]):
+            load = wait_quiet(max_busy)
+            if load > max_busy:
+                notes.append(f"round {r + 1} {tag}: host still busy ({load:.1f} CPUs)")
+            got[tag] = measure_cpu(binary, port, threads, memtier)
+            if got[tag] is None:
+                return [f"CPU A/B: {binary} failed to start or serve on port {port}"], [], notes
+        for wl in CPU_AB_WORKLOADS:
+            ratios[wl].append(got["cand"][wl] / max(1, got["base"][wl]))
+        if r + 1 >= rounds and all(cpu_ab_verdict(v, max_increase_pct)[0] for v in ratios.values()):
+            break
+    regressions, rows = [], []
+    for wl, v in ratios.items():
+        verdict, mean, se = cpu_ab_verdict(v, max_increase_pct)
+        if verdict is None and se > max_increase_pct / 2:
+            # Too noisy to tell a regression of the allowed size from none:
+            # no verdict rather than a coin flip on the mean.
+            verdict = "INCONCLUSIVE"
+            notes.append(
+                f"CPU-{wl}: {mean:+.1f}% +-{se:.1f} after {len(v)} rounds is too noisy for a "
+                f"verdict; rerun the A/B when the host is quieter"
+            )
+        elif verdict is None:
+            # Undecided but precise: judge on the mean.
+            verdict = "PASS" if mean <= max_increase_pct else "FAIL"
+        if verdict == "FAIL":
+            regressions.append(
+                f"CPU-{wl}: this build uses {mean:+.1f}% (+-{se:.1f}) server CPU per request vs the "
+                f"baseline build over {len(v)} rounds (allowed +{max_increase_pct:.0f}%)"
+            )
+        rows.append((f"CPU-{wl}", "vs baseline build", f"{len(v)} rounds",
+                     f"{mean:+.1f}% +-{se:.1f}", verdict))
+    return regressions, rows, notes
 
 
 def write_live_baseline(samples, baseline_path, threads, launches, runs, secs):
@@ -670,6 +809,14 @@ def main():
                         help="Check the noisy/slow-host classification on synthetic data and exit")
     parser.add_argument("--max-rounds", type=int, default=4,
                         help="With an A/B: rounds allowed while results are noisy")
+    parser.add_argument("--cpu", action="store_true",
+                        help="With an A/B: compare server CPU time per request instead of "
+                             "throughput (robust on a busy host)")
+    parser.add_argument("--max-cpu-increase-pct", type=float, default=DEFAULT_MAX_CPU_INCREASE_PCT,
+                        help="With --cpu: allowed CPU-per-request increase vs the baseline build")
+    parser.add_argument("--cpu-rounds", type=int, default=6, help="With --cpu: minimum rounds")
+    parser.add_argument("--cpu-max-rounds", type=int, default=24,
+                        help="With --cpu: rounds allowed while a verdict is undecided")
     parser.add_argument("--max-busy-cpus", type=float, default=2.0,
                         help="With an A/B: before each launch, wait until other processes "
                              "keep at most this many CPUs busy")
@@ -710,6 +857,16 @@ def main():
             base_bin, sha = build_baseline(args.baseline_rev)
             label = f"{args.baseline_rev} ({sha[:10]})"
         print(f"  A/B: {args.rudis_bin} vs {label}")
+    if args.memtier and (args.baseline_rev or args.baseline_bin) and args.cpu:
+        cpu_regs, cpu_rows, notes = run_cpu_ab(
+            args.rudis_bin, base_bin, args.port, args.server_threads, args.cpu_rounds,
+            args.cpu_max_rounds, args.max_busy_cpus, args.max_cpu_increase_pct,
+        )
+        for n in notes:
+            print(f"  [note] {n}")
+        regressions.extend(cpu_regs)
+        rows.extend(cpu_rows)
+    elif args.memtier and (args.baseline_rev or args.baseline_bin):
         samples, errs, notes = run_memtier_ab(
             args.rudis_bin, base_bin, args.port, args.server_threads,
             args.rounds, args.max_rounds, args.runs, args.secs, args.max_busy_cpus,

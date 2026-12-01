@@ -54,6 +54,6 @@ if grep -qx "src/compact.rs" <<<"$changed"; then
 fi
 step "release build" cargo build --release
 if [ -z "${GATE_SKIP_PERF:-}" ]; then
-    step "perf A/B vs HEAD" python3 scripts/check_perf_regression.py --memtier --baseline-rev HEAD
+    step "perf A/B vs HEAD" python3 scripts/check_perf_regression.py --memtier --cpu --baseline-rev HEAD
 fi
 echo "GATE PASSED"
