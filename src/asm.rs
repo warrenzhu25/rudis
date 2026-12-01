@@ -1998,6 +1998,11 @@ pub async fn run_migrate_source(
                         return;
                     }
                     unpause_slots(port, &task_id);
+                    for &(s, e) in &ranges {
+                        for slot in s..=e {
+                            crate::slot_stats::reset(Some(slot));
+                        }
+                    }
                     rep.send_bytes(&syncslots(&[b"ACK"]));
                     // Our keys of the slots go (and our replicas', from the
                     // TRIMSLOTS the trim logs): the job counts as running
@@ -2126,6 +2131,7 @@ async fn take_over(router: &crate::router::Router, ranges: &[(u16, u16)]) -> (u6
         for slot in s..=e {
             router.set_slot_state(slot, crate::shard::SlotState::Stable);
             router.set_slot_owner(slot, crate::router::slot_to_shard(slot, router.num_shards));
+            crate::slot_stats::reset(Some(slot));
         }
     }
     router.sync_slot_tables().await;
