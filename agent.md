@@ -84,17 +84,18 @@ Every commit to `main` must strictly adhere to the following four rules:
     * `test(scope):` test additions or improvements
     * `docs(scope):` documentation and benchmark records
 
-### Rule 4: Every Commit Must Pass CI Before Push
-* **Before pushing, run `scripts/ci_local.sh --series origin/main HEAD`** and push only after it exits 0. It picks the checks by what the series changes (`origin/main..HEAD`), from the cheapest tier that covers it:
+### Rule 4: Push to `staging` After the Pre-Push Checks; `main` Moves After Full CI
+* **Pushes go to `staging`, never straight to `main`.** Run `scripts/ci_local.sh --pre-push origin/staging HEAD`, and after it exits 0, `git push origin HEAD:staging`. It picks the checks by what the series changes, from the cheapest tier that covers it:
 
-  | The series changes | What runs | Time |
+  | The series changes | What runs before the push | Time |
   | :--- | :--- | ---: |
   | only docs (`*.md`, `docs/`, `LICENSE`) | nothing: they can't break a build or a test | 0 |
   | only `.github/` workflows | the workflow files parse as YAML | seconds |
-  | anything else (tests, scripts, configs, `Cargo.*`) | per commit: fmt, clippy (both feature sets), unit tests, test targets build; then full CI on the tip | ~16 min |
-  | `src/` | as above, plus the perf A/B against the parent for each commit that changes `src/` | ~17–20 min |
+  | anything else (tests, scripts, configs, `Cargo.*`) | per commit: fmt, clippy (both feature sets), unit tests, test targets build | ~2 min per commit |
+  | `src/` | as above, plus the perf A/B against the parent for each commit that changes `src/` | ~5–8 min per commit |
 
-  Full CI lints and builds everything, then runs the test groups in parallel lanes on separate cores: the release unit/integration/e2e tests on io_uring, the debug pass on the legacy driver with coverage, and the Redis TCL suites (core, replication, persistence, cluster). `CI_FULL=1` forces the full tier whatever changed.
+  Also run, before pushing, the e2e tests and TCL suites the change touches (for example `cargo test --release --test e2e_cluster -- --test-threads=1` for a cluster change), and add a regression test for a fix.
+* **`main` moves only to a `staging` commit that passed everything.** Every night `scripts/ci_nightly.sh` (cron, midnight) runs full CI on origin/staging's tip and, if it and GitHub's CI workflow on the same commit pass, fast-forwards `main` to it. The continuous soak follows `main`, so it runs only promoted commits. Full CI lints and builds everything, then runs the test groups in parallel lanes on separate cores: the release unit/integration/e2e tests on io_uring, the debug pass on the legacy driver with coverage, and the Redis TCL suites (core, replication, persistence, cluster). About 20 minutes. Results are in `~/ci-nightly/` (`latest`; `FAILED-<sha>` while a night is red). **Check it at the start of each day: a red night comes first**, before new work, like a red GitHub run. To promote sooner (a fix the soak or a user needs), run `scripts/ci_local.sh <staging-sha>` by hand and, once it and GitHub's CI on that commit pass, `git push origin <staging-sha>:main` (a fast-forward).
 * **Perf**: the A/B (`scripts/check_perf_regression.py --memtier --cpu --baseline-rev <rev>`) compares the server's CPU time per request with the parent's and fails above +5%. It measures CPU time because throughput on this host swings 10-40% while the soak or other tenants run. If it reports **INCONCLUSIVE** (still too noisy after its extra rounds), it passes with a note: rerun the A/B by hand on a quieter host before pushing a hot-path change. Update `docs/benchmarks/results/benchmark_live_baseline.json` only deliberately, in its own commit.
 * `scripts/gate.sh` remains the quick pre-commit check for the commit at hand (fmt, clippy, unit and e2e tests, Miri for `src/smallhash.rs` / `src/compact.rs` when they change, perf A/B vs `HEAD`).
 * GitHub Actions runs the hosted-runner-safe subset on every push (`ci.yml`) and the timing-heavy rest nightly (`extended.yml`); a red run there is a bug to fix like any other.

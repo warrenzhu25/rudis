@@ -3,11 +3,18 @@
 # commit, so a series can be checked before it is pushed (GitHub runs CI on
 # the pushed head only).
 #
-#   scripts/ci_local.sh <rev>               # full CI on <rev>
+#   scripts/ci_local.sh --pre-push origin/staging HEAD
+#       before a push: per commit in base..tip, fmt, clippy (both feature
+#       sets), unit tests, test targets build, and the perf A/B against its
+#       parent when it changes src/
+#   scripts/ci_local.sh <rev>               # full CI on <rev> (nightly)
 #   scripts/ci_local.sh --series <base> <tip>
-#       per commit in base..tip: fmt, clippy (both feature sets), unit tests,
-#       test targets build, and the perf A/B against its parent when it
-#       changes src/; then full CI on <tip>
+#       the per-commit checks, then full CI on <tip>
+#
+# Pushes go to the staging branch after --pre-push; full CI (about 20
+# minutes) runs every night on staging's tip (scripts/ci_nightly.sh, from
+# cron), which then moves main there (agent.md, Rule 4).
+# Runs are serialized: a second one waits for the first.
 #
 # Full CI lints and builds everything first, one step at a time, then runs
 # the test groups at the same time in lanes, each on its own physical cores
@@ -31,10 +38,16 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 WT="$REPO/target/ci-worktree"
 LOGS="$REPO/target/ci-logs"
 mkdir -p "$LOGS"
+# One run at a time: they share the worktree, the ports and the cores.
+exec 9> "$LOGS/.lock"
+if ! flock -n 9; then
+    echo "waiting for another ci_local.sh run to finish..." >&2
+    flock 9
+fi
 # shellcheck disable=SC1091
 source "$HOME/.cargo/env"
 
-usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 checkout() { # rev
     if [ ! -d "$WT" ]; then
@@ -152,8 +165,11 @@ cov_env() {
     export MONOIO_FORCE_LEGACY_DRIVER=1
 }
 
+# Test binaries don't need thin LTO (cuts ~88s off linking ~150 binaries);
+# full_ci runs `cargo build --release` after this so target/release/rudis
+# still has thin LTO.
 build_release_tests() {
-    test_executables --release --lib --tests > "$LOGS/ci_$SHA.release-tests"
+    CARGO_PROFILE_RELEASE_LTO=false test_executables --release --lib --tests > "$LOGS/ci_$SHA.release-tests"
 }
 build_coverage() (
     cargo llvm-cov clean --workspace
@@ -215,8 +231,8 @@ full_ci() { # rev
         env MONOIO_FORCE_LEGACY_DRIVER=1 cargo test --lib --no-default-features
     step "redis rdb compat tests" cargo test --test test_redis_rdb_compat
     step "cargo deny check" cargo deny check
-    step "release build" cargo build --release
     step "release test build" build_release_tests
+    step "release build" cargo build --release
     step "coverage build" build_coverage
     # The test groups, at the same time.
     # Physical cores 0-23 and their siblings; 24-31 (CCX 3) are the
@@ -295,7 +311,7 @@ change_tier() { # base, tip
     fi
 }
 
-if [ "${1:-}" = --series ] && [ $# -eq 3 ]; then
+if { [ "${1:-}" = --series ] || [ "${1:-}" = --pre-push ]; } && [ $# -eq 3 ]; then
     tip_short="$(git -C "$REPO" rev-parse --short "$3")"
     case "$(change_tier "$2" "$3")" in
         docs)
@@ -317,6 +333,13 @@ fi
 
 
 case "${1:-}" in
+    --pre-push)
+        [ $# -eq 3 ] || usage
+        for sha in $(git -C "$REPO" rev-list --reverse "$2..$3"); do
+            commit_checks "$sha"
+        done
+        echo "PRE-PUSH CHECKS PASSED ($(git -C "$REPO" rev-parse --short "$3"))"
+        ;;
     --series)
         [ $# -eq 3 ] || usage
         for sha in $(git -C "$REPO" rev-list --reverse "$2..$3"); do

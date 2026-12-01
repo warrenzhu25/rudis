@@ -8,7 +8,9 @@ name: CI
 
 on:
   push:
-    branches: [ "main" ]
+    # staging: every push lands there first; main only moves to a staging
+    # commit that passed this and the nightly full CI (scripts/ci_nightly.sh).
+    branches: [ "main", "staging" ]
   pull_request:
     branches: [ "main" ]
 
