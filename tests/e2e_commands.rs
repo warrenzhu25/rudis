@@ -14381,6 +14381,40 @@ fn test_xrange_count_zero_and_negative_e2e() {
     shutdown_and_wait(port, &mut srv);
 }
 
+/// GETEX with EX / PX / EXAT / PXAT of 0 or less fails, as in Redis, and
+/// leaves the key alone. It took them as "expire now": replied the value
+/// and deleted the key. A positive time in the past still expires it.
+#[test]
+fn test_getex_non_positive_expire_fails_e2e() {
+    let port = 18690u16;
+    let port_s = port.to_string();
+    let mut srv = spawn_rudis_listening(&["--port", &port_s, "--threads", "2", "--no-pin"], port);
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert_eq!(resp_cmd(&mut c, &["SET", "k", "v"]), "+OK\r\n");
+    for (unit, t) in [
+        ("EX", "0"),
+        ("PX", "-5"),
+        ("EXAT", "0"),
+        ("PXAT", "-1"),
+        ("EX", "-1"),
+    ] {
+        assert_eq!(
+            resp_cmd(&mut c, &["GETEX", "k", unit, t]),
+            "-ERR invalid expire time in 'getex' command\r\n",
+            "{unit} {t}"
+        );
+        assert_eq!(resp_cmd(&mut c, &["TTL", "k"]), ":-1\r\n", "{unit} {t}");
+    }
+    assert_eq!(
+        resp_cmd(&mut c, &["GETEX", "k", "EXAT", "1"]),
+        "$1\r\nv\r\n"
+    );
+    assert_eq!(resp_cmd(&mut c, &["EXISTS", "k"]), ":0\r\n");
+    drop(c);
+    shutdown_and_wait(port, &mut srv);
+}
+
 /// CONFIG SET of a parameter that neither rudis nor Redis has fails, as in
 /// Redis, and none of the command's other parameters apply. It replied +OK
 /// (and applied the rest), so a typo like `maxmemroy` went unnoticed. A
