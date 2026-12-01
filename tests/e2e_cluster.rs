@@ -1097,24 +1097,32 @@ fn test_cluster_quorum_failure_detection_and_gossip_e2e() {
     let nodes_init = send_and_read(&mut c1, b"CLUSTER NODES\r\n");
     assert!(!nodes_init.contains(&format!("{} fail", myid3)));
 
-    // Connect to Node 1's cluster bus port and broadcast FAIL message for Node 3
-    let mut bus_client = TcpStream::connect(format!("127.0.0.1:{}", port1 + 10000)).unwrap();
-    bus_client
-        .write_all(format!("FAIL {}\r\n", myid3).as_bytes())
-        .unwrap();
-    let mut vbuf = [0u8; 64];
-    let n = bus_client.read(&mut vbuf).unwrap();
-    assert_eq!(&vbuf[..n], b"+OK\r\n");
-
-    // Verify Node 1 now flags Node 3 as fail
-    let nodes_after_fail = send_and_read(&mut c1, b"CLUSTER NODES\r\n");
+    // A FAIL message for Node 3 on Node 1's cluster bus marks it failed.
+    // Node 3 is alive, so Node 1's next exchange with it clears the mark
+    // again (it is reachable); one landing between the FAIL and CLUSTER
+    // NODES failed this test on a loaded host. A few tries.
+    let want = format!(
+        "{} 127.0.0.1:{}@{} master,fail ",
+        myid3,
+        port3,
+        port3 + 10000
+    );
+    let mut nodes_after_fail = String::new();
+    for _ in 0..5 {
+        let mut bus_client = TcpStream::connect(format!("127.0.0.1:{}", port1 + 10000)).unwrap();
+        bus_client
+            .write_all(format!("FAIL {}\r\n", myid3).as_bytes())
+            .unwrap();
+        let mut vbuf = [0u8; 64];
+        let n = bus_client.read(&mut vbuf).unwrap();
+        assert_eq!(&vbuf[..n], b"+OK\r\n");
+        nodes_after_fail = send_and_read(&mut c1, b"CLUSTER NODES\r\n");
+        if nodes_after_fail.contains(&want) {
+            break;
+        }
+    }
     assert!(
-        nodes_after_fail.contains(&format!(
-            "{} 127.0.0.1:{}@{} master,fail ",
-            myid3,
-            port3,
-            port3 + 10000
-        )),
+        nodes_after_fail.contains(&want),
         "Node 3 should be marked fail on Node 1 after FAIL message. Nodes:\n{}",
         nodes_after_fail
     );
