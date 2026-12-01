@@ -22,6 +22,13 @@ What runs:
     slots between random masters, waited on until it completes and the
     source has trimmed what it handed over.
 
+With --topology single: one master holding every slot and two replicas,
+with cluster-replica-votes (no Sentinel), and two more chaos actions on the
+master: kill -9 (a replica must take over within 60 s; the restarted node
+must come back as its replica) and SIGSTOP for --freeze-secs (the same,
+after SIGCONT). An INCR counts as acknowledged only once WAIT 1 confirms a
+replica has it, since replication is asynchronous.
+
 Every --interval seconds it records each node's INFO (memory, ops, role,
 replication), checks that every node answers within 5 s (a hung node is the
 failure a deadlock produces), that the cluster is ok with all 16384 slots
@@ -241,16 +248,32 @@ def main():
                          "save 300 s, atomic migration 150 s (about a day of normal-pace "
                          "chaos events in 2-3 h); "
                          "explicit --*-every flags still win")
+    ap.add_argument("--topology", choices=["six", "single"], default="six",
+                    help="six: 3 masters and 3 replicas (valkey-cli --cluster create); single: one "
+                         "master holding every slot and 2 replicas, with cluster-replica-votes, "
+                         "chaos on the master (kill -9, SIGSTOP) and INCRs acknowledged with WAIT 1")
+    ap.add_argument("--master-kill-every", type=int, default=None,
+                    help="seconds between kill -9 of a master (default: 1800 with --topology single, else off)")
+    ap.add_argument("--master-freeze-every", type=int, default=None,
+                    help="seconds between SIGSTOPs of a master (default: 1800 with --topology single, else off)")
+    ap.add_argument("--freeze-secs", type=int, default=20, help="how long a SIGSTOP lasts")
     ap.add_argument("--server-args", default="",
                     help='extra rudis arguments for every node, e.g. "--aof-multipart yes"')
     a = ap.parse_args()
+    single = a.topology == "single"
+    if a.master_kill_every is None:
+        a.master_kill_every = 1800 if single else 0
+    if a.master_freeze_every is None:
+        a.master_freeze_every = 1800 if single else 0
     if a.chaos == "fast":
         given = set(sys.argv)
         for flag, attr, secs in (("--failover-every", "failover_every", 60),
                                  ("--reshard-every", "reshard_every", 120),
                                  ("--restart-every", "restart_every", 180),
                                  ("--save-every", "save_every", 300),
-                                 ("--asm-every", "asm_every", 150)):
+                                 ("--asm-every", "asm_every", 150),
+                                 ("--master-kill-every", "master_kill_every", 240 if single else 0),
+                                 ("--master-freeze-every", "master_freeze_every", 240 if single else 0)):
             if flag not in given:
                 setattr(a, attr, secs)
 
@@ -261,7 +284,7 @@ def main():
     node_cores, load_cores = cores[:half], cores[half:]
     binary = os.path.join(a.dir, "rudis")
     shutil.copy(os.path.abspath(a.binary), binary)  # immune to rebuilds
-    ports = [a.port + 10 * i for i in range(6)]
+    ports = [a.port + 10 * i for i in range(3 if single else 6)]
     procs = {}
     events = []  # (t, text): chaos actions, for the report
     anomalies = []
@@ -286,7 +309,8 @@ def main():
             "--port", str(port), "--threads", str(a.threads), "--no-pin", "--dir", d,
             "--cluster-enabled", "yes", "--appendonly", "yes", "--save", "",
             "--enable-debug-command", "yes", "--logfile", os.path.join(a.dir, f"node-{port}.log"),
-        ] + a.server_args.split()
+        ] + (["--cluster-replica-votes", "yes", "--cluster-node-timeout", "5000"] if single else []) \
+          + a.server_args.split()
         procs[port] = subprocess.Popen(
             args, stdout=subprocess.DEVNULL, stderr=open(os.path.join(a.dir, f"node-{port}.err"), "a"))
         end = time.time() + 60
@@ -303,12 +327,29 @@ def main():
 
     for p in ports:
         launch(p)
-    out = subprocess.run(
-        [CLI, "--cluster", "create", *[f"127.0.0.1:{p}" for p in ports], "--cluster-replicas", "1", "--cluster-yes"],
-        capture_output=True, text=True, timeout=120)
-    open(os.path.join(a.dir, "create.out"), "w").write(out.stdout + out.stderr)
-    if out.returncode != 0:
-        raise SystemExit(f"cluster create failed:\n{out.stdout}{out.stderr}")
+    if single:
+        # valkey-cli --cluster create refuses fewer than 3 masters.
+        m = ports[0]
+        Conn(m).cmd("CLUSTER", "ADDSLOTSRANGE", "0", str(SLOTS - 1))
+        for p in ports[1:]:
+            Conn(m).cmd("CLUSTER", "MEET", "127.0.0.1", str(p))
+        ids = [Conn(p).cmd("CLUSTER", "MYID") for p in ports]
+        end = time.time() + 60
+        while time.time() < end and not all(
+                {n[0] for n in cluster_nodes(p)} >= set(ids) for p in ports):
+            time.sleep(0.5)
+        for p in ports[1:]:
+            r = Conn(p).cmd("CLUSTER", "REPLICATE", ids[0])
+            if r != "+OK":
+                raise SystemExit(f"CLUSTER REPLICATE on {p}: {r}")
+    else:
+        out = subprocess.run(
+            [CLI, "--cluster", "create", *[f"127.0.0.1:{p}" for p in ports], "--cluster-replicas", "1",
+             "--cluster-yes"],
+            capture_output=True, text=True, timeout=120)
+        open(os.path.join(a.dir, "create.out"), "w").write(out.stdout + out.stderr)
+        if out.returncode != 0:
+            raise SystemExit(f"cluster create failed:\n{out.stdout}{out.stderr}")
     end = time.time() + 60
     while time.time() < end:
         if all(cluster_info(p).get("cluster_state") == "ok" for p in ports):
@@ -370,6 +411,14 @@ def main():
         while not stop_counters.is_set():
             k = random.choice(keys)
             r = cc.cmd(k, "INCR", k)
+            # With automatic failovers (single topology) a write counts as
+            # acknowledged only once a replica has it (WAIT 1): replication
+            # is asynchronous, so a failover loses writes no replica had.
+            if single and isinstance(r, str) and r.startswith(":"):
+                w = cc.cmd(k, "WAIT", "1", "1000")
+                if not (isinstance(w, str) and w.startswith(":") and int(w[1:]) >= 1):
+                    counter_errors["unreplicated"] = counter_errors.get("unreplicated", 0) + 1
+                    continue
             if isinstance(r, str) and r.startswith(":"):
                 acked[k] = max(acked.get(k, 0), int(r[1:]))
             else:
@@ -509,10 +558,68 @@ def main():
             time.sleep(0.5)
         bad("slots handed over by an atomic migration still trimming after 120 s")
 
+    def serving_masters(p):
+        return [n for n in cluster_nodes(p) if n[2] == "master" and n[4]]
+
+    def wait_takeover(old, what):
+        """Another node serves every slot, as every live node sees it."""
+        live = [p for p in ports if p != old]
+        end = time.time() + 60
+        while time.time() < end:
+            try:
+                views = [serving_masters(p) for p in live]
+                if all(len(v) == 1 and v[0][1] != old for v in views) and \
+                        all(cluster_info(p).get("cluster_state") == "ok" for p in live):
+                    note(f"{what}: {views[0][0][1]} took over")
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.2)
+        bad(f"{what}: no other node took over within 60 s")
+        return False
+
+    def wait_rejoined(old, what):
+        """The old master is a replica of the new one, with its link up,
+        and every node sees one master serving the slots."""
+        end = time.time() + 120
+        while time.time() < end:
+            try:
+                if node_info(old).get("master_link_status") == "up" and \
+                        all(len(serving_masters(p)) == 1 for p in ports):
+                    note(f"{what}: {old} back as a replica")
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.5)
+        bad(f"{what}: {old} didn't rejoin as a replica within 120 s")
+
+    def kill_master():
+        ms, _ = masters()
+        old = random.choice(ms)[1]
+        procs[old].kill()
+        procs[old].wait()
+        note(f"kill -9 master {old}")
+        wait_takeover(old, "master kill")
+        launch(old)
+        wait_rejoined(old, "master kill")
+
+    def freeze_master():
+        ms, _ = masters()
+        old = random.choice(ms)[1]
+        procs[old].send_signal(signal.SIGSTOP)
+        note(f"SIGSTOP master {old} for {a.freeze_secs} s")
+        took = wait_takeover(old, "master freeze")
+        time.sleep(max(0, a.freeze_secs - 5))
+        procs[old].send_signal(signal.SIGCONT)
+        note(f"SIGCONT {old}")
+        if took:
+            wait_rejoined(old, "master freeze")
+
     chaos = [
         (a.failover_every, failover), (a.reshard_every, reshard),
         (a.restart_every, restart_replica), (a.save_every, save),
-        (a.asm_every, atomic_migrate),
+        (a.asm_every, atomic_migrate), (a.master_kill_every, kill_master),
+        (a.master_freeze_every, freeze_master),
     ]
     last_chaos = {f: start for _, f in chaos}
     probe = ClusterClient(ports)
