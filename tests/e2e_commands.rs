@@ -14350,6 +14350,46 @@ fn test_config_set_error_quoting_value_is_one_reply_e2e() {
 /// a percentile over 100 or not a number) fails the command and leaves
 /// every parameter as it was. It replied +OK and silently kept the old
 /// value, and parameters set earlier in the same call stayed changed.
+/// CONFIG SET of a parameter that neither rudis nor Redis has fails, as in
+/// Redis, and none of the command's other parameters apply. It replied +OK
+/// (and applied the rest), so a typo like `maxmemroy` went unnoticed. A
+/// Redis parameter rudis has no setting for is still accepted.
+#[test]
+fn test_config_set_unknown_parameter_fails_e2e() {
+    let port = 18687u16;
+    let port_s = port.to_string();
+    let mut srv = spawn_rudis_listening(&["--port", &port_s, "--threads", "2", "--no-pin"], port);
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert_eq!(
+        resp_cmd(&mut c, &["CONFIG", "SET", "no-such-param", "1"]),
+        "-ERR Unknown option or number of arguments for CONFIG SET - 'no-such-param'\r\n"
+    );
+    let before = resp_cmd(&mut c, &["CONFIG", "GET", "maxmemory"]);
+    assert_eq!(
+        resp_cmd(
+            &mut c,
+            &["CONFIG", "SET", "maxmemory", "100mb", "Maxmemroy", "1"]
+        ),
+        "-ERR Unknown option or number of arguments for CONFIG SET - 'Maxmemroy'\r\n"
+    );
+    assert_eq!(resp_cmd(&mut c, &["CONFIG", "GET", "maxmemory"]), before);
+    for redis_only in ["lazyfree-lazy-eviction", "activerehashing", "lookahead"] {
+        let v = if redis_only == "lookahead" {
+            "16"
+        } else {
+            "yes"
+        };
+        assert_eq!(
+            resp_cmd(&mut c, &["CONFIG", "SET", redis_only, v]),
+            "+OK\r\n",
+            "{redis_only}"
+        );
+    }
+    drop(c);
+    shutdown_and_wait(port, &mut srv);
+}
+
 #[test]
 fn test_config_set_apply_error_rolls_back_e2e() {
     let port = 19961u16;
