@@ -200,11 +200,12 @@ pub(in crate::resp) fn parse_xrange(args: Vec<Bytes>) -> Result<Option<Command>,
         if opt != "COUNT" {
             return Err(errors::SYNTAX.to_string());
         }
-        let cnt: usize = std::str::from_utf8(&args[5])
+        // A negative count is 0, as in Redis.
+        let cnt: i64 = std::str::from_utf8(&args[5])
             .map_err(|_| errors::NOT_INTEGER)?
             .parse()
             .map_err(|_| errors::NOT_INTEGER)?;
-        count = Some(cnt);
+        count = Some(cnt.max(0) as usize);
     } else if args.len() == 5 {
         return Err(errors::SYNTAX.to_string());
     }
@@ -229,11 +230,12 @@ pub(in crate::resp) fn parse_xrevrange(args: Vec<Bytes>) -> Result<Option<Comman
         if opt != "COUNT" {
             return Err(errors::SYNTAX.to_string());
         }
-        let cnt: usize = std::str::from_utf8(&args[5])
+        // A negative count is 0, as in Redis.
+        let cnt: i64 = std::str::from_utf8(&args[5])
             .map_err(|_| errors::NOT_INTEGER)?
             .parse()
             .map_err(|_| errors::NOT_INTEGER)?;
-        count = Some(cnt);
+        count = Some(cnt.max(0) as usize);
     } else if args.len() == 5 {
         return Err(errors::SYNTAX.to_string());
     }

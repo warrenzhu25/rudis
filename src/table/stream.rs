@@ -486,11 +486,10 @@ impl RudisTable {
                     RudisValue::Stream(stream) => {
                         let limit = count.unwrap_or(usize::MAX);
                         let mut items = Vec::new();
-                        for (id, fields) in stream.entries.range((start_bound, end_bound)) {
+                        for (id, fields) in
+                            stream.entries.range((start_bound, end_bound)).take(limit)
+                        {
                             items.push((*id, fields.clone()));
-                            if items.len() >= limit {
-                                break;
-                            }
                         }
                         Ok(items)
                     }
@@ -527,11 +526,13 @@ impl RudisTable {
                     RudisValue::Stream(stream) => {
                         let limit = count.unwrap_or(usize::MAX);
                         let mut items = Vec::new();
-                        for (id, fields) in stream.entries.range((start_bound, end_bound)).rev() {
+                        for (id, fields) in stream
+                            .entries
+                            .range((start_bound, end_bound))
+                            .rev()
+                            .take(limit)
+                        {
                             items.push((*id, fields.clone()));
-                            if items.len() >= limit {
-                                break;
-                            }
                         }
                         Ok(items)
                     }

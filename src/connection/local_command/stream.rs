@@ -428,6 +428,9 @@ pub(super) fn exec_xrange(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) ->
         unreachable!()
     };
     match db.xrange(key, start, end, *count) {
+        // COUNT 0 (or negative) on a stream replies null, as in Redis (a
+        // missing key still replies an empty array).
+        Ok(_) if *count == Some(0) && db.exists(key) => write_resp_null_array(out),
         Ok(items) => {
             write_resp_array_header(out, items.len());
             for (id, fields) in items {
@@ -469,6 +472,9 @@ pub(super) fn exec_xrevrange(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>)
         unreachable!()
     };
     match db.xrevrange(key, end, start, *count) {
+        // COUNT 0 (or negative) on a stream replies null, as in Redis (a
+        // missing key still replies an empty array).
+        Ok(_) if *count == Some(0) && db.exists(key) => write_resp_null_array(out),
         Ok(items) => {
             write_resp_array_header(out, items.len());
             for (id, fields) in items {
