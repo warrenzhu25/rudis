@@ -4538,3 +4538,20 @@ fn test_setrange_empty_value_changes_nothing() {
     t.set(k.clone(), Bytes::from_static(b"12"), None);
     assert_eq!(t.setrange(k, 9, b""), Ok(2));
 }
+
+/// LPOS MAXLEN 0 means no limit, as in Redis. It scanned no element and
+/// found nothing.
+#[test]
+fn test_lpos_maxlen_zero_scans_the_whole_list() {
+    let mut t = RudisTable::new();
+    let k = Bytes::from_static(b"l");
+    let vals: Vec<Bytes> = ["a", "b", "a", "c"]
+        .iter()
+        .map(|v| Bytes::from(*v))
+        .collect();
+    t.rpush(k, vals).unwrap();
+    assert_eq!(t.lpos(b"l", b"c", 1, None, Some(0)), Ok(vec![3]));
+    assert_eq!(t.lpos(b"l", b"a", 1, Some(0), Some(0)), Ok(vec![0, 2]));
+    assert_eq!(t.lpos(b"l", b"a", -1, None, Some(0)), Ok(vec![2]));
+    assert_eq!(t.lpos(b"l", b"c", 1, None, Some(2)), Ok(vec![]));
+}
