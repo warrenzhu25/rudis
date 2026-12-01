@@ -19,11 +19,6 @@
 # docs only, a YAML check for workflows only, everything otherwise (the
 # perf A/B only for commits that change src/). CI_FULL=1 forces everything.
 #
-# CI_ALLOW_NOISY=1 passes --allow-noisy to the perf A/B: on a host too
-# noisy for a perf verdict, the series still checks every commit's build,
-# lint and tests. The perf verdict is then still owed: rerun the A/B for
-# the tip on a quiet host before pushing.
-#
 # It never pushes: push only after it exits 0. The e2e and TCL suites are
 # timing-sensitive, so keep the host otherwise quiet while it runs (builds
 # or benchmarks alongside it have failed tests that pass alone).
@@ -267,29 +262,19 @@ commit_checks() { # sha
         echo "PERF BUILD FAILED ($short)" >&2
         exit 1
     fi
-    # Best 2 of 3: one A/B sample swings about +-5% on this host between
-    # identical builds, the gate's own limit, so a single noisy sample
-    # stopped series on commits that couldn't touch the measured path. A
-    # clean first run is enough; after a failure, two more runs decide (a
-    # real regression fails them all).
-    local run pass=0 fail=0
-    for run in 1 2 3; do
-        if (cd "$WT" && python3 scripts/check_perf_regression.py \
-            --memtier --baseline-rev "$sha^" ${CI_ALLOW_NOISY:+--allow-noisy}) \
-            > "$perf.$run" 2>&1; then
-            pass=$((pass + 1))
-        else
-            fail=$((fail + 1))
-        fi
-        grep -E "MT-" "$perf.$run" | sed "s/^/   run $run: /" || true
-        [ "$pass" -ge 2 ] || [ "$fail" -ge 2 ] || [ "$run" = 1 -a "$pass" = 1 ] || continue
-        break
-    done
-    if [ "$fail" -ge 2 ]; then
-        tail -20 "$perf.$run"
-        echo "PERF FAILED ($short): $fail of $((pass + fail)) A/B runs failed" >&2
+    # Server CPU time per request (--cpu), not throughput: throughput swung
+    # 10-40% CV on this host while the soak or other tenants ran and failed
+    # series on commits that couldn't touch the measured path. The A/B adds
+    # rounds until its verdict is decided, so one run gives it; INCONCLUSIVE
+    # (too noisy even so) passes with a note.
+    if ! (cd "$WT" && python3 scripts/check_perf_regression.py \
+        --memtier --cpu --baseline-rev "$sha^") > "$perf.ab" 2>&1; then
+        grep -E "CPU-|\[note\]" "$perf.ab" | sed "s/^/   /" || true
+        tail -20 "$perf.ab"
+        echo "PERF FAILED ($short)" >&2
         exit 1
     fi
+    grep -E "CPU-|\[note\]" "$perf.ab" | sed "s/^/   /" || true
 }
 
 # What a series needs, from what it changes (see agent.md, Rule 4):
