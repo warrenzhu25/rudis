@@ -4532,6 +4532,12 @@ fn shown_argv(argv: Option<&crate::resp::RawArgv>, cmd: &Command) -> Option<Vec<
     Some(argv.to_vec())
 }
 
+/// What MONITOR shows for `cmd`: its arguments as sent (`argv`), or a
+/// reconstruction when they can't be shown (see [`shown_argv`]).
+pub(crate) fn monitor_argv(argv: Option<&crate::resp::RawArgv>, cmd: &Command) -> Vec<Bytes> {
+    shown_argv(argv, cmd).unwrap_or_else(|| crate::slowlog::command_to_monitor_argv(cmd))
+}
+
 async fn execute_command(
     cmd: Command,
     router: &Router,

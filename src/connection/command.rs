@@ -108,8 +108,7 @@ pub(super) async fn execute_command_inner(
             .get(&client_id)
             .map(|c| c.addr.to_string())
             .unwrap_or_default();
-        let monitor_argv = shown_argv(raw_argv.as_ref(), &cmd)
-            .unwrap_or_else(|| crate::slowlog::command_to_monitor_argv(&cmd));
+        let monitor_argv = monitor_argv(raw_argv.as_ref(), &cmd);
         broadcast_monitor(router.port, &addr_s, &monitor_argv);
     }
     // Also feeds LATENCY HISTOGRAM, all in thread-local state.

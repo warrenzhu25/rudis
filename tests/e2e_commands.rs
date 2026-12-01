@@ -15627,3 +15627,60 @@ fn test_monitor_and_slowlog_show_the_arguments_as_sent_e2e() {
     drop(c);
     shutdown_and_wait(port, &mut srv);
 }
+
+/// MONITOR shows the commands a script runs with the arguments the script
+/// passed: it rebuilt them from the parsed command, which lost most of them
+/// (`redis.call('XADD', 's', '*', 'a', '1')` showed as `[0 lua] "xadd"`).
+#[test]
+fn test_monitor_shows_script_calls_with_their_arguments_e2e() {
+    let port = 18686u16;
+    let port_s = port.to_string();
+    let mut srv = spawn_rudis_listening(
+        &[
+            "--port",
+            &port_s,
+            "--threads",
+            "2",
+            "--no-pin",
+            "--aof",
+            "false",
+        ],
+        port,
+    );
+    let connect = || {
+        let c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c
+    };
+    let mut c = connect();
+    let mut mon = connect();
+    assert_eq!(resp_cmd(&mut mon, &["MONITOR"]), "+OK\r\n");
+    let script = "redis.call('XADD', KEYS[1], '*', 'a', '1'); \
+                  redis.pcall('ZADD', KEYS[2], '1', 'a', '2', 'b'); \
+                  return redis.call('LRANGE', KEYS[3], '0', '-1')";
+    let _ = resp_cmd(&mut c, &["EVAL", script, "3", "{t}s", "{t}z", "{t}l"]);
+    let _ = resp_cmd(&mut c, &["ECHO", "monitor-done"]);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut seen = String::new();
+    while !seen.contains("monitor-done") {
+        assert!(std::time::Instant::now() < deadline, "monitor saw: {seen}");
+        let mut b = [0u8; 4096];
+        if let Ok(n) = mon.read(&mut b) {
+            seen.push_str(&String::from_utf8_lossy(&b[..n]));
+        }
+    }
+    for want in [
+        r#"lua] "XADD" "{t}s" "*" "a" "1""#,
+        r#"lua] "ZADD" "{t}z" "1" "a" "2" "b""#,
+        r#"lua] "LRANGE" "{t}l" "0" "-1""#,
+    ] {
+        assert!(
+            seen.contains(&format!("{want}\r\n")),
+            "monitor should show {want:?}, saw: {seen}"
+        );
+    }
+    drop(mon);
+    drop(c);
+    shutdown_and_wait(port, &mut srv);
+}
