@@ -154,11 +154,14 @@ pub(super) async fn exec_replicaof(
                     mport,
                     client_id
                 );
-                crate::replication::start_replica_sync(
+                // Inside MULTI, the link starts after EXEC (as in Redis), so
+                // the transaction still sees it down.
+                crate::replication::start_replica_sync_then(
                     router.base_port,
                     host_str,
                     mport,
                     router.clone(),
+                    |start| crate::connection::after_exec(client_id, start),
                 );
                 out.extend_from_slice(b"+OK\r\n");
             }

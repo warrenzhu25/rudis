@@ -471,6 +471,23 @@ pub fn in_tx(client_id: u64) -> bool {
     client_id != 0 && TX_CLIENTS.with(|t| t.borrow().contains(&client_id))
 }
 
+thread_local! {
+    /// Work held for the end of a client's running EXEC (see [`after_exec`]).
+    static AFTER_EXEC: std::cell::RefCell<Vec<(u64, Box<dyn FnOnce()>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` when the EXEC `client_id` is running ends, or now if it runs
+/// none: where Redis would act on its event loop's next turn, after the
+/// transaction (REPLICAOF's link to the master).
+pub(crate) fn after_exec(client_id: u64, f: Box<dyn FnOnce()>) {
+    if in_tx(client_id) {
+        AFTER_EXEC.with(|a| a.borrow_mut().push((client_id, f)));
+    } else {
+        f();
+    }
+}
+
 fn enter_tx(client_id: u64) {
     TX_CLIENTS.with(|t| t.borrow_mut().push(client_id));
 }
@@ -514,6 +531,17 @@ impl Drop for ExecCleanup<'_> {
         }
         if let Some(hub_arc) = self.hub.take() {
             resume_blocked_serving(self.router, &hub_arc);
+        }
+        let held: Vec<_> = AFTER_EXEC.with(|a| {
+            let mut a = a.borrow_mut();
+            let (mine, rest) = std::mem::take(&mut *a)
+                .into_iter()
+                .partition(|(c, _)| *c == self.client_id);
+            *a = rest;
+            mine
+        });
+        for (_, f) in held {
+            f();
         }
     }
 }
