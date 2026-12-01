@@ -6537,3 +6537,225 @@ fn test_atomic_slot_migration_dumps_in_steps_under_writes_e2e() {
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+/// A single shard (one master holding every slot, two replicas) started
+/// with `cluster-replica-votes`; returns the guards, data dirs and node ids
+/// (master first).
+fn single_shard_group(
+    ports: [u16; 3],
+    votes: &str,
+) -> (Vec<ServerGuard>, Vec<String>, Vec<String>) {
+    let dirs: Vec<String> = ports
+        .iter()
+        .map(|p| {
+            let d = std::env::temp_dir().join(format!("rudis_ha1_{}_{}", p, std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d.to_str().unwrap().to_string()
+        })
+        .collect();
+    let srvs: Vec<ServerGuard> = ports
+        .iter()
+        .zip(&dirs)
+        .map(|(&p, dir)| {
+            ServerGuard(spawn_rudis_listening(
+                &[
+                    "--port",
+                    &p.to_string(),
+                    "--dir",
+                    dir,
+                    "--cluster-enabled",
+                    "yes",
+                    "--cluster-node-timeout",
+                    "1000",
+                    "--cluster-replica-votes",
+                    votes,
+                    "--threads",
+                    "1",
+                    "--no-pin",
+                ],
+                p,
+            ))
+        })
+        .collect();
+    let cmd = |p: u16, args: &[&str]| resp_cmd(&mut connect_ready(p), args);
+    let bulk = |r: String| r.lines().nth(1).unwrap_or_default().to_string();
+    let [a, b, c] = ports;
+    assert_eq!(
+        cmd(a, &["CLUSTER", "ADDSLOTSRANGE", "0", "16383"]),
+        "+OK\r\n"
+    );
+    for p in [b, c] {
+        assert_eq!(
+            cmd(a, &["CLUSTER", "MEET", "127.0.0.1", &p.to_string()]),
+            "+OK\r\n"
+        );
+    }
+    let ids: Vec<String> = ports
+        .iter()
+        .map(|&p| bulk(cmd(p, &["CLUSTER", "MYID"])))
+        .collect();
+    // Every node knows every other (the replicas learn each other through
+    // the master's gossip) before anything fails.
+    ha_wait(20, "the nodes never all learned each other", &|| {
+        ports.iter().all(|&p| {
+            let nodes = cmd(p, &["CLUSTER", "NODES"]);
+            ids.iter().all(|id| nodes.contains(id.as_str()))
+        })
+    });
+    for p in [b, c] {
+        assert_eq!(cmd(p, &["CLUSTER", "REPLICATE", &ids[0]]), "+OK\r\n");
+    }
+    ha_wait(20, "replicas never synced", &|| {
+        [b, c]
+            .iter()
+            .all(|&p| cmd(p, &["INFO", "replication"]).contains("master_link_status:up"))
+    });
+    (srvs, dirs, ids)
+}
+
+fn ha_wait(secs: u64, what: &str, f: &dyn Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    while !f() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn ha_signal(pid: u32, sig: &str) {
+    let ok = std::process::Command::new("kill")
+        .args([sig, &pid.to_string()])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "kill {sig}");
+    if sig == "-STOP" {
+        wait_stopped(pid);
+    }
+}
+
+/// With `cluster-replica-votes yes`, a single shard (one master, two
+/// replicas, no other node) fails over by itself: the replicas vote, as
+/// Sentinel would, and one of them takes every slot when the master stops
+/// answering. The old master comes back as a replica of the winner; there
+/// is never a second master serving slots. Redis Cluster only lets masters
+/// vote, so one master alone can never be replaced.
+#[test]
+fn test_single_shard_fails_over_with_replica_votes_e2e() {
+    let ports = [18641u16, 18643, 18645];
+    let (srvs, dirs, ids) = single_shard_group(ports, "yes");
+    let [a, b, c] = ports;
+    let cmd = |p: u16, args: &[&str]| resp_cmd(&mut connect_ready(p), args);
+    assert_eq!(cmd(a, &["SET", "k", "v"]), "+OK\r\n");
+    assert_eq!(cmd(a, &["WAIT", "2", "5000"]), ":2\r\n");
+
+    let a_pid = srvs[0].id();
+    ha_signal(a_pid, "-STOP");
+    // One replica takes the slots; the other follows it.
+    let serving = |p: u16| cmd(p, &["CLUSTER", "SLOTS"]);
+    let mut winner = 0u16;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while winner == 0 {
+        for (p, id) in [(b, &ids[1]), (c, &ids[2])] {
+            if [b, c].iter().all(|&q| serving(q).contains(id.as_str()))
+                && cmd(p, &["ROLE"]).contains("master")
+            {
+                winner = p;
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            ha_signal(a_pid, "-CONT");
+            panic!(
+                "no failover: b {} / c {}",
+                cmd(b, &["CLUSTER", "NODES"]),
+                cmd(c, &["CLUSTER", "NODES"])
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let loser = if winner == b { c } else { b };
+    // It serves the data the old master had (acknowledged by both
+    // replicas) and takes writes.
+    ha_wait(5, "the winner never served", &|| {
+        cmd(winner, &["GET", "k"]) == "$1\r\nv\r\n"
+    });
+    assert_eq!(cmd(winner, &["SET", "k2", "v2"]), "+OK\r\n");
+    ha_wait(20, "the other replica never followed the winner", &|| {
+        let info = cmd(loser, &["INFO", "replication"]);
+        info.contains(&format!("master_port:{winner}")) && info.contains("master_link_status:up")
+    });
+
+    // The old master comes back as a replica, and serves no slot.
+    ha_signal(a_pid, "-CONT");
+    ha_wait(20, "the old master never stepped down", &|| {
+        cmd(a, &["ROLE"]).contains("slave") && cmd(a, &["GET", "k2"]).contains("MOVED")
+    });
+    // Every node sees exactly one master serving the slots: the winner.
+    let winner_id = if winner == b { &ids[1] } else { &ids[2] };
+    for p in ports {
+        let nodes = cmd(p, &["CLUSTER", "NODES"]);
+        let serving: Vec<&str> = nodes
+            .lines()
+            .filter(|l| l.contains("master") && l.ends_with("0-16383"))
+            .collect();
+        assert!(
+            serving.len() == 1 && serving[0].starts_with(winner_id.as_str()),
+            "{p}: {nodes}"
+        );
+    }
+    drop(srvs);
+    for d in &dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// With `cluster-replica-votes yes`, a single-shard master that can reach
+/// neither replica (a majority of the three nodes is out of its reach)
+/// stops serving within the node timeout, so it takes no write the other
+/// side would lose when it promotes a replica; it serves again once a
+/// replica is back.
+#[test]
+fn test_single_shard_master_cut_off_from_its_replicas_stops_serving_e2e() {
+    let ports = [18647u16, 18649, 18653];
+    let (srvs, dirs, _ids) = single_shard_group(ports, "yes");
+    let a = ports[0];
+    let cmd = |p: u16, args: &[&str]| resp_cmd(&mut connect_ready(p), args);
+    assert_eq!(cmd(a, &["SET", "k", "v"]), "+OK\r\n");
+    let (b_pid, c_pid) = (srvs[1].id(), srvs[2].id());
+    ha_signal(b_pid, "-STOP");
+    ha_signal(c_pid, "-STOP");
+    ha_wait(10, "the master kept serving without a majority", &|| {
+        cmd(a, &["SET", "k", "w"]).starts_with("-CLUSTERDOWN")
+    });
+    ha_signal(b_pid, "-CONT");
+    ha_signal(c_pid, "-CONT");
+    ha_wait(20, "the master never served again", &|| {
+        cmd(a, &["SET", "k", "x"]) == "+OK\r\n" || cmd(a, &["ROLE"]).contains("slave")
+    });
+    drop(srvs);
+    for d in &dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// Without `cluster-replica-votes` (the default, Redis's rule) a single
+/// shard does not fail over: its replicas have no vote and there is no
+/// other master to give one.
+#[test]
+fn test_single_shard_without_replica_votes_does_not_fail_over_e2e() {
+    let ports = [18655u16, 18657, 18659];
+    let (srvs, dirs, ids) = single_shard_group(ports, "no");
+    let [_, b, c] = ports;
+    let cmd = |p: u16, args: &[&str]| resp_cmd(&mut connect_ready(p), args);
+    let a_pid = srvs[0].id();
+    ha_signal(a_pid, "-STOP");
+    thread::sleep(Duration::from_secs(6));
+    for p in [b, c] {
+        assert!(cmd(p, &["ROLE"]).contains("slave"), "{p} took over");
+        assert!(cmd(p, &["CLUSTER", "SLOTS"]).contains(&ids[0]));
+    }
+    ha_signal(a_pid, "-CONT");
+    drop(srvs);
+    for d in &dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

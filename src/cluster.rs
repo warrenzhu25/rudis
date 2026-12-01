@@ -313,6 +313,12 @@ pub struct ClusterHub {
     /// than node timeout x this (plus the replication ping period) doesn't
     /// run for election, as in Redis; 0 lets any replica run.
     pub replica_validity_factor: AtomicU64,
+    /// `cluster-replica-votes` (default no, as in Redis): while fewer than
+    /// 3 masters serve slots, every node votes, reports failures and counts
+    /// toward the majority a master needs to keep serving (see
+    /// `replicas_vote`), so a single shard of a master and its replicas
+    /// fails over by itself, with no Sentinel.
+    pub replica_votes: AtomicBool,
     /// When we last logged why we can't fail over (ms), so a reason that
     /// holds every cluster tick is logged every 10 s, as Redis does.
     cant_failover_logged_ms: AtomicU64,
@@ -465,6 +471,7 @@ impl ClusterHub {
             require_full_coverage: AtomicBool::new(true),
             allow_replica_migration: AtomicBool::new(true),
             replica_validity_factor: AtomicU64::new(10),
+            replica_votes: AtomicBool::new(false),
             cant_failover_logged_ms: AtomicU64::new(0),
             broadcast_state: std::sync::atomic::AtomicU8::new(0),
             coverage_down: AtomicBool::new(false),
@@ -3167,25 +3174,32 @@ impl ClusterHub {
         let req_epoch = self.current_epoch.load(Ordering::SeqCst).max(master_epoch) + 1;
         self.current_epoch.fetch_max(req_epoch, Ordering::SeqCst);
 
-        // The masters serving slots vote, the failed one included in the
-        // count: winning takes a majority of them. A replica gets no vote
-        // of its own (it used to count itself, so with 3 masters one ACK
-        // was enough).
-        let (masters, total_masters): (Vec<(String, u16)>, usize) = {
+        // The voters vote, the failed master included in the count:
+        // winning takes a majority of them. As in Redis they are the
+        // masters serving slots, and a replica gets no vote of its own (it
+        // used to count itself, so with 3 masters one ACK was enough).
+        // With `replicas_vote` every node is a voter, this one too: it
+        // votes for itself (and so for no rival in this epoch).
+        let (masters, total_masters, self_vote): (Vec<(String, u16)>, usize, bool) = {
             let nodes = self.nodes.read();
-            let serving = || {
+            let rv = self.replicas_vote(false, &nodes);
+            let voters = || {
                 nodes
                     .values()
-                    .filter(|n| n.is_master() && (!n.slots.is_empty() || n.id == master_id))
+                    .filter(|n| n.id == master_id || is_voter(n, rv))
             };
-            let alive = serving()
+            let alive = voters()
                 .filter(|n| n.fail != FailState::Fail && n.id != master_id)
                 .map(|n| (n.ip.clone(), n.cport))
                 .collect();
-            (alive, serving().count())
+            (alive, voters().count() + usize::from(rv), rv)
         };
 
         let mut votes = 0;
+        if self_vote && self.last_vote_epoch.load(Ordering::SeqCst) < req_epoch {
+            self.last_vote_epoch.store(req_epoch, Ordering::SeqCst);
+            votes += 1;
+        }
 
         for (ip, cport) in &masters {
             if let Some(parsed) = peer_addr(ip, *cport)
@@ -3193,11 +3207,14 @@ impl ClusterHub {
             {
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
+                // Our offset of the master's data last: a replica voting
+                // refuses a candidate that holds less of it than itself.
                 let req = format!(
-                    "FAILOVER_AUTH_REQUEST {} {} {}\r\n",
+                    "FAILOVER_AUTH_REQUEST {} {} {} {}\r\n",
                     self.my_id(),
                     req_epoch,
-                    master_id
+                    master_id,
+                    offset
                 );
                 if stream.write_all(req.as_bytes()).is_ok() {
                     let mut buf = [0u8; 128];
@@ -3275,6 +3292,9 @@ impl ClusterHub {
                 my_id, req_epoch, slots_repr
             );
             self.broadcast_to_peers(&announce);
+            // Serving the slots now: the cluster is ok here at once, as in
+            // Redis, not at the next tick (keys got CLUSTERDOWN meanwhile).
+            update_cluster_state(self, now_ms());
         } else {
             // Lost (another replica of the same master got the votes of
             // this epoch): back off a random while before running again,
@@ -4256,8 +4276,17 @@ fn handle_cluster_bus_line_from(
             // tie the master's, which keeps the slots on a tie).
             let current = hub.current_epoch.load(Ordering::SeqCst);
             let epoch_ok = req_epoch >= current && req_epoch > master_epoch;
+            // With `replicas_vote` a replica votes too, but not for a
+            // candidate holding less of the master's data than itself (the
+            // most up to date replica wins, losing the fewest writes).
+            let may_vote = is_master || {
+                let me_serves = false;
+                let rv = hub.replicas_vote(me_serves, &hub.nodes.read());
+                let candidate_offset = parts.get(4).and_then(|o| o.parse::<u64>().ok());
+                rv && candidate_offset.is_some_and(|o| o >= hub.my_repl_offset())
+            };
 
-            if is_master && req_epoch > last_vote && master_is_down && epoch_ok {
+            if may_vote && req_epoch > last_vote && master_is_down && epoch_ok {
                 hub.last_vote_epoch.store(req_epoch, Ordering::SeqCst);
                 hub.current_epoch.fetch_max(req_epoch, Ordering::SeqCst);
                 Some(format!(
@@ -4309,33 +4338,68 @@ fn random_below(n: u64) -> u64 {
     h.finish() % n.max(1)
 }
 
-/// Masters that must agree before a node is FAIL: a majority of the
-/// masters serving slots, `me` included when this node is one. (Read
-/// before taking `nodes`: never take `my_slots` under it.)
-fn failure_quorum(me_serves: bool, nodes: &HashMap<String, ClusterNodeInfo>) -> usize {
-    let me = usize::from(me_serves);
-    let masters = nodes
+/// Masters serving slots, `me` included when this node is one.
+fn masters_serving(me_serves: bool, nodes: &HashMap<String, ClusterNodeInfo>) -> usize {
+    nodes
         .values()
         .filter(|n| n.is_master() && !n.slots.is_empty())
         .count()
+        + usize::from(me_serves)
+}
+
+impl ClusterHub {
+    /// Whether every node is a voter here: `cluster-replica-votes` is on
+    /// and fewer than 3 masters serve slots. Otherwise, as in Redis, only
+    /// the masters serving slots vote, report failures and make up the
+    /// majority a master needs to keep serving. (Not for 3 or more
+    /// masters: with every node voting, a split between the masters and
+    /// their replicas would leave neither side a majority.)
+    fn replicas_vote(&self, me_serves: bool, nodes: &HashMap<String, ClusterNodeInfo>) -> bool {
+        self.replica_votes.load(Ordering::Relaxed) && masters_serving(me_serves, nodes) < 3
+    }
+}
+
+/// Whether `n` votes, reports failures and counts toward a majority (see
+/// `ClusterHub::replicas_vote`).
+fn is_voter(n: &ClusterNodeInfo, replicas_vote: bool) -> bool {
+    replicas_vote || (n.is_master() && !n.slots.is_empty())
+}
+
+/// Voters that must agree before a node is FAIL: a majority of the voters,
+/// this node included when it is one. (Read before taking `nodes`: never
+/// take `my_slots` under it.)
+fn failure_quorum(
+    me_serves: bool,
+    replicas_vote: bool,
+    nodes: &HashMap<String, ClusterNodeInfo>,
+) -> usize {
+    let me = usize::from(me_serves || replicas_vote);
+    let voters = nodes
+        .values()
+        .filter(|n| is_voter(n, replicas_vote))
+        .count()
         + me;
-    masters / 2 + 1
+    voters / 2 + 1
 }
 
 /// A PING to `id` got no PONG. Past the node timeout the peer is PFAIL;
 /// once a quorum of masters reports it (our own view counts if we are a
 /// master), it is FAIL and the verdict is broadcast.
-fn note_unreachable(hub: &ClusterHub, id: &str, now: u64, quorum: usize) {
+fn note_unreachable(hub: &ClusterHub, id: &str, now: u64, quorum: usize, replicas_vote: bool) {
     let reports = {
         let nodes = hub.nodes.read();
         let reporters = hub.pfail_reports.read();
         reporters.get(id).map_or(0, |r| {
             r.iter()
-                .filter(|from| nodes.get(*from).is_some_and(|n| n.is_master()))
+                .filter(|from| {
+                    nodes
+                        .get(*from)
+                        .is_some_and(|n| replicas_vote || n.is_master())
+                })
                 .count()
         })
     };
-    let me = usize::from(*hub.role.read() == "master");
+    let me = usize::from(replicas_vote || *hub.role.read() == "master");
     let mut broadcast = false;
     if let Some(node) = hub.nodes.write().get_mut(id) {
         let timeout = hub.node_timeout_ms.load(Ordering::Relaxed);
@@ -4367,10 +4431,9 @@ fn update_cluster_state(hub: &ClusterHub, now: u64) {
     let me_serves = *hub.role.read() == "master" && !hub.my_slots.read().is_empty();
     let minority = me_serves && {
         let nodes = hub.nodes.read();
-        let masters = nodes
-            .values()
-            .filter(|n| n.is_master() && !n.slots.is_empty());
-        let (size, reachable) = masters.fold((1usize, 1usize), |(size, reach), n| {
+        let rv = hub.replicas_vote(me_serves, &nodes);
+        let voters = nodes.values().filter(|n| is_voter(n, rv));
+        let (size, reachable) = voters.fold((1usize, 1usize), |(size, reach), n| {
             (size + 1, reach + usize::from(n.fail == FailState::Ok))
         });
         reachable < size / 2 + 1
@@ -4418,13 +4481,14 @@ fn cluster_bus_tick(hub: &Arc<ClusterHub>) {
         .as_millis() as u64;
 
     let me_serves = *hub.role.read() == "master" && !hub.my_slots.read().is_empty();
-    let (peers, quorum): (Vec<(String, String, u16, u16)>, usize) = {
+    let (peers, quorum, replicas_vote): (Vec<(String, String, u16, u16)>, usize, bool) = {
         let nodes = hub.nodes.read();
         let p = nodes
             .values()
             .map(|n| (n.id.clone(), n.ip.clone(), n.port, n.cport))
             .collect();
-        (p, failure_quorum(me_serves, &nodes))
+        let rv = hub.replicas_vote(me_serves, &nodes);
+        (p, failure_quorum(me_serves, rv, &nodes), rv)
     };
 
     // Prepare gossip payload of all known nodes
@@ -4495,7 +4559,7 @@ fn cluster_bus_tick(hub: &Arc<ClusterHub>) {
                     reports.remove(&hub.my_id());
                 }
             } else {
-                note_unreachable(hub, id, now, quorum);
+                note_unreachable(hub, id, now, quorum, replicas_vote);
             }
         }
     }
@@ -5245,7 +5309,7 @@ mod tests {
             let id = id.repeat(40);
             handle_cluster_bus_line(&format!("MEET 127.0.0.1 7951 {id} 0"), &hub);
             hub.nodes.write().get_mut(&id).unwrap().pong_recv = now - silent;
-            note_unreachable(&hub, &id, now, 99);
+            note_unreachable(&hub, &id, now, 99, false);
         }
         assert_eq!(hub.nodes.read()[&"a".repeat(40)].fail, FailState::PFail);
         assert_eq!(hub.nodes.read()[&"b".repeat(40)].fail, FailState::Ok);
@@ -5979,7 +6043,7 @@ mod tests {
         }
 
         // Masters serving slots: hub(7000) + node2 + node3 = 3, quorum 2.
-        let quorum = failure_quorum(true, &hub.nodes.read());
+        let quorum = failure_quorum(true, false, &hub.nodes.read());
         assert_eq!(quorum, 2);
         let node2_line = |hub: &ClusterHub| {
             hub.cluster_nodes()
@@ -5991,7 +6055,7 @@ mod tests {
 
         // 1. Silent past the node timeout, our view alone: PFAIL, and it
         // keeps its role (and slots).
-        note_unreachable(&hub, &node2_id, now, quorum);
+        note_unreachable(&hub, &node2_id, now, quorum, false);
         assert!(
             node2_line(&hub).contains(" master,fail? "),
             "{}",
@@ -6019,7 +6083,7 @@ mod tests {
             .entry(node2_id.clone())
             .or_default()
             .insert(replica_id.clone());
-        note_unreachable(&hub, &node2_id, now, quorum);
+        note_unreachable(&hub, &node2_id, now, quorum, false);
         assert_eq!(hub.nodes.read()[&node2_id].fail, FailState::PFail);
 
         // 3. Node 3 (a master) gossips that it can't reach node 2 either:
@@ -6031,7 +6095,7 @@ mod tests {
             &hub,
         );
         assert!(hub.pfail_reports.read()[&node2_id].contains(&node3_id));
-        note_unreachable(&hub, &node2_id, now, quorum);
+        note_unreachable(&hub, &node2_id, now, quorum, false);
         assert!(
             node2_line(&hub).contains(" master,fail "),
             "{}",
@@ -6140,6 +6204,79 @@ mod tests {
         assert!(ask(6).starts_with("+FAILOVER_AUTH_ACK"));
         // And not twice for one epoch.
         assert!(ask(6).starts_with("-ERR"));
+    }
+
+    /// `cluster-replica-votes`: every node is a voter, but only while fewer
+    /// than 3 masters serve slots; the failure quorum then counts them all.
+    #[test]
+    fn test_replicas_vote_only_with_the_setting_and_fewer_than_3_masters() {
+        let hub = Arc::new(ClusterHub::new(7182));
+        *hub.role.write() = "slave".to_string();
+        hub.my_slots.write().clear();
+        let (m, r) = ("a".repeat(40), "b".repeat(40));
+        handle_cluster_bus_line(
+            &format!(
+                "PING {} 1 master GOSSIP {m},127.0.0.1,7001,17001,master,1;{r},127.0.0.1,7002,17002,slave,1",
+                "z".repeat(40)
+            ),
+            &hub,
+        );
+        handle_cluster_bus_line(&format!("PING {m} 1 master 0-16383"), &hub);
+        let nodes = || hub.nodes.read().clone();
+        let z = "z".repeat(40);
+        hub.nodes.write().remove(&z);
+        assert!(!hub.replicas_vote(false, &nodes()), "off by default");
+        assert_eq!(failure_quorum(false, false, &nodes()), 1);
+        hub.replica_votes.store(true, Ordering::Relaxed);
+        assert!(hub.replicas_vote(false, &nodes()));
+        // The master, the other replica and us: 2 of 3.
+        assert_eq!(failure_quorum(false, true, &nodes()), 2);
+        // Three masters serving slots: Redis's rule again.
+        for (id, port, slots) in [("c", 7003, "0-1"), ("d", 7004, "2-3")] {
+            let id = id.repeat(40);
+            handle_cluster_bus_line(
+                &format!("PING {z} 1 master GOSSIP {id},127.0.0.1,{port},1{port},master,1"),
+                &hub,
+            );
+            handle_cluster_bus_line(&format!("PING {id} 2 master {slots}"), &hub);
+        }
+        hub.nodes.write().remove(&z);
+        assert!(!hub.replicas_vote(false, &nodes()));
+    }
+
+    /// With `cluster-replica-votes` a replica grants votes like a master
+    /// (one per epoch, for a failed master), but only to a candidate that
+    /// says how much of the master's data it holds, at least as much as
+    /// this replica.
+    #[test]
+    fn test_replica_votes_for_a_candidate_holding_as_much_data() {
+        let hub = Arc::new(ClusterHub::new(7183));
+        *hub.role.write() = "slave".to_string();
+        hub.my_slots.write().clear();
+        let (m, c) = ("a".repeat(40), "b".repeat(40));
+        handle_cluster_bus_line(
+            &format!(
+                "PING {} 1 master GOSSIP {m},127.0.0.1,7001,17001,master,1;{c},127.0.0.1,7002,17002,slave,1",
+                "z".repeat(40)
+            ),
+            &hub,
+        );
+        handle_cluster_bus_line(&format!("PING {m} 1 master 0-16383"), &hub);
+        hub.nodes.write().remove(&"z".repeat(40));
+        hub.nodes.write().get_mut(&m).unwrap().fail = FailState::Fail;
+        let ask = |req: &str| handle_cluster_bus_line(req, &hub).unwrap_or_default();
+        let offset = hub.my_repl_offset();
+        // Off: a replica has no vote.
+        assert!(ask(&format!("FAILOVER_AUTH_REQUEST {c} 2 {m} {offset}")).starts_with("-ERR"));
+        hub.replica_votes.store(true, Ordering::Relaxed);
+        // A candidate that doesn't say its offset: no vote.
+        assert!(ask(&format!("FAILOVER_AUTH_REQUEST {c} 2 {m}")).starts_with("-ERR"));
+        assert!(
+            ask(&format!("FAILOVER_AUTH_REQUEST {c} 2 {m} {offset}"))
+                .starts_with("+FAILOVER_AUTH_ACK")
+        );
+        // One vote per epoch.
+        assert!(ask(&format!("FAILOVER_AUTH_REQUEST {c} 2 {m} {offset}")).starts_with("-ERR"));
     }
 
     /// CLUSTER SLOTS leaves failed replicas out, as Redis.
