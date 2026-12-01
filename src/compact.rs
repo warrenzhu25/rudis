@@ -1181,10 +1181,20 @@ impl From<&Bytes> for CompactStr {
     }
 }
 
+/// Values at least this long are kept as `CompactStr::Shared(Box::new(b))`
+/// in `From<Bytes>`, skipping a full malloc + memcpy on SET. Small values
+/// still copy into an exact-size `CompactStr` so they don't pin a shared
+/// read buffer or pay the 32 B `Box<Bytes>` overhead.
+const ZERO_COPY_FROM_BYTES_MIN: usize = 32 * 1024;
+
 impl From<Bytes> for CompactStr {
     #[inline]
     fn from(b: Bytes) -> Self {
-        CompactStr::new(&b)
+        if b.len() >= ZERO_COPY_FROM_BYTES_MIN {
+            CompactStr::Shared(Box::new(b))
+        } else {
+            CompactStr::new(&b)
+        }
     }
 }
 
@@ -1481,6 +1491,17 @@ mod tests {
         let packed = CompactStr::new(&[3u8; 100]);
         assert!(packed.is_heap_packed());
         assert_eq!(&Bytes::from(packed)[..], &[3u8; 100][..]);
+        // Large owned Bytes (>= ZERO_COPY_FROM_BYTES_MIN) stay zero-copy Shared.
+        let large_bytes = Bytes::from(vec![0xABu8; ZERO_COPY_FROM_BYTES_MIN]);
+        let large_ptr = large_bytes.as_ptr();
+        let large_cs = CompactStr::from(large_bytes);
+        assert_eq!(large_cs.view().as_ptr(), large_ptr);
+        assert_eq!(large_cs.to_bytes().as_ptr(), large_ptr);
+        // Smaller owned Bytes still copy into an exact-size allocation.
+        let small_bytes = Bytes::from(vec![0xCDu8; 1024]);
+        let small_ptr = small_bytes.as_ptr();
+        let small_cs = CompactStr::from(small_bytes);
+        assert_ne!(small_cs.view().as_ptr(), small_ptr);
     }
 
     #[test]
