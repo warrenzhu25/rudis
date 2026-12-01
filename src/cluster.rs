@@ -1471,9 +1471,12 @@ impl ClusterHub {
                 }
                 key = real_id;
             }
-            if let Some(node) = nodes.get_mut(key)
-                && let Some(role) = parts.get(3)
-            {
+            // From a node we no longer know (forgotten, or reset since the
+            // exchange started): ignored, as Redis ignores unknown senders.
+            let Some(node) = nodes.get_mut(key) else {
+                return true;
+            };
+            if let Some(role) = parts.get(3) {
                 node.flags = parse_flags(role).0;
                 apply_announce(node, &parts);
             }
@@ -5314,6 +5317,28 @@ mod tests {
             String::from_utf8_lossy(&out).contains(":7982\r\n"),
             "replica's shard-1 port listed"
         );
+    }
+
+    #[test]
+    fn test_pong_from_a_forgotten_node_changes_nothing() {
+        // A gossip exchange started before CLUSTER RESET (or FORGET) can
+        // answer after it: the reply is from a node we no longer know, and
+        // Redis ignores messages from unknown senders. Its epoch raised our
+        // current epoch (test_cluster_bus_gossip_failover_e2e saw a reset
+        // node at epoch 2, not 1) and it claimed slots.
+        let hub = ClusterHub::new(7203);
+        hub.my_slots.write().clear();
+        let peer = "p".repeat(40);
+        handle_cluster_bus_line(&format!("MEET 127.0.0.1 7204 {peer} 1 0-5460"), &hub);
+        hub.cluster_reset(true).unwrap();
+        let epoch = hub.current_epoch.load(Ordering::SeqCst);
+        assert!(hub.apply_pong(&peer, &format!("+PONG {peer} 7 master 0-5460 cepoch=7")));
+        assert_eq!(hub.current_epoch.load(Ordering::SeqCst), epoch);
+        assert!(hub.nodes.read().is_empty());
+        assert!(!hub.owns_slot(0));
+        let mut out = Vec::new();
+        hub.cluster_slots(&mut out, 1);
+        assert_eq!(out, b"*0\r\n", "the forgotten node's slots were claimed");
     }
 
     #[test]
