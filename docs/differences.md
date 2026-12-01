@@ -153,6 +153,9 @@ tests for them are skipped (`scripts/tcl_skips/unit/info.txt`).
 ### Cluster Slots Not Covered
 * As in Redis, `cluster-require-full-coverage yes` (the default) takes the node down while some slot is unassigned or held by a failed master no replica has taken over yet: every key gets `-CLUSTERDOWN The cluster is down`. With `no`, the node keeps serving the slots it owns and only the uncovered slots get `-CLUSTERDOWN Hash slot not served`. `CLUSTER INFO` reports the slot counts as Redis does (`cluster_slots_assigned`, `_ok`, `_pfail`, `_fail`). A master cut off from the majority of masters refuses its keys, as in Redis.
 
+### Replicas Voting (`cluster-replica-votes`, Rudis-only)
+* Redis Cluster lets only masters serving slots vote in failovers, decide failures and make up the majority a master needs to keep serving, so a single shard (one master and its replicas) can never fail over. With `cluster-replica-votes yes` (default `no`) and fewer than 3 masters serving slots, every node is a voter: replicas report failures, grant votes (one per epoch, only to a candidate holding at least as much of the master's data as themselves) and count toward the majority. A candidate votes for itself. With 3 or more masters Redis's rules apply whatever the setting. See operations.md for a single-shard setup.
+
 ---
 
 ### Atomic Slot Migration (`CLUSTER MIGRATION`)

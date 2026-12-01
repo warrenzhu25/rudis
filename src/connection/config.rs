@@ -414,6 +414,11 @@ pub fn apply_config_value(
                 .allow_replica_migration
                 .store(parse_config_bool(name, val_str)?, Ordering::Relaxed);
         }
+        "cluster-replica-votes" => {
+            crate::cluster::get_cluster_hub(base_port)
+                .replica_votes
+                .store(parse_config_bool(name, val_str)?, Ordering::Relaxed);
+        }
         "cluster-slot-stats-enabled" => crate::slot_stats::set(val_str)?,
         "cluster-require-full-coverage" => {
             crate::cluster::get_cluster_hub(base_port)
@@ -624,6 +629,14 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
         get_with!(|r| yes_no(
             crate::cluster::get_cluster_hub(r.base_port)
                 .allow_replica_migration
+                .load(Ordering::Relaxed)
+        )),
+    ),
+    (
+        "cluster-replica-votes",
+        get_with!(|r| yes_no(
+            crate::cluster::get_cluster_hub(r.base_port)
+                .replica_votes
                 .load(Ordering::Relaxed)
         )),
     ),

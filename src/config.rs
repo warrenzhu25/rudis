@@ -217,6 +217,7 @@ const REDIS_CONFIG_NAMES: &[&str] = &[
     "cluster-preferred-endpoint-type",
     "cluster-replica-no-failover",
     "cluster-replica-validity-factor",
+    "cluster-replica-votes",
     "cluster-require-full-coverage",
     "cluster-slave-no-failover",
     "cluster-slave-validity-factor",
@@ -1175,6 +1176,11 @@ pub fn rewrite_config_file(port: u16) -> Result<(), String> {
         directives.insert(
             "cluster-allow-replica-migration".to_string(),
             if migrate { "yes" } else { "no" }.to_string(),
+        );
+        let votes = cluster_hub.replica_votes.load(Ordering::Relaxed);
+        directives.insert(
+            "cluster-replica-votes".to_string(),
+            if votes { "yes" } else { "no" }.to_string(),
         );
         let full = cluster_hub.require_full_coverage.load(Ordering::Relaxed);
         directives.insert(

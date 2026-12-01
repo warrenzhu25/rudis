@@ -78,7 +78,26 @@ A script runs on its shard's thread until it returns. Past `busy-reply-threshold
   its replica, with no acknowledged write lost. `INFO replication`'s `master_failover_state`
   shows progress; `FAILOVER ABORT` cancels it, and without `FORCE` it aborts at the timeout.
 - **Promote a replica**: `REPLICAOF NO ONE` on it, then repoint clients and the other
-  replicas. There is no Sentinel: promotion is manual or done by your orchestrator.
+  replicas. There is no Sentinel: promotion is manual or done by your orchestrator, or use a
+  single-shard cluster with `cluster-replica-votes` (below) for automatic failover.
+- **Automatic failover without Sentinel** (Rudis-only): run one master and two or more replicas
+  in cluster mode, the master holding every slot, with `cluster-replica-votes yes` on every
+  node. The replicas then vote, so when the master stops answering for `cluster-node-timeout`
+  a majority of the nodes promotes the replica holding the most of its data, and a master that
+  can reach no majority stops serving (`-CLUSTERDOWN`) instead of taking writes that would be
+  lost. Three nodes survive one failure, five survive two. Setup (`redis-cli --cluster create`
+  refuses fewer than 3 masters):
+
+  ```
+  A:    CLUSTER ADDSLOTSRANGE 0 16383
+  A:    CLUSTER MEET <B-ip> <B-port> ; CLUSTER MEET <C-ip> <C-port>
+  B, C: CLUSTER REPLICATE <A's CLUSTER MYID>
+  all:  cluster-replica-votes yes   (config file, or CONFIG SET)
+  ```
+
+  Clients must be cluster-aware (they find the new master through `CLUSTER SLOTS` and `MOVED`).
+  Replication is asynchronous, so writes the old master acknowledged but no replica received
+  are lost at a failover, as with Sentinel; `min-replicas-to-write` / `WAIT` bound that.
 - In cluster mode, `CLUSTER FAILOVER` on a replica switches roles without losing
   acknowledged writes. Without `FORCE`, the master must be reachable.
 - **Write-heavy masters: raise the replica output buffer limit.** As in Redis, a master drops a
