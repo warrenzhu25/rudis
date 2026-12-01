@@ -1,6 +1,7 @@
 use crate::resp::*;
 
 pub(in crate::resp) fn parse_getex(args: Vec<Bytes>) -> Result<Option<Command>, String> {
+    const INVALID_EXPIRE: &str = "invalid expire time in 'getex' command";
     arity_min(&args, 2, "getex")?;
     let key = args[1].clone();
     let mut expire_in = None;
@@ -21,16 +22,11 @@ pub(in crate::resp) fn parse_getex(args: Vec<Bytes>) -> Result<Option<Command>, 
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis() as i64;
-                if !((i64::MIN / 1000)..=(i64::MAX / 1000)).contains(&sec)
-                    || (sec > 0 && (sec as i128 * 1000) > (i64::MAX - now_ms) as i128)
-                {
-                    return Err("invalid expire time in 'getex' command".to_string());
+                // 0 or less is refused, as in Redis (for all four forms).
+                if sec <= 0 || (sec as i128 * 1000) > (i64::MAX - now_ms) as i128 {
+                    return Err(INVALID_EXPIRE.to_string());
                 }
-                expire_in = Some(if sec <= 0 {
-                    Duration::ZERO
-                } else {
-                    Duration::from_secs(sec as u64)
-                });
+                expire_in = Some(Duration::from_secs(sec as u64));
                 i += 2;
             }
             "PX" => {
@@ -45,14 +41,10 @@ pub(in crate::resp) fn parse_getex(args: Vec<Bytes>) -> Result<Option<Command>, 
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis() as i64;
-                if ms > 0 && ms > i64::MAX - now_ms {
-                    return Err("invalid expire time in 'getex' command".to_string());
+                if ms <= 0 || ms > i64::MAX - now_ms {
+                    return Err(INVALID_EXPIRE.to_string());
                 }
-                expire_in = Some(if ms <= 0 {
-                    Duration::ZERO
-                } else {
-                    Duration::from_millis(ms as u64)
-                });
+                expire_in = Some(Duration::from_millis(ms as u64));
                 i += 2;
             }
             "EXAT" => {
@@ -63,8 +55,8 @@ pub(in crate::resp) fn parse_getex(args: Vec<Bytes>) -> Result<Option<Command>, 
                     .ok()
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
-                if !((i64::MIN / 1000)..=(i64::MAX / 1000)).contains(&ts) {
-                    return Err("invalid expire time in 'getex' command".to_string());
+                if ts <= 0 || ts > i64::MAX / 1000 {
+                    return Err(INVALID_EXPIRE.to_string());
                 }
                 let now_unix = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -86,6 +78,9 @@ pub(in crate::resp) fn parse_getex(args: Vec<Bytes>) -> Result<Option<Command>, 
                     .ok()
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(|| errors::NOT_INTEGER.to_string())?;
+                if ts_ms <= 0 {
+                    return Err(INVALID_EXPIRE.to_string());
+                }
                 let now_unix_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
