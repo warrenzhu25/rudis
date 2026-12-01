@@ -3977,6 +3977,56 @@ fn test_replicaof_unblocks_clients_blocked_on_writes_e2e() {
     shutdown_and_wait(bport, &mut b);
 }
 
+/// REPLICAOF inside MULTI starts the link to the master only after EXEC, as
+/// Redis does (its event loop's next turn): the rest of the transaction sees
+/// the link down. It used to start at once, so a transaction long enough for
+/// the sync to finish saw it up (TCL "SLAVEOF should start with link status
+/// down" failed on a loaded host).
+#[test]
+fn test_replicaof_in_multi_starts_the_link_after_exec_e2e() {
+    let (mport, rport) = (17116u16, 17117u16);
+    let (ms, rs) = (mport.to_string(), rport.to_string());
+    let mut m = spawn_rudis_listening(&["--port", &ms, "--threads", "2", "--no-pin"], mport);
+    let mut r = spawn_rudis_listening(&["--port", &rs, "--threads", "2", "--no-pin"], rport);
+    let mut c = TcpStream::connect(("127.0.0.1", rport)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    // DBSIZE asks every shard: each one is a wait inside the transaction,
+    // long enough in all for a sync with an empty master to finish.
+    let mut tx = format_resp_cmd(&["MULTI"]);
+    tx.extend(format_resp_cmd(&["REPLICAOF", "127.0.0.1", &ms]));
+    for _ in 0..2000 {
+        tx.extend(format_resp_cmd(&["DBSIZE"]));
+    }
+    tx.extend(format_resp_cmd(&["INFO", "replication"]));
+    tx.extend(format_resp_cmd(&["EXEC"]));
+    c.write_all(&tx).unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 65536];
+    while !String::from_utf8_lossy(&got).contains("master_link_status:") {
+        let n = c.read(&mut buf).unwrap();
+        assert!(n > 0, "connection closed");
+        got.extend_from_slice(&buf[..n]);
+    }
+    let got = String::from_utf8_lossy(&got).into_owned();
+    assert!(
+        got.contains("master_link_status:down"),
+        "the transaction saw the link up: {}",
+        &got[got.find("# Replication").unwrap_or(0)..]
+    );
+    // And the link does come up after EXEC.
+    let mut c2 = TcpStream::connect(("127.0.0.1", rport)).unwrap();
+    c2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !resp_cmd(&mut c2, &["INFO", "replication"]).contains("master_link_status:up") {
+        assert!(std::time::Instant::now() < deadline, "link never came up");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(resp_cmd(&mut c2, &["REPLICAOF", "NO", "ONE"]), "+OK\r\n");
+    drop((c, c2));
+    shutdown_and_wait(mport, &mut m);
+    shutdown_and_wait(rport, &mut r);
+}
+
 #[test]
 fn test_multi_db_persistence_and_replication_e2e() {
     let (mport, rport) = (17114u16, 17115u16);

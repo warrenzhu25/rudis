@@ -4379,6 +4379,19 @@ pub fn start_replica_sync(
     master_port: u16,
     router: crate::router::Router,
 ) {
+    start_replica_sync_then(port, master_host, master_port, router, |start| start());
+}
+
+/// [`start_replica_sync`], but the link to the master starts when `defer`
+/// calls the closure it gets (the role changes at once). REPLICAOF inside
+/// MULTI starts it after EXEC, as Redis does.
+pub fn start_replica_sync_then(
+    port: u16,
+    master_host: String,
+    master_port: u16,
+    router: crate::router::Router,
+    defer: impl FnOnce(Box<dyn FnOnce()>),
+) {
     let hub = get_replication_hub(port);
     hub.stop_sync();
 
@@ -4449,6 +4462,31 @@ pub fn start_replica_sync(
     let prev_exit = hub.worker_exit.lock().replace(exit_rx);
 
     let hub_clone = hub.clone();
+    defer(Box::new(move || {
+        start_replica_worker(
+            port,
+            master_host,
+            master_port,
+            router,
+            hub_clone,
+            cancel_rx,
+            prev_exit,
+            exit_tx,
+        )
+    }));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_replica_worker(
+    port: u16,
+    master_host: String,
+    master_port: u16,
+    router: crate::router::Router,
+    hub_clone: std::sync::Arc<ReplicationHub>,
+    cancel_rx: flume::Receiver<()>,
+    prev_exit: Option<flume::Receiver<()>>,
+    exit_tx: flume::Sender<()>,
+) {
     monoio::spawn(async move {
         // The previous worker (stopped above) may still be applying a
         // command or updating the offset; the PSYNC offset must be read
