@@ -1393,12 +1393,160 @@ fn validate_config_set_value(router: &Router, name: &str, val: &str) -> Result<(
     }
 }
 
+/// Redis parameters rudis has no setting for (from Redis 7.4's config.c and
+/// the Redis 8 test suite): CONFIG SET accepts them and ignores the value,
+/// so clients and scripts written for Redis keep working. A name neither
+/// here nor in CONFIG GET's tables is refused, as Redis refuses it. Sorted.
+static REDIS_ONLY_CONFIGS: &[&str] = &[
+    "active-defrag-cycle-max",
+    "active-defrag-cycle-min",
+    "active-defrag-ignore-bytes",
+    "active-defrag-max-scan-fields",
+    "active-defrag-threshold-lower",
+    "active-defrag-threshold-upper",
+    "active-expire-effort",
+    "activedefrag",
+    "activerehashing",
+    "always-show-logo",
+    "aof-disable-auto-gc",
+    "aof-rewrite-cpulist",
+    "aof-rewrite-incremental-fsync",
+    "aof-timestamp-enabled",
+    "aof-use-rdb-preamble",
+    "aof_rewrite_cpulist",
+    "array-slice-size",
+    "array-sparse-kmax",
+    "array-sparse-kmin",
+    "bgsave-cpulist",
+    "bgsave_cpulist",
+    "bind-source-addr",
+    "bio-cpulist",
+    "bio_cpulist",
+    "cluster-allow-pubsubshard-when-down",
+    "cluster-announce-tls-port",
+    "cluster-compatibility-sample-ratio",
+    "cluster-enabled",
+    "cluster-link-sendbuf-limit",
+    "cluster-migration-barrier",
+    "cluster-ping-interval",
+    "cluster-port",
+    "cluster-replica-no-failover",
+    "cluster-slave-no-failover",
+    "cluster-slave-validity-factor",
+    "crash-log-enabled",
+    "crash-memcheck-enabled",
+    "disable-thp",
+    "dynamic-hz",
+    "enable-protected-configs",
+    "hash-max-template-entries",
+    "hash-min-template-entries",
+    "hash-rdb-load-min-template-entries",
+    "hash-rdb-load-template-disassembly-threshold",
+    "hide-user-data-from-log",
+    "hll-sparse-max-bytes",
+    "hz",
+    "ignore-warnings",
+    "io-threads",
+    "io-threads-do-reads",
+    "jemalloc-bg-thread",
+    "key-memory-histograms",
+    "lazyexpire-nested-arbitrary-keys",
+    "lazyfree-lazy-eviction",
+    "lazyfree-lazy-user-del",
+    "lazyfree-lazy-user-flush",
+    "list-compress-depth",
+    "loading-process-events-interval-bytes",
+    "locale-collate",
+    "lookahead",
+    "masterauth",
+    "masteruser",
+    "max-new-connections-per-cycle",
+    "max-new-tls-connections-per-cycle",
+    "maxmemory-eviction-tenacity",
+    "no-appendfsync-on-rewrite",
+    "pidfile",
+    "prefetch-batch-max-size",
+    "proc-title-template",
+    "propagation-error-behavior",
+    "rdb-del-sync-files",
+    "rdb-save-incremental-fsync",
+    "rdbchecksum",
+    "rdbcompression",
+    "repl-disable-tcp-nodelay",
+    "repl-diskless-sync-max-replicas",
+    "replica-announced",
+    "replica-ignore-disk-write-errors",
+    "req-res-logfile",
+    "sanitize-dump-payload",
+    "server-cpulist",
+    "server_cpulist",
+    "set-max-intset-entries",
+    "set-max-listpack-entries",
+    "set-max-listpack-value",
+    "set-proc-title",
+    "shutdown-on-sigint",
+    "shutdown-on-sigterm",
+    "slave-lazy-flush",
+    "slave-serve-stale-data",
+    "socket-mark-id",
+    "stream-node-max-bytes",
+    "supervised",
+    "syslog-enabled",
+    "syslog-facility",
+    "syslog-ident",
+    "tcp-backlog",
+    "tls-auth-clients-user",
+    "tls-ca-cert-dir",
+    "tls-ciphers",
+    "tls-ciphersuites",
+    "tls-client-cert-file",
+    "tls-client-key-file",
+    "tls-client-key-file-pass",
+    "tls-dh-params-file",
+    "tls-groups",
+    "tls-key-file-pass",
+    "tls-port",
+    "tls-prefer-server-ciphers",
+    "tls-protocols",
+    "tls-replication",
+    "tls-session-cache-size",
+    "tls-session-cache-timeout",
+    "tls-session-caching",
+    "unixsocket",
+    "unixsocketperm",
+    "use-exit-on-panic",
+    "watchdog-period",
+    "zset-max-listpack-entries",
+    "zset-max-listpack-value",
+    "zset-max-ziplist-entries",
+    "zset-max-ziplist-value",
+];
+
+/// Whether CONFIG SET knows `name` (lowercase).
+fn config_set_known(name: &str) -> bool {
+    CONFIG_GETTERS
+        .iter()
+        .chain(HIDDEN_CONFIG_GETTERS)
+        .any(|(n, _)| *n == name)
+        || REDIS_ONLY_CONFIGS.binary_search(&name).is_ok()
+}
+
 pub(super) fn apply_config_set_pairs(router: &Router, pairs: &[(Bytes, Bytes)], out: &mut Vec<u8>) {
     // Phase 1: Validate all pairs and check for duplicates before applying any change
     let mut seen_canonical: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (param, val) in pairs {
         let p_str = String::from_utf8_lossy(param).to_lowercase();
         let val_str = String::from_utf8_lossy(val);
+        if !config_set_known(&p_str) {
+            out.extend_from_slice(b"-ERR Unknown option or number of arguments for CONFIG SET - '");
+            out.extend_from_slice(
+                String::from_utf8_lossy(param)
+                    .replace(['\r', '\n'], " ")
+                    .as_bytes(),
+            );
+            out.extend_from_slice(b"'\r\n");
+            return;
+        }
         let canonical = match p_str.as_str() {
             "busy-reply-threshold" | "lua-time-limit" => "lua-time-limit",
             "slaveof" | "replicaof" => "replicaof",
