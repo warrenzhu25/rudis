@@ -304,8 +304,9 @@ pub(super) fn exec_setrange(
     };
     match db.setrange(key.clone(), *offset, value) {
         Ok(len) => {
-            changelog.record(cmd);
+            // An empty value changed nothing: nothing to propagate.
             if !value.is_empty() {
+                changelog.record(cmd);
                 notify_keyspace_event(NOTIFY_STRING, "setrange", key);
             }
             write_resp_integer(out, len as i64);

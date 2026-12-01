@@ -464,9 +464,8 @@ impl RudisTable {
         offset: usize,
         value: &[u8],
     ) -> Result<usize, &'static str> {
-        if offset.saturating_add(value.len()) > 536870912 {
-            return Err("ERR string exceeds maximum allowed size (512MB)");
-        }
+        const TOO_BIG: &str = "ERR string exceeds maximum allowed size (512MB)";
+        let too_big = offset.saturating_add(value.len()) > 536870912;
         let h = hash_key(&key);
         let (existing, _) = self.table.find_or_prepare_insert(&key, h);
         if let Some(idx) = existing
@@ -481,6 +480,13 @@ impl RudisTable {
                     return Err(errors::WRONGTYPE);
                 }
             };
+            // As Redis: an empty value changes nothing, whatever the offset.
+            if value.is_empty() {
+                return Ok(bytes.len());
+            }
+            if too_big {
+                return Err(TOO_BIG);
+            }
             if offset > bytes.len() {
                 bytes.resize(offset, 0);
             }
@@ -492,8 +498,11 @@ impl RudisTable {
             entry.val = RudisValue::String(CompactStr::from(bytes));
             return Ok(len);
         }
-        if value.is_empty() && offset == 0 {
+        if value.is_empty() {
             return Ok(0);
+        }
+        if too_big {
+            return Err(TOO_BIG);
         }
         let mut bytes = vec![0u8; offset];
         bytes.extend_from_slice(value);

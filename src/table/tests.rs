@@ -4520,3 +4520,21 @@ fn test_snapshot_keeps_passed_hash_field_deadlines() {
         Some(Bytes::from("w"))
     );
 }
+
+/// SETRANGE with an empty value changes nothing and returns the current
+/// length, as Redis does (0 and no key when it is missing), whatever the
+/// offset. It padded the string with zero bytes up to the offset, and
+/// created a missing key that way.
+#[test]
+fn test_setrange_empty_value_changes_nothing() {
+    let mut t = RudisTable::new();
+    let k = Bytes::from_static(b"k");
+    assert_eq!(t.setrange(k.clone(), 5, b""), Ok(0));
+    assert_eq!(t.get(b"k"), Ok(None));
+    t.set(k.clone(), Bytes::from_static(b"abc"), None);
+    assert_eq!(t.setrange(k.clone(), 100, b""), Ok(3));
+    assert_eq!(t.setrange(k.clone(), 600 << 20, b""), Ok(3));
+    assert_eq!(t.get(b"k"), Ok(Some(Bytes::from_static(b"abc"))));
+    t.set(k.clone(), Bytes::from_static(b"12"), None);
+    assert_eq!(t.setrange(k, 9, b""), Ok(2));
+}
