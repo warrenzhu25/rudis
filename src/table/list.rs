@@ -917,7 +917,11 @@ impl RudisTable {
                 match &entry.val {
                     RudisValue::List(deque) => {
                         let total = deque.len();
-                        let max_inspect = maxlen.unwrap_or(total).min(total);
+                        // MAXLEN 0 means no limit, as in Redis.
+                        let max_inspect = match maxlen {
+                            None | Some(0) => total,
+                            Some(m) => m.min(total),
+                        };
                         let mut matches = Vec::new();
 
                         if rank > 0 {
