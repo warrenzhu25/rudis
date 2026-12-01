@@ -3247,6 +3247,10 @@ fn register_redis_module(
                 "ERR Please specify at least one argument for redis.call()".to_string(),
             ));
         }
+        // As the script passed them, for MONITOR (cloned only while one is
+        // connected).
+        let monitor_raw = crate::connection::has_monitor_clients()
+            .then(|| crate::resp::RawArgv::Args(cmd_args.clone()));
         let cmd = match crate::resp::build_command(cmd_args) {
             Ok(Some(c)) => c,
             Ok(None) => {
@@ -3362,8 +3366,8 @@ fn register_redis_module(
             crate::snapshot::note_write();
         }
         crate::connection::inc_active_client_tot_cmds(port);
-        if crate::connection::has_monitor_clients() {
-            let monitor_argv = crate::slowlog::command_to_monitor_argv(&cmd);
+        if let Some(raw) = monitor_raw {
+            let monitor_argv = crate::connection::monitor_argv(Some(&raw), &cmd);
             crate::connection::broadcast_monitor(port, "lua", &monitor_argv);
         }
         let mut out = Vec::new();
@@ -3426,6 +3430,10 @@ fn register_redis_module(
             )?;
             return Ok(Value::Table(tbl));
         }
+        // As the script passed them, for MONITOR (cloned only while one is
+        // connected).
+        let monitor_raw = crate::connection::has_monitor_clients()
+            .then(|| crate::resp::RawArgv::Args(cmd_args.clone()));
         let cmd = match crate::resp::build_command(cmd_args) {
             Ok(Some(c)) => c,
             Ok(None) => {
@@ -3560,8 +3568,8 @@ fn register_redis_module(
             crate::snapshot::note_write();
         }
         crate::connection::inc_active_client_tot_cmds(port);
-        if crate::connection::has_monitor_clients() {
-            let monitor_argv = crate::slowlog::command_to_monitor_argv(&cmd);
+        if let Some(raw) = monitor_raw {
+            let monitor_argv = crate::connection::monitor_argv(Some(&raw), &cmd);
             crate::connection::broadcast_monitor(port, "lua", &monitor_argv);
         }
         let mut out = Vec::new();
