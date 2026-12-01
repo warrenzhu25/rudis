@@ -4665,13 +4665,16 @@ fn test_bgrewriteaof_does_not_block_on_other_dbs_e2e() {
     }
     eprintln!("live rewrite (DB 1): {i} write rounds, worst command {worst:?}");
     assert!(i > 40, "writes during the rewrite: {i}");
-    // 100 ms in a release build. An unoptimized build on a small host (a
-    // 4-vCPU GitHub runner) took 148 ms, still far from the whole-DB stall
-    // (seconds for these 1M keys) this test guards against.
-    let limit = latency_bound(100);
+    // A rewrite that blocks DB 1 stalls a command for about the whole
+    // rewrite; a host that preempts the server stalls one for a scheduler
+    // slice or so (a release build on a 4-vCPU GitHub runner: 139 ms, over
+    // a fixed 100 ms bound). So the bound is a tenth of the rewrite, and
+    // never under the fixed one.
+    let rewrite = start.elapsed();
+    let limit = latency_bound(100).max(rewrite / 10);
     assert!(
         worst < limit,
-        "a command took {worst:?} during the rewrite (limit {limit:?})"
+        "a command took {worst:?} during the {rewrite:?} rewrite (limit {limit:?})"
     );
     let digest = send_and_read_reply(&mut c, b"DEBUG DIGEST\r\n");
     let probe = b"CMS.QUERY cms7 x\r\n";
