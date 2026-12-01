@@ -2435,6 +2435,44 @@ pub fn set_proto_max_bulk_len(val: usize) {
     PROTO_MAX_BULK_LEN.store(val, Ordering::Relaxed);
 }
 
+/// When `parse_command` returns `Ok(None)` on a RESP array whose next bulk
+/// argument is larger than `buf`, returns the total frame bytes needed up to
+/// the end of that bulk argument (plus a small slack when more arguments
+/// follow, e.g. `SET k <big> EX 86400`). Lets the read loop allocate the exact
+/// size once instead of doubling and copying on every 64 KB read.
+pub fn incomplete_frame_len(buf: &[u8]) -> Option<usize> {
+    if buf.first() != Some(&b'*') {
+        return None;
+    }
+    let (nl, adv) = find_newline(buf)?;
+    let num_args = parse_decimal_bytes(&buf[1..nl])?;
+    if num_args == 0 || num_args > 1024 * 1024 {
+        return None;
+    }
+    let max_bulk = get_proto_max_bulk_len();
+    let mut cursor = adv;
+    for i in 0..num_args {
+        if cursor >= buf.len() || buf[cursor] != b'$' {
+            return None;
+        }
+        let (next_crlf, next_adv) = find_newline_at(buf, cursor)?;
+        let arg_len = parse_decimal_bytes(&buf[cursor + 1..next_crlf])?;
+        if arg_len > max_bulk {
+            return None;
+        }
+        let end = cursor
+            .checked_add(next_adv)?
+            .checked_add(arg_len)?
+            .checked_add(2)?;
+        if end > buf.len() {
+            let slack = if i + 1 < num_args { 64 } else { 0 };
+            return end.checked_add(slack);
+        }
+        cursor = end;
+    }
+    None
+}
+
 /// Sets `skipped` instead of returning when the frame is an empty array.
 fn parse_resp_array(
     buf: &mut BytesMut,
@@ -6811,5 +6849,35 @@ mod tests {
             "FT.ALTER", "idx", "SCHEMA", "ADD", "v", "VECTOR", "KDTREE", "2", "DIM", "4",
         ]));
         assert!(flat.is_err());
+    }
+
+    #[test]
+    fn test_incomplete_frame_len() {
+        // Incomplete SET key <1MB>
+        let hdr = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1048576\r\n";
+        let mut partial = hdr.to_vec();
+        partial.extend_from_slice(&[b'x'; 100]);
+        assert_eq!(
+            incomplete_frame_len(&partial),
+            Some(hdr.len() + 1048576 + 2)
+        );
+        // Trailing args (e.g. SET key <1MB> EX 60) include 64 B slack.
+        let hdr_ex = b"*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$1048576\r\n";
+        assert_eq!(
+            incomplete_frame_len(hdr_ex),
+            Some(hdr_ex.len() + 1048576 + 2 + 64)
+        );
+        // Complete frame returns None.
+        assert_eq!(
+            incomplete_frame_len(b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n"),
+            None
+        );
+        // Non-array / inline returns None.
+        assert_eq!(incomplete_frame_len(b"PING\r\n"), None);
+        // Over proto_max_bulk_len returns None.
+        assert_eq!(
+            incomplete_frame_len(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$9999999999\r\n"),
+            None
+        );
     }
 }

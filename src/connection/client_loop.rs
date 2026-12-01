@@ -355,11 +355,34 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
                                 qbuf_overflow = true;
                                 break;
                             }
+                            // If a large bulk argument is already streaming in
+                            // (>= 16 KB received, so a tiny slowloris header
+                            // cannot trigger a big allocation), allocate the
+                            // exact frame size (+ MIN_READ_SPARE so the final
+                            // read never trips `buf.reserve(READ_BUFFER_SIZE)`
+                            // and doubles the buffer) once instead of doubling
+                            // 64K -> 128K -> ... -> 8M on every read.
+                            const MAX_BULK_PRERESERVE: usize = 16 * 1024 * 1024;
+                            if buf.len() >= 16384
+                                && let Some(need_total) = crate::resp::incomplete_frame_len(&buf)
+                                && need_total <= MAX_BULK_PRERESERVE
+                                && (qbuf_limit == 0 || need_total <= qbuf_limit)
+                            {
+                                let target_cap = need_total + MIN_READ_SPARE;
+                                if target_cap > buf.capacity() {
+                                    let mut exact = BytesMut::with_capacity(target_cap);
+                                    exact.extend_from_slice(&buf);
+                                    buf = exact;
+                                }
+                            }
                             // Incomplete frame: check if remaining bytes just arrived in kernel buffer.
                             // Stop draining once the batch is full; the partial frame stays in `buf`
                             // and the next `read` completes it after this batch has run.
+                            // Keep draining while `commands` is empty so a single >1 MB command
+                            // completes without bouncing back through io_uring every 1 MB.
                             let batch_full = commands.len() >= MAX_DRAIN_BATCH_CMDS
-                                || batch_in_bytes >= MAX_DRAIN_BATCH_BYTES;
+                                || (!commands.is_empty()
+                                    && batch_in_bytes >= MAX_DRAIN_BATCH_BYTES);
                             let drain_n = if batch_full {
                                 0
                             } else {

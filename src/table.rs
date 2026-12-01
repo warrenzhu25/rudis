@@ -4498,11 +4498,10 @@ impl RudisTable {
         let val = if let Some(int_val) = Self::parse_i64_bytes(&value) {
             RudisValue::Int(int_val)
         } else {
-            // Own, exact-size copy: the parsed value is a slice of the command
-            // frame (plus a shared refcount header), which would otherwise stay
-            // allocated as long as the key lives. Measured: -21% memory per
-            // small key, no SET throughput cost.
-            RudisValue::String(CompactStr::new(&value))
+            // Own, exact-size copy for small values (measured: -21% memory per
+            // small key, no SET throughput cost); large values (>= 32 KB) stay
+            // zero-copy `CompactStr::Shared(Box::new(value))`.
+            RudisValue::String(CompactStr::from(value))
         };
         let val_bytes = val.mem_bytes();
         let (existing, candidate_idx) = self.table.find_or_prepare_insert(&key, h);
