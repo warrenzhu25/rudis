@@ -5,11 +5,12 @@
 #
 #   scripts/ci_local.sh --pre-push origin/staging HEAD
 #       before a push: per commit in base..tip, fmt, clippy (both feature
-#       sets), unit tests, test targets build, and the perf A/B against its
-#       parent when it changes src/
+#       sets), unit tests, and test targets build (~1 min/commit)
+#   scripts/ci_local.sh --perf-ab <base> <tip>
+#       CPU A/B perf regression check of <tip> against <base> when src/ changed
 #   scripts/ci_local.sh <rev>               # full CI on <rev> (nightly)
 #   scripts/ci_local.sh --series <base> <tip>
-#       the per-commit checks, then full CI on <tip>
+#       the per-commit checks, perf A/B, then full CI on <tip>
 #
 # Pushes go to the staging branch after --pre-push; full CI (about 20
 # minutes) runs every night on staging's tip (scripts/ci_nightly.sh, from
@@ -268,10 +269,17 @@ commit_checks() { # sha
         exit 1
     fi
     grep -E "^test result" "$log" | head -1
-    if git -C "$REPO" diff --quiet "$sha^" "$sha" -- src; then
-        echo "   (no src change: perf A/B skipped)"
+}
+
+perf_ab() { # base, tip
+    local base="$1" tip="$2" short
+    short="$(git -C "$REPO" rev-parse --short "$tip")"
+    if git -C "$REPO" diff --quiet "$base" "$tip" -- src; then
+        echo "== perf A/B $base..$short: no src change, skipped"
         return
     fi
+    echo "== perf A/B $base..$short"
+    checkout "$tip"
     local perf="$LOGS/perf_$short.log"
     if ! (cd "$WT" && cargo build --release) > "$perf" 2>&1; then
         tail -20 "$perf"
@@ -284,7 +292,7 @@ commit_checks() { # sha
     # rounds until its verdict is decided, so one run gives it; INCONCLUSIVE
     # (too noisy even so) passes with a note.
     if ! (cd "$WT" && python3 scripts/check_perf_regression.py \
-        --memtier --cpu --baseline-rev "$sha^") > "$perf.ab" 2>&1; then
+        --memtier --cpu --baseline-rev "$base") > "$perf.ab" 2>&1; then
         grep -E "CPU-|\[note\]" "$perf.ab" | sed "s/^/   /" || true
         tail -20 "$perf.ab"
         echo "PERF FAILED ($short)" >&2
@@ -340,11 +348,16 @@ case "${1:-}" in
         done
         echo "PRE-PUSH CHECKS PASSED ($(git -C "$REPO" rev-parse --short "$3"))"
         ;;
+    --perf-ab)
+        [ $# -eq 3 ] || usage
+        perf_ab "$2" "$3"
+        ;;
     --series)
         [ $# -eq 3 ] || usage
         for sha in $(git -C "$REPO" rev-list --reverse "$2..$3"); do
             commit_checks "$sha"
         done
+        perf_ab "$2" "$3"
         full_ci "$3"
         ;;
     -h | --help | "") usage ;;
