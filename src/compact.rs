@@ -557,35 +557,38 @@ fn heap_pack_pays(s: &[u8]) -> bool {
 const LANES7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
 
 /// Packs ASCII `s`, 8 bytes into 7 at a time, into `packed_len(s.len())` bytes.
-fn pack7_heap(s: &[u8]) -> Box<[u8]> {
+/// Packs ASCII `s` (7 bits per byte) into `dst[..plen]`.
+///
+/// # Safety
+/// `dst` must point to at least `plen == packed_len(s.len())` writable bytes.
+#[inline]
+unsafe fn pack7_heap_into_ptr(s: &[u8], dst: *mut u8, plen: usize) {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("bmi2") {
-        // SAFETY: BMI2 is available (checked just above).
-        return unsafe { pack7_heap_bmi2(s) };
+        // SAFETY: BMI2 is available (checked just above) and caller guarantees `dst`.
+        return unsafe { pack7_heap_into_ptr_bmi2(s, dst, plen) };
     }
-    pack7_heap_with(s, pack7_u64)
+    // SAFETY: caller guarantees `dst` has `plen` writable bytes.
+    unsafe { pack7_heap_into_ptr_with(s, dst, plen, pack7_u64) }
 }
 
-/// [`pack7_heap`] with `pext` packing each 8-byte group in one instruction.
+/// [`pack7_heap_into_ptr`] with `pext` packing each 8-byte group in one instruction.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2")]
-fn pack7_heap_bmi2(s: &[u8]) -> Box<[u8]> {
-    pack7_heap_with(s, |w| std::arch::x86_64::_pext_u64(w, LANES7))
+unsafe fn pack7_heap_into_ptr_bmi2(s: &[u8], dst: *mut u8, plen: usize) {
+    // SAFETY: caller guarantees `dst` has `plen` writable bytes.
+    unsafe { pack7_heap_into_ptr_with(s, dst, plen, |w| std::arch::x86_64::_pext_u64(w, LANES7)) }
 }
 
 #[inline(always)]
-fn pack7_heap_with(s: &[u8], pack: impl Fn(u64) -> u64) -> Box<[u8]> {
-    let plen = packed_len(s.len());
-    // Written once, not zeroed first (a memset per SET of a packed value).
-    let mut out: Vec<u8> = Vec::with_capacity(plen);
+unsafe fn pack7_heap_into_ptr_with(s: &[u8], dst: *mut u8, plen: usize, pack: impl Fn(u64) -> u64) {
     let (groups, tail) = s.as_chunks::<8>();
-    let dst = out.as_mut_ptr();
     let mut at = 0;
-    // SAFETY: `out` has room for `plen` bytes. Each group's 7 packed bytes
+    // SAFETY: `dst` has room for `plen` bytes. Each group's 7 packed bytes
     // land at `at..at + 7` with `at + 7 <= plen`; an 8-byte store is used
     // only while `at + 8 <= plen` (its 8th byte is overwritten by the next
     // group or is the first tail byte, rewritten below). The tail fills
-    // `at..plen`. So all `plen` bytes are written before `set_len`.
+    // `at..plen`.
     unsafe {
         for g in groups {
             let p = pack(u64::from_le_bytes(*g)).to_le();
@@ -602,6 +605,28 @@ fn pack7_heap_with(s: &[u8], pack: impl Fn(u64) -> u64) -> Box<[u8]> {
             let p = pack(u64::from_le_bytes(w)).to_le_bytes();
             std::ptr::copy_nonoverlapping(p.as_ptr(), dst.add(at), plen - at);
         }
+    }
+}
+
+fn pack7_heap(s: &[u8]) -> Box<[u8]> {
+    let plen = packed_len(s.len());
+    // Written once, not zeroed first (a memset per SET of a packed value).
+    let mut out: Vec<u8> = Vec::with_capacity(plen);
+    // SAFETY: `out` has capacity `plen`; `pack7_heap_into_ptr` initializes all `plen` bytes.
+    unsafe {
+        pack7_heap_into_ptr(s, out.as_mut_ptr(), plen);
+        out.set_len(plen);
+    }
+    out.into_boxed_slice()
+}
+
+#[cfg(test)]
+fn pack7_heap_with(s: &[u8], pack: impl Fn(u64) -> u64) -> Box<[u8]> {
+    let plen = packed_len(s.len());
+    let mut out: Vec<u8> = Vec::with_capacity(plen);
+    // SAFETY: `out` has capacity `plen`; `pack7_heap_into_ptr_with` initializes all `plen` bytes.
+    unsafe {
+        pack7_heap_into_ptr_with(s, out.as_mut_ptr(), plen, pack);
         out.set_len(plen);
     }
     out.into_boxed_slice()
@@ -1199,6 +1224,32 @@ impl CompactStr {
             CompactStr::new(b)
         }
     }
+
+    /// Overwrites an existing uniquely-owned heap allocation in place when `s`
+    /// has the exact same byte length (and is ASCII for `HeapPacked`), saving a
+    /// `malloc` + `free` pair on repeated `SET` updates of fixed-size values
+    /// while leaving `mem_bytes()` unchanged.
+    #[inline]
+    pub fn try_overwrite_in_place(&mut self, s: &[u8]) -> bool {
+        match self {
+            CompactStr::Heap { len, ptr } if s.len() == *len as usize => {
+                // SAFETY: `Heap` uniquely owns `*len` writable bytes at `ptr`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(s.as_ptr(), ptr.as_ptr(), s.len());
+                }
+                true
+            }
+            CompactStr::HeapPacked { len, ptr } if s.len() == *len as usize && s.is_ascii() => {
+                let plen = packed_len(s.len());
+                // SAFETY: `HeapPacked` uniquely owns `plen` writable bytes at `ptr`.
+                unsafe {
+                    pack7_heap_into_ptr(s, ptr.as_ptr(), plen);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl From<Bytes> for CompactStr {
@@ -1607,5 +1658,33 @@ mod tests {
         }
         // Inline padding never leaks into equality.
         assert_eq!(CompactKey::default(), CompactKey::new(b""));
+    }
+
+    #[test]
+    fn test_compact_str_overwrite_in_place() {
+        // Heap (64B) same-len overwrite succeeds in place; mismatched len returns false.
+        let mut s = CompactStr::new(&[b'a'; 64]);
+        assert!(matches!(s, CompactStr::Heap { .. }));
+        assert!(s.try_overwrite_in_place(&[b'z'; 64]));
+        assert_eq!(s.to_bytes().as_ref(), &[b'z'; 64]);
+        assert!(!s.try_overwrite_in_place(&[b'y'; 63]));
+
+        // HeapPacked (e.g. 72B ASCII) same-len ASCII overwrite succeeds; non-ASCII or wrong len returns false.
+        let mut hp = CompactStr::new(&[b'x'; 72]);
+        assert!(matches!(hp, CompactStr::HeapPacked { .. }));
+        let mut alt = [b'm'; 72];
+        alt[0] = b'A';
+        alt[71] = b'Z';
+        assert!(hp.try_overwrite_in_place(&alt));
+        assert_eq!(hp.to_bytes().as_ref(), &alt);
+        assert!(!hp.try_overwrite_in_place(&[0xFF; 72]));
+        assert!(!hp.try_overwrite_in_place(&[b'x'; 71]));
+
+        // Inline and Shared return false.
+        let mut inl = CompactStr::new(b"hello");
+        assert!(!inl.try_overwrite_in_place(b"world"));
+        let mut sh = CompactStr::from(Bytes::from(vec![b'q'; ZERO_COPY_FROM_BYTES_MIN]));
+        assert!(matches!(sh, CompactStr::Shared(_)));
+        assert!(!sh.try_overwrite_in_place(&vec![b'r'; ZERO_COPY_FROM_BYTES_MIN]));
     }
 }

@@ -4495,12 +4495,27 @@ impl RudisTable {
         value: &Bytes,
         expire_in: Option<Duration>,
     ) -> Option<(TieredPointer, bool)> {
+        let (existing, candidate_idx) = self.table.find_or_prepare_insert(key, h);
+        if let Some(idx) = existing
+            && let Some(entry) = self.table.get_slot_mut(idx)
+            && Self::parse_i64_bytes(value).is_none()
+            && let RudisValue::String(ref mut cs) = entry.val
+            && cs.try_overwrite_in_place(value)
+        {
+            Self::update_entry_expiry(
+                &mut self.num_expires,
+                &mut self.data_bytes,
+                entry,
+                expire_in,
+            );
+            return None;
+        }
         let val = if let Some(int_val) = Self::parse_i64_bytes(value) {
             RudisValue::Int(int_val)
         } else {
             RudisValue::String(CompactStr::from_bytes_ref(value))
         };
-        self.set_value_with_hash(key, h, val, expire_in, false)
+        self.set_prepared_with_hash(key, h, existing, candidate_idx, val, expire_in, false)
     }
 
     #[inline(always)]
@@ -4512,6 +4527,23 @@ impl RudisTable {
         expire_in: Option<Duration>,
         keepttl: bool,
     ) -> Option<(TieredPointer, bool)> {
+        let (existing, candidate_idx) = self.table.find_or_prepare_insert(&key, h);
+        if let Some(idx) = existing
+            && let Some(entry) = self.table.get_slot_mut(idx)
+            && Self::parse_i64_bytes(&value).is_none()
+            && let RudisValue::String(ref mut cs) = entry.val
+            && cs.try_overwrite_in_place(&value)
+        {
+            if !keepttl {
+                Self::update_entry_expiry(
+                    &mut self.num_expires,
+                    &mut self.data_bytes,
+                    entry,
+                    expire_in,
+                );
+            }
+            return None;
+        }
         let val = if let Some(int_val) = Self::parse_i64_bytes(&value) {
             RudisValue::Int(int_val)
         } else {
@@ -4520,20 +4552,44 @@ impl RudisTable {
             // zero-copy `CompactStr::Shared(Box::new(value))`.
             RudisValue::String(CompactStr::from(value))
         };
-        self.set_value_with_hash(&key, h, val, expire_in, keepttl)
+        self.set_prepared_with_hash(&key, h, existing, candidate_idx, val, expire_in, keepttl)
     }
 
     #[inline(always)]
-    fn set_value_with_hash(
+    fn update_entry_expiry(
+        num_expires: &mut usize,
+        data_bytes: &mut usize,
+        entry: &mut RudisEntry,
+        expire_in: Option<Duration>,
+    ) {
+        let had_exp = entry.expire_at().is_some();
+        let will_exp = expire_in.is_some();
+        if !had_exp && !will_exp {
+            return;
+        }
+        let old_key = entry.key.heap_bytes();
+        if had_exp && !will_exp {
+            *num_expires = num_expires.saturating_sub(1);
+        } else if !had_exp && will_exp {
+            *num_expires += 1;
+        }
+        entry.set_expire_at(expire_in.map(|d| crate::clock::now() + d));
+        *data_bytes = data_bytes.saturating_sub(old_key) + entry.key.heap_bytes();
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn set_prepared_with_hash(
         &mut self,
         key: &[u8],
         h: u64,
+        existing: Option<usize>,
+        candidate_idx: usize,
         val: RudisValue,
         expire_in: Option<Duration>,
         keepttl: bool,
     ) -> Option<(TieredPointer, bool)> {
         let val_bytes = val.mem_bytes();
-        let (existing, candidate_idx) = self.table.find_or_prepare_insert(key, h);
         if let Some(idx) = existing
             && let Some(entry) = self.table.get_slot_mut(idx)
         {
