@@ -2233,6 +2233,16 @@ impl RawArgv {
         }
     }
 
+    /// Upper bound on `sum(arg.len())` in O(1) for `RawArgv::Frame` (the wire
+    /// frame includes headers/CRLFs, so `sum(arg.len()) <= frame.len()`).
+    #[inline(always)]
+    pub fn upper_bound_bytes(&self) -> usize {
+        match self {
+            RawArgv::Frame(f) => f.len(),
+            RawArgv::Args(a) => a.iter().map(|b| b.len()).sum(),
+        }
+    }
+
     pub fn to_vec(&self) -> Vec<Bytes> {
         match self {
             RawArgv::Frame(f) => Self::frame_offsets(f)
