@@ -1272,8 +1272,21 @@ pub fn rewrite_config_file(port: u16) -> Result<(), String> {
     let tmp_path = format!("{}.tmp.{}", path.display(), std::process::id());
     {
         use std::io::Write;
-        let mut tmp_file = fs::File::create(&tmp_path)
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut tmp_file = opts
+            .open(&tmp_path)
             .map_err(|e| format!("Failed to create temp config file: {}", e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tmp_file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
         for l in lines {
             writeln!(tmp_file, "{}", l)
                 .map_err(|e| format!("Failed to write config line: {}", e))?;
