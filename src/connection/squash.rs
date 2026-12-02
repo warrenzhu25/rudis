@@ -1590,8 +1590,7 @@ pub(crate) async fn flush_remote_batches(
 }
 
 /// Error returned when a script's declared keys live on different shards.
-pub(crate) const SCRIPT_CROSS_SHARD_ERR: &[u8] =
-    b"-CROSSSLOT Keys in request don't hash to the same slot\r\n";
+pub(crate) const SCRIPT_CROSS_SHARD_ERR: &[u8] = RESP_ERR_CROSSSLOT;
 
 /// True when the declared keys of a script (EVAL/EVALSHA/FCALL) are owned by
 /// more than one shard. A script runs against a single shard's database, so

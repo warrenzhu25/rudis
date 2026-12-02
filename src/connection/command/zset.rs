@@ -115,7 +115,7 @@ pub(super) async fn exec_bzmpop(
         Some(crate::block::BlockedZSetResult::Unblocked(
             crate::block::ClientUnblockType::Error,
         )) => {
-            out.extend_from_slice(b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n");
+            out.extend_from_slice(RESP_ERR_UNBLOCKED);
         }
         Some(crate::block::BlockedZSetResult::Unblocked(
             crate::block::ClientUnblockType::Moved(slot),
@@ -155,7 +155,7 @@ pub(super) async fn exec_zrangestore(cmd: Command, router: &Router, out: &mut Ve
         return false;
     }
     if router.cluster_enabled && crate::router::key_slot(src) != crate::router::key_slot(dst) {
-        out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+        out.extend_from_slice(RESP_ERR_CROSSSLOT);
         return false;
     }
     let mut zrange_opts = opts.clone();
@@ -293,7 +293,7 @@ pub(super) async fn exec_zdiff(cmd: Command, router: &Router, out: &mut Vec<u8>)
             .iter()
             .any(|k| crate::router::key_slot(k) != crate::router::key_slot(&keys[0]))
     {
-        out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+        out.extend_from_slice(RESP_ERR_CROSSSLOT);
         return false;
     }
     let mut maps = Vec::with_capacity(keys.len());

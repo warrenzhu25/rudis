@@ -22,7 +22,7 @@ pub(super) async fn exec_bitop(
         .all(|k| router.target_shard(k) == first_shard);
     if !all_same {
         if router.cluster_enabled {
-            out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+            out.extend_from_slice(RESP_ERR_CROSSSLOT);
         } else {
             out.extend_from_slice(
                 &bitop_across_shards(router, op, destkey, srckeys, in_tx(client_id)).await,

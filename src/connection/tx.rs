@@ -316,9 +316,7 @@ pub(crate) async fn execute_tx_step_inner(
                     tx_queue.clear();
                     *tx_has_error = false;
                     unwatch_keys(router.port, client_id);
-                    out_buf.extend_from_slice(
-                        b"-CROSSSLOT Keys in request don't hash to the same slot\r\n",
-                    );
+                    out_buf.extend_from_slice(RESP_ERR_CROSSSLOT);
                     false
                 } else if watch_failed(router, client_id).await {
                     if let Some(ref addr_s) = monitor_addr {
@@ -475,9 +473,7 @@ pub(crate) async fn execute_tx_step_inner(
                     let c_name = stat_cmd_name(c);
                     record_rejected_stat(c_name);
                     record_error_stat("OOM", Some(c_name));
-                    out_buf.extend_from_slice(
-                        b"-OOM command not allowed when used memory > 'maxmemory'.\r\n",
-                    );
+                    out_buf.extend_from_slice(RESP_ERR_OOM);
                     return false;
                 }
                 if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {

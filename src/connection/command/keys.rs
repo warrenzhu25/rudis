@@ -169,7 +169,7 @@ pub(super) async fn exec_sort(
         if let Some(dest) = store
             && key_slot != crate::router::key_slot(dest)
         {
-            out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+            out.extend_from_slice(RESP_ERR_CROSSSLOT);
             return false;
         }
         if let Some(by_pat) = by
@@ -389,7 +389,7 @@ pub(super) async fn exec_lmovem(cmd: Command, router: &Router, out: &mut Vec<u8>
     let s_target = router.target_shard(source);
     let d_target = router.target_shard(destination);
     if s_target != d_target {
-        out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+        out.extend_from_slice(RESP_ERR_CROSSSLOT);
         return false;
     }
     let start_len = out.len();
@@ -454,7 +454,7 @@ pub(super) async fn exec_blmovem(
     let s_target = router.target_shard(source);
     let d_target = router.target_shard(destination);
     if s_target != d_target {
-        out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+        out.extend_from_slice(RESP_ERR_CROSSSLOT);
         return false;
     }
     let start_len = out.len();
@@ -592,7 +592,7 @@ pub(super) async fn exec_blmovem(
         Some(crate::block::BlockedListResult::Unblocked(
             crate::block::ClientUnblockType::Error,
         )) => {
-            out.extend_from_slice(b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n");
+            out.extend_from_slice(RESP_ERR_UNBLOCKED);
         }
         Some(crate::block::BlockedListResult::Unblocked(
             crate::block::ClientUnblockType::Moved(slot),
@@ -670,7 +670,7 @@ pub(super) async fn exec_rename(
     let target_dst = router.target_shard(newkey);
     if target_src != target_dst {
         if router.cluster_enabled {
-            out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+            out.extend_from_slice(RESP_ERR_CROSSSLOT);
         } else {
             let mode = if nx {
                 CrossShardMove::RenameNx
@@ -740,7 +740,7 @@ pub(super) async fn exec_copy(
     let target_dst = router.target_shard(destination);
     if target_src != target_dst {
         if router.cluster_enabled {
-            out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+            out.extend_from_slice(RESP_ERR_CROSSSLOT);
         } else {
             let dst_db = destination_db
                 .map(|d| d as usize)
@@ -859,7 +859,7 @@ pub(super) async fn exec_wait(
             out.extend_from_slice(crate::replication::DEMOTED_UNBLOCK_REPLY);
             return true;
         }
-        Err(_) => out.extend_from_slice(b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n"),
+        Err(_) => out.extend_from_slice(RESP_ERR_UNBLOCKED),
     }
     false
 }
@@ -910,9 +910,7 @@ pub(super) async fn exec_wait_aof(
         Ok((local_ok, count)) => out.extend_from_slice(
             format!("*2\r\n:{}\r\n:{}\r\n", u8::from(local_ok), count).as_bytes(),
         ),
-        Err(crate::replication::WaitError::Unblocked) => {
-            out.extend_from_slice(b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n")
-        }
+        Err(crate::replication::WaitError::Unblocked) => out.extend_from_slice(RESP_ERR_UNBLOCKED),
         Err(crate::replication::WaitError::AofOff) => out.extend_from_slice(
             b"-ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.\r\n",
         ),

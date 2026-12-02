@@ -66,7 +66,7 @@ pub(super) async fn exec_lmove(
     let d_target = router.target_shard(destination);
     if s_target != d_target {
         if router.cluster_enabled {
-            out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+            out.extend_from_slice(RESP_ERR_CROSSSLOT);
         } else {
             let op = CrossShardElementMove::List {
                 from: where_from,
@@ -116,7 +116,7 @@ pub(super) async fn exec_blmove(
     let d_target = router.target_shard(destination);
     if s_target != d_target {
         if router.cluster_enabled {
-            out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+            out.extend_from_slice(RESP_ERR_CROSSSLOT);
         } else {
             return blmove_across_shards(
                 router,
@@ -236,7 +236,7 @@ pub(super) async fn exec_blmove(
         Some(crate::block::BlockedListResult::Unblocked(
             crate::block::ClientUnblockType::Error,
         )) => {
-            out.extend_from_slice(b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n");
+            out.extend_from_slice(RESP_ERR_UNBLOCKED);
         }
         Some(crate::block::BlockedListResult::Unblocked(
             crate::block::ClientUnblockType::Moved(slot),
@@ -353,7 +353,7 @@ pub(super) async fn exec_blmpop(
         Some(crate::block::BlockedListResult::Unblocked(
             crate::block::ClientUnblockType::Error,
         )) => {
-            out.extend_from_slice(b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n");
+            out.extend_from_slice(RESP_ERR_UNBLOCKED);
         }
         Some(crate::block::BlockedListResult::Unblocked(
             crate::block::ClientUnblockType::Moved(slot),
