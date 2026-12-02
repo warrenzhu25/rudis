@@ -72,11 +72,17 @@ step() { # name, command...
     printf '   %s%s: %ds\n' "${LANE:+[$LANE] }" "$name" "$((SECONDS - t))" | tee -a "$LOG"
 }
 
-# Runs a shell snippet in a private network + PID namespace (loopback only), so
-# fixed test ports never clash with anything else on the host, and any orphaned
-# child (e.g. a timed-out redis-cli) is automatically reaped by the kernel when
-# the namespace exits. Closing fd 9 ensures no child can inherit `.lock`.
-netns() { unshare -rnpf --mount-proc bash -c "ip link set lo up && $*" 9>&-; }
+# Runs a shell snippet in a private network namespace (loopback only), so
+# fixed test ports never clash with anything else on the host, nor with the
+# other lanes. Keeps host PIDs so parallel Rust e2e binaries (release vs
+# coverage) never collide on `/tmp/*_<pid>` temp paths. Closing fd 9 ensures no
+# child can inherit `.lock`.
+netns() { unshare -rn bash -c "ip link set lo up && $*" 9>&-; }
+
+# Like `netns`, plus a private PID namespace for TCL suites (which already have
+# per-lane `RUDIS_TCL_DIR`s) so any orphaned `redis-cli` / `rudis` child is
+# reaped by the kernel when the lane exits.
+tcl_netns() { unshare -rnpf --mount-proc bash -c "ip link set lo up && $*" 9>&-; }
 
 # The test executables `cargo test --no-run $@` builds, one path per line,
 # longest-running first (so a worker pool finishes them soonest).
@@ -203,17 +209,17 @@ TCL_CLUSTER="unit/cluster/failure-marking,unit/cluster/internal-secret,unit/clus
 
 lane_tcl_core() {
     export RUDIS_TCL_DIR="$WT/target/tcl-core"
-    step "TCL core suites" netns "SKIP_BUILD=1 bash scripts/run_redis_test_suite.sh 16379 all"
+    step "TCL core suites" tcl_netns "SKIP_BUILD=1 bash scripts/run_redis_test_suite.sh 16379 all"
 }
 lane_tcl_repl() {
     export RUDIS_TCL_DIR="$WT/target/tcl-repl"
-    step "TCL replication integration suites" netns "SKIP_BUILD=1 bash scripts/run_redis_integration_suite.sh $TCL_REPL"
+    step "TCL replication integration suites" tcl_netns "SKIP_BUILD=1 bash scripts/run_redis_integration_suite.sh $TCL_REPL"
 }
 lane_tcl_persist_cluster() {
     export RUDIS_TCL_DIR="$WT/target/tcl-persist"
-    step "TCL persistence integration suites" netns "SKIP_BUILD=1 bash scripts/run_redis_integration_suite.sh $TCL_PERSIST"
+    step "TCL persistence integration suites" tcl_netns "SKIP_BUILD=1 bash scripts/run_redis_integration_suite.sh $TCL_PERSIST"
     export RUDIS_TCL_DIR="$WT/target/tcl-cluster"
-    step "TCL cluster integration suites" netns "RUDIS_THREADS=1 SKIP_BUILD=1 bash scripts/run_redis_integration_suite.sh $TCL_CLUSTER"
+    step "TCL cluster integration suites" tcl_netns "RUDIS_THREADS=1 SKIP_BUILD=1 bash scripts/run_redis_integration_suite.sh $TCL_CLUSTER"
 }
 
 full_ci() { # rev
