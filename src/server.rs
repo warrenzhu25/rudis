@@ -1268,8 +1268,9 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                             crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
                                         }
                                         // Borrowed, not moved: the command stays whole for
-                                        // the slowlog check after the item.
-                                        db.table.set_with_hash(key.clone(), key_hash, value.clone(), expire_in);
+                                        // the slowlog check after the item, and small values
+                                        // (< 32 KB) never touch the client's Bytes refcount.
+                                        db.table.set_ref_with_hash(key.as_ref(), key_hash, value, expire_in);
                                         responder.write_slot(idx, crate::shard::CompactResp::OK);
                                         break 'item;
                                     } else if !has_tracking

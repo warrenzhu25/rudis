@@ -1185,7 +1185,21 @@ impl From<&Bytes> for CompactStr {
 /// in `From<Bytes>`, skipping a full malloc + memcpy on SET. Small values
 /// still copy into an exact-size `CompactStr` so they don't pin a shared
 /// read buffer or pay the 32 B `Box<Bytes>` overhead.
-const ZERO_COPY_FROM_BYTES_MIN: usize = 32 * 1024;
+pub(crate) const ZERO_COPY_FROM_BYTES_MIN: usize = 32 * 1024;
+
+impl CompactStr {
+    /// Like `CompactStr::from(Bytes)`, but borrows `b` so small values
+    /// (`< ZERO_COPY_FROM_BYTES_MIN`) copy straight into a `CompactStr` without
+    /// cloning or dropping `b` (avoiding cross-core `Bytes` refcount bounces).
+    #[inline]
+    pub fn from_bytes_ref(b: &Bytes) -> Self {
+        if b.len() >= ZERO_COPY_FROM_BYTES_MIN {
+            CompactStr::Shared(Box::new(b.clone()))
+        } else {
+            CompactStr::new(b)
+        }
+    }
+}
 
 impl From<Bytes> for CompactStr {
     #[inline]
