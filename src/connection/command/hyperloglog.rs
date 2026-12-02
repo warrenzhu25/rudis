@@ -13,7 +13,7 @@ pub(super) async fn exec_pfcount(cmd: Command, router: &Router, out: &mut Vec<u8
     let first_shard = router.target_shard(&keys[0]);
     let all_same = keys.iter().all(|k| router.target_shard(k) == first_shard);
     if !all_same && router.cluster_enabled {
-        out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+        out.extend_from_slice(RESP_ERR_CROSSSLOT);
         return false;
     }
     if all_same {
@@ -73,7 +73,7 @@ pub(super) async fn exec_pfmerge(cmd: Command, router: &Router, out: &mut Vec<u8
         .iter()
         .all(|k| router.target_shard(k) == first_shard);
     if !all_same && router.cluster_enabled {
-        out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+        out.extend_from_slice(RESP_ERR_CROSSSLOT);
         return false;
     }
     if all_same {

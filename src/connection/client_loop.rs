@@ -1442,7 +1442,7 @@ pub(crate) async fn run_pubsub_loop<T: crate::transport::ClientTransport>(
             let c_name = stat_cmd_name(&cmd);
             record_rejected_stat(c_name);
             record_error_stat("OOM", Some(c_name));
-            out.extend_from_slice(b"-OOM command not allowed when used memory > 'maxmemory'.\r\n");
+            out.extend_from_slice(RESP_ERR_OOM);
             return false;
         }
 

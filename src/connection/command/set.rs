@@ -20,7 +20,7 @@ pub(super) async fn exec_smove(
     let d_target = router.target_shard(destination);
     if s_target != d_target {
         if router.cluster_enabled {
-            out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+            out.extend_from_slice(RESP_ERR_CROSSSLOT);
         } else {
             let op = CrossShardElementMove::Set {
                 member: member.clone(),
@@ -78,7 +78,7 @@ pub(super) async fn exec_sintercard(cmd: Command, router: &Router, out: &mut Vec
             .iter()
             .any(|k| crate::router::key_slot(k) != crate::router::key_slot(&keys[0]))
     {
-        out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+        out.extend_from_slice(RESP_ERR_CROSSSLOT);
         return false;
     }
     if matches!(cmd, Command::Zintercard { .. }) {
@@ -180,7 +180,7 @@ pub(super) async fn exec_sinterstore(cmd: Command, router: &Router, out: &mut Ve
             .iter()
             .any(|k| crate::router::key_slot(k) != crate::router::key_slot(destination))
     {
-        out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+        out.extend_from_slice(RESP_ERR_CROSSSLOT);
         return false;
     }
     let mut sets = Vec::with_capacity(keys.len());

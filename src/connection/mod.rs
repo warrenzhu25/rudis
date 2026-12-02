@@ -3866,7 +3866,7 @@ async fn handle_bzpop(
         Some(crate::block::BlockedZSetResult::Unblocked(
             crate::block::ClientUnblockType::Error,
         )) => {
-            out.extend_from_slice(b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n");
+            out.extend_from_slice(RESP_ERR_UNBLOCKED);
         }
         Some(crate::block::BlockedZSetResult::Unblocked(
             crate::block::ClientUnblockType::Moved(slot),

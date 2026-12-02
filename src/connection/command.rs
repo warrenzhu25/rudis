@@ -288,7 +288,7 @@ pub(super) async fn execute_command_inner(
             for k in &keys[1..] {
                 if key_slot(k) != first_slot {
                     out.extend_from_slice(
-                        b"-CROSSSLOT Keys in request don't hash to the same slot\r\n",
+                        RESP_ERR_CROSSSLOT,
                     );
                     return false;
                 }
@@ -298,7 +298,7 @@ pub(super) async fn execute_command_inner(
         && router.num_shards > 1
         && keys_on_several_shards(cmd_keys(&cmd), router.num_shards)
     {
-        out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+        out.extend_from_slice(RESP_ERR_CROSSSLOT);
         return false;
     }
 
@@ -369,7 +369,7 @@ pub(super) async fn execute_command_inner(
                     cmd_stat_guard.rejected.set(true);
                     log_oom_rejection(max_mem, &policy);
                     out.extend_from_slice(
-                        b"-OOM command not allowed when used memory > 'maxmemory'.\r\n",
+                        RESP_ERR_OOM,
                     );
                     return false;
                 }
@@ -387,7 +387,7 @@ pub(super) async fn execute_command_inner(
                 cmd_stat_guard.rejected.set(true);
                 log_oom_rejection(max_mem, &policy);
                 out.extend_from_slice(
-                    b"-OOM command not allowed when used memory > 'maxmemory'.\r\n",
+                    RESP_ERR_OOM,
                 );
                 return false;
             }
@@ -1766,7 +1766,7 @@ pub(super) async fn execute_command_inner(
                     .any(|k| crate::router::key_slot(k) != crate::router::key_slot(&keys[0]))
             {
                 out.extend_from_slice(
-                    b"-CROSSSLOT Keys in request don't hash to the same slot\r\n",
+                    RESP_ERR_CROSSSLOT,
                 );
                 return false;
             }
@@ -1897,7 +1897,7 @@ pub(super) async fn execute_command_inner(
                     .any(|k| crate::router::key_slot(k) != crate::router::key_slot(destination))
             {
                 out.extend_from_slice(
-                    b"-CROSSSLOT Keys in request don't hash to the same slot\r\n",
+                    RESP_ERR_CROSSSLOT,
                 );
                 return false;
             }
@@ -2116,7 +2116,7 @@ pub(super) async fn execute_command_inner(
             if !all_same_shard {
                 if router.cluster_enabled {
                     out.extend_from_slice(
-                        b"-CROSSSLOT Keys in request don't hash to the same slot\r\n",
+                        RESP_ERR_CROSSSLOT,
                     );
                 } else {
                     out.extend_from_slice(&msetnx_across_shards(router, pairs, in_tx(client_id)).await);
@@ -3132,7 +3132,7 @@ async fn blocking_list_pop(
         Some(crate::block::BlockedListResult::Unblocked(
             crate::block::ClientUnblockType::Error,
         )) => {
-            out.extend_from_slice(b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n");
+            out.extend_from_slice(RESP_ERR_UNBLOCKED);
         }
         Some(crate::block::BlockedListResult::Unblocked(
             crate::block::ClientUnblockType::Moved(slot),

@@ -2,6 +2,10 @@
 
 use super::*;
 
+pub const RESP_ERR_CROSSSLOT: &[u8] = b"-CROSSSLOT Keys in request don't hash to the same slot\r\n";
+pub const RESP_ERR_UNBLOCKED: &[u8] = b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n";
+pub const RESP_ERR_OOM: &[u8] = b"-OOM command not allowed when used memory > 'maxmemory'.\r\n";
+
 #[inline]
 pub fn write_resp_null(out: &mut Vec<u8>) {
     if CURRENT_CLIENT_RESP3.get() {

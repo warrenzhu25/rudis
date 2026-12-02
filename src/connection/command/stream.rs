@@ -158,9 +158,9 @@ pub(super) async fn exec_xread(
                                 crate::block::ClientUnblockType::NoPerm => {
                                     out.extend_from_slice(BLOCKED_NOPERM_REPLY)
                                 }
-                                crate::block::ClientUnblockType::Error => out.extend_from_slice(
-                                    b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n",
-                                ),
+                                crate::block::ClientUnblockType::Error => {
+                                    out.extend_from_slice(RESP_ERR_UNBLOCKED)
+                                }
                                 crate::block::ClientUnblockType::Moved(slot) => {
                                     blocked_moved_reply(router, slot, out)
                                 }
@@ -216,9 +216,9 @@ pub(super) async fn exec_xread(
                             crate::block::ClientUnblockType::NoPerm => {
                                 out.extend_from_slice(BLOCKED_NOPERM_REPLY)
                             }
-                            crate::block::ClientUnblockType::Error => out.extend_from_slice(
-                                b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n",
-                            ),
+                            crate::block::ClientUnblockType::Error => {
+                                out.extend_from_slice(RESP_ERR_UNBLOCKED)
+                            }
                             crate::block::ClientUnblockType::Moved(slot) => {
                                 blocked_moved_reply(router, slot, out)
                             }
@@ -243,7 +243,7 @@ pub(super) async fn exec_xread(
             .iter()
             .any(|k| crate::router::key_slot(k) != crate::router::key_slot(&keys[0]))
     {
-        out.extend_from_slice(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n");
+        out.extend_from_slice(RESP_ERR_CROSSSLOT);
         return false;
     }
 
@@ -342,9 +342,9 @@ pub(super) async fn exec_xread(
                                 crate::block::ClientUnblockType::NoPerm => {
                                     out.extend_from_slice(BLOCKED_NOPERM_REPLY)
                                 }
-                                crate::block::ClientUnblockType::Error => out.extend_from_slice(
-                                    b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n",
-                                ),
+                                crate::block::ClientUnblockType::Error => {
+                                    out.extend_from_slice(RESP_ERR_UNBLOCKED)
+                                }
                                 crate::block::ClientUnblockType::Moved(slot) => {
                                     blocked_moved_reply(router, slot, out)
                                 }

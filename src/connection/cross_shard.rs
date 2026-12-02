@@ -549,7 +549,7 @@ pub(crate) async fn blmove_across_shards(
             Some(crate::block::BlockedListResult::Unblocked(
                 crate::block::ClientUnblockType::Error,
             )) => {
-                out.extend_from_slice(b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n");
+                out.extend_from_slice(RESP_ERR_UNBLOCKED);
                 return false;
             }
             Some(crate::block::BlockedListResult::Unblocked(
