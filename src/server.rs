@@ -3481,7 +3481,27 @@ pub fn bind_unix_listener(port: u16, path: &std::path::Path, perm: u32) -> std::
             ));
         }
     }
-    let listener = std::os::unix::net::UnixListener::bind(path)?;
+    let listener = match std::os::unix::net::UnixListener::bind(path) {
+        Ok(l) => l,
+        #[cfg(target_os = "linux")]
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            // Linux `sockaddr_un.sun_path` is 108 bytes; when the full path is
+            // longer (e.g. deep worktree/container paths), bind through the
+            // open parent directory fd without changing process cwd.
+            if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+                let dir_fd = std::fs::File::open(parent)?;
+                let via_fd = std::path::PathBuf::from(format!(
+                    "/proc/self/fd/{}",
+                    std::os::unix::io::AsRawFd::as_raw_fd(&dir_fd)
+                ))
+                .join(file_name);
+                std::os::unix::net::UnixListener::bind(&via_fd)?
+            } else {
+                return Err(e);
+            }
+        }
+        Err(e) => return Err(e),
+    };
     listener.set_nonblocking(true)?;
     if perm != 0 {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(perm))?;
@@ -3853,6 +3873,21 @@ mod tests {
         let _ = take_unix_listener(port);
         cleanup_unix_socket(port);
         assert!(!sock.exists());
+
+        // Long path (> 108-byte SUN_LEN on Linux) binds cleanly via /proc/self/fd.
+        #[cfg(target_os = "linux")]
+        {
+            let deep = dir.join("a".repeat(55)).join("b".repeat(55));
+            std::fs::create_dir_all(&deep).unwrap();
+            let long_sock = deep.join("socket");
+            assert!(long_sock.as_os_str().len() > 108);
+            bind_unix_listener(port, &long_sock, 0o600).unwrap();
+            assert!(long_sock.exists());
+            let _ = take_unix_listener(port);
+            cleanup_unix_socket(port);
+            assert!(!long_sock.exists());
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
