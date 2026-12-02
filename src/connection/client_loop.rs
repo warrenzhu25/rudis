@@ -927,18 +927,20 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
                             let quit = execute_commands_squashed(
                                 &mut commands,
                                 has_special,
-                                &router,
-                                &responders,
-                                &mut remote_batches,
-                                &mut items_pool,
-                                &mut squashed_responses,
-                                client_id,
-                                &client_registry,
-                                &mut out_buf,
-                                &mut asking,
-                                &mut authenticated,
-                                &mut auth_user,
-                                &mut fallbacks,
+                                SquashCtx {
+                                    router: &router,
+                                    responders: &responders,
+                                    remote_batches: &mut remote_batches,
+                                    items_pool: &mut items_pool,
+                                    responses: &mut squashed_responses,
+                                    client_id,
+                                    client_registry: &client_registry,
+                                    out: &mut out_buf,
+                                    asking: &mut asking,
+                                    authenticated: &mut authenticated,
+                                    auth_user: &mut auth_user,
+                                    fallbacks: &mut fallbacks,
+                                },
                             )
                             .await;
                             if quit {
