@@ -157,100 +157,13 @@ pub(super) async fn exec_lcs(cmd: Command, router: &Router, out: &mut Vec<u8>) -
         }
     }
     let [val1, val2] = vals;
-    let s1 = val1.as_ref();
-    let s2 = val2.as_ref();
-    let m = s1.len();
-    let n = s2.len();
-    if let Some(err) = lcs_table_too_big(m, n) {
-        write_resp_err(out, err);
-        return false;
-    }
-
-    let mut dp = vec![vec![0u32; n + 1]; m + 1];
-    for i in 1..=m {
-        for j in 1..=n {
-            if s1[i - 1] == s2[j - 1] {
-                dp[i][j] = dp[i - 1][j - 1] + 1;
-            } else {
-                dp[i][j] = dp[i - 1][j].max(dp[i][j - 1]);
-            }
-        }
-    }
-
-    let lcs_len = dp[m][n] as usize;
-
-    if len_only {
-        out.extend_from_slice(format!(":{}\r\n", lcs_len).as_bytes());
-        return false;
-    }
-
-    if idx {
-        let mut matches = Vec::new();
-        let mut i = m;
-        let mut j = n;
-        while i > 0 && j > 0 {
-            if s1[i - 1] == s2[j - 1] {
-                let end1 = i - 1;
-                let end2 = j - 1;
-                while i > 0 && j > 0 && s1[i - 1] == s2[j - 1] {
-                    i -= 1;
-                    j -= 1;
-                }
-                let start1 = i;
-                let start2 = j;
-                let match_len = end1 - start1 + 1;
-                if match_len >= min_match_len {
-                    matches.push(((start1, end1), (start2, end2), match_len));
-                }
-            } else if dp[i - 1][j] >= dp[i][j - 1] {
-                i -= 1;
-            } else {
-                j -= 1;
-            }
-        }
-
-        out.extend_from_slice(b"*4\r\n$7\r\nmatches\r\n");
-        write_resp_array_header(out, matches.len());
-        for ((s1_idx, e1_idx), (s2_idx, e2_idx), match_len) in matches {
-            if with_match_len {
-                out.extend_from_slice(
-                    format!(
-                        "*3\r\n*2\r\n:{}\r\n:{}\r\n*2\r\n:{}\r\n:{}\r\n:{}\r\n",
-                        s1_idx, e1_idx, s2_idx, e2_idx, match_len
-                    )
-                    .as_bytes(),
-                );
-            } else {
-                out.extend_from_slice(
-                    format!(
-                        "*2\r\n*2\r\n:{}\r\n:{}\r\n*2\r\n:{}\r\n:{}\r\n",
-                        s1_idx, e1_idx, s2_idx, e2_idx
-                    )
-                    .as_bytes(),
-                );
-            }
-        }
-        out.extend_from_slice(format!("$3\r\nlen\r\n:{}\r\n", lcs_len).as_bytes());
-        return false;
-    }
-
-    let mut lcs_bytes = Vec::with_capacity(lcs_len);
-    let mut i = m;
-    let mut j = n;
-    while i > 0 && j > 0 {
-        if s1[i - 1] == s2[j - 1] {
-            lcs_bytes.push(s1[i - 1]);
-            i -= 1;
-            j -= 1;
-        } else if dp[i - 1][j] >= dp[i][j - 1] {
-            i -= 1;
-        } else {
-            j -= 1;
-        }
-    }
-    lcs_bytes.reverse();
-    out.extend_from_slice(format!("${}\r\n", lcs_bytes.len()).as_bytes());
-    out.extend_from_slice(&lcs_bytes);
-    out.extend_from_slice(b"\r\n");
-    false
+    crate::connection::local_command::string::write_lcs_reply(
+        val1.as_ref(),
+        val2.as_ref(),
+        len_only,
+        idx,
+        min_match_len,
+        with_match_len,
+        out,
+    )
 }

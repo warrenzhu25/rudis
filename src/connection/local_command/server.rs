@@ -3,7 +3,7 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
-pub(super) fn exec_slowlog(cmd: &Command, out: &mut Vec<u8>) -> bool {
+pub(in crate::connection) fn exec_slowlog(cmd: &Command, out: &mut Vec<u8>) -> bool {
     let Command::Slowlog(args) = cmd else {
         unreachable!()
     };

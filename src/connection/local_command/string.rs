@@ -47,35 +47,15 @@ pub(super) fn exec_msetex(
     false
 }
 
-pub(super) fn exec_lcs(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> bool {
-    let Command::Lcs {
-        key1,
-        key2,
-        len_only,
-        idx,
-        min_match_len,
-        with_match_len,
-    } = cmd
-    else {
-        unreachable!()
-    };
-    let val1 = match db.table.get(key1) {
-        Ok(v) => v.unwrap_or_default(),
-        Err(err) => {
-            write_resp_err(out, err);
-            return false;
-        }
-    };
-    let val2 = match db.table.get(key2) {
-        Ok(v) => v.unwrap_or_default(),
-        Err(err) => {
-            write_resp_err(out, err);
-            return false;
-        }
-    };
-
-    let s1 = val1.as_ref();
-    let s2 = val2.as_ref();
+pub(in crate::connection) fn write_lcs_reply(
+    s1: &[u8],
+    s2: &[u8],
+    len_only: bool,
+    idx: bool,
+    min_match_len: usize,
+    with_match_len: bool,
+    out: &mut Vec<u8>,
+) -> bool {
     let m = s1.len();
     let n = s2.len();
     if let Some(err) = lcs_table_too_big(m, n) {
@@ -96,12 +76,12 @@ pub(super) fn exec_lcs(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> bo
 
     let lcs_len = dp[m][n] as usize;
 
-    if *len_only {
+    if len_only {
         out.extend_from_slice(format!(":{}\r\n", lcs_len).as_bytes());
         return false;
     }
 
-    if *idx {
+    if idx {
         let mut matches = Vec::new();
         let mut i = m;
         let mut j = n;
@@ -116,7 +96,7 @@ pub(super) fn exec_lcs(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> bo
                 let start1 = i;
                 let start2 = j;
                 let match_len = end1 - start1 + 1;
-                if match_len >= *min_match_len {
+                if match_len >= min_match_len {
                     matches.push(((start1, end1), (start2, end2), match_len));
                 }
             } else if dp[i - 1][j] >= dp[i][j - 1] {
@@ -129,7 +109,7 @@ pub(super) fn exec_lcs(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> bo
         out.extend_from_slice(b"*4\r\n$7\r\nmatches\r\n");
         write_resp_array_header(out, matches.len());
         for ((s1_idx, e1_idx), (s2_idx, e2_idx), match_len) in matches {
-            if *with_match_len {
+            if with_match_len {
                 out.extend_from_slice(
                     format!(
                         "*3\r\n*2\r\n:{}\r\n:{}\r\n*2\r\n:{}\r\n:{}\r\n:{}\r\n",
@@ -170,6 +150,43 @@ pub(super) fn exec_lcs(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> bo
     out.extend_from_slice(&lcs_bytes);
     out.extend_from_slice(b"\r\n");
     false
+}
+
+pub(super) fn exec_lcs(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> bool {
+    let Command::Lcs {
+        key1,
+        key2,
+        len_only,
+        idx,
+        min_match_len,
+        with_match_len,
+    } = cmd
+    else {
+        unreachable!()
+    };
+    let val1 = match db.table.get(key1) {
+        Ok(v) => v.unwrap_or_default(),
+        Err(err) => {
+            write_resp_err(out, err);
+            return false;
+        }
+    };
+    let val2 = match db.table.get(key2) {
+        Ok(v) => v.unwrap_or_default(),
+        Err(err) => {
+            write_resp_err(out, err);
+            return false;
+        }
+    };
+    write_lcs_reply(
+        val1.as_ref(),
+        val2.as_ref(),
+        *len_only,
+        *idx,
+        *min_match_len,
+        *with_match_len,
+        out,
+    )
 }
 
 /// EXTENDED STRING COMMANDS

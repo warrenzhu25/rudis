@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn exec_function_stats(db: &mut ShardDb, out: &mut Vec<u8>) -> bool {
+pub(in crate::connection) fn write_function_stats(port: u16, out: &mut Vec<u8>) -> bool {
     let libs = crate::scripting::list_functions();
     let lib_count = libs.len();
     let func_count: usize = libs.iter().map(|l| l.functions.len()).sum();
@@ -12,7 +12,7 @@ pub(super) fn exec_function_stats(db: &mut ShardDb, out: &mut Vec<u8>) -> bool {
         out.extend_from_slice(b"*4\r\n");
     }
     write_resp_bulk(out, b"running_script");
-    write_function_stats_running(out, db.port);
+    write_function_stats_running(out, port);
     write_resp_bulk(out, b"engines");
     if CURRENT_CLIENT_RESP3.get() {
         out.extend_from_slice(b"%1\r\n");
@@ -30,6 +30,10 @@ pub(super) fn exec_function_stats(db: &mut ShardDb, out: &mut Vec<u8>) -> bool {
     write_resp_bulk(out, b"functions_count");
     write_resp_integer(out, func_count as i64);
     false
+}
+
+pub(super) fn exec_function_stats(db: &mut ShardDb, out: &mut Vec<u8>) -> bool {
+    write_function_stats(db.port, out)
 }
 
 /// From a master or the AOF: function libraries are server-wide.

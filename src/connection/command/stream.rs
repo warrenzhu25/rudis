@@ -401,27 +401,5 @@ pub(super) async fn exec_xinfo(cmd: Command, out: &mut Vec<u8>) -> bool {
 }
 
 pub(super) async fn exec_xgroup_help(out: &mut Vec<u8>) -> bool {
-    let help_items = [
-        "CREATE <key> <groupname> <id|$> [option]",
-        "    Create a new consumer group. Options are:",
-        "    * MKSTREAM",
-        "      Create the empty stream if it does not exist.",
-        "    * ENTRIESREAD entries_read",
-        "      Set the group's entries_read counter (internal use).",
-        "CREATECONSUMER <key> <groupname> <consumer>",
-        "    Create a new consumer in the specified group.",
-        "DELCONSUMER <key> <groupname> <consumer>",
-        "    Remove the specified consumer.",
-        "DESTROY <key> <groupname>",
-        "    Destroy the specified consumer group.",
-        "SETID <key> <groupname> <id|$> [ENTRIESREAD entries_read]",
-        "    Set the group last delivered ID to <id|$>.",
-        "HELP",
-        "    Print this help.",
-    ];
-    write_resp_array_header(out, help_items.len());
-    for item in help_items {
-        write_resp_status(out, item);
-    }
-    false
+    crate::connection::local_command::stream::exec_xgroup_help(out)
 }
