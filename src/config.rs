@@ -62,6 +62,10 @@ pub struct RudisConfig {
     /// `metrics-bind`: address the metrics port listens on. Defaults to
     /// loopback because the endpoint has no authentication.
     pub metrics_bind: std::net::IpAddr,
+    /// `unixsocket`: optional Unix domain socket path for local clients.
+    pub unixsocket: Option<String>,
+    /// `unixsocketperm`: octal permissions for `unixsocket` (0 = default umask).
+    pub unixsocketperm: u32,
     /// `save <seconds> <changes>` points. Defaults to Redis's
     /// [`DEFAULT_SAVE_POINTS`]; the file's first `save` line replaces them,
     /// later ones add to it, and `save ""` disables snapshots.
@@ -117,6 +121,8 @@ impl Default for RudisConfig {
             tiered_upload_threshold: 80,
             metrics_port: None,
             metrics_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            unixsocket: None,
+            unixsocketperm: 0,
             save_points: DEFAULT_SAVE_POINTS.to_vec(),
             save_points_from_file: false,
             users: Vec::new(),
@@ -765,6 +771,34 @@ impl RudisConfig {
                         .parse::<u16>()
                         .map_err(|e| format!("Invalid tls-port at line {}: {}", line_num + 1, e))?;
                     config.tls_port = Some(p);
+                }
+                "unixsocket" => {
+                    let joined = rest.join(" ");
+                    let p = unquote(&joined);
+                    config.unixsocket = if p.is_empty() {
+                        None
+                    } else {
+                        Some(p.to_string())
+                    };
+                }
+                "unixsocketperm" => {
+                    let raw = rest[0].trim();
+                    let perm = u32::from_str_radix(raw, 8).map_err(|e| {
+                        format!(
+                            "Invalid unixsocketperm '{}' at line {}: {}",
+                            raw,
+                            line_num + 1,
+                            e
+                        )
+                    })?;
+                    if perm > 0o777 {
+                        return Err(format!(
+                            "Invalid unixsocketperm '{}' at line {}: must be <= 777",
+                            raw,
+                            line_num + 1
+                        ));
+                    }
+                    config.unixsocketperm = perm;
                 }
                 "tls-cert-file" => {
                     let joined = rest.join(" ");

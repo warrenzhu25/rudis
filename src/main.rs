@@ -453,6 +453,17 @@ fn main() {
             std::process::exit(1);
         })
     });
+    #[cfg(unix)]
+    let unix_socket_path = server_config.unixsocket.as_deref().map(|path| {
+        let p = std::path::Path::new(path);
+        rudis::server::bind_unix_listener(port, p, server_config.unixsocketperm).unwrap_or_else(
+            |e| {
+                log_fatal!("FATAL CONFIG: cannot listen on unixsocket {:?}: {}", p, e);
+                std::process::exit(1);
+            },
+        );
+        p.to_path_buf()
+    });
     // Redis default `jemalloc-bg-thread yes`: without the background thread,
     // jemalloc only returns freed pages to the OS on later allocator activity,
     // so an idle server keeps its peak RSS after DEL/FLUSHALL. A config
@@ -652,6 +663,10 @@ fn main() {
     if let Some(addr) = metrics_addr {
         log_notice!("  Metrics:      http://{}/metrics", addr);
     }
+    #[cfg(unix)]
+    if let Some(ref p) = unix_socket_path {
+        log_notice!("  Unix socket:  {}", p.display());
+    }
     if cluster_enabled {
         log_notice!(
             "  Cluster Mode: ENABLED (Per-shard ports: {}-{})",
@@ -734,6 +749,8 @@ fn main() {
     for handle in handles {
         let _ = handle.join();
     }
+    #[cfg(unix)]
+    rudis::server::cleanup_unix_socket(port);
     log_notice!("Redis is now ready to exit, bye bye...");
     log_notice!("rudis server gracefully stopped. Goodbye!");
 }

@@ -472,6 +472,10 @@ pub enum ShardMessage {
         fd: std::os::unix::io::RawFd,
         peer: std::net::SocketAddr,
     },
+    #[cfg(unix)]
+    AdoptUnixConnection {
+        fd: std::os::unix::io::RawFd,
+    },
     Del {
         db: usize,
         key: Bytes,

@@ -764,6 +764,18 @@ pub fn run_shard_worker(
                 .expect("Failed to convert metrics socket into Monoio TcpListener");
             monoio::spawn(crate::telemetry::serve_metrics(router.clone(), listener));
         }
+        #[cfg(unix)]
+        if shard_id == 0
+            && let Some(l) = take_unix_listener(base_port)
+        {
+            let listener = monoio::net::UnixListener::from_std(l)
+                .expect("Failed to convert unixsocket into Monoio UnixListener");
+            let u_router = router.clone();
+            let u_clients = client_registry.clone();
+            monoio::spawn(async move {
+                unix_accept_loop(listener, u_router, u_clients).await;
+            });
+        }
 
         // Background Tiered Storage Offload cycle: run every 20ms
         let offload_router = router.clone();
@@ -946,6 +958,51 @@ pub fn run_shard_worker(
                                 crate::conn_balance::unregister_conn(shard_id);
                                 crate::log_warning!(
                                     "[Shard {}] Failed to adopt handed-off connection: {}",
+                                    shard_id,
+                                    e
+                                );
+                            }
+                        }
+                    }
+                    #[cfg(unix)]
+                    ShardMessage::AdoptUnixConnection { fd } => {
+                        // SAFETY: The sending shard released `fd` via `into_raw_fd` and never
+                        // uses it again; each AdoptUnixConnection is received once.
+                        let std_stream = unsafe {
+                            <std::os::unix::net::UnixStream as std::os::unix::io::FromRawFd>::from_raw_fd(fd)
+                        };
+                        match monoio::net::UnixStream::from_std(std_stream) {
+                            Ok(stream) => {
+                                let r = cross_shard_router.clone();
+                                let reg = cross_shard_clients.clone();
+                                let client_id = ADOPTED_CLIENT_SEQ.with(|s| {
+                                    let id = s.get();
+                                    s.set(id + 1);
+                                    id
+                                });
+                                monoio::spawn(async move {
+                                    let res = catch_unwind_async(async move {
+                                        crate::connection::handle_unix_connection(
+                                            stream, client_id, reg, r,
+                                        )
+                                        .await;
+                                    })
+                                    .await;
+                                    crate::conn_balance::unregister_conn(shard_id);
+                                    if let Err(e) = res {
+                                        crate::connection::inc_isolated_panics();
+                                        crate::log_warning!(
+                                            "Panic isolated in adopted unix connection id={}: {}",
+                                            client_id,
+                                            crate::log::panic_message(&*e)
+                                        );
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                crate::conn_balance::unregister_conn(shard_id);
+                                crate::log_warning!(
+                                    "[Shard {}] Failed to adopt unix connection: {}",
                                     shard_id,
                                     e
                                 );
@@ -3399,12 +3456,137 @@ fn aof_write_after_mailbox(
     }
 }
 
+#[cfg(unix)]
+static UNIX_LISTENERS: parking_lot::Mutex<
+    Option<std::collections::HashMap<u16, std::os::unix::net::UnixListener>>,
+> = parking_lot::Mutex::new(None);
+
+#[cfg(unix)]
+static UNIX_SOCKET_PATHS: parking_lot::Mutex<
+    Option<std::collections::HashMap<u16, std::path::PathBuf>>,
+> = parking_lot::Mutex::new(None);
+
+/// Binds a Unix domain socket listener for `port` at `path`, applying octal
+/// `perm` when non-zero. Removes a stale socket file at `path` first.
+#[cfg(unix)]
+pub fn bind_unix_listener(port: u16, path: &std::path::Path, perm: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_socket() {
+            let _ = std::fs::remove_file(path);
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a socket", path.display()),
+            ));
+        }
+    }
+    let listener = std::os::unix::net::UnixListener::bind(path)?;
+    listener.set_nonblocking(true)?;
+    if perm != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(perm))?;
+    }
+    UNIX_LISTENERS
+        .lock()
+        .get_or_insert_with(Default::default)
+        .insert(port, listener);
+    UNIX_SOCKET_PATHS
+        .lock()
+        .get_or_insert_with(Default::default)
+        .insert(port, path.to_path_buf());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn take_unix_listener(port: u16) -> Option<std::os::unix::net::UnixListener> {
+    UNIX_LISTENERS.lock().as_mut()?.remove(&port)
+}
+
+/// Removes the bound Unix socket file for `port` during shutdown.
+#[cfg(unix)]
+pub fn cleanup_unix_socket(port: u16) {
+    if let Some(path) = UNIX_SOCKET_PATHS
+        .lock()
+        .as_mut()
+        .and_then(|m| m.remove(&port))
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(unix)]
+async fn unix_accept_loop(
+    listener: monoio::net::UnixListener,
+    router: Rc<Router>,
+    client_registry: Rc<RefCell<hashbrown::HashMap<u64, crate::connection::ClientInfo>>>,
+) {
+    use std::os::unix::io::{AsRawFd, IntoRawFd};
+    let _listening = crate::shutdown::ListeningSocket::register(listener.as_raw_fd());
+    let mut next_client_id: u64 = 10_000_000;
+    let mut rr_shard: usize = 0;
+    loop {
+        if crate::shutdown::is_shutting_down() {
+            break;
+        }
+        let Ok((stream, _)) = listener.accept().await else {
+            if crate::shutdown::is_shutting_down() {
+                break;
+            }
+            monoio::time::sleep(std::time::Duration::from_millis(20)).await;
+            continue;
+        };
+        let target_shard = if router.num_shards > 1 {
+            let s = rr_shard % router.num_shards;
+            rr_shard = rr_shard.wrapping_add(1);
+            s
+        } else {
+            0
+        };
+        if target_shard != router.shard_id {
+            crate::conn_balance::register_conn(target_shard);
+            let fd = stream.into_raw_fd();
+            if router.senders[target_shard]
+                .send(ShardMessage::AdoptUnixConnection { fd })
+                .is_err()
+            {
+                crate::conn_balance::unregister_conn(target_shard);
+                // SAFETY: `fd` was not handed off because send failed.
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            continue;
+        }
+        let client_id = next_client_id;
+        next_client_id = next_client_id.wrapping_add(1);
+        let r = router.clone();
+        let reg = client_registry.clone();
+        crate::conn_balance::register_conn(router.shard_id);
+        monoio::spawn(async move {
+            let res = catch_unwind_async(async move {
+                crate::connection::handle_unix_connection(stream, client_id, reg, r).await;
+            })
+            .await;
+            crate::conn_balance::unregister_conn(0);
+            if let Err(e) = res {
+                crate::connection::inc_isolated_panics();
+                crate::log_warning!(
+                    "Panic isolated in unix connection id={}: {}",
+                    client_id,
+                    crate::log::panic_message(&*e)
+                );
+            }
+        });
+    }
+}
+
 /// Shard messages that don't read or change the shard's data, so they run
 /// even while a script on the shard is suspended past its time limit.
 fn runs_while_script_suspended(msg: &ShardMessage) -> bool {
     matches!(
         msg,
         ShardMessage::AdoptConnection { .. }
+            | ShardMessage::AdoptUnixConnection { .. }
             | ShardMessage::ClientList { .. }
             | ShardMessage::SetSlotState { .. }
             | ShardMessage::SetSlotOwner { .. }
@@ -3650,5 +3832,27 @@ mod tests {
             crate::shard::CompactResp::from_integer(42).as_slice(),
             b":42\r\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_bind_and_cleanup_unix_listener() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rudis-unix-bind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("rudis.sock");
+        let port = 64991;
+        bind_unix_listener(port, &sock, 0o600).unwrap();
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // Re-binding over a stale socket succeeds.
+        let _ = take_unix_listener(port);
+        bind_unix_listener(port, &sock, 0o700).unwrap();
+        let mode2 = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode2, 0o700);
+        let _ = take_unix_listener(port);
+        cleanup_unix_socket(port);
+        assert!(!sock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
