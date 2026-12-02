@@ -371,9 +371,10 @@ pub(crate) async fn execute_commands_squashed_inner(
     let mut local_cold_gets: smallvec::SmallVec<[(usize, bytes::Bytes); 8]> =
         smallvec::SmallVec::new();
 
-    for batch in remote_batches.iter_mut() {
-        batch.clear();
-    }
+    // Shards with queued remote commands in the current flush window, and
+    // union of all shards flushed during this pipeline (for slowlog harvest).
+    let mut remote_targets = crate::shardset::ShardSet::new();
+    let mut flushed_targets = crate::shardset::ShardSet::new();
 
     // 1. Process local shard commands immediately in-place; bucket remote commands by shard
     let mut has_local_writes = false;
@@ -1068,6 +1069,7 @@ pub(crate) async fn execute_commands_squashed_inner(
                 }
             } else {
                 remote_batches[target].push((idx, key_hash, cmd));
+                remote_targets.insert(target);
             }
         } else if let Command::Mget(keys) = cmd {
             stat_run.note("MGET");
@@ -1098,6 +1100,7 @@ pub(crate) async fn execute_commands_squashed_inner(
                     }
                 } else {
                     remote_batches[target].push((slot, key_hash, Command::Get(key)));
+                    remote_targets.insert(target);
                 }
             }
             folded_mgets.push((idx, start, responses.len() - start));
@@ -1125,6 +1128,7 @@ pub(crate) async fn execute_commands_squashed_inner(
                         key_hash,
                         Command::Exists(smallvec::smallvec![key]),
                     ));
+                    remote_targets.insert(target);
                 }
             }
             folded_int_sums.push((idx, start, responses.len() - start));
@@ -1145,6 +1149,7 @@ pub(crate) async fn execute_commands_squashed_inner(
                         key_hash,
                         Command::Touch(smallvec::smallvec![key]),
                     ));
+                    remote_targets.insert(target);
                 }
             }
             folded_int_sums.push((idx, start, responses.len() - start));
@@ -1189,6 +1194,7 @@ pub(crate) async fn execute_commands_squashed_inner(
                         Command::Del(smallvec::smallvec![key])
                     };
                     remote_batches[target].push((slot, key_hash, single_cmd));
+                    remote_targets.insert(target);
                 }
             }
             folded_int_sums.push((idx, start, responses.len() - start));
@@ -1223,18 +1229,24 @@ pub(crate) async fn execute_commands_squashed_inner(
                             past_expired: false,
                         },
                     ));
+                    remote_targets.insert(target);
                 }
             }
             responses[idx] = crate::shard::CompactResp::OK;
         } else if let Command::Mset(pairs) = cmd {
             local_db.drain_dropped_tier();
             drop(local_db);
-            if remote_batches.iter().any(|b| !b.is_empty()) {
+            if !remote_targets.is_empty() {
                 stat_run.flush();
-                flush_remote_batches(
+                let targets = std::mem::take(&mut remote_targets);
+                for s in targets.iter() {
+                    flushed_targets.insert(s);
+                }
+                flush_remote_batches_for(
                     router,
                     responders,
                     remote_batches,
+                    targets,
                     items_pool,
                     responses,
                     is_resp3,
@@ -1267,11 +1279,16 @@ pub(crate) async fn execute_commands_squashed_inner(
             local_db.drain_dropped_tier();
             drop(local_db);
             stat_run.flush();
-            if remote_batches.iter().any(|b| !b.is_empty()) {
-                flush_remote_batches(
+            if !remote_targets.is_empty() {
+                let targets = std::mem::take(&mut remote_targets);
+                for s in targets.iter() {
+                    flushed_targets.insert(s);
+                }
+                flush_remote_batches_for(
                     router,
                     responders,
                     remote_batches,
+                    targets,
                     items_pool,
                     responses,
                     is_resp3,
@@ -1317,15 +1334,22 @@ pub(crate) async fn execute_commands_squashed_inner(
 
     // 2-3. Dispatch the remaining per-shard batches and wait for them.
     let cold_gets = std::mem::take(&mut local_cold_gets);
-    flush_remote_batches(
-        router,
-        responders,
-        remote_batches,
-        items_pool,
-        responses,
-        is_resp3,
-    )
-    .await;
+    if !remote_targets.is_empty() {
+        let targets = std::mem::take(&mut remote_targets);
+        for s in targets.iter() {
+            flushed_targets.insert(s);
+        }
+        flush_remote_batches_for(
+            router,
+            responders,
+            remote_batches,
+            targets,
+            items_pool,
+            responses,
+            is_resp3,
+        )
+        .await;
+    }
     for (cold_idx, cold_key) in cold_gets {
         if let Some(v) = router.stream_cold_read_local(&cold_key).await {
             responses[cold_idx] = CompactResp::Bulk(v);
@@ -1336,9 +1360,9 @@ pub(crate) async fn execute_commands_squashed_inner(
     // Log batch items that ran slow on other shards. Slots past the
     // pipeline's are per-key parts of folded multi-key commands, not
     // commands of their own, and are skipped.
-    if slow_threshold.is_some() {
-        for r in responders {
-            for (slot, micros, cmd) in r.take_slow() {
+    if slow_threshold.is_some() && !flushed_targets.is_empty() {
+        for s in flushed_targets.iter() {
+            for (slot, micros, cmd) in responders[s].take_slow() {
                 if slot < n {
                     log_batched_slow(&cmd, micros, client_id, client_registry);
                 }
@@ -1525,6 +1549,7 @@ pub(crate) fn log_batched_slow(
 /// written its replies into `responses`. Commands that are not batched must
 /// call this first so they cannot overtake earlier commands of the same
 /// pipeline (e.g. `SET k v` to a remote shard followed by `MGET k x`).
+#[cfg(test)]
 pub(crate) async fn flush_remote_batches(
     router: &Router,
     responders: &[std::sync::Arc<crate::mailbox::BatchResponder>],
@@ -1533,10 +1558,39 @@ pub(crate) async fn flush_remote_batches(
     responses: &mut [CompactResp],
     is_resp3: bool,
 ) {
-    // Dispatch batched hops to all remote shards in parallel using pre-allocated channels
+    let mut targets = crate::shardset::ShardSet::new();
+    for (s, b) in remote_batches.iter().enumerate() {
+        if !b.is_empty() {
+            targets.insert(s);
+        }
+    }
+    flush_remote_batches_for(
+        router,
+        responders,
+        remote_batches,
+        targets,
+        items_pool,
+        responses,
+        is_resp3,
+    )
+    .await;
+}
+
+pub(crate) async fn flush_remote_batches_for(
+    router: &Router,
+    responders: &[std::sync::Arc<crate::mailbox::BatchResponder>],
+    remote_batches: &mut [Vec<(usize, u64, Command)>],
+    targets: crate::shardset::ShardSet,
+    items_pool: &mut Vec<Vec<(usize, u64, Command)>>,
+    responses: &mut [CompactResp],
+    is_resp3: bool,
+) {
+    // Dispatch batched hops only to shards present in `targets` (O(active)
+    // instead of O(num_shards), saving 8-16 scans on P1 and local hits).
     let resp_base_ptr = responses.as_mut_ptr();
     let mut pending = crate::shardset::ShardSet::new();
-    for (target_shard, items) in remote_batches.iter_mut().enumerate() {
+    for target_shard in targets.iter() {
+        let items = &mut remote_batches[target_shard];
         if !items.is_empty() {
             let responder = &responders[target_shard];
             responder.prepare(resp_base_ptr, responses.len());
