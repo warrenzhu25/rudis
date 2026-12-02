@@ -2411,8 +2411,8 @@ async fn test_readonly_readwrite_object_and_config() {
     execute_local_command(
         &Command::Xclaim {
             key: bytes::Bytes::from("xclaim_s"),
-            group: bytes::Bytes::from("grp"),
-            consumer: bytes::Bytes::from("c2"),
+            group: Box::new(bytes::Bytes::from("grp")),
+            consumer: Box::new(bytes::Bytes::from("c2")),
             min_idle_time: 0,
             ids: Box::new(vec![bytes::Bytes::from(sid.to_string())]),
             idle: None,
@@ -2435,7 +2435,7 @@ async fn test_readonly_readwrite_object_and_config() {
             group: bytes::Bytes::from("grp"),
             consumer: bytes::Bytes::from("c3"),
             min_idle_time: 0,
-            start: bytes::Bytes::from("0-0"),
+            start: Box::new(bytes::Bytes::from("0-0")),
             count: 10,
             justid: true,
         },

@@ -649,8 +649,8 @@ pub async fn execute_cross_shard_replica_command(router: &Router, cmd: Command) 
                 name: index,
                 on_type,
                 prefixes,
-                fields,
-                schema_fields,
+                fields: *fields,
+                schema_fields: *schema_fields,
             };
             match router.create_search_index(schema).await {
                 Ok(()) => b"+OK\r\n".to_vec(),

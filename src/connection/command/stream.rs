@@ -9,20 +9,24 @@ pub(super) async fn exec_xread(
     client_registry: &RefCell<hashbrown::HashMap<u64, ClientInfo>>,
     out: &mut Vec<u8>,
 ) -> bool {
-    let (Command::Xread {
-        ref keys,
-        ref ids,
-        block_ms,
-        ..
-    }
-    | Command::Xreadgroup {
-        ref keys,
-        ref ids,
-        block_ms,
-        ..
-    }) = cmd
-    else {
-        unreachable!()
+    let (keys, ids, block_ms): (&[Bytes], &[String], Option<u64>) = match &cmd {
+        Command::Xread {
+            keys,
+            ids,
+            block_ms,
+            ..
+        } => (keys.as_slice(), ids.as_slice(), *block_ms),
+        Command::Xreadgroup {
+            keys,
+            ids,
+            block_ms,
+            ..
+        } => (
+            keys.as_slice(),
+            ids.as_slice(),
+            block_ms.as_deref().copied(),
+        ),
+        _ => unreachable!(),
     };
     if keys.is_empty() {
         write_resp_null(out);
@@ -73,14 +77,17 @@ pub(super) async fn exec_xread(
                     block_ms: b,
                     ids: cmd_ids,
                     ..
+                } => {
+                    *b = None;
+                    *cmd_ids = resolved_ids;
                 }
-                | Command::Xreadgroup {
+                Command::Xreadgroup {
                     block_ms: b,
                     ids: cmd_ids,
                     ..
                 } => {
                     *b = None;
-                    *cmd_ids = resolved_ids;
+                    **cmd_ids = resolved_ids;
                 }
                 _ => {}
             }
@@ -103,7 +110,7 @@ pub(super) async fn exec_xread(
 
             let raw_fd = client_registry.borrow().get(&client_id).map(|c| c.raw_fd);
             if let Command::Xreadgroup {
-                claim: Some(min_idle),
+                claim: Some(ref min_idle),
                 ref group,
                 ..
             } = cmd
@@ -126,7 +133,7 @@ pub(super) async fn exec_xread(
                     if first_target == router.shard_id {
                         let mut db = router.local_db.borrow_mut();
                         for k in keys {
-                            if let Some(w) = db.earliest_claim_wait_ms(k, group, *min_idle) {
+                            if let Some(w) = db.earliest_claim_wait_ms(k, group, **min_idle) {
                                 earliest_pel_wait = Some(earliest_pel_wait.map_or(w, |m| m.min(w)));
                             }
                         }
@@ -282,14 +289,17 @@ pub(super) async fn exec_xread(
                         block_ms: b,
                         ids: cmd_ids,
                         ..
+                    } => {
+                        *b = None;
+                        *cmd_ids = resolved_ids;
                     }
-                    | Command::Xreadgroup {
+                    Command::Xreadgroup {
                         block_ms: b,
                         ids: cmd_ids,
                         ..
                     } => {
                         *b = None;
-                        *cmd_ids = resolved_ids;
+                        **cmd_ids = resolved_ids;
                     }
                     _ => {}
                 }

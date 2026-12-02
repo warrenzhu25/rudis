@@ -699,7 +699,7 @@ pub(super) fn exec_sort(
         }
     }
 
-    if let Some(dest) = store {
+    if let Some(dest) = store.as_deref() {
         // Propagated as its effect (DEL, then RPUSH of the
         // result), which replays the same on a replica or from
         // the AOF whatever the BY/GET keys hold there.

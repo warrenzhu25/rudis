@@ -17,8 +17,8 @@ pub(super) async fn exec_ft_create(cmd: Command, router: &Router, out: &mut Vec<
         name: index,
         on_type,
         prefixes,
-        fields,
-        schema_fields,
+        fields: *fields,
+        schema_fields: *schema_fields,
     };
     match router.create_search_index(schema).await {
         Ok(()) => {

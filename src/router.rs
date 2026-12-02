@@ -4625,8 +4625,8 @@ impl Router {
             index: schema.name.clone(),
             on_type: schema.on_type.clone(),
             prefixes: schema.prefixes.clone(),
-            fields: schema.fields.clone(),
-            schema_fields: schema.schema_fields.clone(),
+            fields: Box::new(schema.fields.clone()),
+            schema_fields: Box::new(schema.schema_fields.clone()),
         };
         let aof_record = self.search_aof_record(&cmd());
 

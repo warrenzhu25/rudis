@@ -220,19 +220,19 @@ pub fn command_to_slowlog_argv(cmd: &Command) -> (Vec<Bytes>, usize) {
                 crate::resp::SetCondition::Xx => args.push(Bytes::from_static(b"xx")),
                 crate::resp::SetCondition::Ifeq(v) => {
                     args.push(Bytes::from_static(b"ifeq"));
-                    args.push(v.clone());
+                    args.push((**v).clone());
                 }
                 crate::resp::SetCondition::Ifne(v) => {
                     args.push(Bytes::from_static(b"ifne"));
-                    args.push(v.clone());
+                    args.push((**v).clone());
                 }
                 crate::resp::SetCondition::Ifdeq(v) => {
                     args.push(Bytes::from_static(b"ifdeq"));
-                    args.push(v.clone());
+                    args.push((**v).clone());
                 }
                 crate::resp::SetCondition::Ifdne(v) => {
                     args.push(Bytes::from_static(b"ifdne"));
-                    args.push(v.clone());
+                    args.push((**v).clone());
                 }
                 crate::resp::SetCondition::None => {}
             }
@@ -597,7 +597,7 @@ pub fn command_to_slowlog_argv(cmd: &Command) -> (Vec<Bytes>, usize) {
             }
             // Like Redis, the target's credentials never reach SLOWLOG or
             // MONITOR.
-            match auth {
+            match auth.as_deref() {
                 Some((None, _)) => {
                     res.push(Bytes::from_static(b"AUTH"));
                     res.push(Bytes::from_static(b"(redacted)"));

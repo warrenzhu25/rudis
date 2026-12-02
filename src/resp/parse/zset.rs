@@ -213,8 +213,7 @@ pub(in crate::resp) fn parse_zrange(args: Vec<Bytes>) -> Result<Option<Command>,
         let (min_idx, max_idx) = if rev { (3, 2) } else { (2, 3) };
         let min = crate::table::parse_lex_bound(&args[min_idx]).map_err(|e| e.to_string())?;
         let max = crate::table::parse_lex_bound(&args[max_idx]).map_err(|e| e.to_string())?;
-        opts.min_lex = min;
-        opts.max_lex = max;
+        opts.lex_bounds = Some(Box::new((min, max)));
     } else {
         let start: i64 = std::str::from_utf8(&args[2])
             .map_err(|_| errors::NOT_INTEGER)?
@@ -396,8 +395,7 @@ pub(in crate::resp) fn parse_zrangebylex(args: Vec<Bytes>) -> Result<Option<Comm
         key: args[1].clone(),
         opts: crate::table::ZRangeOpts {
             by_lex: true,
-            min_lex: min,
-            max_lex: max,
+            lex_bounds: Some(Box::new((min, max))),
             offset,
             count,
             ..Default::default()
@@ -433,8 +431,7 @@ pub(in crate::resp) fn parse_zrevrangebylex(args: Vec<Bytes>) -> Result<Option<C
         key: args[1].clone(),
         opts: crate::table::ZRangeOpts {
             by_lex: true,
-            min_lex: min,
-            max_lex: max,
+            lex_bounds: Some(Box::new((min, max))),
             rev: true,
             offset,
             count,
@@ -520,8 +517,7 @@ pub(in crate::resp) fn parse_zrangestore(args: Vec<Bytes>) -> Result<Option<Comm
         let (min_idx, max_idx) = if rev { (4, 3) } else { (3, 4) };
         let min = crate::table::parse_lex_bound(&args[min_idx]).map_err(|e| e.to_string())?;
         let max = crate::table::parse_lex_bound(&args[max_idx]).map_err(|e| e.to_string())?;
-        opts.min_lex = min;
-        opts.max_lex = max;
+        opts.lex_bounds = Some(Box::new((min, max)));
     } else {
         let start: i64 = std::str::from_utf8(&args[3])
             .map_err(|_| errors::NOT_INTEGER)?

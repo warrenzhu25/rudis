@@ -159,7 +159,7 @@ pub(super) fn exec_georadius(
         out.extend_from_slice(errors::WRONGTYPE_REPLY);
         return false;
     }
-    let storekey = store.as_ref().or(storedist.as_ref());
+    let storekey = store.as_deref().or(storedist.as_deref());
     let is_storedist = storedist.is_some();
     if key_type == "none" {
         if let Some(store_dest) = storekey {
@@ -251,7 +251,7 @@ pub(super) fn exec_georadiusbymember(
         out.extend_from_slice(errors::WRONGTYPE_REPLY);
         return false;
     }
-    let storekey = store.as_ref().or(storedist.as_ref());
+    let storekey = store.as_deref().or(storedist.as_deref());
     let is_storedist = storedist.is_some();
     if key_type == "none" {
         if let Some(store_dest) = storekey {
@@ -373,7 +373,7 @@ pub(super) fn exec_geosearch(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>)
             },
             *u,
         )
-    } else if let Some((w, h, u)) = by_box {
+    } else if let Some((w, h, u)) = by_box.as_deref() {
         (
             crate::geo::GeoSearchShape::Box {
                 width_m: u.to_meters(*w),
@@ -429,7 +429,7 @@ pub(super) fn exec_geosearchstore(
         write_resp_integer(out, 0);
         return true;
     }
-    let center_opt = if let Some((lon, lat)) = from_lonlat {
+    let center_opt = if let Some((lon, lat)) = from_lonlat.as_deref() {
         Some((*lon, *lat))
     } else if let Some(m) = from_member {
         match db.zscore(key, m) {
@@ -453,7 +453,7 @@ pub(super) fn exec_geosearchstore(
             },
             *u,
         )
-    } else if let Some((w, h, u)) = by_box {
+    } else if let Some((w, h, u)) = by_box.as_deref() {
         (
             crate::geo::GeoSearchShape::Box {
                 width_m: u.to_meters(*w),

@@ -260,9 +260,9 @@ pub fn plan_tool_command(tool: &str, args: &Value) -> Result<Command, String> {
             let tokens = args.get("tokens").and_then(|v| v.as_u64());
             Ok(Command::SemanticSet {
                 namespace: Bytes::from(namespace),
-                id: Bytes::from(id),
-                prompt: Bytes::from(prompt),
-                response: Bytes::from(response),
+                id: Box::new(Bytes::from(id)),
+                prompt: Box::new(Bytes::from(prompt)),
+                response: Box::new(Bytes::from(response)),
                 vector: Box::new(vector),
                 ttl,
                 scope: scope.map(Box::new),
@@ -307,8 +307,8 @@ pub fn plan_tool_command(tool: &str, args: &Value) -> Result<Command, String> {
                 .map(|s| s.to_string());
             Ok(Command::Vadd {
                 key: Bytes::from(key),
-                element: Bytes::from(element),
-                vector,
+                element: Box::new(Bytes::from(element)),
+                vector: Box::new(vector),
                 metric: None,
                 quantize: false,
                 pq: false,
@@ -316,7 +316,7 @@ pub fn plan_tool_command(tool: &str, args: &Value) -> Result<Command, String> {
                 reduce: None,
                 quant: None,
                 ef: None,
-                setattr,
+                setattr: setattr.map(Box::new),
                 m: None,
                 cas: false,
                 is_redis_vset: true,
@@ -343,7 +343,7 @@ pub fn plan_tool_command(tool: &str, args: &Value) -> Result<Command, String> {
                 .unwrap_or(false);
             Ok(Command::Vsim {
                 key: Bytes::from(key),
-                target: VsimTarget::Vector(vector),
+                target: Box::new(VsimTarget::Vector(vector)),
                 with_scores,
                 with_attribs,
                 count: count.max(1),
@@ -371,10 +371,10 @@ pub fn plan_tool_command(tool: &str, args: &Value) -> Result<Command, String> {
             Ok(Command::AgentMemAdd {
                 session: Bytes::from(session),
                 role: Bytes::from(role),
-                content: Bytes::from(content),
+                content: Box::new(Bytes::from(content)),
                 tokens,
-                vector,
-                meta,
+                vector: vector.map(Box::new),
+                meta: meta.map(Box::new),
             })
         }
         "rudis_agent_memory_context" => {
@@ -410,9 +410,9 @@ pub fn plan_tool_command(tool: &str, args: &Value) -> Result<Command, String> {
             Ok(Command::AgentCheckpointPut {
                 key: Bytes::from(key),
                 step_id: Bytes::from(step_id),
-                parent_id,
+                parent_id: parent_id.map(Box::new),
                 state: Bytes::from(state),
-                meta,
+                meta: meta.map(Box::new),
             })
         }
         "rudis_agent_checkpoint_get" => {

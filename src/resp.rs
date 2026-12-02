@@ -117,10 +117,10 @@ pub enum SetCondition {
     None,
     Nx,
     Xx,
-    Ifeq(Bytes),
-    Ifne(Bytes),
-    Ifdeq(Bytes),
-    Ifdne(Bytes),
+    Ifeq(Box<Bytes>),
+    Ifne(Box<Bytes>),
+    Ifdeq(Box<Bytes>),
+    Ifdne(Box<Bytes>),
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -482,8 +482,8 @@ pub enum Command {
     },
     Xclaim {
         key: Bytes,
-        group: Bytes,
-        consumer: Bytes,
+        group: Box<Bytes>,
+        consumer: Box<Bytes>,
         min_idle_time: u64,
         ids: Box<Vec<Bytes>>,
         idle: Option<u64>,
@@ -499,7 +499,7 @@ pub enum Command {
         group: Bytes,
         consumer: Bytes,
         min_idle_time: u64,
-        start: Bytes,
+        start: Box<Bytes>,
         count: usize,
         justid: bool,
     },
@@ -582,7 +582,7 @@ pub enum Command {
         copy: bool,
         replace: bool,
         /// AUTH <password> (`None` user) or AUTH2 <username> <password>.
-        auth: Option<(Option<Bytes>, Bytes)>,
+        auth: Option<Box<(Option<Bytes>, Bytes)>>,
     },
     Hset {
         key: Bytes,
@@ -1024,9 +1024,9 @@ pub enum Command {
         key: Bytes,
         desc: bool,
         alpha: bool,
-        store: Option<Bytes>,
+        store: Option<Box<Bytes>>,
         limit: Option<(i64, i64)>,
-        by: Option<Bytes>,
+        by: Option<Box<Bytes>>,
         get: Vec<Bytes>,
         readonly: bool,
     },
@@ -1066,12 +1066,12 @@ pub enum Command {
         key: Bytes,
         nomkstream: bool,
         maxlen: Option<usize>,
-        minid: Option<crate::table::StreamId>,
+        minid: Option<Box<crate::table::StreamId>>,
         approx: bool,
         trim_strategy: crate::table::StreamTrimStrategy,
         idmp: Option<Box<crate::table::StreamIdmpOption>>,
         id: crate::table::StreamAddId,
-        fields: Vec<(Bytes, Bytes)>,
+        fields: Box<Vec<(Bytes, Bytes)>>,
         limit: Option<usize>,
     },
     Xlen(Bytes),
@@ -1133,7 +1133,7 @@ pub enum Command {
         key: Bytes,
         pid: Bytes,
         iid: Bytes,
-        id_raw: Bytes,
+        id_raw: Box<Bytes>,
     },
     XgroupCreate {
         key: Bytes,
@@ -1165,15 +1165,15 @@ pub enum Command {
     XgroupHelp,
     Xreadgroup {
         group: Bytes,
-        consumer: Bytes,
+        consumer: Box<Bytes>,
         count: Option<usize>,
         maxcount: Option<usize>,
         maxsize: Option<Box<usize>>,
-        block_ms: Option<u64>,
+        block_ms: Option<Box<u64>>,
         noack: bool,
         claim: Option<Box<u64>>,
-        keys: Vec<Bytes>,
-        ids: Vec<String>,
+        keys: Box<Vec<Bytes>>,
+        ids: Box<Vec<String>>,
     },
     Xack {
         key: Bytes,
@@ -1191,13 +1191,15 @@ pub enum Command {
     Xpending {
         key: Bytes,
         group: Bytes,
-        range: Option<(
-            std::ops::Bound<crate::table::StreamId>,
-            std::ops::Bound<crate::table::StreamId>,
-            usize,
-            Option<Bytes>,
-            Option<u64>,
-        )>,
+        range: Option<
+            Box<(
+                std::ops::Bound<crate::table::StreamId>,
+                std::ops::Bound<crate::table::StreamId>,
+                usize,
+                Option<Bytes>,
+                Option<u64>,
+            )>,
+        >,
     },
     // VALKEY EXTENDED COMMANDS
     Hello {
@@ -1386,8 +1388,8 @@ pub enum Command {
     // VECTOR COMMANDS
     Vadd {
         key: Bytes,
-        element: Bytes,
-        vector: Vec<f32>,
+        element: Box<Bytes>,
+        vector: Box<Vec<f32>>,
         metric: Option<crate::vector::VectorMetric>,
         quantize: bool,
         pq: bool,
@@ -1395,7 +1397,7 @@ pub enum Command {
         reduce: Option<usize>,
         quant: Option<crate::vector::VQuant>,
         ef: Option<usize>,
-        setattr: Option<String>,
+        setattr: Option<Box<String>>,
         m: Option<usize>,
         cas: bool,
         is_redis_vset: bool,
@@ -1409,7 +1411,7 @@ pub enum Command {
     /// Redis 8 `VSIM key (ELE elem | FP32 blob | VALUES n ...) [WITHSCORES] [WITHATTRIBS] ...`
     Vsim {
         key: Bytes,
-        target: VsimTarget,
+        target: Box<VsimTarget>,
         with_scores: bool,
         with_attribs: bool,
         count: usize,
@@ -1464,9 +1466,9 @@ pub enum Command {
     // AI SEMANTIC CACHE COMMANDS
     SemanticSet {
         namespace: Bytes,
-        id: Bytes,
-        prompt: Bytes,
-        response: Bytes,
+        id: Box<Bytes>,
+        prompt: Box<Bytes>,
+        response: Box<Bytes>,
         vector: Box<Vec<f32>>,
         ttl: Option<Duration>,
         scope: Option<Box<Bytes>>,
@@ -1492,10 +1494,10 @@ pub enum Command {
     AgentMemAdd {
         session: Bytes,
         role: Bytes,
-        content: Bytes,
+        content: Box<Bytes>,
         tokens: Option<u64>,
-        vector: Option<Vec<f32>>,
-        meta: Option<Bytes>,
+        vector: Option<Box<Vec<f32>>>,
+        meta: Option<Box<Bytes>>,
     },
     AgentMemContext {
         session: Bytes,
@@ -1530,9 +1532,9 @@ pub enum Command {
     AgentCheckpointPut {
         key: Bytes,
         step_id: Bytes,
-        parent_id: Option<Bytes>,
+        parent_id: Option<Box<Bytes>>,
         state: Bytes,
-        meta: Option<Bytes>,
+        meta: Option<Box<Bytes>>,
     },
     AgentCheckpointGet {
         key: Bytes,
@@ -1718,8 +1720,8 @@ pub enum Command {
         count: Option<usize>,
         any: bool,
         asc: Option<bool>,
-        store: Option<Bytes>,
-        storedist: Option<Bytes>,
+        store: Option<Box<Bytes>>,
+        storedist: Option<Box<Bytes>>,
     },
     Georadiusbymember {
         key: Bytes,
@@ -1732,15 +1734,15 @@ pub enum Command {
         count: Option<usize>,
         any: bool,
         asc: Option<bool>,
-        store: Option<Bytes>,
-        storedist: Option<Bytes>,
+        store: Option<Box<Bytes>>,
+        storedist: Option<Box<Bytes>>,
     },
     Geosearch {
         key: Bytes,
-        from_member: Option<Bytes>,
+        from_member: Option<Box<Bytes>>,
         from_lonlat: Option<(f64, f64)>,
         by_radius: Option<(f64, crate::geo::GeoUnit)>,
-        by_box: Option<(f64, f64, crate::geo::GeoUnit)>,
+        by_box: Option<Box<(f64, f64, crate::geo::GeoUnit)>>,
         asc: Option<bool>,
         count: Option<usize>,
         any: bool,
@@ -1751,10 +1753,10 @@ pub enum Command {
     Geosearchstore {
         dest: Bytes,
         key: Bytes,
-        from_member: Option<Bytes>,
-        from_lonlat: Option<(f64, f64)>,
+        from_member: Option<Box<Bytes>>,
+        from_lonlat: Option<Box<(f64, f64)>>,
         by_radius: Option<(f64, crate::geo::GeoUnit)>,
-        by_box: Option<(f64, f64, crate::geo::GeoUnit)>,
+        by_box: Option<Box<(f64, f64, crate::geo::GeoUnit)>>,
         asc: Option<bool>,
         count: Option<usize>,
         any: bool,
@@ -1851,8 +1853,8 @@ pub enum Command {
         index: String,
         on_type: String,
         prefixes: Vec<String>,
-        fields: std::collections::HashMap<String, crate::search::FieldType>,
-        schema_fields: Vec<crate::search::SchemaField>,
+        fields: Box<std::collections::HashMap<String, crate::search::FieldType>>,
+        schema_fields: Box<Vec<crate::search::SchemaField>>,
     },
     FtSearch {
         index: String,
@@ -1970,7 +1972,7 @@ pub enum Command {
     Unknown(String),
 }
 
-const _: () = assert!(std::mem::size_of::<Command>() <= 184);
+const _: () = assert!(std::mem::size_of::<Command>() <= 128);
 
 impl Command {
     pub fn allows_oom(&self) -> bool {

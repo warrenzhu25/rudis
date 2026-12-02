@@ -24,9 +24,9 @@ pub(super) fn exec_semantic_set(
     };
     match db.semantic_set(
         namespace.clone(),
-        id.clone(),
-        prompt.clone(),
-        response.clone(),
+        (**id).clone(),
+        (**prompt).clone(),
+        (**response).clone(),
         (**vector).clone(),
         *ttl,
         scope.as_deref().cloned(),
@@ -143,10 +143,10 @@ pub(super) fn exec_agent_mem_add(
     match db.agent_mem_add(
         session.clone(),
         role.clone(),
-        content.clone(),
+        (**content).clone(),
         *tokens,
-        vector.clone(),
-        meta.clone(),
+        vector.as_deref().cloned(),
+        meta.as_deref().cloned(),
     ) {
         Ok(id) => {
             changelog.record(cmd);
@@ -322,9 +322,9 @@ pub(super) fn exec_agent_checkpoint_put(
     let seq = db.agent_checkpoint_put(
         key.clone(),
         step_id.clone(),
-        parent_id.clone(),
+        parent_id.as_deref().cloned(),
         state.clone(),
-        meta.clone(),
+        meta.as_deref().cloned(),
     );
     changelog.record(cmd);
     write_resp_integer(out, seq as i64);

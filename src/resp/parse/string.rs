@@ -141,28 +141,28 @@ pub(in crate::resp) fn parse_set(args: Vec<Bytes>) -> Result<Option<Command>, St
                 if condition != SetCondition::None || i + 1 >= args.len() {
                     return Err(errors::SYNTAX.to_string());
                 }
-                condition = SetCondition::Ifeq(args[i + 1].clone());
+                condition = SetCondition::Ifeq(Box::new(args[i + 1].clone()));
                 i += 2;
             }
             "IFNE" => {
                 if condition != SetCondition::None || i + 1 >= args.len() {
                     return Err(errors::SYNTAX.to_string());
                 }
-                condition = SetCondition::Ifne(args[i + 1].clone());
+                condition = SetCondition::Ifne(Box::new(args[i + 1].clone()));
                 i += 2;
             }
             "IFDEQ" => {
                 if condition != SetCondition::None || i + 1 >= args.len() {
                     return Err(errors::SYNTAX.to_string());
                 }
-                condition = SetCondition::Ifdeq(args[i + 1].clone());
+                condition = SetCondition::Ifdeq(Box::new(args[i + 1].clone()));
                 i += 2;
             }
             "IFDNE" => {
                 if condition != SetCondition::None || i + 1 >= args.len() {
                     return Err(errors::SYNTAX.to_string());
                 }
-                condition = SetCondition::Ifdne(args[i + 1].clone());
+                condition = SetCondition::Ifdne(Box::new(args[i + 1].clone()));
                 i += 2;
             }
             "GET" => {

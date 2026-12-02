@@ -243,7 +243,8 @@ pub fn cmd_primary_key(cmd: &Command) -> Option<&bytes::Bytes> {
         Command::Touch(keys) => keys.first(),
         Command::Mget(keys) => keys.first(),
         Command::Pfcount { keys } => keys.first(),
-        Command::Xread { keys, .. } | Command::Xreadgroup { keys, .. } => keys.first(),
+        Command::Xread { keys, .. } => keys.first(),
+        Command::Xreadgroup { keys, .. } => keys.first(),
         Command::Blpop { keys, .. }
         | Command::Brpop { keys, .. }
         | Command::Bzpopmin { keys, .. }
@@ -396,8 +397,13 @@ pub fn for_each_cmd_key<'a, F: FnMut(&'a [u8])>(cmd: &'a Command, mut f: F) {
                 f(k.as_ref());
             }
         }
-        Command::Xread { keys, .. } | Command::Xreadgroup { keys, .. } => {
+        Command::Xread { keys, .. } => {
             for k in keys {
+                f(k.as_ref());
+            }
+        }
+        Command::Xreadgroup { keys, .. } => {
+            for k in keys.iter() {
                 f(k.as_ref());
             }
         }
