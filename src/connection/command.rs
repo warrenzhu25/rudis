@@ -167,11 +167,16 @@ pub(super) async fn execute_command_inner(
                     let is_slow = self.threshold >= 0 && duration_us >= self.threshold as u64;
                     let is_large_rep = rep_thresh >= 0 && (self.reply_bytes as i64) >= rep_thresh;
                     // Only materialize `shown_argv` (which re-scans the raw RESP
-                    // frame and allocates a Vec<Bytes>) when large-request
-                    // logging is enabled or this command actually tripped slowlog
-                    // / large-reply.
+                    // frame and allocates a Vec<Bytes>) when this command could
+                    // actually exceed `req_thresh` (checked in O(1) via the wire
+                    // frame upper bound) or tripped slowlog / large-reply.
                     let mut raw_opt: Option<Option<Vec<Bytes>>> = None;
-                    let req_bytes = if req_thresh >= 0 {
+                    let req_bytes = if req_thresh >= 0
+                        && self
+                            .raw_argv
+                            .as_ref()
+                            .is_none_or(|a| (a.upper_bound_bytes() as i64) >= req_thresh)
+                    {
                         let raw = shown_argv(self.raw_argv.as_ref(), &cmd);
                         let b = raw.as_ref().map_or_else(
                             || crate::slowlog::estimate_command_request_bytes(&cmd),

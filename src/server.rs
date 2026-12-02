@@ -954,21 +954,26 @@ pub fn run_shard_worker(
                     }
                     ShardMessage::FastGet { descriptor } => {
                         crate::connection::CURRENT_DB.set(descriptor.db);
-                        cross_shard_db.borrow_mut().select_db(descriptor.db);
                         let prev_no_touch = crate::connection::CLIENT_NO_TOUCH.replace(descriptor.no_touch);
-                        let val = cross_shard_db.borrow_mut().get_checked(&descriptor.key);
+                        let mut db = cross_shard_db.borrow_mut();
+                        db.select_db(descriptor.db);
+                        let val = db.get_checked(&descriptor.key);
                         crate::connection::CLIENT_NO_TOUCH.set(prev_no_touch);
                         if let Ok(Some(v)) = val {
+                            drop(db);
                             descriptor.finish(Some(v));
                         } else if val.is_err() {
+                            drop(db);
                             descriptor.finish_wrong_type();
-                        } else if cross_shard_db.borrow_mut().table.is_tiered(&descriptor.key).is_some() {
+                        } else if db.table.is_tiered(&descriptor.key).is_some() {
+                            drop(db);
                             let r = cross_shard_router.clone();
                             monoio::spawn(async move {
                                 let val = r.read_cold_key_local(&descriptor.key).await;
                                 descriptor.finish(val);
                             });
                         } else {
+                            drop(db);
                             descriptor.finish(None);
                         }
                     }
