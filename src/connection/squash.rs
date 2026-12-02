@@ -66,31 +66,59 @@ pub(crate) fn is_special_pipeline_cmd(cmd: &Command) -> bool {
     )
 }
 
-#[allow(clippy::await_holding_refcell_ref)]
+/// Per-connection state and reusable scratch passed into
+/// [`execute_commands_squashed`].
+pub(crate) struct SquashCtx<'a> {
+    pub(crate) router: &'a Router,
+    pub(crate) responders: &'a [std::sync::Arc<crate::mailbox::BatchResponder>],
+    pub(crate) remote_batches: &'a mut [Vec<(usize, u64, Command)>],
+    pub(crate) items_pool: &'a mut Vec<Vec<(usize, u64, Command)>>,
+    pub(crate) responses: &'a mut Vec<CompactResp>,
+    pub(crate) client_id: u64,
+    pub(crate) client_registry: &'a RefCell<hashbrown::HashMap<u64, ClientInfo>>,
+    pub(crate) out: &'a mut Vec<u8>,
+    pub(crate) asking: &'a mut bool,
+    pub(crate) authenticated: &'a mut bool,
+    pub(crate) auth_user: &'a mut String,
+    /// Commands handed to `execute_command`, which counts them itself.
+    pub(crate) fallbacks: &'a mut u64,
+}
+
 pub(crate) async fn execute_commands_squashed(
     commands: &mut Vec<Command>,
     has_special: bool,
-    router: &Router,
-    responders: &[std::sync::Arc<crate::mailbox::BatchResponder>],
-    remote_batches: &mut [Vec<(usize, u64, Command)>],
-    items_pool: &mut Vec<Vec<(usize, u64, Command)>>,
-    responses: &mut Vec<CompactResp>,
-    client_id: u64,
-    client_registry: &RefCell<hashbrown::HashMap<u64, ClientInfo>>,
-    out: &mut Vec<u8>,
-    asking: &mut bool,
-    authenticated: &mut bool,
-    auth_user: &mut String,
-    fallbacks: &mut u64,
+    ctx: SquashCtx<'_>,
 ) -> bool {
-    let initial_db = client_registry
+    let initial_db = ctx
+        .client_registry
         .borrow()
-        .get(&client_id)
+        .get(&ctx.client_id)
         .map(|c| c.db)
         .unwrap_or_else(|| CURRENT_DB.get());
-    let fut = execute_commands_squashed_inner(
-        commands,
-        has_special,
+    let router = ctx.router;
+    let fut = execute_commands_squashed_inner(commands, has_special, ctx);
+    #[cfg(debug_assertions)]
+    let fut = Box::pin(fut);
+    WithCurrentDb {
+        router,
+        db: initial_db,
+        fut,
+    }
+    .await
+    .1
+}
+
+// `local_db` is explicitly dropped before every `.await` and re-borrowed
+// afterward; clippy flags the binding because it stays in scope across the
+// loop. Keeping it borrowed across synchronous commands avoids a RefCell
+// borrow per command in the hot pipeline loop.
+#[allow(clippy::await_holding_refcell_ref)]
+pub(crate) async fn execute_commands_squashed_inner(
+    commands: &mut Vec<Command>,
+    has_special: bool,
+    ctx: SquashCtx<'_>,
+) -> bool {
+    let SquashCtx {
         router,
         responders,
         remote_batches,
@@ -103,36 +131,7 @@ pub(crate) async fn execute_commands_squashed(
         authenticated,
         auth_user,
         fallbacks,
-    );
-    #[cfg(debug_assertions)]
-    let fut = Box::pin(fut);
-    WithCurrentDb {
-        router,
-        db: initial_db,
-        fut,
-    }
-    .await
-    .1
-}
-
-#[allow(clippy::await_holding_refcell_ref)]
-pub(crate) async fn execute_commands_squashed_inner(
-    commands: &mut Vec<Command>,
-    has_special: bool,
-    router: &Router,
-    responders: &[std::sync::Arc<crate::mailbox::BatchResponder>],
-    remote_batches: &mut [Vec<(usize, u64, Command)>],
-    items_pool: &mut Vec<Vec<(usize, u64, Command)>>,
-    responses: &mut Vec<CompactResp>,
-    client_id: u64,
-    client_registry: &RefCell<hashbrown::HashMap<u64, ClientInfo>>,
-    out: &mut Vec<u8>,
-    asking: &mut bool,
-    authenticated: &mut bool,
-    auth_user: &mut String,
-    // Commands handed to `execute_command`, which counts them itself.
-    fallbacks: &mut u64,
-) -> bool {
+    } = ctx;
     if let Some(c) = client_registry.borrow_mut().get_mut(&client_id) {
         CURRENT_CLIENT_RESP3.set(c.is_resp3);
         CURRENT_DB.set(c.db);
