@@ -123,7 +123,10 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
     let push = transport.push_target();
     let now = Instant::now();
     let stats = std::sync::Arc::new(ClientStats::new(now, client_addr));
-    let (track_tx, track_rx) = flume::unbounded::<Vec<u8>>();
+    // Bounded so a single massive invalidating command on a self-tracking
+    // client cannot grow without bound; overflow disconnects the client.
+    const TRACK_QUEUE_CAP: usize = 65536;
+    let (track_tx, track_rx) = flume::bounded::<Vec<u8>>(TRACK_QUEUE_CAP);
     let default_resp3 = client_default_resp3();
     CURRENT_CLIENT_RESP3.set(default_resp3);
     register_global_client(
@@ -250,10 +253,22 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
     // Set when the previous batch stopped at MAX_DRAIN_BATCH_CMDS with
     // complete frames still in `buf`: run them before reading more.
     let mut carry_over = false;
+    // Adaptive read buffer size for connections streaming large blobs
+    // (> READ_BUFFER_SIZE, e.g. 64 KB..4 MB KV-cache chunks): pre-sizes the
+    // next fresh buffer so io_uring reads the whole blob with zero realloc/copy.
+    // Resets to 0 as soon as a normal-sized command arrives.
+    const MAX_ADAPTIVE_READ_BUF: usize = 4 * 1024 * 1024 + MIN_READ_SPARE + 4096;
+    let mut last_big_frame: usize = 0;
     loop {
-        release_big_query_buf(&mut buf);
-        if buf.capacity() - buf.len() < MIN_READ_SPARE {
-            buf.reserve(READ_BUFFER_SIZE);
+        if buf.is_empty() && last_big_frame > 0 {
+            if buf.capacity() < last_big_frame {
+                buf = BytesMut::with_capacity(last_big_frame);
+            }
+        } else {
+            release_big_query_buf(&mut buf);
+            if buf.capacity() - buf.len() < MIN_READ_SPARE {
+                buf.reserve(READ_BUFFER_SIZE);
+            }
         }
 
         let res = if std::mem::take(&mut carry_over) {
@@ -334,8 +349,15 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
                             if !has_special && is_special_pipeline_cmd(&cmd) {
                                 has_special = true;
                             }
+                            let frame_bytes = len_before - buf.len();
+                            if frame_bytes > READ_BUFFER_SIZE {
+                                last_big_frame =
+                                    (frame_bytes + MIN_READ_SPARE).min(MAX_ADAPTIVE_READ_BUF);
+                            } else {
+                                last_big_frame = 0;
+                            }
                             commands.push(cmd);
-                            argvs.push_back((argv, (len_before - buf.len()) as u64));
+                            argvs.push_back((argv, frame_bytes as u64));
                             if is_quit {
                                 buf.clear();
                                 break;
