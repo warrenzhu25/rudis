@@ -1153,11 +1153,16 @@ pub(crate) fn take_conn_scratch(num_shards: usize) -> ConnScratch {
         }
         return s;
     }
+    let barrier = std::sync::Arc::new(crate::mailbox::BatchBarrier::new());
     ConnScratch {
         buf: BytesMut::with_capacity(131072),
         out_buf: Vec::with_capacity(65536),
         responders: (0..num_shards)
-            .map(|_| std::sync::Arc::new(crate::mailbox::BatchResponder::new()))
+            .map(|_| {
+                std::sync::Arc::new(crate::mailbox::BatchResponder::with_barrier(
+                    barrier.clone(),
+                ))
+            })
             .collect(),
         remote_batches: (0..num_shards).map(|_| Vec::new()).collect(),
         items_pool: (0..num_shards).map(|_| Vec::new()).collect(),
