@@ -64,7 +64,7 @@ checkout() { # rev
 step() { # name, command...
     local name="$1" t=$SECONDS; shift
     printf '== %s%s\n' "${LANE:+[$LANE] }" "$name" | tee -a "$LOG"
-    if ! "$@" >> "$LOG" 2>&1; then
+    if ! "$@" 9>&- >> "$LOG" 2>&1; then
         tail -60 "$LOG"
         echo "CI FAILED at: ${LANE:+[$LANE] }$name ($SHA, $((SECONDS - t))s)" >&2
         exit 1
@@ -72,10 +72,11 @@ step() { # name, command...
     printf '   %s%s: %ds\n' "${LANE:+[$LANE] }" "$name" "$((SECONDS - t))" | tee -a "$LOG"
 }
 
-# Runs a shell snippet in a private network namespace (loopback only), so
-# fixed test ports never clash with anything else on the host, nor with the
-# other lanes.
-netns() { unshare -rn bash -c "ip link set lo up && $*"; }
+# Runs a shell snippet in a private network + PID namespace (loopback only), so
+# fixed test ports never clash with anything else on the host, and any orphaned
+# child (e.g. a timed-out redis-cli) is automatically reaped by the kernel when
+# the namespace exits. Closing fd 9 ensures no child can inherit `.lock`.
+netns() { unshare -rnpf --mount-proc bash -c "ip link set lo up && $*" 9>&-; }
 
 # The test executables `cargo test --no-run $@` builds, one path per line,
 # longest-running first (so a worker pool finishes them soonest).
