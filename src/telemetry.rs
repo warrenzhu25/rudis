@@ -133,6 +133,12 @@ fn format_server_stats() -> String {
             total(stat)
         );
     }
+    out += &format!(
+        "# HELP rudis_cached_scripts Number of Lua scripts currently in SCRIPT_CACHE\n\
+         # TYPE rudis_cached_scripts gauge\n\
+         rudis_cached_scripts {}\n",
+        crate::scripting::cached_scripts_count()
+    );
     out
 }
 
@@ -371,10 +377,18 @@ pub fn take_metrics_listener(port: u16) -> Option<std::net::TcpListener> {
     METRICS_LISTENERS.lock().as_mut()?.remove(&port)
 }
 
-/// The HTTP response for a request head: the metrics for `GET /metrics`,
-/// 404 for other paths, 405 for other methods. `metrics` is only called
-/// for a metrics request.
+/// The HTTP response for a request head: `GET /metrics` (Prometheus text),
+/// `GET /healthz` (liveness), `GET /readyz` (readiness, 200 or 503), 404 for
+/// other paths, 405 for other methods. `metrics` is only called for `/metrics`.
 pub fn metrics_http_response(request: &[u8], metrics: impl FnOnce() -> String) -> Vec<u8> {
+    metrics_http_response_with_ready(request, true, metrics)
+}
+
+pub fn metrics_http_response_with_ready(
+    request: &[u8],
+    is_ready: bool,
+    metrics: impl FnOnce() -> String,
+) -> Vec<u8> {
     let line = request.split(|&b| b == b'\r' || b == b'\n').next();
     let mut parts = line.unwrap_or_default().split(|&b| b == b' ');
     let (method, path) = (parts.next(), parts.next());
@@ -385,6 +399,18 @@ pub fn metrics_http_response(request: &[u8], metrics: impl FnOnce() -> String) -
             "text/plain; version=0.0.4; charset=utf-8",
             metrics(),
         ),
+        (Some(b"GET"), Some(b"/healthz")) => ("200 OK", "text/plain", "ok\n".to_string()),
+        (Some(b"GET"), Some(b"/readyz")) => {
+            if is_ready {
+                ("200 OK", "text/plain", "ready\n".to_string())
+            } else {
+                (
+                    "503 Service Unavailable",
+                    "text/plain",
+                    "not ready\n".to_string(),
+                )
+            }
+        }
         (Some(b"GET"), _) => ("404 Not Found", "text/plain", "not found\n".to_string()),
         _ => (
             "405 Method Not Allowed",
@@ -401,18 +427,46 @@ pub fn metrics_http_response(request: &[u8], metrics: impl FnOnce() -> String) -
     out
 }
 
-/// Serves `GET /metrics` on `listener` (Prometheus text format) until the
-/// shard stops. Runs on shard 0; each scrape costs one INFO-style memory
-/// fan-out across the shards.
+/// Cap on concurrent HTTP requests handled on the metrics/health port so a
+/// scrape flood cannot overwhelm shard 0.
+const METRICS_MAX_CONCURRENT: usize = 64;
+
+/// Serves `GET /metrics`, `GET /healthz`, and `GET /readyz` on `listener`
+/// until the shard stops. Runs on shard 0; `/healthz` and `/readyz` perform
+/// zero cross-shard fan-out.
 pub async fn serve_metrics(router: Rc<crate::router::Router>, listener: monoio::net::TcpListener) {
+    let in_flight = Rc::new(std::cell::Cell::new(0usize));
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
+        let Ok((mut stream, _)) = listener.accept().await else {
             // e.g. out of file descriptors: back off instead of spinning.
             monoio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
+        if in_flight.get() >= METRICS_MAX_CONCURRENT {
+            monoio::spawn(async move {
+                use monoio::io::AsyncWriteRentExt;
+                let _ = monoio::time::timeout(
+                    Duration::from_secs(1),
+                    stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nbusy\n"
+                            .to_vec(),
+                    ),
+                )
+                .await;
+            });
+            continue;
+        }
+        in_flight.set(in_flight.get() + 1);
         let router = router.clone();
+        let counter = in_flight.clone();
         monoio::spawn(async move {
+            struct Guard(Rc<std::cell::Cell<usize>>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.set(self.0.get().saturating_sub(1));
+                }
+            }
+            let _g = Guard(counter);
             let _ =
                 monoio::time::timeout(METRICS_REQUEST_TIMEOUT, serve_metrics_conn(&router, stream))
                     .await;
@@ -446,7 +500,9 @@ async fn serve_metrics_conn(router: &crate::router::Router, mut stream: monoio::
     } else {
         (0, Vec::new())
     };
-    let response = metrics_http_response(&request, || {
+    let is_ready =
+        !crate::replication::is_loading(router.base_port) && !crate::shutdown::is_shutting_down();
+    let response = metrics_http_response_with_ready(&request, is_ready, || {
         // Fresh: `get_total_used_memory` just had every shard publish.
         let shard_used: Vec<usize> = (0..router.num_shards)
             .map(|s| router.tier_stats.published_shard_used(s))
@@ -517,6 +573,26 @@ mod tests {
         assert!(post.starts_with(b"HTTP/1.1 405 "));
         let junk = metrics_http_response(b"\r\n\r\n", || not_metrics(""));
         assert!(junk.starts_with(b"HTTP/1.1 405 "));
+
+        let health =
+            metrics_http_response_with_ready(b"GET /healthz HTTP/1.1\r\n\r\n", false, || {
+                not_metrics("")
+            });
+        assert!(health.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(health.ends_with(b"\r\n\r\nok\n"));
+
+        let ready = metrics_http_response_with_ready(b"GET /readyz HTTP/1.1\r\n\r\n", true, || {
+            not_metrics("")
+        });
+        assert!(ready.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(ready.ends_with(b"\r\n\r\nready\n"));
+
+        let not_ready =
+            metrics_http_response_with_ready(b"GET /readyz HTTP/1.1\r\n\r\n", false, || {
+                not_metrics("")
+            });
+        assert!(not_ready.starts_with(b"HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(not_ready.ends_with(b"\r\n\r\nnot ready\n"));
     }
 
     #[test]
