@@ -1533,13 +1533,28 @@ pub(crate) async fn flush_remote_batches(
     responses: &mut [CompactResp],
     is_resp3: bool,
 ) {
-    // Dispatch batched hops to all remote shards in parallel using pre-allocated channels
+    // Dispatch batched hops to all remote shards in parallel using pre-allocated channels.
+    // When >1 remote shard is targeted, arm the connection's shared BatchBarrier
+    // so only the last shard to finish wakes this task (1 wakeup instead of H_K).
+    let active_shards = remote_batches.iter().filter(|b| !b.is_empty()).count();
+    if active_shards == 0 {
+        return;
+    }
+    let barrier = if active_shards > 1 {
+        responders.first().and_then(|r| r.barrier())
+    } else {
+        None
+    };
+    if let Some(b) = barrier {
+        b.arm(active_shards);
+    }
+    let use_barrier = barrier.is_some();
     let resp_base_ptr = responses.as_mut_ptr();
     let mut pending = crate::shardset::ShardSet::new();
     for (target_shard, items) in remote_batches.iter_mut().enumerate() {
         if !items.is_empty() {
             let responder = &responders[target_shard];
-            responder.prepare(resp_base_ptr, responses.len());
+            responder.prepare_with_barrier(resp_base_ptr, responses.len(), use_barrier);
             let next_items = items_pool.pop().unwrap_or_else(|| Vec::with_capacity(64));
             let msg = ShardMessage::Batch {
                 db: CURRENT_DB.get(),
@@ -1553,38 +1568,58 @@ pub(crate) async fn flush_remote_batches(
             };
             if router.senders[target_shard].send(msg).is_ok() {
                 pending.insert(target_shard);
+            } else if let Some(b) = barrier {
+                b.arrive();
             }
         }
     }
 
     // Await the replies; optionally poll first (`cross-shard-spin`, default 0)
     // before parking so the event loop can serve other connections meanwhile.
-    for _spin in 0..crate::mailbox::cross_shard_spin() {
-        if pending.is_empty() {
-            break;
+    if let Some(b) = barrier {
+        for _spin in 0..crate::mailbox::cross_shard_spin() {
+            if b.is_done() {
+                break;
+            }
+            std::hint::spin_loop();
         }
-        for target_shard in pending.iter() {
+        b.wait().await;
+        while let Some(target_shard) = pending.first() {
             let responder = &responders[target_shard];
             if let Some(mut recycled_items) = responder.try_take() {
                 // The remote shard leaves the commands in place; dropping them
                 // here keeps their key refcounts on this core.
                 recycled_items.clear();
                 items_pool.push(recycled_items);
-                pending.remove(target_shard);
             }
+            pending.remove(target_shard);
         }
-        if pending.is_empty() {
-            break;
+    } else {
+        for _spin in 0..crate::mailbox::cross_shard_spin() {
+            if pending.is_empty() {
+                break;
+            }
+            for target_shard in pending.iter() {
+                let responder = &responders[target_shard];
+                if let Some(mut recycled_items) = responder.try_take() {
+                    recycled_items.clear();
+                    items_pool.push(recycled_items);
+                    pending.remove(target_shard);
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
+            std::hint::spin_loop();
         }
-        std::hint::spin_loop();
-    }
-    while let Some(target_shard) = pending.first() {
-        let responder = &responders[target_shard];
-        if let Some(mut recycled_items) = responder.wait_take().await {
-            recycled_items.clear();
-            items_pool.push(recycled_items);
+        while let Some(target_shard) = pending.first() {
+            let responder = &responders[target_shard];
+            if let Some(mut recycled_items) = responder.wait_take().await {
+                recycled_items.clear();
+                items_pool.push(recycled_items);
+            }
+            pending.remove(target_shard);
         }
-        pending.remove(target_shard);
     }
 }
 
