@@ -322,6 +322,7 @@ pub fn execute_local_command(
                     if deleted {
                         if lazy {
                             crate::table::add_lazyfreed_objects(1);
+                            crate::allocator::flush_thread_cache();
                         }
                         db.delete_document_local(&String::from_utf8_lossy(&keys[0]));
                         crate::search::delete_document_hook(&String::from_utf8_lossy(&keys[0]));
@@ -335,18 +336,23 @@ pub fn execute_local_command(
                     return false;
                 }
                 let mut count = 0usize;
+                let mut any_lazy = false;
                 for k in keys {
                     let lazy = is_unlink && db.table.is_lazyfree_worthy(k);
                     if db.del(k) {
                         count += 1;
                         if lazy {
                             crate::table::add_lazyfreed_objects(1);
+                            any_lazy = true;
                         }
                         db.delete_document_local(&String::from_utf8_lossy(k));
                         crate::search::delete_document_hook(&String::from_utf8_lossy(k));
                         notify_keyspace_event(NOTIFY_GENERIC, "del", k);
                         notify_stream_or_defer(db, k);
                     }
+                }
+                if any_lazy {
+                    crate::allocator::flush_thread_cache();
                 }
                 if count > 0 {
                     changelog.record(cmd);

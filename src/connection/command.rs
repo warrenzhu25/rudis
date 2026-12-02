@@ -713,14 +713,19 @@ pub(super) async fn execute_command_inner(
             }
             let (local, remote) = router.group_keys_by_shard(&keys);
             let mut count = 0usize;
+            let mut any_lazy = false;
             for key in &local {
                 let lazy = router.local_db.borrow().table.is_lazyfree_worthy(key);
                 if router.del(key.clone()).await {
                     count += 1;
                     if lazy {
                         crate::table::add_lazyfreed_objects(1);
+                        any_lazy = true;
                     }
                 }
+            }
+            if any_lazy {
+                crate::allocator::flush_thread_cache();
             }
             let remote = remote
                 .into_iter()
