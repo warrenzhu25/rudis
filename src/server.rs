@@ -1299,29 +1299,11 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                         }
                                     } else if !has_tracking
                                         && let Command::Exists(ref keys) = *cmd
-                                        && !keys.is_empty()
+                                        && keys.len() == 1
                                     {
-                                        let mut count = 0i64;
-                                        for (ki, key) in keys.iter().enumerate() {
-                                            let kh = if ki == 0 {
-                                                key_hash
-                                            } else {
-                                                crate::table::hash_key(key.as_ref())
-                                            };
-                                            let exists = db.table.exists_with_hash(key.as_ref(), kh);
-                                            crate::server_stats::note_key_lookup(exists);
-                                            if exists {
-                                                count += 1;
-                                            }
-                                        }
-                                        responder.write_slot(
-                                            idx,
-                                            match count {
-                                                0 => crate::shard::CompactResp::INT_0,
-                                                1 => crate::shard::CompactResp::INT_1,
-                                                n => crate::shard::CompactResp::from_integer(n),
-                                            },
-                                        );
+                                        let exists = db.table.exists_with_hash(keys[0].as_ref(), key_hash);
+                                        crate::server_stats::note_key_lookup(exists);
+                                        responder.write_slot(idx, if exists { crate::shard::CompactResp::INT_1 } else { crate::shard::CompactResp::INT_0 });
                                         break 'item;
                                     } else if !has_tracking
                                         && let Command::Touch(ref keys) = *cmd
@@ -1336,37 +1318,23 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                         && crate::connection::NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
                                         && !crate::search::has_active_search_indices()
                                         && let Command::Del(ref keys) | Command::Unlink(ref keys) = *cmd
-                                        && !keys.is_empty()
+                                        && keys.len() == 1
                                     {
                                         let is_unlink = matches!(cmd, Command::Unlink(_));
-                                        let has_watched = crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed);
-                                        let mut count = 0i64;
-                                        for (ki, key) in keys.iter().enumerate() {
-                                            let kh = if ki == 0 {
-                                                key_hash
-                                            } else {
-                                                crate::table::hash_key(key.as_ref())
-                                            };
-                                            let lazy = is_unlink && db.table.is_lazyfree_worthy(key.as_ref());
-                                            if db.del_with_hash(key.as_ref(), kh) {
-                                                if lazy {
-                                                    crate::table::add_lazyfreed_objects(1);
-                                                }
-                                                has_writes = true;
-                                                if has_watched {
-                                                    crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
-                                                }
-                                                count += 1;
+                                        let lazy = is_unlink && db.table.is_lazyfree_worthy(keys[0].as_ref());
+                                        let deleted = db.del_with_hash(keys[0].as_ref(), key_hash);
+                                        if deleted {
+                                            if lazy {
+                                                crate::table::add_lazyfreed_objects(1);
                                             }
+                                            has_writes = true;
+                                            if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
+                                                crate::connection::touch_watched_key(cross_shard_router.port, keys[0].as_ref());
+                                            }
+                                            responder.write_slot(idx, crate::shard::CompactResp::INT_1);
+                                        } else {
+                                            responder.write_slot(idx, crate::shard::CompactResp::INT_0);
                                         }
-                                        responder.write_slot(
-                                            idx,
-                                            match count {
-                                                0 => crate::shard::CompactResp::INT_0,
-                                                1 => crate::shard::CompactResp::INT_1,
-                                                n => crate::shard::CompactResp::from_integer(n),
-                                            },
-                                        );
                                         break 'item;
                                     } else if !has_tracking
                                         && let Command::Hget { ref key, ref field } = *cmd
