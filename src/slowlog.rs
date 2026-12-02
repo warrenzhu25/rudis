@@ -915,14 +915,34 @@ impl Drop for RawArgvScope {
 /// big writes held hundreds of MB, counted in used_memory, and a server
 /// under maxmemory then refused every write.
 fn logged_argv(cmd: &Command) -> (Vec<Bytes>, usize) {
-    let (mut argv, original_argc) = match RAW_ARGV.with(|r| r.borrow().clone()) {
-        Some(raw) => {
-            let n = raw.len();
-            (raw, n)
-        }
-        None => command_to_slowlog_argv(cmd),
-    };
+    let max_argc = SLOWLOG_ENTRY_MAX_ARGC.load(Ordering::Relaxed);
     let max_str_len = SLOWLOG_ENTRY_MAX_STRING_LEN.load(Ordering::Relaxed);
+
+    let (mut argv, original_argc, was_truncated) = RAW_ARGV.with(|r| {
+        let borrowed = r.borrow();
+        match borrowed.as_ref() {
+            Some(raw) => {
+                let n = raw.len();
+                if n > max_argc && max_argc >= 2 {
+                    let keep = max_argc - 1;
+                    let mut out = Vec::with_capacity(max_argc);
+                    out.extend(raw[..keep].iter().cloned());
+                    (out, n, true)
+                } else {
+                    (raw.clone(), n, false)
+                }
+            }
+            None => {
+                let (mut v, n) = command_to_slowlog_argv(cmd);
+                let trunc = v.len() > max_argc && max_argc >= 2;
+                if trunc {
+                    v.truncate(max_argc - 1);
+                }
+                (v, n, trunc)
+            }
+        }
+    });
+
     for arg in &mut argv {
         if arg.len() > max_str_len {
             let excess = arg.len() - max_str_len;
@@ -933,12 +953,15 @@ fn logged_argv(cmd: &Command) -> (Vec<Bytes>, usize) {
             *arg = Bytes::copy_from_slice(arg);
         }
     }
-    let max_argc = SLOWLOG_ENTRY_MAX_ARGC.load(Ordering::Relaxed);
-    if argv.len() > max_argc && max_argc >= 2 {
+
+    if was_truncated {
         let excess = original_argc - (max_argc - 1);
-        argv.truncate(max_argc - 1);
         argv.push(Bytes::from(format!("... ({} more arguments)", excess)));
     }
+    // Release excess Vec capacity if `command_to_slowlog_argv` returned a huge
+    // Vec before truncation; otherwise one slow 100k-arg command pins ~3.5 MiB
+    // in the slowlog buffer until evicted.
+    argv.shrink_to_fit();
     (argv, original_argc)
 }
 
@@ -1472,5 +1495,24 @@ pub(crate) mod tests {
         out.clear();
         handle_sentinel(&[Bytes::from_static(b"MASTERS")], &mut out);
         assert_eq!(out, b"-ERR This instance has sentinel support disabled\r\n");
+    }
+
+    #[test]
+    fn test_logged_argv_shrinks_capacity_after_truncation() {
+        let _guard = TEST_LOCK.lock();
+        SLOWLOG_ENTRY_MAX_ARGC.store(DEFAULT_SLOWLOG_ENTRY_MAX_ARGC, Ordering::Relaxed);
+        let members: Vec<Bytes> = (0..10_000).map(|i| Bytes::from(i.to_string())).collect();
+        let cmd = Command::Sadd {
+            key: Bytes::from_static(b"myset"),
+            members: members.into(),
+        };
+        let (argv, original_argc) = logged_argv(&cmd);
+        assert_eq!(original_argc, 10_002);
+        assert_eq!(argv.len(), DEFAULT_SLOWLOG_ENTRY_MAX_ARGC);
+        assert!(
+            argv.capacity() <= DEFAULT_SLOWLOG_ENTRY_MAX_ARGC * 2,
+            "slowlog argv retained huge Vec capacity: {}",
+            argv.capacity()
+        );
     }
 }
