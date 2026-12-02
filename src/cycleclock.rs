@@ -97,6 +97,38 @@ pub fn micros_since(start: u64) -> u64 {
     (EPOCH.elapsed().as_nanos() as u64).saturating_sub(start) / 1000
 }
 
+/// Whole nanoseconds since `start` (from [`now`]).
+#[inline(always)]
+pub fn nanos_since(start: u64) -> u64 {
+    let r = rate_bits();
+    #[cfg(target_arch = "x86_64")]
+    if r != NO_TSC {
+        return (rdtsc().wrapping_sub(start) as f64 * (1000.0 / f64::from_bits(r))) as u64;
+    }
+    let _ = r;
+    (EPOCH.elapsed().as_nanos() as u64).saturating_sub(start)
+}
+
+/// Thread-local cached `Instant` refreshed every ~10 ms via [`now`].
+/// Suitable for coarse-grained client idle tracking (`last_active`, reported in
+/// whole seconds) without paying a vDSO `clock_gettime` call on every command.
+#[inline(always)]
+pub fn approx_instant() -> Instant {
+    thread_local! {
+        static CACHED: std::cell::Cell<(u64, Instant)> = std::cell::Cell::new((now(), Instant::now()));
+    }
+    CACHED.with(|c| {
+        let (ts, inst) = c.get();
+        if micros_since(ts) < 10_000 {
+            return inst;
+        }
+        let fresh_ts = now();
+        let fresh_inst = Instant::now();
+        c.set((fresh_ts, fresh_inst));
+        fresh_inst
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

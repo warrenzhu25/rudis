@@ -906,7 +906,7 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
                         let ss_slot =
                             slot_stats_before(&router, &mut slot_acct, &single_cmd, in_multi, in_b);
                         if let Some(c) = client_registry.borrow_mut().get_mut(&client_id) {
-                            c.last_active = Instant::now();
+                            c.last_active = crate::cycleclock::approx_instant();
                             c.last_cmd = get_cmd_name(&single_cmd);
                         }
                         let quit = execute_command(

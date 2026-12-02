@@ -1469,7 +1469,7 @@ fn may_block(cmd: &Command) -> bool {
 /// `start` until the guard drops.
 struct CmdStatGuard {
     name: &'static str,
-    start: Option<std::time::Instant>,
+    start: Option<u64>,
     port: u16,
     client_id: u64,
     /// Refused before it ran (NOAUTH, NOPERM, OOM, READONLY, ...): a
@@ -1489,7 +1489,7 @@ impl Drop for CmdStatGuard {
             record_rejected_stat(self.name);
             return;
         }
-        let nanos = self.start.map_or(0, |s| s.elapsed().as_nanos() as u64);
+        let nanos = self.start.map_or(0, crate::cycleclock::nanos_since);
         record_cmd_stats(self.name, 1, nanos);
         if let Some((keys, net)) = self.hot.take() {
             crate::hotkeys::record(&keys, nanos, net);

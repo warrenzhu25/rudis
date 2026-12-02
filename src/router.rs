@@ -714,6 +714,11 @@ impl Router {
     }
 
     #[inline(always)]
+    pub fn has_slot_states(&self) -> bool {
+        !self.slot_states.borrow().is_empty()
+    }
+
+    #[inline(always)]
     pub fn get_slot_state(&self, slot: u16) -> crate::shard::SlotState {
         let state = self
             .slot_states

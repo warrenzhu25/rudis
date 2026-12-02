@@ -135,7 +135,7 @@ pub(crate) async fn execute_commands_squashed_inner(
     if let Some(c) = client_registry.borrow_mut().get_mut(&client_id) {
         CURRENT_CLIENT_RESP3.set(c.is_resp3);
         CURRENT_DB.set(c.db);
-        c.last_active = Instant::now();
+        c.last_active = crate::cycleclock::approx_instant();
         if let Some(last_cmd) = commands.last() {
             c.last_cmd = get_cmd_name(last_cmd);
         }
