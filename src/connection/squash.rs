@@ -1109,27 +1109,17 @@ pub(crate) async fn execute_commands_squashed_inner(
                 }
             }
             let start = responses.len();
-            let mut local_count: i64 = 0;
-            let mut shard_entry = [u32::MAX; 64];
             for key in keys {
+                let slot = responses.len();
+                responses.push(CompactResp::INT_0);
                 let (target, key_hash) = router.target_shard_and_hash(key.as_ref());
                 if target == router.shard_id {
                     let exists = local_db.table.exists_with_hash(key.as_ref(), key_hash);
                     crate::server_stats::note_key_lookup(exists);
                     if exists {
-                        local_count += 1;
-                    }
-                } else if target < shard_entry.len() && shard_entry[target] != u32::MAX {
-                    let pos = shard_entry[target] as usize;
-                    if let Command::Exists(ref mut prev) = remote_batches[target][pos].2 {
-                        prev.push(key);
+                        responses[slot] = CompactResp::INT_1;
                     }
                 } else {
-                    let slot = responses.len();
-                    responses.push(CompactResp::INT_0);
-                    if target < shard_entry.len() {
-                        shard_entry[target] = remote_batches[target].len() as u32;
-                    }
                     remote_batches[target].push((
                         slot,
                         key_hash,
@@ -1137,20 +1127,7 @@ pub(crate) async fn execute_commands_squashed_inner(
                     ));
                 }
             }
-            if local_count > 0 {
-                responses.push(match local_count {
-                    1 => CompactResp::INT_1,
-                    n => CompactResp::from_integer(n),
-                });
-            }
-            let count = responses.len() - start;
-            if count == 0 {
-                responses[idx] = CompactResp::INT_0;
-            } else if count == 1 && local_count > 0 {
-                responses[idx] = responses.pop().unwrap_or(CompactResp::INT_0);
-            } else {
-                folded_int_sums.push((idx, start, count));
-            }
+            folded_int_sums.push((idx, start, responses.len() - start));
         } else if let Command::Touch(keys) = cmd {
             stat_run.note("TOUCH");
             let start = responses.len();
@@ -1182,11 +1159,9 @@ pub(crate) async fn execute_commands_squashed_inner(
             };
             stat_run.note(if is_unlink { "UNLINK" } else { "DEL" });
             let start = responses.len();
-            let mut local_count: i64 = 0;
-            let mut shard_entry = [u32::MAX; 64];
-            let has_watched = HAS_WATCHED_KEYS.load(Ordering::Relaxed);
-            let has_tracking = HAS_TRACKING_CLIENTS.load(Ordering::Relaxed);
             for key in keys {
+                let slot = responses.len();
+                responses.push(CompactResp::INT_0);
                 let (target, key_hash) = router.target_shard_and_hash(key.as_ref());
                 if target == router.shard_id {
                     local_db.hydrate_key(key.as_ref());
@@ -1196,53 +1171,27 @@ pub(crate) async fn execute_commands_squashed_inner(
                             crate::table::add_lazyfreed_objects(1);
                         }
                         has_local_writes = true;
-                        if has_watched {
+                        if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
                             touch_watched_key(router.port, key.as_ref());
                         }
-                        if has_tracking {
+                        if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                             notify_key_invalidation(router.port, key.as_ref(), client_id);
                         }
-                        local_count += 1;
+                        responses[slot] = CompactResp::INT_1;
                     }
                 } else {
-                    if has_tracking {
+                    if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                         notify_key_invalidation(router.port, key.as_ref(), client_id);
                     }
-                    if target < shard_entry.len() && shard_entry[target] != u32::MAX {
-                        let pos = shard_entry[target] as usize;
-                        match &mut remote_batches[target][pos].2 {
-                            Command::Del(prev) | Command::Unlink(prev) => prev.push(key),
-                            _ => unreachable!(),
-                        }
+                    let single_cmd = if is_unlink {
+                        Command::Unlink(smallvec::smallvec![key])
                     } else {
-                        let slot = responses.len();
-                        responses.push(CompactResp::INT_0);
-                        if target < shard_entry.len() {
-                            shard_entry[target] = remote_batches[target].len() as u32;
-                        }
-                        let single_cmd = if is_unlink {
-                            Command::Unlink(smallvec::smallvec![key])
-                        } else {
-                            Command::Del(smallvec::smallvec![key])
-                        };
-                        remote_batches[target].push((slot, key_hash, single_cmd));
-                    }
+                        Command::Del(smallvec::smallvec![key])
+                    };
+                    remote_batches[target].push((slot, key_hash, single_cmd));
                 }
             }
-            if local_count > 0 {
-                responses.push(match local_count {
-                    1 => CompactResp::INT_1,
-                    n => CompactResp::from_integer(n),
-                });
-            }
-            let count = responses.len() - start;
-            if count == 0 {
-                responses[idx] = CompactResp::INT_0;
-            } else if count == 1 && local_count > 0 {
-                responses[idx] = responses.pop().unwrap_or(CompactResp::INT_0);
-            } else {
-                folded_int_sums.push((idx, start, count));
-            }
+            folded_int_sums.push((idx, start, responses.len() - start));
         } else if write_fast_path && let Command::Mset(pairs) = cmd {
             stat_run.note("MSET");
             let watched = HAS_WATCHED_KEYS.load(Ordering::Relaxed);
@@ -1403,16 +1352,8 @@ pub(crate) async fn execute_commands_squashed_inner(
     for (idx, start, len) in folded_int_sums.drain(..) {
         let mut sum = 0i64;
         for slot in &responses[start..start + len] {
-            let b = slot.as_slice();
-            if b == b":0\r\n" {
-                continue;
-            } else if b == b":1\r\n" {
+            if slot.as_slice() == b":1\r\n" {
                 sum += 1;
-            } else if b.len() > 3
-                && b[0] == b':'
-                && let Some(n) = crate::resp::parse_decimal_bytes(&b[1..b.len() - 2])
-            {
-                sum += n as i64;
             }
         }
         responses[idx] = match sum {
