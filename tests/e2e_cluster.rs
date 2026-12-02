@@ -5643,9 +5643,11 @@ fn test_cluster_forget_propagates_to_all_nodes_e2e() {
     assert!(cmd(a, &["CLUSTER", "FORGET", &a_id]).starts_with("-ERR I tried hard"));
     assert!(cmd(a, &["CLUSTER", "FORGET", &"f".repeat(40)]).starts_with("-ERR Unknown node"));
 
-    // c leaves under a new id; a forgets the old one.
-    assert_eq!(cmd(c, &["CLUSTER", "RESET", "HARD"]), "+OK\r\n");
+    // a forgets c_id first (blacklisting it and gossiping FORGET to b), then c
+    // resets under a new id so it stops talking. Resetting c first races with
+    // a PONG from c's new id replacing c_id on a before FORGET runs.
     assert_eq!(cmd(a, &["CLUSTER", "FORGET", &c_id]), "+OK\r\n");
+    assert_eq!(cmd(c, &["CLUSTER", "RESET", "HARD"]), "+OK\r\n");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while [a, b]
         .iter()
