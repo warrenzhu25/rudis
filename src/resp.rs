@@ -2583,12 +2583,46 @@ fn parse_resp_array(
         // the shared read buffer would pin all of it (128 KB+), so a few
         // surviving keys could keep every buffer ever read resident and
         // invisible to `maxmemory`. Copy frames up to DETACH_FRAME_MAX into
-        // their own allocation instead. Plain GET never retains its argument,
-        // so it keeps the zero-copy slice.
-        let is_get = num_args == 2
-            && offsets[0].1 == 3
-            && buf[offsets[0].0..offsets[0].0 + 3].eq_ignore_ascii_case(b"GET");
-        let frame = if !is_get && scan_cursor <= DETACH_FRAME_MAX {
+        // their own allocation instead. Commands that never retain a `Bytes`
+        // slice (GET, small SET < 32 KB which copies into CompactStr, DEL,
+        // EXISTS, INCR/DECR, etc.) keep the zero-copy slice from `buf`,
+        // avoiding a copy + Arc<Shared> promotion per command.
+        let no_retain = match (num_args, offsets[0].1) {
+            (2, 3) => {
+                let c = &buf[offsets[0].0..offsets[0].0 + 3];
+                c.eq_ignore_ascii_case(b"GET")
+                    || c.eq_ignore_ascii_case(b"DEL")
+                    || c.eq_ignore_ascii_case(b"TTL")
+            }
+            (n, 3) if n >= 3 => {
+                let c = &buf[offsets[0].0..offsets[0].0 + 3];
+                (c.eq_ignore_ascii_case(b"SET")
+                    && offsets[2].1 < crate::compact::ZERO_COPY_FROM_BYTES_MIN)
+                    || c.eq_ignore_ascii_case(b"DEL")
+            }
+            (2, 4) => {
+                let c = &buf[offsets[0].0..offsets[0].0 + 4];
+                c.eq_ignore_ascii_case(b"INCR")
+                    || c.eq_ignore_ascii_case(b"DECR")
+                    || c.eq_ignore_ascii_case(b"PTTL")
+                    || c.eq_ignore_ascii_case(b"LLEN")
+            }
+            (3, 4) => {
+                let c = &buf[offsets[0].0..offsets[0].0 + 4];
+                c.eq_ignore_ascii_case(b"HGET") || c.eq_ignore_ascii_case(b"HDEL")
+            }
+            (n, 6) if n >= 2 => {
+                let c = &buf[offsets[0].0..offsets[0].0 + 6];
+                c.eq_ignore_ascii_case(b"EXISTS")
+                    || (n == 3
+                        && (c.eq_ignore_ascii_case(b"INCRBY")
+                            || c.eq_ignore_ascii_case(b"DECRBY")
+                            || c.eq_ignore_ascii_case(b"EXPIRE")
+                            || c.eq_ignore_ascii_case(b"ZSCORE")))
+            }
+            _ => false,
+        };
+        let frame = if !no_retain && scan_cursor <= DETACH_FRAME_MAX {
             let f = Bytes::copy_from_slice(&buf[..scan_cursor]);
             buf.advance(scan_cursor);
             f

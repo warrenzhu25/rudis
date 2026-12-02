@@ -4488,6 +4488,22 @@ impl RudisTable {
     }
 
     #[inline(always)]
+    pub fn set_ref_with_hash(
+        &mut self,
+        key: &[u8],
+        h: u64,
+        value: &Bytes,
+        expire_in: Option<Duration>,
+    ) -> Option<(TieredPointer, bool)> {
+        let val = if let Some(int_val) = Self::parse_i64_bytes(value) {
+            RudisValue::Int(int_val)
+        } else {
+            RudisValue::String(CompactStr::from_bytes_ref(value))
+        };
+        self.set_value_with_hash(key, h, val, expire_in, false)
+    }
+
+    #[inline(always)]
     pub fn set_extended_with_hash(
         &mut self,
         key: Bytes,
@@ -4504,8 +4520,20 @@ impl RudisTable {
             // zero-copy `CompactStr::Shared(Box::new(value))`.
             RudisValue::String(CompactStr::from(value))
         };
+        self.set_value_with_hash(&key, h, val, expire_in, keepttl)
+    }
+
+    #[inline(always)]
+    fn set_value_with_hash(
+        &mut self,
+        key: &[u8],
+        h: u64,
+        val: RudisValue,
+        expire_in: Option<Duration>,
+        keepttl: bool,
+    ) -> Option<(TieredPointer, bool)> {
         let val_bytes = val.mem_bytes();
-        let (existing, candidate_idx) = self.table.find_or_prepare_insert(&key, h);
+        let (existing, candidate_idx) = self.table.find_or_prepare_insert(key, h);
         if let Some(idx) = existing
             && let Some(entry) = self.table.get_slot_mut(idx)
         {
@@ -4546,7 +4574,7 @@ impl RudisTable {
         }
         let entry = {
             // Same as the value above: don't keep the frame alive through the key.
-            RudisEntry::new(CompactKey::new(&key), val, Expiry::from(expire_at))
+            RudisEntry::new(CompactKey::new(key), val, Expiry::from(expire_at))
         };
         self.data_bytes += entry.key.heap_bytes() + val_bytes + ENTRY_OVERHEAD;
         self.table.insert_prepared(entry, h, candidate_idx);
