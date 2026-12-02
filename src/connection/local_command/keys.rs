@@ -515,6 +515,85 @@ pub(super) fn exec_xnack(
     false
 }
 
+pub(in crate::connection) fn sort_by_pairs(
+    by_pairs: Vec<(Option<Bytes>, Bytes)>,
+    sort_alpha: bool,
+    desc: bool,
+) -> Result<Vec<Bytes>, &'static str> {
+    let mut sort_items: Vec<(f64, Option<Bytes>, Bytes)> = Vec::with_capacity(by_pairs.len());
+    for (by_val, item) in by_pairs {
+        if sort_alpha {
+            sort_items.push((0.0f64, by_val, item));
+        } else {
+            let score = match by_val {
+                Some(ref s_bytes) => {
+                    match std::str::from_utf8(s_bytes.as_ref())
+                        .ok()
+                        .and_then(|s| s.parse::<f64>().ok())
+                    {
+                        Some(val) if !val.is_nan() => val,
+                        _ => return Err("One or more scores can't be converted into double"),
+                    }
+                }
+                None => 0.0,
+            };
+            sort_items.push((score, None, item));
+        }
+    }
+
+    if sort_alpha {
+        sort_items.sort_by(|a, b| {
+            let cmp = match (&a.1, &b.1) {
+                (Some(v1), Some(v2)) => v1.cmp(v2),
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            let cmp = if cmp == std::cmp::Ordering::Equal {
+                a.2.cmp(&b.2)
+            } else {
+                cmp
+            };
+            if desc { cmp.reverse() } else { cmp }
+        });
+    } else {
+        sort_items.sort_by(|a, b| {
+            let cmp = a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal);
+            let cmp = if cmp == std::cmp::Ordering::Equal {
+                a.2.cmp(&b.2)
+            } else {
+                cmp
+            };
+            if desc { cmp.reverse() } else { cmp }
+        });
+    }
+
+    Ok(sort_items.into_iter().map(|(_, _, item)| item).collect())
+}
+
+pub(in crate::connection) fn apply_sort_limit(
+    items: Vec<Bytes>,
+    limit: Option<(i64, i64)>,
+) -> Vec<Bytes> {
+    let (start, count) = match limit {
+        Some((offset, count)) => {
+            let start = offset.max(0) as usize;
+            let count = if count < 0 {
+                items.len()
+            } else {
+                count as usize
+            };
+            (start, count)
+        }
+        None => (0, items.len()),
+    };
+    if start >= items.len() {
+        Vec::new()
+    } else {
+        items.into_iter().skip(start).take(count).collect()
+    }
+}
+
 pub(super) fn exec_sort(
     cmd: &Command,
     db: &mut ShardDb,
@@ -570,9 +649,7 @@ pub(super) fn exec_sort(
     }
 
     if !dontsort {
-        let mut sort_items = Vec::with_capacity(items.len());
-        let mut int_conversion_error = false;
-
+        let mut by_pairs = Vec::with_capacity(items.len());
         for item in items {
             let by_val: Option<Bytes> = if let Some(ref pat) = by_pattern {
                 let (lookup_key, field_opt) = pattern_subst_and_field(pat, &item);
@@ -584,84 +661,20 @@ pub(super) fn exec_sort(
             } else {
                 Some(item.clone())
             };
-
-            if sort_alpha {
-                sort_items.push((0.0f64, by_val, item));
-            } else {
-                let score = match by_val {
-                    Some(ref s_bytes) => {
-                        match std::str::from_utf8(s_bytes.as_ref())
-                            .ok()
-                            .and_then(|s| s.parse::<f64>().ok())
-                        {
-                            Some(val) if !val.is_nan() => val,
-                            _ => {
-                                int_conversion_error = true;
-                                0.0
-                            }
-                        }
-                    }
-                    None => 0.0,
-                };
-                sort_items.push((score, None, item));
+            by_pairs.push((by_val, item));
+        }
+        match sort_by_pairs(by_pairs, sort_alpha, *desc) {
+            Ok(sorted) => items = sorted,
+            Err(err) => {
+                write_resp_err(out, err);
+                return false;
             }
         }
-
-        if int_conversion_error {
-            write_resp_err(out, "One or more scores can't be converted into double");
-            return false;
-        }
-
-        if sort_alpha {
-            sort_items.sort_by(|a, b| {
-                let cmp = match (&a.1, &b.1) {
-                    (Some(v1), Some(v2)) => v1.cmp(v2),
-                    (None, Some(_)) => std::cmp::Ordering::Less,
-                    (Some(_), None) => std::cmp::Ordering::Greater,
-                    (None, None) => std::cmp::Ordering::Equal,
-                };
-                let cmp = if cmp == std::cmp::Ordering::Equal {
-                    a.2.cmp(&b.2)
-                } else {
-                    cmp
-                };
-                if *desc { cmp.reverse() } else { cmp }
-            });
-        } else {
-            sort_items.sort_by(|a, b| {
-                let cmp = a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal);
-                let cmp = if cmp == std::cmp::Ordering::Equal {
-                    a.2.cmp(&b.2)
-                } else {
-                    cmp
-                };
-                if *desc { cmp.reverse() } else { cmp }
-            });
-        }
-
-        items = sort_items.into_iter().map(|(_, _, item)| item).collect();
     } else if *desc {
         items.reverse();
     }
 
-    let (start, count) = match limit {
-        Some((offset, count)) => {
-            let start = (*offset).max(0) as usize;
-            let count = if *count < 0 {
-                items.len()
-            } else {
-                *count as usize
-            };
-            (start, count)
-        }
-        None => (0, items.len()),
-    };
-
-    let sliced_items: Vec<Bytes> = if start >= items.len() {
-        Vec::new()
-    } else {
-        items.into_iter().skip(start).take(count).collect()
-    };
+    let sliced_items = apply_sort_limit(items, *limit);
 
     let mut results: Vec<Option<Bytes>> = Vec::new();
     if get.is_empty() {

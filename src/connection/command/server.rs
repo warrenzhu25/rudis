@@ -574,56 +574,7 @@ pub(super) async fn exec_time(out: &mut Vec<u8>) -> bool {
 }
 
 pub(super) async fn exec_slowlog(cmd: Command, out: &mut Vec<u8>) -> bool {
-    let Command::Slowlog(args) = cmd else {
-        unreachable!()
-    };
-    let sub = if !args.is_empty() {
-        args[0].to_ascii_lowercase()
-    } else {
-        b"get".to_vec()
-    };
-    if sub == b"reset" {
-        crate::slowlog::slowlog_reset();
-        out.extend_from_slice(b"+OK\r\n");
-    } else if sub == b"len" {
-        let len = crate::slowlog::slowlog_len();
-        out.extend_from_slice(format!(":{}\r\n", len).as_bytes());
-    } else if sub == b"help" {
-        let help_lines = [
-            "SLOWLOG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
-            "GET [<count>]",
-            "    Return top <count> entries from the slowlog (default: 10, -1 for all).",
-            "LEN",
-            "    Return the length of the slowlog.",
-            "RESET",
-            "    Reset the slowlog, clearing all entries.",
-            "HELP",
-            "    Return top-level help about SLOWLOG subcommands.",
-        ];
-        write_resp_array_header(out, help_lines.len());
-        for line in help_lines {
-            write_resp_bulk(out, line.as_bytes());
-        }
-    } else {
-        let count = if args.len() > 1 {
-            match std::str::from_utf8(&args[1])
-                .ok()
-                .and_then(|s| s.parse::<i64>().ok())
-            {
-                Some(c) if c < -1 => {
-                    out.extend_from_slice(b"-ERR count should be greater than or equal to -1\r\n");
-                    return false;
-                }
-                Some(c) => Some(c),
-                None => None,
-            }
-        } else {
-            None
-        };
-        let entries = crate::slowlog::slowlog_get(count);
-        crate::slowlog::write_slowlog_entries_resp(&entries, out);
-    }
-    false
+    crate::connection::local_command::server::exec_slowlog(&cmd, out)
 }
 
 pub(super) async fn exec_swapdb(

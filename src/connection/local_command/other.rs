@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn exec_pubsub_help(out: &mut Vec<u8>) -> bool {
+pub(in crate::connection) fn exec_pubsub_help(out: &mut Vec<u8>) -> bool {
     let help_lines = [
         "PUBSUB <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
         "CHANNELS [<pattern>]",
@@ -27,10 +27,15 @@ pub(super) fn exec_pubsub_help(out: &mut Vec<u8>) -> bool {
     false
 }
 
-pub(super) fn exec_unknown(cmd: &Command, out: &mut Vec<u8>) -> bool {
+pub(in crate::connection) fn exec_unknown(cmd: &Command, out: &mut Vec<u8>) -> bool {
     let Command::Unknown(cmd_name) = cmd else {
         unreachable!()
     };
+    // No modules can be loaded: the list is always empty.
+    if cmd_name == "MODULE LIST" {
+        write_resp_array_header(out, 0);
+        return false;
+    }
     if let Some(cmd_prefix) = cmd_name.strip_suffix(" HELP") {
         let first_line = format!(
             "{} <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",

@@ -251,7 +251,7 @@ pub(super) fn exec_xinfo(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) -> 
     false
 }
 
-pub(super) fn exec_xgroup_help(out: &mut Vec<u8>) -> bool {
+pub(in crate::connection) fn exec_xgroup_help(out: &mut Vec<u8>) -> bool {
     let help_items = [
         "CREATE <key> <groupname> <id|$> [option]",
         "    Create a new consumer group. Options are:",
