@@ -464,11 +464,11 @@ fn main() {
         );
         p.to_path_buf()
     });
-    // Redis default `jemalloc-bg-thread yes`: without the background thread,
-    // jemalloc only returns freed pages to the OS on later allocator activity,
-    // so an idle server keeps its peak RSS after DEL/FLUSHALL. A config
-    // directive below can still turn it off.
+    // Redis default `jemalloc-bg-thread yes` + aggressive decay (1s dirty,
+    // 0ms muzzy): returns freed pages to the OS promptly so RSS stays close
+    // to live `used_memory` after bulk fills and deletes.
     rudis::allocator::set_background_thread(true);
+    rudis::allocator::configure_decay(1000, 0);
     let mut ignored_directives: Vec<&str> = Vec::new();
     for (name, value) in &server_config.extra_directives {
         if (name == "replicaof" || name == "slaveof")
