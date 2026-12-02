@@ -30,7 +30,7 @@ SCENARIOS = ["strings", "collections", "pipeline", "transaction", "pubsub", "scr
 STANDALONE_PORT = 16600
 CLUSTER_PORTS = [16610, 16612, 16614]
 
-NODE_VERSION = "v22.11.0"
+NODE_VERSION = "v22.23.5"
 JEDIS = [("redis.clients", "jedis", "5.2.0"), ("org.apache.commons", "commons-pool2", "2.12.0"),
          ("org.slf4j", "slf4j-api", "1.7.36"), ("com.google.code.gson", "gson", "2.11.0"),
          ("org.json", "json", "20240303")]

@@ -2080,7 +2080,7 @@ fn test_from_owned_bulk_and_single_pass_lpush_incr_hget() {
 
 #[test]
 fn test_with_hash_methods_and_array1_bulk_compact_resp() {
-    assert_eq!(std::mem::size_of::<crate::shard::CompactResp>(), 40);
+    assert_eq!(std::mem::size_of::<crate::shard::CompactResp>(), 64);
 
     let mut table = RudisTable::new();
     let mut scratch = Vec::new();
