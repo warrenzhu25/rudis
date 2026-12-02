@@ -1390,6 +1390,7 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                         if deleted {
                                             if lazy {
                                                 crate::table::add_lazyfreed_objects(1);
+                                                crate::allocator::flush_thread_cache();
                                             }
                                             has_writes = true;
                                             if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
@@ -2313,6 +2314,7 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                             .lock()
                             .notify_all_streams(&mut db_ref);
                         drop(db_ref);
+                        crate::allocator::flush_thread_cache();
                         if let Some(aof) = cross_shard_aof.as_deref()
                             && let Some(bytes) = crate::aof::command_to_resp(&crate::resp::Command::Flushdb)
                         {
@@ -2328,6 +2330,7 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                             .lock()
                             .notify_all_streams(&mut db_ref);
                         drop(db_ref);
+                        crate::allocator::flush_thread_cache();
                         if let Some(aof) = cross_shard_aof.as_deref()
                             && let Some(bytes) = crate::aof::command_to_resp(&crate::resp::Command::Flushall)
                         {

@@ -2183,11 +2183,12 @@ pub(crate) const QUERY_BUF_KEEP_BYTES: usize = 1 << 20;
 /// maxmemory the big one was already refused for (Redis hands a big
 /// argument's buffer to the command and starts a new one).
 pub(crate) fn release_big_query_buf(buf: &mut BytesMut) {
-    if buf.is_empty()
-        && (buf.capacity() >= QUERY_BUF_KEEP_BYTES
-            || buf.capacity() <= crate::transport::MIN_READ_SPARE)
-    {
+    let was_big = buf.capacity() >= QUERY_BUF_KEEP_BYTES;
+    if buf.is_empty() && (was_big || buf.capacity() <= crate::transport::MIN_READ_SPARE) {
         *buf = BytesMut::with_capacity(READ_BUFFER_SIZE);
+        if was_big {
+            crate::allocator::flush_thread_cache();
+        }
     }
 }
 

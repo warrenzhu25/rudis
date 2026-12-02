@@ -526,6 +526,7 @@ pub(crate) async fn execute_commands_squashed_inner(
                         if deleted {
                             if lazy {
                                 crate::table::add_lazyfreed_objects(1);
+                                crate::allocator::flush_thread_cache();
                             }
                             has_local_writes = true;
                             if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
@@ -1174,6 +1175,7 @@ pub(crate) async fn execute_commands_squashed_inner(
                     if local_db.del_with_hash(key.as_ref(), key_hash) {
                         if lazy {
                             crate::table::add_lazyfreed_objects(1);
+                            crate::allocator::flush_thread_cache();
                         }
                         has_local_writes = true;
                         if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
