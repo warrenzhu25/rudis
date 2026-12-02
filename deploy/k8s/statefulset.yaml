@@ -1,0 +1,125 @@
+# Production-ready Kubernetes StatefulSet for Rudis
+# Uses Rudis's native /healthz, /readyz, and /metrics HTTP endpoints on port 9121.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rudis
+  labels:
+    app: rudis
+spec:
+  clusterIP: None
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: 6379
+    - name: metrics
+      port: 9121
+      targetPort: 9121
+  selector:
+    app: rudis
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rudis
+  labels:
+    app: rudis
+spec:
+  serviceName: rudis
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rudis
+  template:
+    metadata:
+      labels:
+        app: rudis
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9121"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: rudis
+          image: ghcr.io/warrenzhu25/rudis:latest
+          args:
+            - "--port"
+            - "6379"
+            - "--bind"
+            - "0.0.0.0"
+            - "--protected-mode"
+            - "no"
+            - "--aof"
+            - "true"
+            - "--aof-dir"
+            - "/var/lib/rudis"
+            - "--metrics-port"
+            - "9121"
+            - "--metrics-bind"
+            - "0.0.0.0"
+          ports:
+            - name: redis
+              containerPort: 6379
+            - name: metrics
+              containerPort: 9121
+          resources:
+            requests:
+              cpu: "2"
+              memory: "2Gi"
+            limits:
+              cpu: "4"
+              memory: "4Gi"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/rudis
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: rudis-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: rudis
