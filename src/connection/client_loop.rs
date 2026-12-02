@@ -253,14 +253,15 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
     // Set when the previous batch stopped at MAX_DRAIN_BATCH_CMDS with
     // complete frames still in `buf`: run them before reading more.
     let mut carry_over = false;
-    // Adaptive read buffer size for connections streaming large blobs
-    // (> READ_BUFFER_SIZE, e.g. 64 KB..4 MB KV-cache chunks): pre-sizes the
-    // next fresh buffer so io_uring reads the whole blob with zero realloc/copy.
-    // Resets to 0 as soon as a normal-sized command arrives.
+    // Adaptive read buffer size for connections streaming consecutive large
+    // blobs (> READ_BUFFER_SIZE, e.g. 64 KB..4 MB KV-cache chunks): activates
+    // after 2 consecutive large frames so a single one-off large SET never
+    // speculatively allocates a 4 MB read buffer. Resets on any small command.
     const MAX_ADAPTIVE_READ_BUF: usize = 4 * 1024 * 1024 + MIN_READ_SPARE + 4096;
     let mut last_big_frame: usize = 0;
+    let mut big_frame_streak: u8 = 0;
     loop {
-        if buf.is_empty() && last_big_frame > 0 {
+        if buf.is_empty() && big_frame_streak >= 2 && last_big_frame > 0 {
             if buf.capacity() < last_big_frame {
                 buf = BytesMut::with_capacity(last_big_frame);
             }
@@ -353,8 +354,10 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
                             if frame_bytes > READ_BUFFER_SIZE {
                                 last_big_frame =
                                     (frame_bytes + MIN_READ_SPARE).min(MAX_ADAPTIVE_READ_BUF);
+                                big_frame_streak = big_frame_streak.saturating_add(1);
                             } else {
                                 last_big_frame = 0;
+                                big_frame_streak = 0;
                             }
                             commands.push(cmd);
                             argvs.push_back((argv, frame_bytes as u64));
@@ -2162,7 +2165,10 @@ pub(crate) const QUERY_BUF_KEEP_BYTES: usize = 1 << 20;
 /// maxmemory the big one was already refused for (Redis hands a big
 /// argument's buffer to the command and starts a new one).
 pub(crate) fn release_big_query_buf(buf: &mut BytesMut) {
-    if buf.is_empty() && buf.capacity() >= QUERY_BUF_KEEP_BYTES {
+    if buf.is_empty()
+        && (buf.capacity() >= QUERY_BUF_KEEP_BYTES
+            || buf.capacity() <= crate::transport::MIN_READ_SPARE)
+    {
         *buf = BytesMut::with_capacity(READ_BUFFER_SIZE);
     }
 }
