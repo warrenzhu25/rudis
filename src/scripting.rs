@@ -9,6 +9,10 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 use std::sync::atomic;
 
+/// Per-Lua-VM memory cap (256 MB) so a runaway script errors out instead of
+/// OOM-killing the server before `lua-time-limit` fires.
+const LUA_VM_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
+
 static SCRIPT_CACHE: LazyLock<RwLock<HashMap<String, String>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
@@ -878,7 +882,10 @@ pub fn load_function(code: &str, replace: bool) -> Result<String, String> {
         }
     }
 
+    // Cap per-VM Lua heap so a runaway script returns a Lua OOM error
+    // instead of exhausting host memory before lua-time-limit fires.
     let lua = Lua::new();
+    let _ = lua.set_memory_limit(LUA_VM_MEMORY_LIMIT);
     let real_g = lua.create_table().map_err(|e| e.to_string())?;
     let globals = lua.globals();
     for pair in globals.clone().pairs::<Value, Value>() {
@@ -1487,7 +1494,10 @@ impl Drop for VmLease {
 
 impl ScriptVm {
     fn new() -> Result<Self, String> {
+        // Cap per-VM Lua heap so a runaway script returns a Lua OOM error
+        // instead of exhausting host memory before lua-time-limit fires.
         let lua = Lua::new();
+        let _ = lua.set_memory_limit(LUA_VM_MEMORY_LIMIT);
         let ctx = Rc::new(ScriptCtx {
             db: RefCell::new(None),
             aof: RefCell::new(None),

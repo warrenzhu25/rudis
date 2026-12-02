@@ -984,10 +984,22 @@ impl ClusterHub {
             }
         ));
         let tmp_path = path.with_extension(format!("tmp.{}", self.port));
-        std::fs::write(&tmp_path, content.as_bytes())
-            .map_err(|e| format!("Failed writing cluster config file: {}", e))?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp_path)
+                .map_err(|e| format!("Failed writing cluster config file: {}", e))?;
+            f.write_all(content.as_bytes())
+                .and_then(|()| f.sync_all())
+                .map_err(|e| format!("Failed writing cluster config file: {}", e))?;
+        }
         std::fs::rename(&tmp_path, &path)
             .map_err(|e| format!("Failed renaming cluster config file: {}", e))?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 

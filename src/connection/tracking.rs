@@ -279,7 +279,9 @@ pub(super) fn send_raw_to_client_entry(target_id: u64, entry: &GlobalClientEntry
         }
     };
     if target_id == exec_cid {
-        let _ = entry.track_tx.send(msg);
+        if entry.track_tx.try_send(msg).is_err() {
+            tracking_client_overflowed(target_id, entry);
+        }
     } else if !entry.push.push(&msg) {
         // Never dropped: a client that missed an invalidation would keep
         // serving the key from its cache. As Redis disconnects a client
