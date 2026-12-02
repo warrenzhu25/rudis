@@ -953,7 +953,9 @@ impl AclManager {
         Ok(())
     }
 
-    /// Saves all current users to the configured `aclfile`.
+    /// Saves all current users to the configured `aclfile` atomically with
+    /// owner-only (`0600`) permissions on Unix so password hashes are never
+    /// world-readable or truncated on crash.
     pub fn save_to_aclfile(&self) -> Result<(), String> {
         let Some(ref path) = self.aclfile else {
             return Err("This Redis instance is not configured to use an ACL file. You may want to specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have a configuration file set) in order to store users in the Redis configuration.".to_string());
@@ -961,12 +963,43 @@ impl AclManager {
         let mut lines = self.list();
         lines.push(String::new());
         let body = lines.join("\n");
-        std::fs::write(path, body).map_err(|e| {
-            format!(
+        let tmp_path =
+            std::path::PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
                 "Wait, impossible to open the ACL file {:?} for writing: {}",
                 path, e
-            )
-        })
+            ));
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Wait, impossible to open the ACL file {:?} for writing: {}",
+                path, e
+            ));
+        }
+        let _ = crate::aof::sync_parent_dir(path);
+        Ok(())
     }
 
     pub fn del_user(&mut self, usernames: &[String]) -> usize {
@@ -1406,6 +1439,12 @@ mod tests {
         )
         .unwrap();
         mgr.save_to_aclfile().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "aclfile should be owner-only (0600)");
+        }
         let mut mgr2 = AclManager::new();
         mgr2.aclfile = Some(path.clone());
         mgr2.load_from_aclfile().unwrap();
