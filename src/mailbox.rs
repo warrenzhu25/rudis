@@ -650,58 +650,6 @@ impl FastSetDescriptor {
 /// Direct shared-memory slot for cross-shard squashed batch responses.
 /// Remote shards write responses directly into the caller's `responses` slice via `responses_ptr`,
 /// and signal completion via the 3-state Parker handshake without Flume mutex contention.
-/// Countdown barrier shared by a connection's [`BatchResponder`]s during a
-/// multi-shard `flush_remote_batches`: the connection parks once and only the
-/// last remote shard to finish rings `bell` (1 wakeup instead of up to H_K).
-pub struct BatchBarrier {
-    remaining: CachePadded<AtomicUsize>,
-    bell: Doorbell,
-}
-
-impl Default for BatchBarrier {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl BatchBarrier {
-    pub fn new() -> Self {
-        Self {
-            remaining: CachePadded(AtomicUsize::new(0)),
-            bell: Doorbell::new(),
-        }
-    }
-
-    /// Arms the barrier for `count` remote shards before sending their batches.
-    #[inline(always)]
-    pub fn arm(&self, count: usize) {
-        self.bell.try_consume();
-        self.remaining.0.store(count, Ordering::Release);
-    }
-
-    /// Signals that one armed shard finished. Only the last shard rings `bell`.
-    #[inline(always)]
-    pub fn arrive(&self) {
-        if self.remaining.0.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.bell.ring();
-        }
-    }
-
-    /// True once all armed shards have arrived.
-    #[inline(always)]
-    pub fn is_done(&self) -> bool {
-        self.remaining.0.load(Ordering::Acquire) == 0
-    }
-
-    /// Waits until all armed shards have arrived.
-    #[inline(always)]
-    pub async fn wait(&self) {
-        while self.remaining.0.load(Ordering::Acquire) != 0 {
-            self.bell.wait().await;
-        }
-    }
-}
-
 pub struct BatchResponder {
     pub state: CachePadded<std::sync::atomic::AtomicU8>,
     pub responses_ptr: std::sync::atomic::AtomicPtr<crate::shard::CompactResp>,
@@ -710,11 +658,6 @@ pub struct BatchResponder {
     pub responses_len: AtomicUsize,
     pub recycled_items: CachePadded<UnsafeCell<Option<Vec<(usize, u64, crate::resp::Command)>>>>,
     pub bell: Doorbell,
-    /// Optional shared multi-shard barrier (one per connection). When
-    /// `use_barrier` is armed for a multi-shard flush, `finish` notifies this
-    /// barrier instead of waking the connection per shard.
-    barrier: Option<std::sync::Arc<BatchBarrier>>,
-    use_barrier: std::sync::atomic::AtomicBool,
     /// Batch items that ran at or over the slowlog threshold on the remote
     /// shard: (response slot, microseconds, command). The owner logs them
     /// with its client's address and name (see `take_slow`).
@@ -749,32 +692,16 @@ pub const BATCH_COMPLETED: u8 = 3;
 
 impl BatchResponder {
     pub fn new() -> Self {
-        Self::new_inner(None)
-    }
-
-    pub fn with_barrier(barrier: std::sync::Arc<BatchBarrier>) -> Self {
-        Self::new_inner(Some(barrier))
-    }
-
-    fn new_inner(barrier: Option<std::sync::Arc<BatchBarrier>>) -> Self {
         Self {
             state: CachePadded(std::sync::atomic::AtomicU8::new(BATCH_IDLE)),
             responses_ptr: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             responses_len: AtomicUsize::new(0),
             recycled_items: CachePadded(UnsafeCell::new(None)),
             bell: Doorbell::new(),
-            barrier,
-            use_barrier: std::sync::atomic::AtomicBool::new(false),
             slow: parking_lot::Mutex::new(Vec::new()),
             has_slow: std::sync::atomic::AtomicBool::new(false),
             claim: std::sync::atomic::AtomicU8::new(CLAIM_NONE),
         }
-    }
-
-    /// Returns the shared multi-shard barrier attached to this responder, if any.
-    #[inline(always)]
-    pub fn barrier(&self) -> Option<&std::sync::Arc<BatchBarrier>> {
-        self.barrier.as_ref()
     }
 
     /// Makes the next batch sent with this responder cancellable (see
@@ -838,19 +765,8 @@ impl BatchResponder {
 
     #[inline(always)]
     pub fn prepare(&self, responses_ptr: *mut crate::shard::CompactResp, len: usize) {
-        self.prepare_with_barrier(responses_ptr, len, false);
-    }
-
-    #[inline(always)]
-    pub fn prepare_with_barrier(
-        &self,
-        responses_ptr: *mut crate::shard::CompactResp,
-        len: usize,
-        use_barrier: bool,
-    ) {
         self.responses_ptr.store(responses_ptr, Ordering::Relaxed);
         self.responses_len.store(len, Ordering::Relaxed);
-        self.use_barrier.store(use_barrier, Ordering::Relaxed);
         self.state.0.store(BATCH_RUNNING, Ordering::Release);
     }
 
@@ -880,12 +796,8 @@ impl BatchResponder {
         unsafe {
             *self.recycled_items.get() = Some(items);
         }
-        let use_barrier = self.use_barrier.load(Ordering::Relaxed);
         if self.state.0.swap(BATCH_COMPLETED, Ordering::AcqRel) == BATCH_SLEEPING {
             self.bell.ring();
-        }
-        if use_barrier && let Some(ref b) = self.barrier {
-            b.arrive();
         }
     }
 
