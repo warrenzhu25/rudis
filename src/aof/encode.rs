@@ -106,11 +106,10 @@ fn encode_core(cmd: &Command, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
             ..
         } => {
             if *keepttl {
-                let _ = write!(buf, "*4\r\n$3\r\nSET\r\n${}\r\n", key.len());
-                buf.extend_from_slice(key);
-                push_len(buf, b"\r\n$", value.len());
-                buf.extend_from_slice(value);
-                buf.extend_from_slice(b"\r\n$7\r\nKEEPTTL\r\n");
+                buf.extend_from_slice(b"*4\r\n$3\r\nSET\r\n");
+                push_bulk(buf, key);
+                push_bulk(buf, value);
+                buf.extend_from_slice(b"$7\r\nKEEPTTL\r\n");
             } else if let Some(dur) = expire_in {
                 let ms = dur.as_millis().max(1);
                 let abs_ms = if ms < 1_000_000_000_000 {
@@ -122,12 +121,22 @@ fn encode_core(cmd: &Command, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
                 } else {
                     ms
                 };
-                let ms_str = abs_ms.to_string();
-                let _ = write!(buf, "*5\r\n$3\r\nSET\r\n${}\r\n", key.len());
-                buf.extend_from_slice(key);
-                push_len(buf, b"\r\n$", value.len());
-                buf.extend_from_slice(value);
-                let _ = write!(buf, "\r\n$4\r\nPXAT\r\n${}\r\n{}\r\n", ms_str.len(), ms_str);
+                let mut digits = [0u8; 39];
+                let mut i = digits.len();
+                let mut v = abs_ms;
+                loop {
+                    i -= 1;
+                    digits[i] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                buf.extend_from_slice(b"*5\r\n$3\r\nSET\r\n");
+                push_bulk(buf, key);
+                push_bulk(buf, value);
+                buf.extend_from_slice(b"$4\r\nPXAT\r\n");
+                push_bulk(buf, &digits[i..]);
             } else {
                 encode_plain_set(cmd, buf);
             }

@@ -15,12 +15,30 @@ pub fn write_resp_null(out: &mut Vec<u8>) {
     }
 }
 
+/// Appends `<tag><decimal n>\r\n` without heap allocation.
+#[inline]
+fn write_resp_tagged_len(out: &mut Vec<u8>, tag: u8, mut n: usize) {
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push(tag);
+    out.extend_from_slice(&digits[i..]);
+    out.extend_from_slice(b"\r\n");
+}
+
 /// A map header of `pairs` entries: RESP3 `%`, or RESP2's flat array of
 /// twice as many elements.
 #[inline]
 pub fn write_resp_map_len(out: &mut Vec<u8>, pairs: usize) {
     if CURRENT_CLIENT_RESP3.get() {
-        out.extend_from_slice(format!("%{pairs}\r\n").as_bytes());
+        write_resp_tagged_len(out, b'%', pairs);
     } else {
         write_resp_array_header(out, pairs * 2);
     }
@@ -51,7 +69,9 @@ pub(crate) fn write_function_stats_running(out: &mut Vec<u8>, port: u16) {
 #[inline]
 pub fn write_resp_double_text(out: &mut Vec<u8>, text: &str) {
     if CURRENT_CLIENT_RESP3.get() {
-        out.extend_from_slice(format!(",{text}\r\n").as_bytes());
+        out.push(b',');
+        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(b"\r\n");
     } else {
         write_resp_bulk(out, text.as_bytes());
     }
@@ -68,8 +88,12 @@ pub fn write_resp_status(out: &mut Vec<u8>, text: &str) {
 /// A set header of `len` members: RESP3 `~`, or a RESP2 array.
 #[inline]
 pub fn write_resp_set_len(out: &mut Vec<u8>, len: usize) {
-    let tag = if CURRENT_CLIENT_RESP3.get() { '~' } else { '*' };
-    out.extend_from_slice(format!("{tag}{len}\r\n").as_bytes());
+    let tag = if CURRENT_CLIENT_RESP3.get() {
+        b'~'
+    } else {
+        b'*'
+    };
+    write_resp_tagged_len(out, tag, len);
 }
 
 #[inline]
@@ -153,8 +177,15 @@ pub fn write_resp_score(out: &mut Vec<u8>, val: f64) {
         } else if val.is_nan() {
             out.extend_from_slice(b",nan\r\n");
         } else {
-            let s = format_score(val);
-            out.extend_from_slice(format!(",{}\r\n", s).as_bytes());
+            let mut digits = [0u8; 20];
+            out.push(b',');
+            if let Some(start) = integral_score_digits(val, &mut digits) {
+                out.extend_from_slice(&digits[start..]);
+            } else {
+                let s = format_score(val);
+                out.extend_from_slice(s.as_bytes());
+            }
+            out.extend_from_slice(b"\r\n");
         }
     } else {
         let mut digits = [0u8; 20];
