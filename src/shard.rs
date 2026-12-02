@@ -60,6 +60,10 @@ thread_local! {
         std::cell::RefCell::new((bytes::BytesMut::new(), Vec::new()));
 }
 
+/// Cache-line-aligned (64 B) so adjacent pipeline slots written concurrently by
+/// different remote shards never share a 64 B cache line (eliminating MESI
+/// false sharing on `responses: Vec<CompactResp>`).
+#[repr(align(64))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompactResp {
     Small { len: u8, data: [u8; 30] },

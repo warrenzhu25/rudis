@@ -690,6 +690,38 @@ pub const BATCH_RUNNING: u8 = 1;
 pub const BATCH_SLEEPING: u8 = 2;
 pub const BATCH_COMPLETED: u8 = 3;
 
+/// Per-batch handle returned by [`BatchResponder::writer`] that hoists the
+/// `(ptr, len)` loads out of the per-item loop and writes directly with
+/// `ptr::write` (skipping `drop_glue::<CompactResp>` on the remote core since
+/// every slot starts as `CompactResp::Small`).
+pub struct BatchWriter {
+    ptr: *mut crate::shard::CompactResp,
+    len: usize,
+}
+
+impl BatchWriter {
+    #[inline(always)]
+    pub fn write_slot(&self, idx: usize, resp: crate::shard::CompactResp) {
+        assert!(
+            idx < self.len,
+            "BatchResponder::write_slot index out of bounds"
+        );
+        // SAFETY: Same contract as `BatchResponder::write_slot`: `prepare`
+        // initialized every slot to `CompactResp::Small { len: 0, .. }` (which
+        // owns no heap memory), and each `idx` is written at most once per
+        // batch by this shard. `ptr::write` avoids reading/dropping the old
+        // slot on the remote core.
+        unsafe {
+            let slot = self.ptr.add(idx);
+            debug_assert!(
+                matches!(&*slot, crate::shard::CompactResp::Small { .. }),
+                "BatchWriter::write_slot overwriting non-empty slot {idx}"
+            );
+            std::ptr::write(slot, resp);
+        }
+    }
+}
+
 impl BatchResponder {
     pub fn new() -> Self {
         Self {
@@ -771,21 +803,16 @@ impl BatchResponder {
     }
 
     #[inline(always)]
-    pub fn write_slot(&self, idx: usize, resp: crate::shard::CompactResp) {
-        // A bad index would be a write past the owner's slice: refuse it.
-        assert!(
-            idx < self.responses_len.load(Ordering::Relaxed),
-            "BatchResponder::write_slot index out of bounds"
-        );
-        // SAFETY: Relies on the caller protocol: `prepare` stored a pointer to (and
-        // the length of) the owner's initialized `responses` slice, which the owner
-        // keeps alive and untouched until it observes BATCH_COMPLETED; `idx` was
-        // bounds-checked above and each slot is written by exactly one remote shard,
-        // so the in-place assignment (which drops the old value) does not race.
-        unsafe {
-            let ptr = self.responses_ptr.load(Ordering::Relaxed);
-            *ptr.add(idx) = resp;
+    pub fn writer(&self) -> BatchWriter {
+        BatchWriter {
+            ptr: self.responses_ptr.load(Ordering::Relaxed),
+            len: self.responses_len.load(Ordering::Relaxed),
         }
+    }
+
+    #[inline(always)]
+    pub fn write_slot(&self, idx: usize, resp: crate::shard::CompactResp) {
+        self.writer().write_slot(idx, resp);
     }
 
     #[inline(always)]
