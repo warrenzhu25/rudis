@@ -13,8 +13,63 @@ use std::sync::atomic;
 /// OOM-killing the server before `lua-time-limit` fires.
 const LUA_VM_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 
-static SCRIPT_CACHE: LazyLock<RwLock<HashMap<String, String>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+/// Bounds on the global `SCRIPT_CACHE` so apps that interpolate dynamic values
+/// into `EVAL` source strings cannot grow memory without limit.
+const SCRIPT_CACHE_MAX_ENTRIES: usize = 10_000;
+const SCRIPT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+struct ScriptCache {
+    map: HashMap<String, String>,
+    order: std::collections::VecDeque<String>,
+    bytes: usize,
+}
+
+impl ScriptCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    fn insert_bounded(
+        &mut self,
+        sha: String,
+        script: String,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> bool {
+        if self.map.contains_key(&sha) {
+            return false;
+        }
+        let add_bytes = sha.len() + script.len();
+        let mut evicted = false;
+        while !self.order.is_empty()
+            && (self.map.len() >= max_entries || self.bytes + add_bytes > max_bytes)
+        {
+            if let Some(old_sha) = self.order.pop_front()
+                && let Some(old_src) = self.map.remove(&old_sha)
+            {
+                self.bytes = self.bytes.saturating_sub(old_sha.len() + old_src.len());
+                evicted = true;
+            }
+        }
+        self.bytes += add_bytes;
+        self.order.push_back(sha.clone());
+        self.map.insert(sha, script);
+        evicted
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+}
+
+static SCRIPT_CACHE: LazyLock<RwLock<ScriptCache>> =
+    LazyLock::new(|| RwLock::new(ScriptCache::new()));
 
 pub fn sha1_hex(data: &[u8]) -> String {
     use std::fmt::Write;
@@ -31,13 +86,21 @@ pub fn sha1_hex(data: &[u8]) -> String {
 pub fn load_script(script: &[u8]) -> String {
     let sha = sha1_hex(script);
     let script_str = String::from_utf8_lossy(script).to_string();
-    SCRIPT_CACHE.write().insert(sha.clone(), script_str);
+    let evicted = SCRIPT_CACHE.write().insert_bounded(
+        sha.clone(),
+        script_str,
+        SCRIPT_CACHE_MAX_ENTRIES,
+        SCRIPT_CACHE_MAX_BYTES,
+    );
+    if evicted {
+        SCRIPT_GENERATION.fetch_add(1, atomic::Ordering::AcqRel);
+    }
     sha
 }
 
 pub fn get_script(sha: &str) -> Option<String> {
     let sha_lower = sha.to_lowercase();
-    SCRIPT_CACHE.read().get(&sha_lower).cloned()
+    SCRIPT_CACHE.read().map.get(&sha_lower).cloned()
 }
 
 pub fn script_exists(shas: &[Bytes]) -> Vec<bool> {
@@ -45,7 +108,7 @@ pub fn script_exists(shas: &[Bytes]) -> Vec<bool> {
     shas.iter()
         .map(|s| {
             let s_str = String::from_utf8_lossy(s).to_lowercase();
-            cache.contains_key(&s_str)
+            cache.map.contains_key(&s_str)
         })
         .collect()
 }
@@ -56,7 +119,7 @@ pub fn flush_scripts() {
 }
 
 pub fn cached_scripts_count() -> usize {
-    SCRIPT_CACHE.read().len()
+    SCRIPT_CACHE.read().map.len()
 }
 
 /// How many Lua instructions run between two checks of a script's deadline
@@ -4587,5 +4650,25 @@ mod tests {
         }
         assert!(kill_running_script(port, true).starts_with(b"-UNKILLABLE"));
         assert_eq!(handle.join().unwrap().unwrap(), b":30000000\r\n");
+    }
+
+    #[test]
+    fn test_script_cache_evicts_when_over_budget() {
+        let mut cache = ScriptCache::new();
+        assert!(!cache.insert_bounded("sha1".into(), "return 1".into(), 2, 1024));
+        assert!(!cache.insert_bounded("sha2".into(), "return 2".into(), 2, 1024));
+        // Duplicate insert does not evict.
+        assert!(!cache.insert_bounded("sha1".into(), "return 1".into(), 2, 1024));
+        assert_eq!(cache.map.len(), 2);
+        // 3rd distinct script evicts oldest ("sha1").
+        assert!(cache.insert_bounded("sha3".into(), "return 3".into(), 2, 1024));
+        assert_eq!(cache.map.len(), 2);
+        assert!(!cache.map.contains_key("sha1"));
+        assert!(cache.map.contains_key("sha2"));
+        assert!(cache.map.contains_key("sha3"));
+        // Byte budget eviction.
+        assert!(cache.insert_bounded("sha4".into(), "x".repeat(20), 100, 24));
+        assert_eq!(cache.map.len(), 1);
+        assert!(cache.map.contains_key("sha4"));
     }
 }
