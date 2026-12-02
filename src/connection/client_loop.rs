@@ -20,6 +20,24 @@ pub async fn handle_connection(
     .await
 }
 
+#[cfg(unix)]
+pub async fn handle_unix_connection(
+    stream: monoio::net::UnixStream,
+    client_id: u64,
+    client_registry: Rc<RefCell<hashbrown::HashMap<u64, ClientInfo>>>,
+    router: Rc<Router>,
+) {
+    let peer = SocketAddr::from(([127, 0, 0, 1], 0));
+    handle_client(
+        crate::transport::UnixTransport::new(stream),
+        peer,
+        client_id,
+        client_registry,
+        router,
+    )
+    .await
+}
+
 /// Reply to a replication handshake on a transport that cannot carry the
 /// replication stream (it takes over the raw TCP socket).
 pub(crate) const REPLICATION_NEEDS_PLAINTEXT: &[u8] =

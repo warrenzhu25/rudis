@@ -285,6 +285,148 @@ impl TransportWrite for PlainWriteHalf {
     }
 }
 
+/// Plaintext Unix domain socket (`--unixsocket`).
+#[cfg(unix)]
+pub(crate) struct UnixTransport {
+    stream: monoio::net::UnixStream,
+    fd: RawFd,
+}
+
+#[cfg(unix)]
+impl UnixTransport {
+    pub(crate) fn new(stream: monoio::net::UnixStream) -> Self {
+        let fd = stream.as_raw_fd();
+        Self { stream, fd }
+    }
+}
+
+#[cfg(unix)]
+impl ClientTransport for UnixTransport {
+    type ReadHalf = UnixReadHalf;
+    type WriteHalf = UnixWriteHalf;
+
+    #[inline(always)]
+    fn raw_fd(&self) -> RawFd {
+        self.fd
+    }
+
+    fn push_target(&self) -> PushTarget {
+        PushTarget::Fd(self.fd)
+    }
+
+    #[inline(always)]
+    async fn read(&mut self, buf: BytesMut) -> (io::Result<usize>, BytesMut) {
+        let avail_before = buf.capacity() - buf.len();
+        let (res, RecvBytesMut(mut buf)) = self.stream.read(RecvBytesMut(buf)).await;
+        match res {
+            Ok(n) if n == avail_before => {
+                let mut total = n;
+                loop {
+                    let (drained, spare_len) = recv_ready(self.fd, &mut buf);
+                    total += drained;
+                    if drained == 0 || drained < spare_len {
+                        break;
+                    }
+                }
+                (Ok(total), buf)
+            }
+            res => (res, buf),
+        }
+    }
+
+    #[inline(always)]
+    fn read_ready(&mut self, buf: &mut BytesMut) -> usize {
+        recv_ready(self.fd, buf).0
+    }
+
+    #[inline(always)]
+    async fn write_all(&mut self, data: Vec<u8>) -> (io::Result<()>, Vec<u8>) {
+        let (res, data) = self.stream.write_all(data).await;
+        (res.map(|_| ()), data)
+    }
+
+    #[inline(always)]
+    async fn flush(
+        &mut self,
+        out_buf: &mut Vec<u8>,
+        mut set_omem: impl FnMut(usize),
+    ) -> io::Result<()> {
+        let len = out_buf.len();
+        // SAFETY: `out_buf` holds `len` initialized bytes, borrowed for the call;
+        // `self.fd` belongs to `self.stream`.
+        let send_ret = unsafe {
+            libc::send(
+                self.fd,
+                out_buf.as_ptr() as *const libc::c_void,
+                len,
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        if send_ret == len as isize {
+            out_buf.clear();
+            Ok(())
+        } else if send_ret > 0 {
+            let rem = out_buf[send_ret as usize..].to_vec();
+            out_buf.clear();
+            set_omem(rem.len());
+            let (write_res, _) = self.stream.write_all(rem).await;
+            set_omem(0);
+            write_res.map(|_| ())
+        } else {
+            set_omem(len);
+            let (write_res, returned_buf) = self.stream.write_all(std::mem::take(out_buf)).await;
+            *out_buf = returned_buf;
+            out_buf.clear();
+            set_omem(0);
+            write_res.map(|_| ())
+        }
+    }
+
+    fn into_split(self, _writer_tx: &flume::Sender<Bytes>) -> (UnixReadHalf, UnixWriteHalf) {
+        let (reader, writer) = self.stream.into_split();
+        (
+            UnixReadHalf {
+                reader,
+                read_buf: vec![0u8; READ_BUFFER_SIZE],
+            },
+            UnixWriteHalf { writer },
+        )
+    }
+
+    fn into_tcp_stream(self) -> Result<TcpStream, Self> {
+        Err(self)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) struct UnixReadHalf {
+    reader: OwnedReadHalf<monoio::net::UnixStream>,
+    read_buf: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl TransportRead for UnixReadHalf {
+    async fn read_append(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
+        let (res, returned_buf) = self.reader.read(std::mem::take(&mut self.read_buf)).await;
+        self.read_buf = returned_buf;
+        let n = res?;
+        buf.extend_from_slice(&self.read_buf[..n]);
+        Ok(n)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) struct UnixWriteHalf {
+    writer: OwnedWriteHalf<monoio::net::UnixStream>,
+}
+
+#[cfg(unix)]
+impl TransportWrite for UnixWriteHalf {
+    async fn write_bytes(&mut self, data: Bytes) -> io::Result<()> {
+        self.writer.write_all(data).await.0.map(|_| ())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +508,52 @@ mod tests {
             assert!(omem.iter().all(|&n| n == 0 || n == 4));
         });
         client.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_transport_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "rudis-ut-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("test.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let sock_c = sock.clone();
+        let client = std::thread::spawn(move || {
+            let mut s = std::os::unix::net::UnixStream::connect(&sock_c).unwrap();
+            s.write_all(b"ping").unwrap();
+            let mut got = [0u8; 4];
+            s.read_exact(&mut got).unwrap();
+            assert_eq!(&got, b"pong");
+        });
+        let (std_stream, _) = listener.accept().unwrap();
+        std_stream.set_nonblocking(true).unwrap();
+        let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let stream = monoio::net::UnixStream::from_std(std_stream).unwrap();
+            let mut t = UnixTransport::new(stream);
+            let mut buf = BytesMut::with_capacity(READ_BUFFER_SIZE);
+            let mut got = 0;
+            while got < 4 {
+                let (res, b) = t.read(buf).await;
+                buf = b;
+                got += res.unwrap();
+            }
+            assert_eq!(&buf[..], b"ping");
+            let mut out = b"pong".to_vec();
+            t.flush(&mut out, |_| {}).await.unwrap();
+            assert!(out.is_empty());
+        });
+        client.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
