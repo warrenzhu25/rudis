@@ -113,9 +113,10 @@ pub(super) async fn execute_command_inner(
     }
     // Also feeds LATENCY HISTOGRAM, all in thread-local state.
     crate::scripting::SCRIPT_RECORDED_ERROR.set(false);
+    let stat_start = (!may_block(&cmd)).then(crate::cycleclock::now);
     let cmd_stat_guard = CmdStatGuard {
         name: stat_cmd_name(&cmd),
-        start: (!may_block(&cmd)).then(std::time::Instant::now),
+        start: stat_start,
         port: router.port,
         client_id,
         rejected: std::cell::Cell::new(false),
@@ -132,7 +133,10 @@ pub(super) async fn execute_command_inner(
         || (slow_threshold >= 10_000 && matches!(cmd, Command::Mset(_) | Command::Mget(_)));
     let (cmd_for_slowlog, exec_start) =
         if (slow_threshold >= 0 && !skip_slowlog) || lat_threshold > 0 {
-            (Some(cmd.clone()), Some(std::time::Instant::now()))
+            (
+                Some(cmd.clone()),
+                Some(stat_start.unwrap_or_else(crate::cycleclock::now)),
+            )
         } else {
             (None, None)
         };
@@ -140,7 +144,7 @@ pub(super) async fn execute_command_inner(
         cmd: Option<Command>,
         /// The command's arguments as sent, for its log entries.
         raw_argv: Option<crate::resp::RawArgv>,
-        start: Option<std::time::Instant>,
+        start: Option<u64>,
         threshold: i64,
         skip_slowlog: bool,
         reply_bytes: usize,
@@ -150,30 +154,37 @@ pub(super) async fn execute_command_inner(
     impl<'a> Drop for SlowlogTracker<'a> {
         fn drop(&mut self) {
             if let (Some(cmd), Some(start)) = (self.cmd.take(), self.start.take()) {
-                let elapsed = start.elapsed();
-                let duration_us = elapsed.as_micros() as u64;
-                let duration_ms = elapsed.as_millis() as u64;
+                let duration_us = crate::cycleclock::micros_since(start);
+                let duration_ms = duration_us / 1000;
                 if duration_ms > 0 {
                     record_latency_event("command", duration_ms);
                 }
                 if !self.skip_slowlog {
-                    let raw = shown_argv(self.raw_argv.as_ref(), &cmd);
                     let req_thresh = crate::slowlog::COMMANDLOG_REQUEST_LARGER_THAN
                         .load(atomic::Ordering::Relaxed);
                     let rep_thresh = crate::slowlog::COMMANDLOG_REPLY_LARGER_THAN
                         .load(atomic::Ordering::Relaxed);
                     let is_slow = self.threshold >= 0 && duration_us >= self.threshold as u64;
                     let is_large_rep = rep_thresh >= 0 && (self.reply_bytes as i64) >= rep_thresh;
+                    // Only materialize `shown_argv` (which re-scans the raw RESP
+                    // frame and allocates a Vec<Bytes>) when large-request
+                    // logging is enabled or this command actually tripped slowlog
+                    // / large-reply.
+                    let mut raw_opt: Option<Option<Vec<Bytes>>> = None;
                     let req_bytes = if req_thresh >= 0 {
+                        let raw = shown_argv(self.raw_argv.as_ref(), &cmd);
                         let b = raw.as_ref().map_or_else(
                             || crate::slowlog::estimate_command_request_bytes(&cmd),
                             |r| r.iter().map(|a| a.len()).sum(),
                         );
+                        raw_opt = Some(raw);
                         ((b as i64) >= req_thresh).then_some(b)
                     } else {
                         None
                     };
                     if is_slow || is_large_rep || req_bytes.is_some() {
+                        let raw =
+                            raw_opt.unwrap_or_else(|| shown_argv(self.raw_argv.as_ref(), &cmd));
                         let _raw = crate::slowlog::RawArgvScope::set(raw);
                         let (addr_str, name_str) =
                             if let Some(c) = self.client_registry.borrow().get(&self.client_id) {
@@ -302,7 +313,11 @@ pub(super) async fn execute_command_inner(
         return false;
     }
 
-    if cluster_redirects(&cmd, router, is_asking, client_id, client_registry, out).await {
+    if (router.cluster_enabled
+        || router.has_slot_states()
+        || crate::cluster::has_active_cluster(router.base_port))
+        && cluster_redirects(&cmd, router, is_asking, client_id, client_registry, out).await
+    {
         return false;
     }
 
