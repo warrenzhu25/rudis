@@ -31,8 +31,8 @@ pub(in crate::resp) fn parse_ft_create(args: Vec<Bytes>) -> Result<Option<Comman
         index,
         on_type,
         prefixes,
-        fields,
-        schema_fields,
+        fields: Box::new(fields),
+        schema_fields: Box::new(schema_fields),
     }))
 }
 

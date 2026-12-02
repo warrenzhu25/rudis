@@ -282,7 +282,7 @@ pub(super) async fn exec_sort(
     if let Some(dest) = store {
         let prev_kind = fetch_key_type(router, dest).await;
         if results.is_empty() {
-            router.del(dest.clone()).await;
+            router.del((**dest).clone()).await;
             if prev_kind != "none" {
                 notify_keyspace_event_sync(router, NOTIFY_GENERIC, "del", dest.as_ref());
             }
@@ -293,8 +293,8 @@ pub(super) async fn exec_sort(
                 .into_iter()
                 .map(|opt| opt.unwrap_or_else(|| Bytes::from_static(b"")))
                 .collect();
-            router.del(dest.clone()).await;
-            router.rpush(dest.clone(), list_items).await;
+            router.del((**dest).clone()).await;
+            router.rpush((**dest).clone(), list_items).await;
             notify_set_key_events(router, &prev_kind, "list", dest.as_ref());
             out.extend_from_slice(format!(":{}\r\n", count).as_bytes());
         }

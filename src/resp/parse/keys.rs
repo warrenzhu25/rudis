@@ -216,7 +216,7 @@ pub(in crate::resp) fn parse_migrate(args: Vec<Bytes>) -> Result<Option<Command>
         timeout_ms,
         copy,
         replace,
-        auth,
+        auth: auth.map(Box::new),
     }))
 }
 
@@ -631,7 +631,7 @@ pub(in crate::resp) fn parse_xidmprecord(args: Vec<Bytes>) -> Result<Option<Comm
         key,
         pid,
         iid,
-        id_raw,
+        id_raw: Box::new(id_raw),
     }))
 }
 
@@ -925,9 +925,9 @@ pub(in crate::resp) fn parse_sort(
         key,
         desc,
         alpha,
-        store,
+        store: store.map(Box::new),
         limit,
-        by,
+        by: by.map(Box::new),
         get,
         readonly,
     }))
@@ -1316,8 +1316,8 @@ pub(in crate::resp) fn parse_vadd(args: Vec<Bytes>) -> Result<Option<Command>, S
         let quantize = quant.unwrap_or(crate::vector::VQuant::Q8) == crate::vector::VQuant::Q8;
         Ok(Some(Command::Vadd {
             key,
-            element,
-            vector,
+            element: Box::new(element),
+            vector: Box::new(vector),
             metric: None,
             quantize,
             pq: false,
@@ -1325,7 +1325,7 @@ pub(in crate::resp) fn parse_vadd(args: Vec<Bytes>) -> Result<Option<Command>, S
             reduce,
             quant,
             ef,
-            setattr,
+            setattr: setattr.map(Box::new),
             m,
             cas,
             is_redis_vset: true,
@@ -1354,8 +1354,8 @@ pub(in crate::resp) fn parse_vadd(args: Vec<Bytes>) -> Result<Option<Command>, S
         }
         Ok(Some(Command::Vadd {
             key,
-            element,
-            vector,
+            element: Box::new(element),
+            vector: Box::new(vector),
             metric,
             quantize,
             pq,
@@ -1541,7 +1541,7 @@ pub(in crate::resp) fn parse_vsim(args: Vec<Bytes>) -> Result<Option<Command>, S
         }
         Ok(Some(Command::Vsim {
             key,
-            target,
+            target: Box::new(target),
             with_scores,
             with_attribs,
             count,

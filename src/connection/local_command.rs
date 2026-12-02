@@ -194,11 +194,11 @@ pub fn execute_local_command(
                     crate::resp::SetCondition::Nx => !exists,
                     crate::resp::SetCondition::Xx => exists,
                     crate::resp::SetCondition::Ifeq(expected) => {
-                        current_val.as_ref() == Some(expected)
+                        current_val.as_deref() == Some(expected.as_ref())
                     }
                     crate::resp::SetCondition::Ifne(expected) => match &current_val {
                         None => true,
-                        Some(val) => val != expected,
+                        Some(val) => val != expected.as_ref(),
                     },
                     crate::resp::SetCondition::Ifdeq(expected_digest) => match &current_val {
                         None => false,

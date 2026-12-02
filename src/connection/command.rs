@@ -481,11 +481,11 @@ pub(super) async fn execute_command_inner(
                     crate::resp::SetCondition::Nx => !exists,
                     crate::resp::SetCondition::Xx => exists,
                     crate::resp::SetCondition::Ifeq(expected) => {
-                        current_val.as_ref() == Some(expected)
+                        current_val.as_deref() == Some(expected.as_ref())
                     }
                     crate::resp::SetCondition::Ifne(expected) => match &current_val {
                         None => true,
-                        Some(val) => val != expected,
+                        Some(val) => val != expected.as_ref(),
                     },
                     crate::resp::SetCondition::Ifdeq(expected_digest) => match &current_val {
                         None => false,
@@ -2192,7 +2192,7 @@ pub(super) async fn execute_command_inner(
                 std::time::Duration::from_millis(if timeout_ms == 0 { 1000 } else { timeout_ms });
             let opts = MigrateOpts {
                 db: Some(destination_db),
-                auth,
+                auth: auth.map(|b| *b),
                 copy,
                 replace,
                 timeout,

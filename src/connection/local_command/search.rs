@@ -25,8 +25,8 @@ pub(super) fn exec_ft_create(
         name: index.clone(),
         on_type: on_type.clone(),
         prefixes: prefixes.clone(),
-        fields: fields.clone(),
-        schema_fields: schema_fields.clone(),
+        fields: (**fields).clone(),
+        schema_fields: (**schema_fields).clone(),
     });
     changelog.record(cmd);
     out.extend_from_slice(b"+OK\r\n");

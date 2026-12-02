@@ -770,8 +770,8 @@ fn stream_xclaim_cmd(
 ) -> Command {
     Command::Xclaim {
         key: key.clone(),
-        group: group.clone(),
-        consumer,
+        group: Box::new(group.clone()),
+        consumer: Box::new(consumer),
         min_idle_time: 0,
         ids: Box::new(vec![Bytes::from(id.to_string())]),
         idle: None,
@@ -3661,7 +3661,7 @@ pub fn write_command_getkeys_and_flags(out: &mut Vec<u8>, cmd_args: &[Bytes]) {
                 Command::Sort { key, store, .. } => {
                     items.push((key.clone(), &["RO", "access"]));
                     if let Some(dst) = store {
-                        items.push((dst.clone(), &["OW", "update"]));
+                        items.push(((**dst).clone(), &["OW", "update"]));
                     }
                 }
                 Command::Delex { key, condition } => {
@@ -4126,9 +4126,9 @@ async fn query_cross_shard_streams(
     router: &Router,
     cmd: &Command,
 ) -> Result<Vec<Vec<u8>>, Vec<u8>> {
-    let (keys, ids) = match cmd {
-        Command::Xread { keys, ids, .. } => (keys, ids),
-        Command::Xreadgroup { keys, ids, .. } => (keys, ids),
+    let (keys, ids): (&[Bytes], &[String]) = match cmd {
+        Command::Xread { keys, ids, .. } => (keys.as_slice(), ids.as_slice()),
+        Command::Xreadgroup { keys, ids, .. } => (keys.as_slice(), ids.as_slice()),
         _ => return Ok(Vec::new()),
     };
     let mut shard_keys: hashbrown::HashMap<usize, (Vec<Bytes>, Vec<String>)> =
@@ -4178,8 +4178,8 @@ async fn query_cross_shard_streams(
                 block_ms: None,
                 noack: *noack,
                 claim: claim.clone(),
-                keys: sub_keys,
-                ids: sub_ids,
+                keys: Box::new(sub_keys),
+                ids: Box::new(sub_ids),
             },
             _ => continue,
         };

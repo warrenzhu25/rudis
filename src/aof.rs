@@ -3111,8 +3111,8 @@ fn write_canonical_aof(
             if let Some(Some(node)) = index.nodes.get(node_id) {
                 let cmd = Command::Vadd {
                     key: bytes::Bytes::from(name.clone()),
-                    element: elem.clone(),
-                    vector: index.node_vector_cow(node).into_owned(),
+                    element: Box::new(elem.clone()),
+                    vector: Box::new(index.node_vector_cow(node).into_owned()),
                     metric: Some(index.metric),
                     quantize: node.quantized.is_some(),
                     pq: node.pq.is_some(),
@@ -3120,7 +3120,7 @@ fn write_canonical_aof(
                     reduce: None,
                     quant: Some(index.quant),
                     ef: None,
-                    setattr: index.attributes.get(elem).cloned(),
+                    setattr: index.attributes.get(elem).cloned().map(Box::new),
                     m: Some(index.m),
                     cas: false,
                     is_redis_vset: index.is_redis_vset,
@@ -3149,9 +3149,9 @@ fn write_canonical_aof(
             {
                 let cmd = Command::SemanticSet {
                     namespace: ns.clone(),
-                    id: id.clone(),
-                    prompt: entry.prompt.clone(),
-                    response: entry.response.clone(),
+                    id: Box::new(id.clone()),
+                    prompt: Box::new(entry.prompt.clone()),
+                    response: Box::new(entry.response.clone()),
                     vector: Box::new(cache.index.node_vector_cow(node).into_owned()),
                     ttl,
                     scope: entry.scope.clone().map(Box::new),
@@ -3181,10 +3181,10 @@ fn write_canonical_aof(
                 let cmd = Command::AgentMemAdd {
                     session: sess_key.clone(),
                     role: turn.role.clone(),
-                    content: turn.content.clone(),
+                    content: Box::new(turn.content.clone()),
                     tokens: Some(turn.tokens),
-                    vector: get_turn_vec(turn.id),
-                    meta: turn.meta.clone(),
+                    vector: get_turn_vec(turn.id).map(Box::new),
+                    meta: turn.meta.clone().map(Box::new),
                 };
                 if let Some(resp) = command_to_resp(&cmd) {
                     writer.write_all(&resp)?;
@@ -3208,10 +3208,10 @@ fn write_canonical_aof(
                     let cmd = Command::AgentMemAdd {
                         session: sess_key.clone(),
                         role: turn.role.clone(),
-                        content: turn.content.clone(),
+                        content: Box::new(turn.content.clone()),
                         tokens: Some(turn.tokens),
-                        vector: get_turn_vec(turn.id),
-                        meta: turn.meta.clone(),
+                        vector: get_turn_vec(turn.id).map(Box::new),
+                        meta: turn.meta.clone().map(Box::new),
                     };
                     if let Some(resp) = command_to_resp(&cmd) {
                         writer.write_all(&resp)?;
@@ -3224,10 +3224,10 @@ fn write_canonical_aof(
                 let cmd = Command::AgentMemAdd {
                     session: sess_key.clone(),
                     role: turn.role.clone(),
-                    content: turn.content.clone(),
+                    content: Box::new(turn.content.clone()),
                     tokens: Some(turn.tokens),
-                    vector: get_turn_vec(turn.id),
-                    meta: turn.meta.clone(),
+                    vector: get_turn_vec(turn.id).map(Box::new),
+                    meta: turn.meta.clone().map(Box::new),
                 };
                 if let Some(resp) = command_to_resp(&cmd) {
                     writer.write_all(&resp)?;
@@ -3244,9 +3244,9 @@ fn write_canonical_aof(
                 let cmd = Command::AgentCheckpointPut {
                     key: ck_key.clone(),
                     step_id: node.step_id.clone(),
-                    parent_id: node.parent_id.clone(),
+                    parent_id: node.parent_id.clone().map(Box::new),
                     state: node.state.clone(),
-                    meta: node.metadata.clone(),
+                    meta: node.metadata.clone().map(Box::new),
                 };
                 if let Some(resp) = command_to_resp(&cmd) {
                     writer.write_all(&resp)?;

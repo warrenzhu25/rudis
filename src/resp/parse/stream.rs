@@ -177,12 +177,12 @@ pub(in crate::resp) fn parse_xadd(args: Vec<Bytes>) -> Result<Option<Command>, S
         key,
         nomkstream,
         maxlen: trim.maxlen,
-        minid: trim.minid,
+        minid: trim.minid.map(Box::new),
         approx: trim.approx,
         trim_strategy: trim.trim_strategy,
         idmp: idmp.map(Box::new),
         id,
-        fields,
+        fields: Box::new(fields),
         limit: trim.limit,
     }))
 }
@@ -657,15 +657,15 @@ pub(in crate::resp) fn parse_xreadgroup(args: Vec<Bytes>) -> Result<Option<Comma
         .collect();
     Ok(Some(Command::Xreadgroup {
         group,
-        consumer,
+        consumer: Box::new(consumer),
         count,
         maxcount,
         maxsize: maxsize.map(Box::new),
-        block_ms,
+        block_ms: block_ms.map(Box::new),
         noack,
         claim: claim.map(Box::new),
-        keys,
-        ids,
+        keys: Box::new(keys),
+        ids: Box::new(ids),
     }))
 }
 
@@ -726,7 +726,7 @@ pub(in crate::resp) fn parse_xpending(args: Vec<Bytes>) -> Result<Option<Command
         Ok(Some(Command::Xpending {
             key,
             group,
-            range: Some((start, end, count, consumer, min_idle)),
+            range: Some(Box::new((start, end, count, consumer, min_idle))),
         }))
     }
 }
@@ -817,8 +817,8 @@ pub(in crate::resp) fn parse_xclaim(args: Vec<Bytes>) -> Result<Option<Command>,
     }
     Ok(Some(Command::Xclaim {
         key,
-        group,
-        consumer,
+        group: Box::new(group),
+        consumer: Box::new(consumer),
         min_idle_time,
         ids: Box::new(ids),
         idle,
@@ -871,7 +871,7 @@ pub(in crate::resp) fn parse_xautoclaim(args: Vec<Bytes>) -> Result<Option<Comma
         group,
         consumer,
         min_idle_time,
-        start,
+        start: Box::new(start),
         count,
         justid,
     }))

@@ -93,9 +93,9 @@ pub(in crate::resp) fn parse_semantic_set(args: Vec<Bytes>) -> Result<Option<Com
     }
     Ok(Some(Command::SemanticSet {
         namespace,
-        id,
-        prompt,
-        response,
+        id: Box::new(id),
+        prompt: Box::new(prompt),
+        response: Box::new(response),
         vector: Box::new(vector),
         ttl,
         scope: scope.map(Box::new),
@@ -253,10 +253,10 @@ pub(in crate::resp) fn parse_agent_mem_add(args: Vec<Bytes>) -> Result<Option<Co
     Ok(Some(Command::AgentMemAdd {
         session,
         role,
-        content,
+        content: Box::new(content),
         tokens,
-        vector,
-        meta,
+        vector: vector.map(Box::new),
+        meta: meta.map(Box::new),
     }))
 }
 
@@ -538,9 +538,9 @@ pub(in crate::resp) fn parse_agent_checkpoint_put(
     Ok(Some(Command::AgentCheckpointPut {
         key,
         step_id,
-        parent_id,
+        parent_id: parent_id.map(Box::new),
         state,
-        meta,
+        meta: meta.map(Box::new),
     }))
 }
 

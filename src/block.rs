@@ -1308,7 +1308,7 @@ mod tests {
             trim_strategy: crate::table::StreamTrimStrategy::KeepRef,
             idmp: None,
             id: crate::table::StreamAddId::Explicit(crate::table::StreamId::new(1, 0)),
-            fields: vec![(Bytes::from_static(b"f"), Bytes::from_static(b"v"))],
+            fields: Box::new(vec![(Bytes::from_static(b"f"), Bytes::from_static(b"v"))]),
             limit: None,
         };
         let mut dummy = Vec::new();

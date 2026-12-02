@@ -1348,14 +1348,20 @@ fn encode_stream(cmd: &Command, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
                 args.push(b"NOMKSTREAM".to_vec());
             }
             push_stream_trim_strategy(&mut args, *trim_strategy);
-            push_stream_trim_args(&mut args, *maxlen, *minid, *approx, *limit);
+            push_stream_trim_args(
+                &mut args,
+                *maxlen,
+                minid.as_deref().copied(),
+                *approx,
+                *limit,
+            );
             let id_str = match id {
                 crate::table::StreamAddId::Explicit(sid) => sid.to_string(),
                 crate::table::StreamAddId::AutoSeq(ms) => format!("{}-*", ms),
                 crate::table::StreamAddId::Auto => "*".to_string(),
             };
             args.push(id_str.into_bytes());
-            for (k, v) in fields {
+            for (k, v) in fields.iter() {
                 args.push(k.to_vec());
                 args.push(v.to_vec());
             }
@@ -1977,7 +1983,7 @@ fn encode_extended(cmd: &Command, _buf: &mut Vec<u8>) -> Option<Vec<u8>> {
                 args.push(b"FROMMEMBER".to_vec());
                 args.push(m.to_vec());
             }
-            if let Some((lon, lat)) = from_lonlat {
+            if let Some((lon, lat)) = from_lonlat.as_deref() {
                 args.push(b"FROMLONLAT".to_vec());
                 args.push(lon.to_string().into_bytes());
                 args.push(lat.to_string().into_bytes());
@@ -1987,7 +1993,7 @@ fn encode_extended(cmd: &Command, _buf: &mut Vec<u8>) -> Option<Vec<u8>> {
                 args.push(r.to_string().into_bytes());
                 args.push(unit(u));
             }
-            if let Some((w, h, u)) = by_box {
+            if let Some((w, h, u)) = by_box.as_deref() {
                 args.push(b"BYBOX".to_vec());
                 args.push(w.to_string().into_bytes());
                 args.push(h.to_string().into_bytes());
@@ -2103,7 +2109,7 @@ fn encode_ai_and_vector(cmd: &Command, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
             if let Some(v) = vector {
                 args.push(b"VEC".to_vec());
                 args.push(v.len().to_string().into_bytes());
-                for &f in v {
+                for &f in v.iter() {
                     args.push(f.to_string().into_bytes());
                 }
             }
@@ -2141,7 +2147,7 @@ fn encode_ai_and_vector(cmd: &Command, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
             if let Some(v) = vector {
                 args.push(b"VEC".to_vec());
                 args.push(v.len().to_string().into_bytes());
-                for &f in v {
+                for &f in v.iter() {
                     args.push(f.to_string().into_bytes());
                 }
             }
@@ -2269,7 +2275,7 @@ fn encode_ai_and_vector(cmd: &Command, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
                 }
                 args.push(b"FP32".to_vec());
                 let mut blob = Vec::with_capacity(vector.len() * 4);
-                for &v in vector {
+                for &v in vector.iter() {
                     blob.extend_from_slice(&v.to_le_bytes());
                 }
                 args.push(blob);
@@ -2298,7 +2304,7 @@ fn encode_ai_and_vector(cmd: &Command, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
                 }
             } else {
                 args.push(element.to_vec());
-                for &v in vector {
+                for &v in vector.iter() {
                     args.push(v.to_string().into_bytes());
                 }
                 if let Some(m_type) = metric {

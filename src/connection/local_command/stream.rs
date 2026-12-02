@@ -298,13 +298,14 @@ pub(super) fn exec_xadd(
     else {
         unreachable!()
     };
+    let minid_val = minid.as_deref().copied();
     match db.xadd(
         key.clone(),
         id.clone(),
-        fields.clone(),
+        (**fields).clone(),
         *nomkstream,
         *maxlen,
-        *minid,
+        minid_val,
         *approx,
         *trim_strategy,
         idmp.as_deref().cloned(),
@@ -314,14 +315,14 @@ pub(super) fn exec_xadd(
             // An approximate (or LIMITed) trim depends on how the
             // stream is split into nodes, so like Redis it is
             // propagated as the exact trim it amounted to.
-            let trims = maxlen.is_some() || minid.is_some();
+            let trims = maxlen.is_some() || minid_val.is_some();
             let (p_maxlen, p_minid, p_approx, p_limit) = if trims && (*approx || limit.is_some()) {
-                let (m, n) = db
-                    .table
-                    .stream_exact_trim_args(key, *maxlen, *minid, *trim_strategy);
+                let (m, n) =
+                    db.table
+                        .stream_exact_trim_args(key, *maxlen, minid_val, *trim_strategy);
                 (m, n, false, None)
             } else {
-                (*maxlen, *minid, *approx, *limit)
+                (*maxlen, minid_val, *approx, *limit)
             };
             let explicit_id = crate::table::StreamAddId::Explicit(generated_id);
             if let Some(idmp) = idmp {
@@ -353,7 +354,7 @@ pub(super) fn exec_xadd(
                     key: key.clone(),
                     pid,
                     iid,
-                    id_raw: Bytes::from(generated_id.to_string()),
+                    id_raw: Box::new(Bytes::from(generated_id.to_string())),
                 });
                 if trims {
                     changelog.record(&Command::Xtrim {
@@ -370,7 +371,7 @@ pub(super) fn exec_xadd(
                     key: key.clone(),
                     nomkstream: *nomkstream,
                     maxlen: p_maxlen,
-                    minid: p_minid,
+                    minid: p_minid.map(Box::new),
                     approx: p_approx,
                     trim_strategy: *trim_strategy,
                     idmp: None,
@@ -871,7 +872,7 @@ pub(super) fn exec_xreadgroup(
         match db.xreadgroup(
             k,
             group,
-            consumer.clone(),
+            (**consumer).clone(),
             id_str,
             Some(remaining_count),
             *noack,
@@ -919,7 +920,7 @@ pub(super) fn exec_xreadgroup(
     } else if all_results.is_empty() {
         if ids.iter().any(|id| id != ">") {
             write_resp_array_header(out, keys.len());
-            for k in keys {
+            for k in keys.iter() {
                 out.extend_from_slice(format!("*2\r\n${}\r\n", k.len()).as_bytes());
                 out.extend_from_slice(k);
                 out.extend_from_slice(b"\r\n*0\r\n");
@@ -1030,7 +1031,8 @@ pub(super) fn exec_xpending(cmd: &Command, db: &mut ShardDb, out: &mut Vec<u8>) 
                 }
             }
         },
-        Some((start, end, count, consumer, min_idle)) => {
+        Some(boxed) => {
+            let (start, end, count, consumer, min_idle) = &**boxed;
             match db.xpending_range(
                 key,
                 group,
@@ -1097,7 +1099,7 @@ pub(super) fn exec_xclaim(
     match db.table.xclaim(
         key,
         group,
-        consumer.clone(),
+        (**consumer).clone(),
         *min_idle_time,
         ids,
         *idle,

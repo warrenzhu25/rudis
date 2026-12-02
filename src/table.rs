@@ -120,8 +120,7 @@ pub struct ZRangeOpts {
     pub max_inc: bool,
     pub by_score: bool,
     pub by_lex: bool,
-    pub min_lex: LexBound,
-    pub max_lex: LexBound,
+    pub lex_bounds: Option<Box<(LexBound, LexBound)>>,
     pub rev: bool,
     pub with_scores: bool,
     pub offset: usize,
@@ -139,8 +138,7 @@ impl Default for ZRangeOpts {
             max_inc: true,
             by_score: false,
             by_lex: false,
-            min_lex: LexBound::UnboundedMin,
-            max_lex: LexBound::UnboundedMax,
+            lex_bounds: None,
             rev: false,
             with_scores: false,
             offset: 0,
@@ -308,8 +306,11 @@ impl RudisZSet {
             if opts.offset == usize::MAX {
                 return Vec::new();
             }
-            let filter_fn =
-                |m: &[u8]| opts.min_lex.matches(m, true) && opts.max_lex.matches(m, false);
+            let (min_lex, max_lex) = match opts.lex_bounds.as_deref() {
+                Some((min, max)) => (min, max),
+                None => (&LexBound::UnboundedMin, &LexBound::UnboundedMax),
+            };
+            let filter_fn = |m: &[u8]| min_lex.matches(m, true) && max_lex.matches(m, false);
             if opts.rev {
                 let items: Vec<(Bytes, f64)> = match self {
                     RudisZSet::Small(v) => v
@@ -8230,8 +8231,8 @@ fn load_legacy_records(
                 name: index,
                 on_type,
                 prefixes,
-                fields,
-                schema_fields,
+                fields: *fields,
+                schema_fields: *schema_fields,
             };
             db.search_indices.insert(
                 schema.name.clone(),

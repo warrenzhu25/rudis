@@ -30,8 +30,8 @@ pub(super) fn exec_vadd(
     let index = String::from_utf8_lossy(key);
     match db.vadd_ext(
         &index,
-        element.clone(),
-        vector.clone(),
+        (**element).clone(),
+        (**vector).clone(),
         *metric,
         *quantize,
         *pq,
@@ -39,7 +39,7 @@ pub(super) fn exec_vadd(
         *reduce,
         *quant,
         *ef,
-        setattr.clone(),
+        setattr.as_deref().cloned(),
         *m,
         *is_redis_vset,
     ) {

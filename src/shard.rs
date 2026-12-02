@@ -7179,8 +7179,8 @@ mod tests {
                 name: index,
                 on_type,
                 prefixes,
-                fields,
-                schema_fields,
+                fields: *fields,
+                schema_fields: *schema_fields,
             },
             other => panic!("{line}: {other:?}"),
         }

@@ -204,8 +204,8 @@ pub(in crate::resp) fn parse_georadius(args: Vec<Bytes>) -> Result<Option<Comman
         count: o.count,
         any: o.any,
         asc: o.asc,
-        store: o.store,
-        storedist: o.storedist,
+        store: o.store.map(Box::new),
+        storedist: o.storedist.map(Box::new),
     }))
 }
 
@@ -237,8 +237,8 @@ pub(in crate::resp) fn parse_georadiusbymember(
         count: o.count,
         any: o.any,
         asc: o.asc,
-        store: o.store,
-        storedist: o.storedist,
+        store: o.store.map(Box::new),
+        storedist: o.storedist.map(Box::new),
     }))
 }
 
@@ -371,10 +371,10 @@ pub(in crate::resp) fn parse_geosearch(args: Vec<Bytes>) -> Result<Option<Comman
     })?;
     Ok(Some(Command::Geosearch {
         key,
-        from_member: o.from_member,
+        from_member: o.from_member.map(Box::new),
         from_lonlat: o.from_lonlat,
         by_radius: o.by_radius,
-        by_box: o.by_box,
+        by_box: o.by_box.map(Box::new),
         asc: o.asc,
         count: o.count,
         any: o.any,
@@ -403,10 +403,10 @@ pub(in crate::resp) fn parse_geosearchstore(args: Vec<Bytes>) -> Result<Option<C
     Ok(Some(Command::Geosearchstore {
         dest,
         key,
-        from_member: o.from_member,
-        from_lonlat: o.from_lonlat,
+        from_member: o.from_member.map(Box::new),
+        from_lonlat: o.from_lonlat.map(Box::new),
         by_radius: o.by_radius,
-        by_box: o.by_box,
+        by_box: o.by_box.map(Box::new),
         asc: o.asc,
         count: o.count,
         any: o.any,

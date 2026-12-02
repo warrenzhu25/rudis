@@ -866,7 +866,10 @@ fn test_resp_streams() {
             trim_strategy: crate::table::StreamTrimStrategy::KeepRef,
             idmp: None,
             id: crate::table::StreamAddId::Auto,
-            fields: vec![(Bytes::from_static(b"field1"), Bytes::from_static(b"val1"))],
+            fields: Box::new(vec![(
+                Bytes::from_static(b"field1"),
+                Bytes::from_static(b"val1"),
+            )]),
             limit: None,
         }
     );
@@ -884,7 +887,7 @@ fn test_resp_streams() {
             trim_strategy: crate::table::StreamTrimStrategy::KeepRef,
             idmp: None,
             id: crate::table::StreamAddId::Explicit(crate::table::StreamId::new(100, 0)),
-            fields: vec![(Bytes::from_static(b"f1"), Bytes::from_static(b"v1"))],
+            fields: Box::new(vec![(Bytes::from_static(b"f1"), Bytes::from_static(b"v1"))]),
             limit: None,
         }
     );
@@ -1826,8 +1829,8 @@ fn test_unlink_readonly_wait_object_commands() {
         cmd,
         Command::Xclaim {
             key: Bytes::from_static(b"s1"),
-            group: Bytes::from_static(b"g1"),
-            consumer: Bytes::from_static(b"c2"),
+            group: Box::new(Bytes::from_static(b"g1")),
+            consumer: Box::new(Bytes::from_static(b"c2")),
             min_idle_time: 0,
             ids: Box::new(vec![Bytes::from_static(b"100-0")]),
             idle: None,
@@ -1870,8 +1873,8 @@ fn test_unlink_readonly_wait_object_commands() {
         cmd,
         Command::Xclaim {
             key: Bytes::from_static(b"s1"),
-            group: Bytes::from_static(b"g1"),
-            consumer: Bytes::from_static(b"c2"),
+            group: Box::new(Bytes::from_static(b"g1")),
+            consumer: Box::new(Bytes::from_static(b"c2")),
             min_idle_time: 0,
             ids: Box::new(vec![Bytes::from_static(b"1-1"), Bytes::from_static(b"2")]),
             idle: None,
@@ -1948,7 +1951,7 @@ fn test_unlink_readonly_wait_object_commands() {
             group: Bytes::from_static(b"g1"),
             consumer: Bytes::from_static(b"c2"),
             min_idle_time: 0,
-            start: Bytes::from_static(b"0-0"),
+            start: Box::new(Bytes::from_static(b"0-0")),
             count: 10,
             justid: false,
         }
@@ -1965,9 +1968,9 @@ fn test_resp_semantic_cache_commands() {
         cmd,
         Command::SemanticSet {
             namespace: Bytes::from_static(b"llm:ns1"),
-            id: Bytes::from_static(b"q1"),
-            prompt: Bytes::from_static(b"prompt"),
-            response: Bytes::from_static(b"resp"),
+            id: Box::new(Bytes::from_static(b"q1")),
+            prompt: Box::new(Bytes::from_static(b"prompt")),
+            response: Box::new(Bytes::from_static(b"resp")),
             vector: Box::new(vec![1.0, 0.0, 0.0]),
             ttl: Some(Duration::from_secs(60)),
             scope: Some(Box::new(Bytes::from_static(b"t1"))),
