@@ -2196,3 +2196,137 @@ fn test_malformed_bus_lines_are_ignored() {
     }
     assert!(!hub.cluster_nodes().contains("notaport"));
 }
+
+#[test]
+fn test_builtin_sentinel_discovery_and_switch_master() {
+    let hub = ClusterHub::new(7700);
+    let mut out = Vec::new();
+    // Disabled by default (cluster_enabled=false / replica_votes=false).
+    assert!(!hub.handle_sentinel_discovery(&[bytes::Bytes::from_static(b"MASTERS")], &mut out));
+
+    // Enable 1M+2R HA mode.
+    hub.cluster_enabled.store(true, Ordering::Relaxed);
+    hub.replica_votes.store(true, Ordering::Relaxed);
+    *hub.my_id.write() = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    *hub.role.write() = "master".to_string();
+    *hub.my_slots.write() = vec![(0, 16383)];
+    hub.config_epoch.store(3, Ordering::Relaxed);
+
+    hub.nodes.write().insert(
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        ClusterNodeInfo {
+            id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            ip: "10.0.0.2".to_string(),
+            port: 7701,
+            cport: 17701,
+            flags: "slave".to_string(),
+            fail: FailState::Ok,
+            shards: 0,
+            master_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            ping_sent: 0,
+            pong_recv: 0,
+            config_epoch: 1,
+            link_state: "connected".to_string(),
+            slots: Vec::new(),
+            hostname: String::new(),
+            repl_offset: 1234,
+            human_nodename: String::new(),
+        },
+    );
+    hub.nodes.write().insert(
+        "cccccccccccccccccccccccccccccccccccccccc".to_string(),
+        ClusterNodeInfo {
+            id: "cccccccccccccccccccccccccccccccccccccccc".to_string(),
+            ip: "10.0.0.3".to_string(),
+            port: 7702,
+            cport: 17702,
+            flags: "slave".to_string(),
+            fail: FailState::Ok,
+            shards: 0,
+            master_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            ping_sent: 0,
+            pong_recv: 0,
+            config_epoch: 1,
+            link_state: "connected".to_string(),
+            slots: Vec::new(),
+            hostname: String::new(),
+            repl_offset: 1230,
+            human_nodename: String::new(),
+        },
+    );
+
+    // 1. GET-MASTER-ADDR-BY-NAME
+    out.clear();
+    assert!(hub.handle_sentinel_discovery(
+        &[
+            bytes::Bytes::from_static(b"GET-MASTER-ADDR-BY-NAME"),
+            bytes::Bytes::from_static(b"mymaster"),
+        ],
+        &mut out,
+    ));
+    let s = String::from_utf8(out.clone()).unwrap();
+    assert!(s.starts_with("*2\r\n") && s.contains("7700"), "{s}");
+
+    out.clear();
+    assert!(hub.handle_sentinel_discovery(
+        &[
+            bytes::Bytes::from_static(b"GET-MASTER-ADDR-BY-NAME"),
+            bytes::Bytes::from_static(b"other"),
+        ],
+        &mut out,
+    ));
+    assert_eq!(out, b"*-1\r\n");
+
+    // 2. MASTERS & REPLICAS & SENTINELS & CKQUORUM
+    out.clear();
+    assert!(hub.handle_sentinel_discovery(&[bytes::Bytes::from_static(b"MASTERS")], &mut out));
+    let s = String::from_utf8(out.clone()).unwrap();
+    assert!(
+        s.contains("mymaster") && s.contains("num-slaves\r\n$1\r\n2\r\n"),
+        "{s}"
+    );
+
+    out.clear();
+    assert!(hub.handle_sentinel_discovery(
+        &[
+            bytes::Bytes::from_static(b"REPLICAS"),
+            bytes::Bytes::from_static(b"mymaster"),
+        ],
+        &mut out,
+    ));
+    let s = String::from_utf8(out.clone()).unwrap();
+    assert!(
+        s.starts_with("*2\r\n") && s.contains("10.0.0.2") && s.contains("10.0.0.3"),
+        "{s}"
+    );
+
+    out.clear();
+    assert!(hub.handle_sentinel_discovery(
+        &[
+            bytes::Bytes::from_static(b"SENTINELS"),
+            bytes::Bytes::from_static(b"mymaster"),
+        ],
+        &mut out,
+    ));
+    let s = String::from_utf8(out.clone()).unwrap();
+    assert!(s.starts_with("*2\r\n") && s.contains("sentinel"), "{s}");
+
+    out.clear();
+    assert!(hub.handle_sentinel_discovery(
+        &[
+            bytes::Bytes::from_static(b"CKQUORUM"),
+            bytes::Bytes::from_static(b"mymaster"),
+        ],
+        &mut out,
+    ));
+    let s = String::from_utf8(out.clone()).unwrap();
+    assert!(s.starts_with("+OK 3 usable Sentinels."), "{s}");
+
+    // 3. +switch-master event queue
+    hub.record_switch_master("10.0.0.1", 7700, "10.0.0.2", 7701);
+    assert_eq!(
+        hub.take_switch_master_events(),
+        vec!["mymaster 10.0.0.1 7700 10.0.0.2 7701".to_string()]
+    );
+    assert!(hub.take_switch_master_events().is_empty());
+}

@@ -885,7 +885,9 @@ pub fn execute_local_command(
                 false
             }
             Command::Sentinel(args) => {
-                crate::slowlog::handle_sentinel(args, out);
+                if !crate::cluster::get_cluster_hub(db.port).handle_sentinel_discovery(args, out) {
+                    crate::slowlog::handle_sentinel(args, out);
+                }
                 false
             }
             Command::Flushdb | Command::Flushall => server::exec_flushdb(cmd, db, out, changelog),

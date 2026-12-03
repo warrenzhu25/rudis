@@ -319,6 +319,10 @@ pub struct ClusterHub {
     /// `replicas_vote`), so a single shard of a master and its replicas
     /// fails over by itself, with no Sentinel.
     pub replica_votes: AtomicBool,
+    /// Pending Sentinel `+switch-master` Pub/Sub payloads queued when a
+    /// failover completes under `cluster-replica-votes yes`; shard 0 drains
+    /// and publishes them on channel `+switch-master`.
+    pub switch_master_events: parking_lot::Mutex<Vec<String>>,
     /// When we last logged why we can't fail over (ms), so a reason that
     /// holds every cluster tick is logged every 10 s, as Redis does.
     cant_failover_logged_ms: AtomicU64,
@@ -472,6 +476,7 @@ impl ClusterHub {
             allow_replica_migration: AtomicBool::new(true),
             replica_validity_factor: AtomicU64::new(10),
             replica_votes: AtomicBool::new(false),
+            switch_master_events: parking_lot::Mutex::new(Vec::new()),
             cant_failover_logged_ms: AtomicU64::new(0),
             broadcast_state: std::sync::atomic::AtomicU8::new(0),
             coverage_down: AtomicBool::new(false),
@@ -2130,9 +2135,11 @@ impl ClusterHub {
 
         // Inherit slots from old master if known
         let mut inherited_slots = Vec::new();
+        let mut old_master_addr: Option<(String, u16)> = None;
         {
             let mut nodes = self.nodes.write();
             if let Some(m) = nodes.get_mut(&old_master_id) {
+                old_master_addr = Some((m.ip.clone(), m.port));
                 inherited_slots = std::mem::take(&mut m.slots);
                 m.flags = "slave".to_string();
                 m.master_id = my_id.clone();
@@ -2140,6 +2147,9 @@ impl ClusterHub {
         }
         if !inherited_slots.is_empty() {
             *self.my_slots.write() = inherited_slots.clone();
+        }
+        if let Some((old_ip, old_port)) = old_master_addr {
+            self.record_switch_master(&old_ip, old_port, &self.my_ip(), self.my_port());
         }
 
         // Broadcast FAILOVER to all peers. broadcast_to_peers dials (up to
@@ -3278,9 +3288,11 @@ impl ClusterHub {
 
             // Inherit old master's slots
             let mut inherited = Vec::new();
+            let mut old_master_addr: Option<(String, u16)> = None;
             {
                 let mut nodes = self.nodes.write();
                 if let Some(m) = nodes.get_mut(&master_id) {
+                    old_master_addr = Some((m.ip.clone(), m.port));
                     inherited = std::mem::take(&mut m.slots);
                     // The old master is down; when it returns it is our replica.
                     m.flags = "slave".to_string();
@@ -3289,6 +3301,9 @@ impl ClusterHub {
             }
             if !inherited.is_empty() {
                 *self.my_slots.write() = inherited.clone();
+            }
+            if let Some((old_ip, old_port)) = old_master_addr {
+                self.record_switch_master(&old_ip, old_port, &self.my_ip(), self.my_port());
             }
 
             // Announce failover to all peers
@@ -4368,6 +4383,291 @@ impl ClusterHub {
     /// their replicas would leave neither side a majority.)
     fn replicas_vote(&self, me_serves: bool, nodes: &HashMap<String, ClusterNodeInfo>) -> bool {
         self.replica_votes.load(Ordering::Relaxed) && masters_serving(me_serves, nodes) < 3
+    }
+
+    /// Default master name exposed by the built-in Sentinel discovery API.
+    pub const SENTINEL_MASTER_NAME: &'static str = "mymaster";
+
+    /// Queues a Sentinel `+switch-master` Pub/Sub payload when `cluster-replica-votes`
+    /// is enabled so Sentinel-compatible SDKs switch to the promoted master immediately.
+    pub fn record_switch_master(&self, old_ip: &str, old_port: u16, new_ip: &str, new_port: u16) {
+        if !self.replica_votes.load(Ordering::Relaxed) {
+            return;
+        }
+        let payload = format!(
+            "{} {} {} {} {}",
+            Self::SENTINEL_MASTER_NAME,
+            old_ip,
+            old_port,
+            new_ip,
+            new_port
+        );
+        self.switch_master_events.lock().push(payload);
+    }
+
+    /// Drains pending `+switch-master` payloads for shard 0 to publish.
+    pub fn take_switch_master_events(&self) -> Vec<String> {
+        std::mem::take(&mut *self.switch_master_events.lock())
+    }
+
+    /// Serves Redis Sentinel discovery commands (`GET-MASTER-ADDR-BY-NAME`,
+    /// `MASTERS`, `MASTER`, `REPLICAS`/`SLAVES`, `SENTINELS`, `CKQUORUM`, `MYID`)
+    /// directly from live `ClusterHub` state when `cluster-enabled yes` and
+    /// `cluster-replica-votes yes` are both active. Returns `false` otherwise so
+    /// the caller falls back to the standard disabled-Sentinel error.
+    pub fn handle_sentinel_discovery(&self, args: &[bytes::Bytes], out: &mut Vec<u8>) -> bool {
+        if !self.cluster_enabled.load(Ordering::Relaxed)
+            || !self.replica_votes.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        let Some(sub_bytes) = args.first() else {
+            out.extend_from_slice(b"-ERR wrong number of arguments for 'sentinel' command\r\n");
+            return true;
+        };
+        let sub = String::from_utf8_lossy(sub_bytes).to_ascii_uppercase();
+
+        let write_bulk = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(format!("${}\r\n{}\r\n", s.len(), s).as_bytes());
+        };
+        let write_kv_map = |buf: &mut Vec<u8>, pairs: &[(&str, String)]| {
+            buf.extend_from_slice(format!("*{}\r\n", pairs.len() * 2).as_bytes());
+            for (k, v) in pairs {
+                write_bulk(buf, k);
+                write_bulk(buf, v);
+            }
+        };
+
+        let my_id = self.my_id();
+        let my_ip = self.my_ip();
+        let my_port = self.my_port();
+        let my_role = self.role.read().clone();
+        let my_serves = my_role == "master" && !self.my_slots.read().is_empty();
+        let my_epoch = self.config_epoch.load(Ordering::Relaxed);
+        let timeout_ms = self.node_timeout_ms.load(Ordering::Relaxed);
+        let nodes = self.nodes.read();
+        let quorum = failure_quorum(my_serves, true, &nodes);
+
+        // Identify the active slot-serving master (either myself or a peer).
+        let master: Option<(String, String, u16, u64, bool)> = if my_serves {
+            Some((
+                my_id.clone(),
+                my_ip.clone(),
+                my_port,
+                my_epoch,
+                self.is_down(),
+            ))
+        } else {
+            nodes
+                .values()
+                .find(|n| n.is_master() && !n.slots.is_empty())
+                .map(|n| {
+                    (
+                        n.id.clone(),
+                        n.ip.clone(),
+                        n.port,
+                        n.config_epoch,
+                        n.fail == FailState::Fail,
+                    )
+                })
+        };
+
+        let name_matches =
+            |arg: &[u8]| arg.eq_ignore_ascii_case(Self::SENTINEL_MASTER_NAME.as_bytes());
+
+        match sub.as_str() {
+            "MYID" => {
+                write_bulk(out, &my_id);
+            }
+            "GET-MASTER-ADDR-BY-NAME" => {
+                let Some(name) = args.get(1) else {
+                    out.extend_from_slice(
+                        b"-ERR wrong number of arguments for 'sentinel|get-master-addr-by-name' command\r\n",
+                    );
+                    return true;
+                };
+                if !name_matches(name) {
+                    out.extend_from_slice(b"*-1\r\n");
+                    return true;
+                }
+                if let Some((_, ip, port, _, _)) = &master {
+                    let port_s = port.to_string();
+                    out.extend_from_slice(b"*2\r\n");
+                    write_bulk(out, ip);
+                    write_bulk(out, &port_s);
+                } else {
+                    out.extend_from_slice(b"*-1\r\n");
+                }
+            }
+            "MASTERS" | "MASTER" => {
+                if sub == "MASTER" {
+                    let Some(name) = args.get(1) else {
+                        out.extend_from_slice(
+                            b"-ERR wrong number of arguments for 'sentinel|master' command\r\n",
+                        );
+                        return true;
+                    };
+                    if !name_matches(name) || master.is_none() {
+                        out.extend_from_slice(b"-ERR No such master with that name\r\n");
+                        return true;
+                    }
+                }
+                let Some((mid, mip, mport, mepoch, mdown)) = &master else {
+                    out.extend_from_slice(b"*0\r\n");
+                    return true;
+                };
+                let num_slaves = nodes.values().filter(|n| !n.is_master()).count()
+                    + usize::from(my_role == "slave");
+                let num_other_sentinels = nodes.len();
+                let flags = if *mdown {
+                    "master,s_down,o_down".to_string()
+                } else {
+                    "master".to_string()
+                };
+                let pairs = [
+                    ("name", Self::SENTINEL_MASTER_NAME.to_string()),
+                    ("ip", mip.clone()),
+                    ("port", mport.to_string()),
+                    ("runid", mid.clone()),
+                    ("flags", flags),
+                    ("num-slaves", num_slaves.to_string()),
+                    ("num-other-sentinels", num_other_sentinels.to_string()),
+                    ("quorum", quorum.to_string()),
+                    ("down-after-milliseconds", timeout_ms.to_string()),
+                    (
+                        "failover-timeout",
+                        (timeout_ms.saturating_mul(2)).to_string(),
+                    ),
+                    ("config-epoch", mepoch.to_string()),
+                    ("role-reported", "master".to_string()),
+                ];
+                if sub == "MASTERS" {
+                    out.extend_from_slice(b"*1\r\n");
+                }
+                write_kv_map(out, &pairs);
+            }
+            "REPLICAS" | "SLAVES" => {
+                let Some(name) = args.get(1) else {
+                    out.extend_from_slice(
+                        b"-ERR wrong number of arguments for 'sentinel|replicas' command\r\n",
+                    );
+                    return true;
+                };
+                if !name_matches(name) || master.is_none() {
+                    out.extend_from_slice(b"-ERR No such master with that name\r\n");
+                    return true;
+                }
+                let (_, mip, mport, _, _) = master.as_ref().expect("checked above");
+                let mut entries: Vec<Vec<(&str, String)>> = Vec::new();
+                if my_role == "slave" {
+                    entries.push(vec![
+                        ("name", format!("{my_ip}:{my_port}")),
+                        ("ip", my_ip.clone()),
+                        ("port", my_port.to_string()),
+                        ("runid", my_id.clone()),
+                        ("flags", "slave".to_string()),
+                        ("master-host", mip.clone()),
+                        ("master-port", mport.to_string()),
+                        ("master-link-status", "ok".to_string()),
+                        ("role-reported", "slave".to_string()),
+                    ]);
+                }
+                for n in nodes.values().filter(|n| !n.is_master()) {
+                    let flags = match n.fail {
+                        FailState::Fail => "slave,s_down",
+                        FailState::PFail => "slave,s_down",
+                        FailState::Ok => "slave",
+                    };
+                    let link = if n.link_state == "connected" {
+                        "ok"
+                    } else {
+                        "err"
+                    };
+                    entries.push(vec![
+                        ("name", format!("{}:{}", n.ip, n.port)),
+                        ("ip", n.ip.clone()),
+                        ("port", n.port.to_string()),
+                        ("runid", n.id.clone()),
+                        ("flags", flags.to_string()),
+                        ("master-host", mip.clone()),
+                        ("master-port", mport.to_string()),
+                        ("master-link-status", link.to_string()),
+                        ("slave-repl-offset", n.repl_offset.to_string()),
+                        ("role-reported", "slave".to_string()),
+                    ]);
+                }
+                out.extend_from_slice(format!("*{}\r\n", entries.len()).as_bytes());
+                for pairs in &entries {
+                    write_kv_map(out, pairs);
+                }
+            }
+            "SENTINELS" => {
+                let Some(name) = args.get(1) else {
+                    out.extend_from_slice(
+                        b"-ERR wrong number of arguments for 'sentinel|sentinels' command\r\n",
+                    );
+                    return true;
+                };
+                if !name_matches(name) {
+                    out.extend_from_slice(b"-ERR No such master with that name\r\n");
+                    return true;
+                }
+                out.extend_from_slice(format!("*{}\r\n", nodes.len()).as_bytes());
+                for n in nodes.values() {
+                    let flags = if n.fail == FailState::Fail {
+                        "sentinel,s_down"
+                    } else {
+                        "sentinel"
+                    };
+                    let pairs = [
+                        ("name", n.id.clone()),
+                        ("ip", n.ip.clone()),
+                        ("port", n.port.to_string()),
+                        ("runid", n.id.clone()),
+                        ("flags", flags.to_string()),
+                        ("quorum", quorum.to_string()),
+                    ];
+                    write_kv_map(out, &pairs);
+                }
+            }
+            "CKQUORUM" => {
+                let Some(name) = args.get(1) else {
+                    out.extend_from_slice(
+                        b"-ERR wrong number of arguments for 'sentinel|ckquorum' command\r\n",
+                    );
+                    return true;
+                };
+                if !name_matches(name) {
+                    out.extend_from_slice(b"-ERR No such master with that name\r\n");
+                    return true;
+                }
+                let reachable = 1 + nodes
+                    .values()
+                    .filter(|n| n.fail != FailState::Fail && n.link_state == "connected")
+                    .count();
+                if reachable >= quorum {
+                    out.extend_from_slice(
+                        format!(
+                            "+OK {reachable} usable Sentinels. Quorum and failover authorization can be reached\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                } else {
+                    out.extend_from_slice(
+                        format!(
+                            "-NOQUORUM {reachable} usable Sentinels. Not enough available Sentinels to reach the majority and authorize a failover\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                }
+            }
+            other => {
+                out.extend_from_slice(
+                    format!("-ERR Unknown sentinel subcommand '{other}'\r\n").as_bytes(),
+                );
+            }
+        }
+        true
     }
 }
 

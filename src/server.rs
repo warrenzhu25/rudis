@@ -2938,6 +2938,13 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                 let hub = crate::cluster::get_cluster_hub(r.base_port);
                 while !crate::shutdown::is_shutting_down() {
                     monoio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    for ev in hub.take_switch_master_events() {
+                        r.publish(
+                            bytes::Bytes::from_static(b"+switch-master"),
+                            bytes::Bytes::from(ev),
+                        )
+                        .await;
+                    }
                     let Some((host, mport)) = hub.take_follow() else {
                         continue;
                     };
