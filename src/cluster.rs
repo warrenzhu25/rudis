@@ -4427,11 +4427,16 @@ impl ClusterHub {
         };
         let sub = String::from_utf8_lossy(sub_bytes).to_ascii_uppercase();
 
+        let is_resp3 = crate::connection::CURRENT_CLIENT_RESP3.get();
         let write_bulk = |buf: &mut Vec<u8>, s: &str| {
             buf.extend_from_slice(format!("${}\r\n{}\r\n", s.len(), s).as_bytes());
         };
         let write_kv_map = |buf: &mut Vec<u8>, pairs: &[(&str, String)]| {
-            buf.extend_from_slice(format!("*{}\r\n", pairs.len() * 2).as_bytes());
+            if is_resp3 {
+                buf.extend_from_slice(format!("%{}\r\n", pairs.len()).as_bytes());
+            } else {
+                buf.extend_from_slice(format!("*{}\r\n", pairs.len() * 2).as_bytes());
+            }
             for (k, v) in pairs {
                 write_bulk(buf, k);
                 write_bulk(buf, v);
