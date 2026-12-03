@@ -5525,7 +5525,9 @@ impl AofImage {
     }
 
     fn select(&mut self, db_idx: usize) {
-        if self.selected_db != db_idx {
+        // Slot-migration images carry RESP commands (RESTORE / SYNCSLOTS),
+        // never raw RDB opcodes like SELECTDB.
+        if self.migration.is_none() && self.selected_db != db_idx {
             crate::redis_rdb::write_selectdb(&mut self.buf, db_idx);
             self.selected_db = db_idx;
         }
@@ -5574,7 +5576,7 @@ impl AofImage {
                 None if self.chunk => Vec::with_capacity(SYNC_IMAGE_BUF),
                 None => Vec::with_capacity(RDB_FLUSH_BYTES * 2),
             };
-            if self.chunk {
+            if self.chunk && self.migration.is_none() {
                 // Re-emit SELECTDB on the next piece so pieces from different
                 // shards can be interleaved on the wire in parallel full sync.
                 self.selected_db = usize::MAX;
