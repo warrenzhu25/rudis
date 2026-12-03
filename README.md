@@ -251,6 +251,8 @@ lists only directives and flags verified against [`src/config.rs`](src/config.rs
 | `bind <addr> [<addr> ...]` | Interfaces to listen on, Redis syntax: IPv4/IPv6 addresses, `*` = all IPv4, `::*` = all IPv6, a leading `-` makes an address optional. Also applies to the TLS port and the cluster bus. Not changeable at runtime. | `* -::*` (same as Redis) |
 | `protected-mode <yes\|no>` | While the default user has no password, refuse non-loopback clients with `-DENIED` (Redis semantics). Also `--protected-mode`, `CONFIG SET protected-mode`. | `yes` |
 | `port <n>` | TCP port | `6379` |
+| `unixsocket <path>` / `unixsocketperm <octal>` | Local Unix domain socket path and permissions (e.g. `700`) | unset / `700` |
+| `metrics-port <n>` / `metrics-bind <addr>` | HTTP `/metrics`, `/healthz`, and `/readyz` listener | unset / `127.0.0.1` |
 | `threads <n>` (alias `io-threads`) | Worker/shard count | `min(available_cores, 8)` |
 | `maxclients <n>` | Maximum concurrent client connections | `10000` |
 | `maxmemory <size>` | Memory threshold that drives tiered offload sizing (e.g. `4gb`) | unset |
@@ -278,6 +280,7 @@ lists only directives and flags verified against [`src/config.rs`](src/config.rs
 `--aof-dir <path>` (sets the *data directory*, reused for RDB too), `--maxmemory <size>`,
 `--tiered-offload-threshold <pct>`, `--tiered-upload-threshold <pct>`, `--no-pin` (disable
 core-affinity pinning), `--tls-port <n>`, `--tls-cert-file <path>`, `--tls-key-file <path>`,
+`--unixsocket <path>`, `--unixsocketperm <octal>`, `--metrics-port <n>`, `--metrics-bind <addr>`,
 `--cluster-enabled <yes|no|true|1>`, `--bind <addrs>`, `--protected-mode <yes|no>`.
 
 There is no CLI equivalent for `requirepass` — set it in the config file.
@@ -417,6 +420,21 @@ docker run -d --name rudis \
   rudis:latest -c /etc/rudis/rudis.conf
 ```
 
+### Kubernetes, Helm & Monitoring
+
+- **Plain manifest**: [`deploy/k8s/statefulset.yaml`](deploy/k8s/statefulset.yaml) deploys a
+  hardened non-root StatefulSet (`UID 1000`, read-only rootfs, `PodDisruptionBudget`) wired to
+  native `/healthz`, `/readyz`, and `/metrics` on port `9121`.
+- **Helm chart**: [`deploy/helm/rudis/`](deploy/helm/rudis/) packages standalone and cluster
+  deployments, optional cert-manager TLS secret mounts (hot-reloadable via `SIGHUP`), and
+  Prometheus Operator `ServiceMonitor` / `PrometheusRule` resources:
+  ```bash
+  helm install rudis ./deploy/helm/rudis --set rudis.maxmemory=4gb
+  ```
+- **Dashboards & alerts**: [`deploy/monitoring/grafana-dashboard.json`](deploy/monitoring/grafana-dashboard.json)
+  and [`deploy/monitoring/prometheus-alerts.yaml`](deploy/monitoring/prometheus-alerts.yaml) match
+  the exact metrics exported by `--metrics-port`.
+
 ### Logging & Observability
 
 - Rudis logs via `tracing`/`tracing-subscriber`, controlled by the standard `RUST_LOG`
@@ -426,17 +444,12 @@ docker run -d --name rudis \
 - `INFO` (optionally `INFO <section>` — `server` (default), `clients`, `memory`, `persistence`,
   `replication`, `storage`/`tiered`, `stats`, `commandstats`) returns Redis-protocol text over
   the normal client connection: `redis-cli -p 6379 INFO`.
-- Prometheus metrics: start with `--metrics-port 9121` (or `metrics-port 9121` in the config
-  file) and scrape `http://127.0.0.1:9121/metrics`. The endpoint listens on loopback by default
-  because it has no authentication; use `--metrics-bind 0.0.0.0` / `metrics-bind` to expose it to
-  a remote scraper, behind a firewall. Other paths return 404. A metrics port that can't be bound
-  stops startup. The same text is available as `INFO metrics` (alias `INFO prometheus`) on the
-  normal port ([`src/telemetry.rs`](src/telemetry.rs)): connected clients, memory used/limit,
-  expired/evicted keys, tiering hits and misses, and the INFO stats counters (commands processed,
-  connections, network bytes, keyspace hits/misses). The HTTP endpoint also has per-command
-  calls/latency histograms, persistence and replication state, keys and used memory per shard
-  (`rudis_shard_keys`, `rudis_shard_used_memory_bytes`: a hot or oversized shard limits the
-  whole node), the process RSS and cross-shard mailbox overflows.
+- Prometheus metrics & health probes: start with `--metrics-port 9121` (or `metrics-port 9121`
+  in the config file) to expose:
+  - `GET /metrics` — Prometheus scrape endpoint (also available as `INFO metrics` / `INFO prometheus`).
+  - `GET /healthz` — zero-fanout liveness probe (`200 OK` whenever the server is alive, including during RDB/AOF load).
+  - `GET /readyz` — zero-fanout readiness probe (`200 OK` when serving, `503 Service Unavailable` during startup load or shutdown).
+  The HTTP listener binds loopback by default because it has no authentication; use `--metrics-bind 0.0.0.0` / `metrics-bind` to expose it to a remote scraper behind a firewall. Other paths return 404. A metrics port that can't be bound stops startup. The exported metrics ([`src/telemetry.rs`](src/telemetry.rs)) cover connected clients, memory used/limit, expired/evicted keys, cached Lua scripts (`rudis_cached_scripts`), tiering hits and misses, per-command calls/latency histograms, persistence and replication state, per-shard keys and memory (`rudis_shard_keys`, `rudis_shard_used_memory_bytes`), process RSS, and cross-shard mailbox overflows.
 - There is no built-in log file rotation or structured JSON logging; redirect and rotate at the
   process-manager level (systemd journal, your container runtime's log driver, or `logrotate`).
 

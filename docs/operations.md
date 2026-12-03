@@ -6,8 +6,10 @@ or a container, AOF on, and a supervisor that restarts the process.
 
 ## 1. What to alert on
 
-Scrape `--metrics-port` (`GET /metrics`), and watch the log for `FATAL`, `crashed by signal` and `Slow script
-detected` (§4). Alert on:
+Scrape `--metrics-port` (`GET /metrics`), or import the ready-made rules and dashboard in
+[`deploy/monitoring/prometheus-alerts.yaml`](../deploy/monitoring/prometheus-alerts.yaml) and
+[`deploy/monitoring/grafana-dashboard.json`](../deploy/monitoring/grafana-dashboard.json). Watch
+the log for `FATAL`, `crashed by signal`, and `Slow script detected` (§4). Alert on:
 
 | Metric | Condition | Meaning |
 | :--- | :--- | :--- |
@@ -29,14 +31,15 @@ detected` (§4). Alert on:
   else `dump.rdb` from `dir`. With `appendfsync everysec` up to about a second of
   acknowledged writes can be lost; with `always`, none.
 - **Loading at startup**: while the dataset loads, the server answers: `INFO persistence`
-  shows `loading:1`, and data commands, `PING`
-  included, get `-LOADING`. For Kubernetes-style probes, count any reply (`-LOADING` too) as
-  alive, and only `+PONG` (or `loading:0`) as ready; the Dockerfile's `HEALTHCHECK` reports
-  the container unhealthy until the load ends. `SIGTERM` or `SHUTDOWN` during the load exits
-  at once without saving. systemd gets `READY=1` only once the load is done: the shipped
-  `rudis.service` sets `TimeoutStartSec=infinity`, and a unit of your own needs it too
-  (systemd's default 90 s start timeout kills a longer load, and `Restart=always` retries it
-  forever).
+  shows `loading:1`, and data commands, `PING` included, get `-LOADING`. When `--metrics-port` is
+  enabled, point Kubernetes `livenessProbe` at `GET /healthz` (`200 OK` while alive, including
+  during load) and `readinessProbe` at `GET /readyz` (`503` while loading or shutting down, `200`
+  once ready) — both are zero-fanout and require no Redis auth. Without `--metrics-port`, count any
+  reply (`-LOADING` too) as alive and only `+PONG` (or `loading:0`) as ready. `SIGTERM` or
+  `SHUTDOWN` during the load exits at once without saving. systemd gets `READY=1` only once the
+  load is done: the shipped `rudis.service` sets `TimeoutStartSec=infinity`, and a unit of your own
+  needs it too (systemd's default 90 s start timeout kills a longer load, and `Restart=always`
+  retries it forever).
 - **Corrupt AOF tail** (torn last write): with `aof-load-truncated yes` (the default) the tail
   is cut and the server starts; with `no` it refuses to start and logs the offset. A corruption
   in the middle of the file always refuses: restore the AOF from a backup, or start from
@@ -167,3 +170,62 @@ the cause and run the same command again to finish it.
 3. To roll back, keep the previous binary and the last `dump.rdb`/AOF from before the upgrade.
    Rudis writes Redis-format RDB and AOF, so an older build can load what a newer one wrote,
    except for keys of types the older build doesn't know.
+
+## 8. TLS certificate rotation (zero downtime)
+
+New TLS connections read the active `rustls::ServerConfig` on each handshake, so certificates can
+be rotated without restarting Rudis or dropping existing connections:
+
+- **In-place rotation (Kubernetes `cert-manager` / systemd)**: once the updated PEM files are on
+  disk at the existing `tls-cert-file` / `tls-key-file` paths, send `SIGHUP`:
+  ```bash
+  kill -HUP $(pidof rudis)
+  # or in Kubernetes:
+  kubectl exec rudis-0 -- kill -HUP 1
+  ```
+  Shard 0 reloads all configured TLS runtimes within 50 ms and logs
+  `Reloaded TLS certificates on port <port> (SIGHUP)`. If a rotated file is corrupt or unreadable,
+  Rudis logs a warning and keeps serving with the previous valid `ServerConfig`.
+- **Path change via `CONFIG SET`**: pass both `tls-cert-file` and `tls-key-file` in one command
+  so Rudis applies them atomically without a transient cert/key mismatch:
+  ```text
+  CONFIG SET tls-cert-file /etc/rudis/tls/v2.crt tls-key-file /etc/rudis/tls/v2.key
+  ```
+  Run `CONFIG REWRITE` afterward so the new paths survive a restart.
+
+## 9. Zero-downtime migration from Redis or Valkey
+
+Because Rudis speaks standard `PSYNC` replication and loads Redis/Valkey RDB streams natively, you
+can migrate an active Redis or Valkey primary to Rudis online:
+
+1. **Pre-flight checks**:
+   - Review [`differences.md`](differences.md) for cross-shard multi-key semantics (use `{hash}` tags
+     or `cross-shard-strict yes` if your app requires strict cross-key atomicity).
+   - Size Rudis's `maxmemory`, `maxclients`, `requirepass`/`aclfile`, and TLS settings to match the
+     source primary.
+   - If the source is write-heavy, raise `client-output-buffer-limit replica` on the source primary
+     before syncing so the initial RDB transfer does not trip the output buffer limit.
+2. **Attach Rudis as a replica**:
+   - Start Rudis with `replica-read-only yes` (default) and point it at the Redis/Valkey primary:
+     ```text
+     REPLICAOF <source-host> <source-port>
+     ```
+     (Configure `masterauth` / `masteruser` / `tls-replication yes` first if the source requires them.)
+3. **Verify sync and parity**:
+   - Wait until `INFO replication` on Rudis shows `master_link_status:up` and `master_sync_in_progress:0`,
+     and `slave_repl_offset` tracks the source's `master_repl_offset`.
+   - Spot-check `DBSIZE` and representative keys (strings, hashes, sets, zsets, streams, TTLs) on
+     Rudis before cutover.
+4. **Cut over traffic**:
+   - Briefly pause writes on the source primary (e.g. `CLIENT PAUSE 5000 WRITE`), confirm
+     `slave_repl_offset == master_repl_offset` on Rudis, then promote Rudis:
+     ```text
+     REPLICAOF NO ONE
+     ```
+   - Switch application endpoints / DNS / service selector to Rudis.
+   - Optionally point the old Redis/Valkey instance (or a fresh Rudis replica) at the new Rudis
+     primary with `REPLICAOF <rudis-host> <rudis-port>` as a warm standby.
+5. **Rollback**:
+   - Keep the old Redis/Valkey primary stopped or attached as a replica during the soak window.
+     If you need to roll back before discarding it, pause writes on Rudis, run `BGSAVE` (Rudis
+     writes standard Redis RDB format), or fail back to the replica if attached.
