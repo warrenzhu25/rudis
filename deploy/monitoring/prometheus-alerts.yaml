@@ -1,0 +1,108 @@
+# Prometheus alerting rules for Rudis (matches metrics exported by /metrics).
+# Compatible with Prometheus rule_files and Prometheus Operator PrometheusRule spec.
+groups:
+  - name: rudis.rules
+    rules:
+      - alert: RudisHighMemoryUsage
+        expr: |
+          rudis_max_memory_bytes > 0
+          and (rudis_used_memory_bytes / rudis_max_memory_bytes) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rudis memory usage above 85% ({{ $labels.instance }})"
+          description: "used_memory is {{ $value | humanizePercentage }} of maxmemory for 5m."
+
+      - alert: RudisCriticalMemoryUsage
+        expr: |
+          rudis_max_memory_bytes > 0
+          and (rudis_used_memory_bytes / rudis_max_memory_bytes) > 0.95
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Rudis memory usage above 95% ({{ $labels.instance }})"
+          description: "used_memory is {{ $value | humanizePercentage }} of maxmemory; OOM or heavy eviction imminent."
+
+      - alert: RudisHighEvictionRate
+        expr: rate(rudis_evicted_keys_total[5m]) > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rudis evicting >100 keys/s ({{ $labels.instance }})"
+          description: "Eviction rate is {{ $value | printf \"%.1f\" }} keys/s over the last 5m."
+
+      - alert: RudisClientConnectionSaturation
+        expr: |
+          rudis_max_clients > 0
+          and (rudis_connected_clients / rudis_max_clients) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rudis client connections above 85% of maxclients ({{ $labels.instance }})"
+          description: "Active connections are at {{ $value | humanizePercentage }} of maxclients."
+
+      - alert: RudisIsolatedPanic
+        expr: increase(rudis_isolated_panics_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Rudis isolated a task panic ({{ $labels.instance }})"
+          description: "{{ $value }} panic(s) caught and isolated in the last 5m; inspect server logs."
+
+      - alert: RudisHighCommandLatencyP99
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (instance, le) (rate(rudis_command_latency_seconds_bucket[5m]))
+          ) > 0.01
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rudis p99 command latency > 10ms ({{ $labels.instance }})"
+          description: "p99 command latency is {{ $value | humanizeDuration }}."
+
+      - alert: RudisErrorSpike
+        expr: sum by (instance, error) (rate(rudis_errors_total[5m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rudis returning >10 {{ $labels.error }} errors/s ({{ $labels.instance }})"
+          description: "Error rate for {{ $labels.error }} is {{ $value | printf \"%.1f\" }}/s."
+
+      - alert: RudisMailboxOverflows
+        expr: rate(rudis_mailbox_overflows_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rudis cross-shard mailbox ring overflows ({{ $labels.instance }})"
+          description: "Cross-shard rings are saturating ({{ $value | printf \"%.2f\" }}/s); check for hot-shard skew."
+
+      - alert: RudisScriptCacheNearLimit
+        expr: rudis_cached_scripts > 9000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rudis Lua SCRIPT_CACHE approaching 10k cap ({{ $labels.instance }})"
+          description: "{{ $value }} scripts cached; clients may be sending unparameterized EVAL scripts."
+
+      - alert: RudisShardMemorySkew
+        expr: |
+          (
+            max by (instance) (rudis_shard_used_memory_bytes)
+            / clamp_min(avg by (instance) (rudis_shard_used_memory_bytes), 67108864)
+          ) > 2.0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rudis shard memory skew > 2x ({{ $labels.instance }})"
+          description: "Hottest shard holds {{ $value | printf \"%.2f\" }}x the average shard memory; inspect big keys or hash tags."
