@@ -4763,6 +4763,8 @@ enum SpoolSink {
         file: std::fs::File,
         path: std::path::PathBuf,
     },
+    #[cfg(target_os = "linux")]
+    Memfd(std::fs::File),
     Memory(Vec<u8>),
 }
 
@@ -4796,13 +4798,38 @@ impl RdbSpool {
     }
 
     /// An in-memory spool (zero disk I/O) for `repl-diskless-load` modes.
+    /// On Linux, uses an anonymous `memfd_create` RAM-backed fd so streaming
+    /// writes never trigger `Vec` doubling reallocations/copies and `finish()`
+    /// maps the pages in O(1) via `MappedFile::from_file`.
     fn in_memory(header: RdbLen) -> Self {
-        let cap = match header {
-            RdbLen::Bytes(n) => n.min(64 << 20),
-            RdbLen::Mark(_) => 1 << 20,
+        #[cfg(target_os = "linux")]
+        let sink = {
+            use std::os::unix::io::FromRawFd;
+            // SAFETY: null-terminated static name with MFD_CLOEXEC; on success
+            // we immediately take sole ownership of the returned fd in `File`.
+            let fd = unsafe { libc::memfd_create(c"rudis-rdb-spool".as_ptr(), libc::MFD_CLOEXEC) };
+            if fd >= 0 {
+                // SAFETY: `memfd_create` just returned a fresh owned fd >= 0.
+                let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                SpoolSink::Memfd(file)
+            } else {
+                let cap = match header {
+                    RdbLen::Bytes(n) => n.min(64 << 20),
+                    RdbLen::Mark(_) => 1 << 20,
+                };
+                SpoolSink::Memory(Vec::with_capacity(cap))
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let sink = {
+            let cap = match header {
+                RdbLen::Bytes(n) => n.min(64 << 20),
+                RdbLen::Mark(_) => 1 << 20,
+            };
+            SpoolSink::Memory(Vec::with_capacity(cap))
         };
         RdbSpool {
-            sink: SpoolSink::Memory(Vec::with_capacity(cap)),
+            sink,
             header,
             written: 0,
             carry: Vec::new(),
@@ -4847,6 +4874,8 @@ impl RdbSpool {
     fn file_path(&self) -> Option<&std::path::Path> {
         match &self.sink {
             SpoolSink::File { path, .. } => Some(path.as_path()),
+            #[cfg(target_os = "linux")]
+            SpoolSink::Memfd(_) => None,
             SpoolSink::Memory(_) => None,
         }
     }
@@ -4858,6 +4887,8 @@ impl RdbSpool {
         }
         match &mut self.sink {
             SpoolSink::File { file, .. } => file.write_all(slice)?,
+            #[cfg(target_os = "linux")]
+            SpoolSink::Memfd(file) => file.write_all(slice)?,
             SpoolSink::Memory(buf) => buf.extend_from_slice(slice),
         }
         self.written += slice.len();
@@ -4980,6 +5011,11 @@ impl RdbSpool {
                 let map = crate::aof::MappedFile::open(&path);
                 let _ = std::fs::remove_file(&path);
                 bytes::Bytes::from_owner(map?)
+            }
+            #[cfg(target_os = "linux")]
+            SpoolSink::Memfd(file) => {
+                let map = crate::aof::MappedFile::from_file(&file)?;
+                bytes::Bytes::from_owner(map)
             }
             SpoolSink::Memory(buf) => bytes::Bytes::from(buf),
         };

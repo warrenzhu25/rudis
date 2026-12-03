@@ -1552,8 +1552,12 @@ pub(crate) struct MappedFile {
 
 impl MappedFile {
     pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
-        use std::os::unix::io::AsRawFd;
         let file = std::fs::File::open(path)?;
+        Self::from_file(&file)
+    }
+
+    pub(crate) fn from_file(file: &std::fs::File) -> std::io::Result<Self> {
+        use std::os::unix::io::AsRawFd;
         let len = usize::try_from(file.metadata()?.len())
             .map_err(|_| std::io::Error::other("file too large to map"))?;
         if len == 0 {
