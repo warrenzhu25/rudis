@@ -1593,10 +1593,25 @@ pub(super) fn apply_config_set_pairs(router: &Router, pairs: &[(Bytes, Bytes)], 
     // checked by `apply_config_value`; on such an error the parameters
     // already applied get their previous values back and the command
     // fails, so CONFIG SET is all-or-nothing as in Redis.
+    //
+    // TLS parameters (`tls-cert-file`, `tls-key-file`, `tls-ca-cert-file`,
+    // `tls-auth-clients`) are applied together in one batch so rotating both
+    // cert and key in a single CONFIG SET does not hit a transient mismatch.
+    let is_tls_param = |p: &str| {
+        matches!(
+            p,
+            "tls-cert-file" | "tls-key-file" | "tls-ca-cert-file" | "tls-auth-clients"
+        )
+    };
+    let mut tls_updates: Vec<(String, String)> = Vec::new();
     let mut applied: Vec<(String, Option<String>)> = Vec::new();
     for (param, val) in pairs {
         let p_str = String::from_utf8_lossy(param).to_lowercase();
         let val_str = String::from_utf8_lossy(val);
+        if is_tls_param(&p_str) {
+            tls_updates.push((p_str, val_str.into_owned()));
+            continue;
+        }
         let old = config_value_string(router, &p_str);
         if let Err(e) = apply_config_value(router.port, router.base_port, &p_str, &val_str) {
             for (name, old) in applied.iter().rev() {
@@ -1619,6 +1634,33 @@ pub(super) fn apply_config_set_pairs(router: &Router, pairs: &[(Bytes, Bytes)], 
             return;
         }
         applied.push((p_str, old));
+    }
+    if !tls_updates.is_empty() {
+        let refs: Vec<(&str, &str)> = tls_updates
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        if let Err(e) = crate::tls::apply_tls_config_batch(router.base_port, &refs) {
+            for (name, old) in applied.iter().rev() {
+                if let Some(old) = old {
+                    let _ = apply_config_value(router.port, router.base_port, name, old);
+                }
+            }
+            let first_param = tls_updates[0].0.as_str();
+            let msg = if e.starts_with("ERR ") {
+                e
+            } else {
+                format!(
+                    "ERR CONFIG SET failed (possibly related to argument '{}') - {}",
+                    err_arg(first_param),
+                    e
+                )
+            };
+            out.extend_from_slice(b"-");
+            out.extend_from_slice(msg.replace(['\r', '\n'], " ").as_bytes());
+            out.extend_from_slice(b"\r\n");
+            return;
+        }
     }
     // A lower client memory limit evicts before CONFIG SET replies, as in
     // Redis, from fresh readings of this shard's clients (the others'

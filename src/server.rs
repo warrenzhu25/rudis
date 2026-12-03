@@ -3013,6 +3013,9 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
             monoio::spawn(async move {
                 while !crate::shutdown::is_shutting_down() {
                     monoio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    if crate::tls::take_reload_request() {
+                        crate::tls::reload_all_tls_runtimes();
+                    }
                     // A SHUTDOWN that completed meanwhile is already exiting:
                     // a signal arriving now must not wait for replicas and
                     // save again (it moved the offset the first save wrote).
