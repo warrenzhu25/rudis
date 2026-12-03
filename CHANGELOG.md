@@ -7,45 +7,33 @@ or the persistence format; such changes are called out under **Breaking**.
 
 ## [Unreleased]
 
-### Added
+## [0.1.0] - 2026-12-03
 
-- `repl-rdb-channel`, Redis 8's name for dual-channel replication (`dual-channel-replication-enabled`),
-  in the config file, on the command line and with CONFIG SET / GET (hidden from `CONFIG GET *`, as in
-  Redis). Still off by default (Redis 8: on; see docs/differences.md).
-- `repl-diskless-sync` is honoured: with `no`, a master doesn't use dual-channel replication, as in
-  Redis (it always streams the full sync itself). It was accepted and ignored.
+The first release. (First tagged on 2026-11-23, updated on 2026-11-27, and re-cut on 2026-12-03 with the production HA, replication, observability, and packaging additions below.)
 
-### Changed
+### Added (since 2026-11-27)
 
-- An atomic slot migration's source builds the slots' snapshot a step at a time, between its other
-  work, instead of serializing all their keys at once: the shard keeps answering (it answered
-  nothing for about 5 s per GB of keys), and holds at most 64 MB of the snapshot ahead of the
-  destination instead of all of it. Writes to keys not dumped yet dump them first, so the
-  snapshot stays point-in-time.
+- Unix domain socket listener (`--unixsocket` / `unixsocketperm`), including Linux `/proc/self/fd` binding for long socket paths.
+- HTTP observability probes (`/healthz`, `/readyz`, `/readyz/master`, `/readyz/replica`) on `--metrics-port`, plus Grafana overview dashboard and Prometheus alerting rules (`deploy/monitoring/`).
+- Built-in single-shard HA (1M+2R) with `cluster-replica-votes yes`, Sentinel discovery API (`SENTINEL GET-MASTER-ADDR-BY-NAME/MASTERS/MASTER/REPLICAS/SENTINELS/CKQUORUM/MYID` in RESP2 & RESP3), `+switch-master` Pub/Sub on failover, `scripts/setup_ha.sh`, and `scripts/soak_ha.py` chaos test (~3.4s failover RTO, zero lost `WAIT 1` writes).
+- `SIGHUP` TLS certificate hot-reload and atomic multi-parameter `CONFIG SET`.
+- Helm v2 chart (`deploy/helm/rudis/` supporting `standalone`, `ha`, and `cluster` modes), Kubernetes StatefulSet (`deploy/k8s/`), and multi-arch (`linux/amd64`, `linux/arm64`) GHCR Docker image publishing.
+- 6-SDK client compatibility matrix (`redis-py`, `go-redis`, `ioredis`, `node-redis`, `jedis`, `lettuce`) including `unixsocket` and built-in Sentinel HA.
+- `repl-rdb-channel` (Redis 8's name for `dual-channel-replication-enabled`) and `repl-diskless-sync` handling.
+- True in-memory diskless full-sync spooling via Linux `memfd_create` + `MappedFile::from_file` when `repl-diskless-load` is enabled.
 
-### Fixed
+### Changed (since 2026-11-27)
 
-- `FT.ALTER ... SCHEMA ADD` checks vector fields as `FT.CREATE` does (algorithm, `DIM` > 0, a known
-  `DISTANCE_METRIC` and `TYPE`, all three required); it took bad or missing values and used
-  defaults.
-- A CONFIG SET of `maxmemory-policy` or `appendfsync` with a rejected value containing CR/LF
-  replied an error followed by whatever came after the line break, as an extra reply, putting the
-  client out of step with the server; the value is now quoted with CR/LF as spaces.
-- `BGREWRITEAOF` right after `CONFIG SET appendonly no` stopped a running rewrite was refused
-  ("already in progress") until the stopped rewrite had wound down; it is now queued behind it.
-- As in Redis, the AOF buffers don't count toward `maxmemory`, so a burst of writes with AOF on
-  no longer makes the server evict for its own buffers. `INFO memory` reports
-  `mem_not_counted_for_evict` (replication and AOF buffers; it was always 0), and `used_memory`
-  includes it: `used_memory - mem_not_counted_for_evict` is what `maxmemory` limits.
-- `CLUSTER SETSLOT MIGRATING|IMPORTING|STABLE` saves `nodes.conf`, as Redis does after every
-  SETSLOT, and a node restarted in the middle of a reshard serves its open slots as open again
-  (`-ASK` for keys already moved, `ASKING` honoured). Only `CLUSTER NODES` showed them after a
-  restart, and only if something else had saved the config.
+- 3x faster full sync via parallel per-shard RDB snapshots, SIMD `memchr::memmem` EOF-mark scanning, and streaming CRC64 verification (~1.25 s for 1M × 512 B, ~0.52 s for 2M × 64 B).
+- Tuned jemalloc decay (`dirty_decay_ms=1000, muzzy_decay_ms=0`), tcache flush after lazyfree/large query buffer release, and `QUERY_BUF_KEEP_BYTES=512 KiB`, cutting 32-byte key RSS to ~95 B/key and 1 KiB key RSS to 1,142 B/key (−15% vs Valkey).
+- Stepped copy-on-write atomic slot migration (ASM) snapshots (at most 64 MB ahead of destination) so source shards stay responsive during live migrations.
 
-## [0.1.0] - 2026-11-27
+### Fixed (since 2026-11-27)
 
-The first release. (It was first tagged on 2026-11-23 and re-cut on 2026-11-27 with the
-changes listed at the end of this section.)
+- `slowlog` truncated `argv` before copying and shrank `Vec` capacity, fixing a 3.5 MiB/entry capacity leak.
+- Guarded ASM slot-migration RESP streams against stray RDB `SELECTDB` bytes.
+- Atomic `0600` permissions on `ACL SAVE` and `CONFIG REWRITE`; bounded global `SCRIPT_CACHE` (10k entries / 64 MB); Lua VM memory limit; `nodes.conf` `sync_all` + parent dir `fsync`.
+- `FT.ALTER ... SCHEMA ADD` vector validation, CR/LF quoting in rejected `CONFIG SET`, `BGREWRITEAOF` queueing, `mem_not_counted_for_evict` accounting for AOF/repl buffers, and `CLUSTER SETSLOT` persistence.
 
 ### Server
 

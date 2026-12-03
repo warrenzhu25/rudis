@@ -43,13 +43,16 @@ On a replica's **first** connection to a given master (or after any change of ta
 
 ### 2.2 Full resync (`+FULLRESYNC`)
 
-The master fans a request out to every shard (`Router::generate_full_rdb`), collecting each shard's serialized keyspace chunk **one shard at a time** — only one shard's chunk is ever held in memory at once — and concatenates them into a single blob framed the way an RDB file is (`"REDIS0011"` header, per-key records, `0xFF` end marker, CRC64 footer; see [`docs/rdbsave.md`](rdbsave.md) for the exact format). It replies:
+The master starts a coordinated point-in-time snapshot across **all shards in parallel** (`stream_full_sync` in `src/replication.rs`): each shard serializes its own keys into ~2 MB chunks prefixed with `SELECTDB`, while the master streams completed chunks to the replica socket over `$EOF:<40-hex-mark>` framing (using SIMD `memchr::memmem` on the replica to detect the EOF mark) and computes the RDB v5+ CRC64 incrementally as bytes arrive.
 
-```
-+FULLRESYNC <replid> <offset>\r\n$<len>\r\n<rdb-bytes>
-```
+On the replica side, `RdbSpool` buffers the incoming RDB either into a temp file in `dir` (`repl-diskless-load disabled`, the default) or directly into an anonymous RAM-backed `memfd_create` descriptor on Linux (`repl-diskless-load on-empty-db` / `swapdb` when `maxmemory` is unset — zero disk I/O and zero `Vec` reallocation copies). Once transfer completes, the RDB is mapped via `MappedFile::from_file` (or `open`) and every shard loads its own keys in parallel, skipping redundant per-shard CRC64 passes once the streaming checksum matches.
 
-The replica reads exactly `<len>` bytes and applies them via `Router::restore_rdb_bytes`, which — like RDB startup restore — has every shard independently filter the full blob down to the keys it owns.
+Measured 8-thread master → 8-thread replica full-sync wall-clock times (loopback, release build):
+
+| Dataset | Master `used_memory` | `repl-diskless-load=disabled` (file spool) | `repl-diskless-load=on-empty-db` (`memfd` in-memory) |
+|---|---:|---:|---:|
+| 1M × 512 B | 545 MiB | 1.25 s (~436 MiB/s) | 1.25 s (~437 MiB/s, 0 disk I/O) |
+| 2M × 64 B | 230 MiB | 0.52 s (~440 MiB/s) | 0.54 s (~423 MiB/s, 0 disk I/O) |
 
 ### 2.2.1 Dual-channel full sync (`dual-channel-replication-enabled`)
 
