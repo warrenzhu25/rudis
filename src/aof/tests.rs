@@ -2356,7 +2356,7 @@ fn test_full_sync_load_rewrites_the_aof() {
         AofWriter::flush_rc(&writer).await.unwrap();
 
         replica
-            .load_full_sync_rdb(&rdb, 0, 1, Some((&temp_dir, &writer)))
+            .load_full_sync_rdb(&rdb, 0, 1, Some((&temp_dir, &writer)), false)
             .unwrap();
         let mut replayed = ShardDb::new(6379);
         replay_aof(&aof_file, &mut replayed).unwrap();
@@ -2366,7 +2366,13 @@ fn test_full_sync_load_rewrites_the_aof() {
         // A failed load leaves both the shard and its AOF empty.
         assert!(
             replica
-                .load_full_sync_rdb(&rdb[..rdb.len() - 1], 0, 1, Some((&temp_dir, &writer)))
+                .load_full_sync_rdb(
+                    &rdb[..rdb.len() - 1],
+                    0,
+                    1,
+                    Some((&temp_dir, &writer)),
+                    false
+                )
                 .is_err()
         );
         let mut replayed = ShardDb::new(6379);

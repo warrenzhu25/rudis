@@ -2401,6 +2401,19 @@ pub fn load_file(
     num_shards: usize,
     strict: bool,
 ) -> RdbResult<usize> {
+    load_file_with_crc(data, db, shard_id, num_shards, strict, true)
+}
+
+/// Like [`load_file`], skipping the trailing CRC64 verification when the
+/// caller already verified it (e.g. incrementally while spooling a full sync).
+pub fn load_file_with_crc(
+    data: &[u8],
+    db: &mut crate::shard::ShardDb,
+    shard_id: usize,
+    num_shards: usize,
+    strict: bool,
+    verify_crc: bool,
+) -> RdbResult<usize> {
     let ver = header_version(data)?;
     if ver == 0 || ver > MAX_RDB_VERSION {
         return Err(RdbError::new(format!(
@@ -2412,9 +2425,11 @@ pub fn load_file(
             return Err(truncated());
         }
         let end = data.len() - 8;
-        let expected = le_u64(data, end)?;
-        if expected != 0 && expected != crate::table::crc64(&data[..end]) {
-            return corrupt("RDB CRC error: CRC64 checksum mismatch in RDB file");
+        if verify_crc {
+            let expected = le_u64(data, end)?;
+            if expected != 0 && expected != crate::table::crc64(&data[..end]) {
+                return corrupt("RDB CRC error: CRC64 checksum mismatch in RDB file");
+            }
         }
         end
     } else {
@@ -2472,6 +2487,18 @@ pub async fn load_file_async(
     shard_id: usize,
     num_shards: usize,
 ) -> RdbResult<(usize, Vec<String>)> {
+    load_file_async_with_crc(data, db, shard_id, num_shards, true).await
+}
+
+/// Like [`load_file_async`], skipping the per-shard CRC64 pass when the caller
+/// already verified the RDB checksum during transfer.
+pub async fn load_file_async_with_crc(
+    data: &[u8],
+    db: &mut crate::shard::ShardDb,
+    shard_id: usize,
+    num_shards: usize,
+    verify_crc: bool,
+) -> RdbResult<(usize, Vec<String>)> {
     let ver = header_version(data)?;
     if ver == 0 || ver > MAX_RDB_VERSION {
         return Err(RdbError::new(format!(
@@ -2483,15 +2510,17 @@ pub async fn load_file_async(
             return Err(truncated());
         }
         let end = data.len() - 8;
-        let expected = le_u64(data, end)?;
-        if expected != 0 {
-            let mut crc = 0;
-            for piece in data[..end].chunks(ASYNC_CRC_STEP) {
-                crc = crate::table::crc64_update(crc, piece);
-                crate::mailbox::yield_now().await;
-            }
-            if crc != expected {
-                return corrupt("RDB CRC error: CRC64 checksum mismatch in RDB file");
+        if verify_crc {
+            let expected = le_u64(data, end)?;
+            if expected != 0 {
+                let mut crc = 0;
+                for piece in data[..end].chunks(ASYNC_CRC_STEP) {
+                    crc = crate::table::crc64_update(crc, piece);
+                    crate::mailbox::yield_now().await;
+                }
+                if crc != expected {
+                    return corrupt("RDB CRC error: CRC64 checksum mismatch in RDB file");
+                }
             }
         }
         end

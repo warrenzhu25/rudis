@@ -800,6 +800,8 @@ pub enum ShardMessage {
         data: Bytes,
         /// The AOF directory when AOF is on, to rewrite it after the load.
         aof_dir: Option<std::path::PathBuf>,
+        /// True when the RDB's CRC64 was already verified during receive.
+        crc_verified: bool,
         /// The keys loaded.
         responder: flume::Sender<Result<u64, String>>,
     },
@@ -947,6 +949,8 @@ pub struct AsyncLoad {
     pub data: Bytes,
     /// The AOF directory when AOF is on, to rewrite it after the swap.
     pub aof_dir: Option<std::path::PathBuf>,
+    /// True when the RDB's CRC64 was already verified during receive.
+    pub crc_verified: bool,
     /// The keys loaded and the RDB's function libraries (shard 0's).
     pub loaded: flume::Sender<Result<(u64, Vec<String>), String>>,
     pub commit: flume::Receiver<bool>,
@@ -965,19 +969,26 @@ pub async fn run_async_load(
     let AsyncLoad {
         data,
         aof_dir,
+        crc_verified,
         loaded,
         commit,
         done,
     } = job;
     let mut target = db.borrow().new_load_target(shard_id);
-    let res = crate::redis_rdb::load_file_async(&data, &mut target, shard_id, num_shards)
-        .await
-        .map(|(n, functions)| {
-            // As after a blocking load: the keys bypassed the indexing hooks.
-            target.rebuild_search_indices();
-            (n as u64, functions)
-        })
-        .map_err(|e| e.to_string());
+    let res = crate::redis_rdb::load_file_async_with_crc(
+        &data,
+        &mut target,
+        shard_id,
+        num_shards,
+        !crc_verified,
+    )
+    .await
+    .map(|(n, functions)| {
+        // As after a blocking load: the keys bypassed the indexing hooks.
+        target.rebuild_search_indices();
+        (n as u64, functions)
+    })
+    .map_err(|e| e.to_string());
     drop(data);
     crate::allocator::flush_thread_cache();
     let ok = res.is_ok();
@@ -2728,19 +2739,21 @@ impl ShardDb {
             &std::path::Path,
             &std::rc::Rc<std::cell::RefCell<crate::aof::AofWriter>>,
         )>,
+        crc_verified: bool,
     ) -> Result<u64, String> {
         poison_aof_image("a full resync replaced the dataset during the rewrite");
         self.select_db(0);
         self.flushall();
         // The file's index definitions replace ours (a FLUSHALL keeps them).
         self.search_indices.clear();
-        let loaded = crate::table::load_rdb_bytes(data, self, shard_id, num_shards)
-            .map(|n| n as u64)
-            .map_err(|e| {
-                self.select_db(0);
-                self.flushall();
-                e.to_string()
-            });
+        let loaded =
+            crate::table::load_rdb_bytes_with_crc(data, self, shard_id, num_shards, !crc_verified)
+                .map(|n| n as u64)
+                .map_err(|e| {
+                    self.select_db(0);
+                    self.flushall();
+                    e.to_string()
+                });
         self.select_db(0);
         if let Some((dir, writer)) = aof {
             crate::aof::rewrite_and_swap_shard_aof(self, dir, shard_id, Some(writer))
@@ -5472,7 +5485,7 @@ impl AofImage {
             ext_keys,
             ext_done: Default::default(),
             buf,
-            selected_db: 0,
+            selected_db: if chunk { usize::MAX } else { 0 },
             deferred_dbs,
             deferred_ext,
             done: false,
@@ -5561,6 +5574,11 @@ impl AofImage {
                 None if self.chunk => Vec::with_capacity(SYNC_IMAGE_BUF),
                 None => Vec::with_capacity(RDB_FLUSH_BYTES * 2),
             };
+            if self.chunk {
+                // Re-emit SELECTDB on the next piece so pieces from different
+                // shards can be interleaved on the wire in parallel full sync.
+                self.selected_db = usize::MAX;
+            }
             std::mem::replace(&mut self.buf, next)
         });
         self.report_held();
@@ -6554,7 +6572,7 @@ mod tests {
 
     /// Keys of a `save_rdb_chunk` record stream, in order.
     fn chunk_keys(chunk: &[u8]) -> Vec<Bytes> {
-        use crate::redis_rdb::{OP_AUX, OP_EXPIRETIME_MS, Reader, skip_value};
+        use crate::redis_rdb::{OP_AUX, OP_EXPIRETIME_MS, OP_SELECTDB, Reader, skip_value};
         let mut r = Reader::new(chunk);
         let mut keys = Vec::new();
         while !r.is_empty() {
@@ -6562,6 +6580,9 @@ mod tests {
                 OP_AUX => {
                     r.skip_string().unwrap();
                     r.skip_string().unwrap();
+                }
+                OP_SELECTDB => {
+                    r.length().unwrap();
                 }
                 OP_EXPIRETIME_MS => {
                     r.take(8).unwrap();
@@ -7265,7 +7286,9 @@ mod tests {
 
         let mut replica = ShardDb::new(0);
         replica.define_search_index(ft_schema("FT.CREATE idx:fsft_stale ON HASH SCHEMA t TEXT"));
-        replica.load_full_sync_rdb(&file, 0, 1, None).unwrap();
+        replica
+            .load_full_sync_rdb(&file, 0, 1, None, false)
+            .unwrap();
         assert!(!replica.search_indices.contains_key("idx:fsft_stale"));
         assert_eq!(ft_hits(&replica, "idx:fsft", "hello"), ["fsft:1"]);
         let _ = crate::search::drop_search_index("idx:fsft");

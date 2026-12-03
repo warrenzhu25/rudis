@@ -7731,7 +7731,19 @@ pub fn load_rdb_bytes(
     shard_id: usize,
     num_shards: usize,
 ) -> std::io::Result<usize> {
-    let loaded = load_rdb_bytes_inner(data, db, shard_id, num_shards);
+    load_rdb_bytes_with_crc(data, db, shard_id, num_shards, true)
+}
+
+/// Like [`load_rdb_bytes`], optionally skipping the CRC64 pass when already
+/// verified during full-sync transfer.
+pub fn load_rdb_bytes_with_crc(
+    data: &[u8],
+    db: &mut crate::shard::ShardDb,
+    shard_id: usize,
+    num_shards: usize,
+    verify_crc: bool,
+) -> std::io::Result<usize> {
+    let loaded = load_rdb_bytes_inner(data, db, shard_id, num_shards, verify_crc);
     // The load's freed buffers would otherwise sit in this thread's
     // allocator cache, counted against maxmemory.
     crate::allocator::flush_thread_cache();
@@ -7743,8 +7755,9 @@ fn load_rdb_bytes_inner(
     db: &mut crate::shard::ShardDb,
     shard_id: usize,
     num_shards: usize,
+    verify_crc: bool,
 ) -> std::io::Result<usize> {
-    use crate::redis_rdb::{FileKind, classify, header_version, load_file};
+    use crate::redis_rdb::{FileKind, classify, header_version, load_file_with_crc};
     if data.is_empty() {
         return Ok(0);
     }
@@ -7759,21 +7772,22 @@ fn load_rdb_bytes_inner(
         ));
     }
     let loaded = match classify(data) {
-        FileKind::Redis => {
-            load_file(data, db, shard_id, num_shards, false).map_err(|e| invalid(e.to_string()))
-        }
-        FileKind::Ambiguous => match load_file(data, db, shard_id, num_shards, true) {
-            Ok(n) => Ok(n),
-            Err(redis_err) => {
-                // Drop whatever the failed attempt loaded.
-                db.flushall();
-                load_legacy_rdb(data, db, shard_id, num_shards).map_err(|legacy_err| {
-                    invalid(format!(
-                        "{redis_err} (and it is not a legacy rudis RDB either: {legacy_err})"
-                    ))
-                })
+        FileKind::Redis => load_file_with_crc(data, db, shard_id, num_shards, false, verify_crc)
+            .map_err(|e| invalid(e.to_string())),
+        FileKind::Ambiguous => {
+            match load_file_with_crc(data, db, shard_id, num_shards, true, verify_crc) {
+                Ok(n) => Ok(n),
+                Err(redis_err) => {
+                    // Drop whatever the failed attempt loaded.
+                    db.flushall();
+                    load_legacy_rdb(data, db, shard_id, num_shards).map_err(|legacy_err| {
+                        invalid(format!(
+                            "{redis_err} (and it is not a legacy rudis RDB either: {legacy_err})"
+                        ))
+                    })
+                }
             }
-        },
+        }
     };
     // The keys bypassed the indexing hooks: index them now that all of
     // them (and every index definition) are in.
