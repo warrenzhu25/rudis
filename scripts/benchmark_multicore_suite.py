@@ -56,7 +56,7 @@ VK = f"Valkey {VK_VER}"
 
 # Disjoint physical cores (CCX 2 & 3) so server cores 0..15 (CCX 0 & 1, SMT siblings 32..47 idle)
 # experience zero SMT or L1/L2/L3 cache interference from memtier_benchmark.
-CLIENT_CPUS = "16-31,48-63"
+CLIENT_CPUS = os.environ.get("CLIENT_CPUS", "16-31,48-63")
 CLIENT_THREADS = 16
 CLIENT_CONNS = 4  # 64 concurrent client connections
 ITERATIONS = int(os.environ.get("BENCH_ITERS", "3"))

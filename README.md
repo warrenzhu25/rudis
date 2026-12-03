@@ -220,14 +220,15 @@ comparison servers are Valkey 9.2.0 and Dragonfly v1.39.
 
 | Dataset | Rudis | Valkey 9.2.0 | Dragonfly v1.39 |
 | :--- | ---: | ---: | ---: |
-| 10,000,000 keys × 32 B | 104 B (0.99 GiB) | **81 B** (0.77 GiB) | 87 B (0.86 GiB) |
-| 1,000,000 keys × 1 KiB | 1,154 B (1.10 GiB) | 1,342 B (1.26 GiB) | **1,114 B** (1.09 GiB) |
+| 10,000,000 keys × 32 B | 95 B (0.90 GiB) | 89 B (0.85 GiB) | **87 B** (0.87 GiB) |
+| 1,000,000 keys × 1 KiB | 1,142 B (1.09 GiB) | 1,346 B (1.27 GiB) | **1,116 B** (1.10 GiB) |
 
-Small values cost Rudis about 23 bytes more per key than Valkey, so small-key datasets need
-about 28% more memory. With 1 KiB values Rudis needs about 14% less than Valkey, whose values
-(1 KiB plus a header) land in jemalloc's 1,280-byte size class, and it comes within 4% of
-Dragonfly. The servers are not filled with `DEBUG POPULATE`, because its values repeat a single
-byte and Dragonfly compresses them.
+Small values cost Rudis about 6 bytes more RSS per key than Valkey (~6%) and 8 bytes more than
+Dragonfly (~9%), while filling 10M keys in 3.7 s vs. 14.3 s for Valkey and 6.1 s for Dragonfly.
+With 1 KiB values Rudis needs about 15% less RSS than Valkey, whose values (1 KiB plus a header)
+land in jemalloc's 1,280-byte size class, and comes within 2.3% of Dragonfly. The servers are
+not filled with `DEBUG POPULATE`, because its values repeat a single byte and Dragonfly
+compresses them.
 
 ```bash
 RUDIS_BIN=target/release/rudis VALKEY_BIN=/path/to/valkey-server \
