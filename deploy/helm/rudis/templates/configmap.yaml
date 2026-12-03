@@ -1,0 +1,44 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rudis.fullname" . }}-config
+  labels:
+    {{- include "rudis.labels" . | nindent 4 }}
+data:
+  rudis.conf: |
+    bind 0.0.0.0
+    port {{ .Values.service.port }}
+    protected-mode {{ ternary "yes" "no" .Values.rudis.protectedMode }}
+    dir /var/lib/rudis
+    appendonly {{ ternary "yes" "no" .Values.rudis.appendonly }}
+    {{- if .Values.rudis.threads }}
+    threads {{ .Values.rudis.threads }}
+    {{- end }}
+    {{- if .Values.rudis.maxmemory }}
+    maxmemory {{ .Values.rudis.maxmemory }}
+    maxmemory-policy {{ .Values.rudis.maxmemoryPolicy }}
+    {{- end }}
+    {{- if eq .Values.mode "cluster" }}
+    cluster-enabled yes
+    cluster-config-file /var/lib/rudis/nodes.conf
+    {{- end }}
+    {{- if .Values.tls.enabled }}
+    tls-port {{ .Values.service.tlsPort }}
+    tls-auth-clients {{ .Values.tls.authClients }}
+    {{- if .Values.tls.existingSecret }}
+    tls-cert-file /etc/rudis/tls/{{ .Values.tls.certFile }}
+    tls-key-file /etc/rudis/tls/{{ .Values.tls.keyFile }}
+    {{- if .Values.tls.caCertFile }}
+    tls-ca-cert-file /etc/rudis/tls/{{ .Values.tls.caCertFile }}
+    {{- end }}
+    {{- end }}
+    {{- if .Values.tls.cluster }}
+    tls-cluster yes
+    {{- end }}
+    {{- if .Values.tls.replication }}
+    tls-replication yes
+    {{- end }}
+    {{- end }}
+    {{- if .Values.rudis.extraConfig }}
+    {{ .Values.rudis.extraConfig | nindent 4 }}
+    {{- end }}

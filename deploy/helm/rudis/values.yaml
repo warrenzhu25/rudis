@@ -1,0 +1,96 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/warrenzhu25/rudis
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Deployment mode: "standalone" or "cluster"
+mode: standalone
+
+service:
+  type: ClusterIP
+  port: 6379
+  tlsPort: 6380
+  clusterBusPort: 16379
+  metricsPort: 9121
+  annotations: {}
+
+rudis:
+  # Number of shard worker threads (defaults to min(available_cores, 8) if unset)
+  threads: ""
+  maxmemory: "3gb"
+  maxmemoryPolicy: "allkeys-lru"
+  appendonly: true
+  protectedMode: false
+  # Additional rudis.conf lines mounted into /etc/rudis/rudis.conf
+  extraConfig: ""
+  # Extra CLI arguments appended to the container args
+  extraArgs: []
+
+tls:
+  enabled: false
+  # Kubernetes TLS Secret containing tls.crt, tls.key (and optionally ca.crt),
+  # e.g. managed by cert-manager. Send SIGHUP to reload certs in place.
+  existingSecret: ""
+  certFile: "tls.crt"
+  keyFile: "tls.key"
+  caCertFile: ""
+  # yes | no | optional
+  authClients: "no"
+  cluster: false
+  replication: false
+
+persistence:
+  enabled: true
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 20Gi
+
+resources:
+  requests:
+    cpu: "2"
+    memory: "2Gi"
+  limits:
+    cpu: "4"
+    memory: "4Gi"
+
+terminationGracePeriodSeconds: 60
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: false
+    interval: 15s
+    scrapeTimeout: 10s
+    labels: {}
+  prometheusRule:
+    enabled: false
+    labels: {}
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
