@@ -1247,7 +1247,7 @@ fn test_rdb_spool_writes_the_rdb_to_a_file() {
                 rdb,
                 "mark={with_mark} cut={cut}"
             );
-            let loaded = spool.finish().unwrap();
+            let (loaded, _crc_ok) = spool.finish().unwrap();
             assert_eq!(&loaded[..], &rdb[..]);
             assert_eq!(
                 std::fs::read_dir(&dir).unwrap().count(),

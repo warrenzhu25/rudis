@@ -267,80 +267,181 @@ pub(super) async fn stream_full_sync(
     if let Err(e) = writer.write_all(out).await.0 {
         return Err(broke_off(e.to_string()));
     }
-    // 3. Each shard's part, a step at a time.
-    // The buffer of the last piece sent, handed back with the next step
-    // (see `AofImage::give_buffer`); a shard's last one goes to the next
-    // shard, so no piece is freed on this thread mid-transfer. Counted
-    // apart from maxmemory while here, like the images' own buffers.
-    let mut recycle: Option<Vec<u8>> = None;
-    // The share of the piece last sent (its buffer is `recycle`, then back
-    // in its shard's image): replaced only once the next piece's share is
-    // held, so the count never drops below what is out of the images.
+    // 3. Serialize all shards in parallel and pipeline with CRC64 + TCP send.
+    // Every chunk starts with its own SELECTDB (see `AofImage::step`), so
+    // pieces from different shards can be interleaved in any order as valid
+    // standard Redis RDB. At most one piece (~1 MiB) per shard is in flight,
+    // and recycled buffers stay counted in `SYNC_IMAGE_BYTES` so maxmemory
+    // never over-counts them.
+    let mut recycles: Vec<Vec<u8>> = Vec::with_capacity(router.num_shards);
+    let mut recycles_held = crate::shard::SyncImageHeld::default();
+    let update_recycles_held = |recycles: &[Vec<u8>], held: &mut crate::shard::SyncImageHeld| {
+        let cap: i64 = recycles.iter().map(|b| b.capacity() as i64).sum();
+        held.set(cap);
+    };
     let mut in_flight = crate::shard::SyncImageHeld::default();
-    for sid in 0..router.num_shards {
-        loop {
-            // `in_flight` keeps counting the piece handed back until the
-            // step returns, by when its shard counts it as its spare: zeroed
-            // first, the buffer counted as data in between (~1.25 MB too
-            // much, enough to evict near maxmemory).
-            let step = if sid == router.shard_id {
-                let step =
-                    crate::shard::sync_image_step_published(router, client_id, recycle.take());
-                crate::mailbox::yield_now().await;
-                step
+
+    let mut pending: Vec<Option<flume::Receiver<Result<crate::shard::SyncPiece, String>>>> =
+        (0..router.num_shards).map(|_| None).collect();
+    let mut remote_active = 0usize;
+    for (sid, slot) in pending.iter_mut().enumerate() {
+        if sid == router.shard_id {
+            continue;
+        }
+        let (tx, rx) = flume::bounded(1);
+        if router.senders[sid]
+            .send(crate::shard::ShardMessage::SyncImageStep {
+                replica: client_id,
+                recycle: None,
+                responder: tx,
+            })
+            .is_err()
+        {
+            return Err(broke_off(format!("shard {sid} is not reachable")));
+        }
+        *slot = Some(rx);
+        remote_active += 1;
+    }
+
+    let mut local_done = false;
+    let mut rr_cursor = 0usize;
+    while !local_done || remote_active > 0 {
+        // Prefer any remote shard whose piece is already ready so serialization
+        // across all shards overlaps with CRC64 + TCP write_all.
+        let mut ready_sid = None;
+        let mut ready_res = None;
+        for offset in 0..router.num_shards {
+            let sid = (rr_cursor + offset) % router.num_shards;
+            if let Some(rx) = pending[sid].as_ref() {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        ready_sid = Some(sid);
+                        ready_res = Some(res);
+                        rr_cursor = (sid + 1) % router.num_shards;
+                        break;
+                    }
+                    Err(flume::TryRecvError::Empty) => {}
+                    Err(flume::TryRecvError::Disconnected) => {
+                        ready_sid = Some(sid);
+                        ready_res = Some(Err(format!("shard {sid} did not return its data")));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let (piece, held) = if let (Some(sid), Some(step)) = (ready_sid, ready_res) {
+            pending[sid] = None;
+            let (piece, done, held) = match step {
+                Ok(step) => step,
+                Err(e) => return Err(broke_off(format!("shard {sid}: {e}"))),
+            };
+            if done {
+                remote_active -= 1;
             } else {
+                // Immediately dispatch the next step to this shard BEFORE
+                // computing CRC64 + TCP write_all so serialization overlaps
+                // with network I/O.
+                let buf = recycles.pop();
+                update_recycles_held(&recycles, &mut recycles_held);
                 let (tx, rx) = flume::bounded(1);
                 if router.senders[sid]
                     .send(crate::shard::ShardMessage::SyncImageStep {
                         replica: client_id,
-                        recycle: recycle.take(),
+                        recycle: buf,
                         responder: tx,
                     })
                     .is_err()
                 {
                     return Err(broke_off(format!("shard {sid} is not reachable")));
                 }
-                rx.recv_async()
-                    .await
-                    .unwrap_or_else(|_| Err(format!("shard {sid} did not return its data")))
+                pending[sid] = Some(rx);
+            }
+            (piece, held)
+        } else if !local_done {
+            let buf = recycles.pop();
+            update_recycles_held(&recycles, &mut recycles_held);
+            let step = crate::shard::sync_image_step_published(router, client_id, buf);
+            crate::mailbox::yield_now().await;
+            let (piece, done, held) = match step {
+                Ok(step) => step,
+                Err(e) => return Err(broke_off(format!("shard {}: {e}", router.shard_id))),
             };
+            if done {
+                local_done = true;
+            }
+            (piece, held)
+        } else {
+            // Local shard is done and no remote shard had a piece ready yet:
+            // await the next active remote shard in round-robin order.
+            let sid = (0..router.num_shards)
+                .map(|o| (rr_cursor + o) % router.num_shards)
+                .find(|&s| pending[s].is_some())
+                .expect("remote_active > 0");
+            rr_cursor = (sid + 1) % router.num_shards;
+            let rx = pending[sid].take().expect("checked above");
+            let step = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err(format!("shard {sid} did not return its data")));
             let (piece, done, held) = match step {
                 Ok(step) => step,
                 Err(e) => return Err(broke_off(format!("shard {sid}: {e}"))),
             };
-            in_flight = held;
-            if !piece.is_empty() {
-                crc = crate::table::crc64_update(crc, &piece);
-                let (res, sent) = writer.write_all(piece).await;
-                if let Err(e) = res {
-                    return Err(broke_off(e.to_string()));
-                }
-                recycle = Some(sent);
-            }
-            if gone(&rep) {
-                if rep.is_overflowed() {
-                    replica_output_limit_reached(client_id, name);
-                }
-                if dual {
-                    hub.withdraw_rdb_claim(client_id);
-                    rep.disconnect();
-                }
-                hub.unregister_replica(client_id);
-                return Err(None);
-            }
-            // `rdb-key-save-delay`, as for SAVE/BGSAVE: lets tests act
-            // (kill the link, read INFO) while a full sync runs.
-            crate::aof::rewrite_key_save_delay().await;
             if done {
-                break;
+                remote_active -= 1;
+            } else {
+                let buf = recycles.pop();
+                update_recycles_held(&recycles, &mut recycles_held);
+                let (tx, rx) = flume::bounded(1);
+                if router.senders[sid]
+                    .send(crate::shard::ShardMessage::SyncImageStep {
+                        replica: client_id,
+                        recycle: buf,
+                        responder: tx,
+                    })
+                    .is_err()
+                {
+                    return Err(broke_off(format!("shard {sid} is not reachable")));
+                }
+                pending[sid] = Some(rx);
+            }
+            (piece, held)
+        };
+
+        in_flight = held;
+        if !piece.is_empty() {
+            crc = crate::table::crc64_update(crc, &piece);
+            let (res, sent) = writer.write_all(piece).await;
+            if let Err(e) = res {
+                return Err(broke_off(e.to_string()));
+            }
+            if recycles.len() < router.num_shards {
+                recycles.push(sent);
+                update_recycles_held(&recycles, &mut recycles_held);
             }
         }
+        if gone(&rep) {
+            if rep.is_overflowed() {
+                replica_output_limit_reached(client_id, name);
+            }
+            if dual {
+                hub.withdraw_rdb_claim(client_id);
+                rep.disconnect();
+            }
+            hub.unregister_replica(client_id);
+            return Err(None);
+        }
+        // `rdb-key-save-delay`, as for SAVE/BGSAVE: lets tests act
+        // (kill the link, read INFO) while a full sync runs.
+        crate::aof::rewrite_key_save_delay().await;
     }
     guard.armed = false;
     drop(guard);
-    // The last buffer is freed here, on this thread: recalibrate, so the
+    // The last buffers are freed here, on this thread: recalibrate, so the
     // per-thread memory counts eviction reads are right again at once.
-    drop(recycle);
+    drop(recycles);
+    recycles_held.set(0);
     in_flight.set(0);
     if crate::tiering::sole_server_in_process()
         && let Some(global) = crate::allocator::global_allocated()

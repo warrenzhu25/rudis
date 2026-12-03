@@ -2441,11 +2441,18 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                     ShardMessage::RestoreRdbChunk {
                         data,
                         aof_dir,
+                        crc_verified,
                         responder,
                     } => {
                         let mut db = cross_shard_db.borrow_mut();
                         let aof = aof_dir.as_deref().zip(cross_shard_aof.as_ref());
-                        let _ = responder.send(db.load_full_sync_rdb(&data, shard_id, num_shards, aof));
+                        let _ = responder.send(db.load_full_sync_rdb(
+                            &data,
+                            shard_id,
+                            num_shards,
+                            aof,
+                            crc_verified,
+                        ));
                     }
                     ShardMessage::AsmDumpStart {
                         task,

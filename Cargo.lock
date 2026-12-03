@@ -990,6 +990,7 @@ dependencies = [
  "hashbrown",
  "io-uring",
  "libc",
+ "memchr",
  "mlua",
  "monoio",
  "parking_lot",

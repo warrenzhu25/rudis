@@ -5565,14 +5565,27 @@ impl Router {
     /// shard fails to load it, every shard is left empty and the error is
     /// returned, so nothing half loaded is served as in sync.
     pub async fn restore_rdb_bytes(&self, data: Bytes) -> Result<(), String> {
-        match self.load_full_sync_rdb_on_all_shards(data).await {
+        self.restore_rdb_bytes_verified(data, false).await
+    }
+
+    pub async fn restore_rdb_bytes_verified(
+        &self,
+        data: Bytes,
+        crc_verified: bool,
+    ) -> Result<(), String> {
+        match self
+            .load_full_sync_rdb_on_all_shards(data, crc_verified)
+            .await
+        {
             Ok(loaded) => {
                 crate::server::set_rdb_last_load_keys_loaded(self.base_port, loaded);
                 Ok(())
             }
             Err(e) => {
                 // Shards that did load drop their part too.
-                let _ = self.load_full_sync_rdb_on_all_shards(Bytes::new()).await;
+                let _ = self
+                    .load_full_sync_rdb_on_all_shards(Bytes::new(), false)
+                    .await;
                 Err(e)
             }
         }
@@ -5597,6 +5610,14 @@ impl Router {
     /// its old dataset. Each shard swaps on its own thread, so for a moment
     /// some shards serve the new dataset and others the old one.
     pub async fn restore_rdb_bytes_async(&self, data: Bytes) -> Result<(), String> {
+        self.restore_rdb_bytes_async_verified(data, false).await
+    }
+
+    pub async fn restore_rdb_bytes_async_verified(
+        &self,
+        data: Bytes,
+        crc_verified: bool,
+    ) -> Result<(), String> {
         let aof_dir = self.aof().as_ref().map(|_| self.db_dir.clone());
         let mut jobs = Vec::new();
         let mut local_job = None;
@@ -5607,6 +5628,7 @@ impl Router {
             let job = crate::shard::AsyncLoad {
                 data: data.clone(),
                 aof_dir: aof_dir.clone(),
+                crc_verified,
                 loaded: loaded_tx,
                 commit: commit_rx,
                 done: done_tx,
@@ -5667,7 +5689,9 @@ impl Router {
         if let Err(e) = swapped {
             // Some shards may have swapped: drop every part, as a failed
             // blocking load does.
-            let _ = self.load_full_sync_rdb_on_all_shards(Bytes::new()).await;
+            let _ = self
+                .load_full_sync_rdb_on_all_shards(Bytes::new(), false)
+                .await;
             return Err(e);
         }
         crate::server::set_rdb_last_load_keys_loaded(self.base_port, loaded);
@@ -5697,7 +5721,11 @@ impl Router {
         }
     }
 
-    async fn load_full_sync_rdb_on_all_shards(&self, data: Bytes) -> Result<u64, String> {
+    async fn load_full_sync_rdb_on_all_shards(
+        &self,
+        data: Bytes,
+        crc_verified: bool,
+    ) -> Result<u64, String> {
         let aof_dir = self.aof().as_ref().map(|_| self.db_dir.clone());
         self.forget_global_search_indices();
         let mut responders = Vec::new();
@@ -5708,6 +5736,7 @@ impl Router {
                     .send(ShardMessage::RestoreRdbChunk {
                         data: data.clone(),
                         aof_dir: aof_dir.clone(),
+                        crc_verified,
                         responder: tx,
                     })
                     .map_err(|_| format!("shard {sid} is gone"))?;
@@ -5721,6 +5750,7 @@ impl Router {
             self.shard_id,
             self.num_shards,
             local_aof,
+            crc_verified,
         );
         for rx in responders {
             let shard_result = rx

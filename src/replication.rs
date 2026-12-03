@@ -4702,7 +4702,7 @@ fn take_repl_line(buf: &mut bytes::BytesMut) -> Result<Option<bytes::BytesMut>, 
 }
 
 /// How a full-sync RDB is delimited.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum RdbLen {
     /// `$<len>`: exactly this many bytes.
     Bytes(usize),
@@ -4743,10 +4743,7 @@ fn take_rdb_header(buf: &mut bytes::BytesMut) -> Result<Option<RdbLen>, ()> {
 /// two reads, so the search restarts up to 39 bytes back).
 fn find_rdb_eof_mark(buf: &[u8], mark: &[u8; RDB_EOF_MARK_LEN], from: usize) -> Option<usize> {
     let start = from.saturating_sub(RDB_EOF_MARK_LEN - 1);
-    buf.get(start..)?
-        .windows(RDB_EOF_MARK_LEN)
-        .position(|w| w == mark)
-        .map(|p| start + p)
+    memchr::memmem::find(buf.get(start..)?, mark).map(|p| start + p)
 }
 
 /// Receives a full sync's RDB into a file in the data dir, then maps it
@@ -4761,6 +4758,12 @@ struct RdbSpool {
     /// For `$EOF:` transfers: the last bytes seen, held back in case they
     /// start the mark.
     carry: Vec<u8>,
+    /// Incremental CRC64 over all bytes written except the trailing 8 bytes
+    /// (held in `tail[..tail_len]`), computed while streaming so shards skip
+    /// redundant per-shard CRC64 passes during load.
+    crc: u64,
+    tail: [u8; 8],
+    tail_len: usize,
 }
 
 impl RdbSpool {
@@ -4790,46 +4793,149 @@ impl RdbSpool {
             header,
             written: 0,
             carry: Vec::new(),
+            crc: 0,
+            tail: [0u8; 8],
+            tail_len: 0,
         })
+    }
+
+    fn write_rdb_bytes(&mut self, slice: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        if slice.is_empty() {
+            return Ok(());
+        }
+        self.file.write_all(slice)?;
+        self.written += slice.len();
+        if self.tail_len + slice.len() <= 8 {
+            self.tail[self.tail_len..self.tail_len + slice.len()].copy_from_slice(slice);
+            self.tail_len += slice.len();
+        } else if slice.len() >= 8 {
+            if self.tail_len > 0 {
+                self.crc = crate::table::crc64_update(self.crc, &self.tail[..self.tail_len]);
+            }
+            let body = slice.len() - 8;
+            if body > 0 {
+                self.crc = crate::table::crc64_update(self.crc, &slice[..body]);
+            }
+            self.tail.copy_from_slice(&slice[body..]);
+            self.tail_len = 8;
+        } else {
+            let flush = self.tail_len + slice.len() - 8;
+            self.crc = crate::table::crc64_update(self.crc, &self.tail[..flush]);
+            let rem = self.tail_len - flush;
+            self.tail.copy_within(flush..self.tail_len, 0);
+            self.tail[rem..8].copy_from_slice(slice);
+            self.tail_len = 8;
+        }
+        Ok(())
     }
 
     /// Moves the RDB's bytes from `buf` to the file, leaving whatever follows
     /// the RDB (the replication stream) in `buf`. True once the RDB is all
     /// written.
     fn feed(&mut self, buf: &mut bytes::BytesMut) -> std::io::Result<bool> {
-        use std::io::Write;
-        match &self.header {
+        if buf.is_empty() {
+            return Ok(matches!(self.header, RdbLen::Bytes(0)));
+        }
+        let chunk = buf.split();
+        if let Some(tail) = self.feed_slice(&chunk)? {
+            buf.extend_from_slice(tail);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Feeds a raw received slice into the spool without intermediate buffer
+    /// allocation or copies. Returns `Ok(Some(tail))` with any post-RDB stream
+    /// bytes once the RDB transfer completes, or `Ok(None)` if more bytes are
+    /// needed.
+    fn feed_slice<'a>(&mut self, data: &'a [u8]) -> std::io::Result<Option<&'a [u8]>> {
+        match self.header {
             RdbLen::Bytes(n) => {
-                let take = (n - self.written).min(buf.len());
-                self.file.write_all(&buf.split_to(take))?;
-                self.written += take;
-                Ok(self.written == *n)
+                let take = (n - self.written).min(data.len());
+                self.write_rdb_bytes(&data[..take])?;
+                if self.written == n {
+                    Ok(Some(&data[take..]))
+                } else {
+                    Ok(None)
+                }
             }
             RdbLen::Mark(mark) => {
-                let mut seen = std::mem::take(&mut self.carry);
-                seen.extend_from_slice(&buf.split());
-                if let Some(end) = find_rdb_eof_mark(&seen, mark, 0) {
-                    self.file.write_all(&seen[..end])?;
-                    self.written += end;
-                    buf.extend_from_slice(&seen[end + RDB_EOF_MARK_LEN..]);
-                    return Ok(true);
+                let mark = &mark;
+                let carry_len = self.carry.len();
+                // 1. Check for a mark spanning the carry/data boundary using a
+                // small stack buffer (at most 39 + 40 = 79 bytes).
+                if carry_len > 0 {
+                    let take = data.len().min(RDB_EOF_MARK_LEN);
+                    let mut edge = [0u8; RDB_EOF_MARK_LEN * 2];
+                    edge[..carry_len].copy_from_slice(&self.carry);
+                    edge[carry_len..carry_len + take].copy_from_slice(&data[..take]);
+                    let edge_len = carry_len + take;
+                    if let Some(end) = find_rdb_eof_mark(&edge[..edge_len], mark, 0) {
+                        self.write_rdb_bytes(&edge[..end])?;
+                        self.carry.clear();
+                        let consumed_from_data = end + RDB_EOF_MARK_LEN - carry_len;
+                        return Ok(Some(&data[consumed_from_data..]));
+                    }
                 }
-                let keep = seen.len().min(RDB_EOF_MARK_LEN - 1);
-                let cut = seen.len() - keep;
-                self.file.write_all(&seen[..cut])?;
-                self.written += cut;
-                self.carry = seen[cut..].to_vec();
-                Ok(false)
+                // 2. Scan `data` directly in-place (zero allocation, zero copy).
+                if let Some(end) = find_rdb_eof_mark(data, mark, 0) {
+                    if carry_len > 0 {
+                        let prev = std::mem::take(&mut self.carry);
+                        self.write_rdb_bytes(&prev)?;
+                    }
+                    self.write_rdb_bytes(&data[..end])?;
+                    return Ok(Some(&data[end + RDB_EOF_MARK_LEN..]));
+                }
+                // 3. No mark yet: flush everything except the last
+                // `RDB_EOF_MARK_LEN - 1` bytes kept in `self.carry`.
+                let total = carry_len + data.len();
+                let keep = total.min(RDB_EOF_MARK_LEN - 1);
+                let cut = total - keep;
+                if cut <= carry_len {
+                    if cut > 0 {
+                        let mut head = [0u8; RDB_EOF_MARK_LEN];
+                        head[..cut].copy_from_slice(&self.carry[..cut]);
+                        self.carry.drain(..cut);
+                        self.write_rdb_bytes(&head[..cut])?;
+                    }
+                    self.carry.extend_from_slice(data);
+                } else {
+                    if carry_len > 0 {
+                        let prev = std::mem::take(&mut self.carry);
+                        self.write_rdb_bytes(&prev)?;
+                    }
+                    let data_cut = cut - carry_len;
+                    self.write_rdb_bytes(&data[..data_cut])?;
+                    self.carry.extend_from_slice(&data[data_cut..]);
+                }
+                Ok(None)
             }
         }
     }
 
-    /// The received RDB, mapped. The file is unlinked right away: the
-    /// mapping keeps it until the load is done.
-    fn finish(self) -> std::io::Result<bytes::Bytes> {
+    /// The received RDB, mapped, plus whether its RDB v5+ CRC64 checksum was
+    /// verified incrementally during transfer. The file is unlinked right away:
+    /// the mapping keeps it until the load is done.
+    fn finish(self) -> std::io::Result<(bytes::Bytes, bool)> {
         let map = crate::aof::MappedFile::open(&self.path);
         let _ = std::fs::remove_file(&self.path);
-        Ok(bytes::Bytes::from_owner(map?))
+        let bytes = bytes::Bytes::from_owner(map?);
+        let mut crc_verified = false;
+        if bytes.len() >= 18
+            && bytes.starts_with(b"REDIS")
+            && crate::redis_rdb::header_version(&bytes).is_ok_and(|v| v >= 5)
+            && self.tail_len == 8
+        {
+            let expected = u64::from_le_bytes(self.tail);
+            if expected == 0 || expected == self.crc {
+                crc_verified = true;
+            }
+            // On mismatch, leave `crc_verified = false` so the normal load
+            // path reports the exact RDB CRC error (and handles any legacy
+            // fallback identically).
+        }
+        Ok((bytes, crc_verified))
     }
 }
 
@@ -5132,6 +5238,7 @@ struct DualChannelSync {
     buffered: bytes::BytesMut,
     rdb: bytes::Bytes,
     rdb_len: u64,
+    rdb_crc_verified: bool,
     replid: String,
     offset: u64,
 }
@@ -5246,7 +5353,7 @@ async fn dual_channel_sync(
         let written = spool.written as u64;
         spool
             .finish()
-            .map(|b| (b, written))
+            .map(|(b, crc_ok)| (b, written, crc_ok))
             .map_err(|e| format!("mapping the temp file: {e}"))
     };
     let (received, stream_res) = read_stream_while(
@@ -5256,13 +5363,15 @@ async fn dual_channel_sync(
         receive,
     )
     .await;
-    let (rdb_bytes, rdb_len) = received.map_err(|e| format!("RDB channel: {e}"))?;
+    let (rdb_bytes, rdb_len, rdb_crc_verified) =
+        received.map_err(|e| format!("RDB channel: {e}"))?;
     stream_res.map_err(|e| format!("main channel: {e}"))?;
     Ok(DualChannelSync {
         main,
         buffered,
         rdb: rdb_bytes,
         rdb_len,
+        rdb_crc_verified,
         replid,
         offset,
     })
@@ -5665,12 +5774,12 @@ async fn run_replica_worker(
             // while the RDB loads (dual-channel), not left to our master.
             let mut dual_stream = false;
             let mut receiving = None;
-            let (rdb_bytes, rdb_len) = if let Some(d) = dual.take() {
+            let (rdb_bytes, rdb_len, rdb_crc_verified) = if let Some(d) = dual.take() {
                 stream = d.main;
                 *hub.sync_conn.lock() = Some(std::os::unix::io::AsRawFd::as_raw_fd(&stream));
                 buf = d.buffered;
                 dual_stream = true;
-                (d.rdb, d.rdb_len)
+                (d.rdb, d.rdb_len, d.rdb_crc_verified)
             } else {
                 receiving = (async_loading.is_none() && loading_while_receiving())
                     .then(|| LoadingGuard::new(&hub));
@@ -5734,26 +5843,35 @@ async fn run_replica_worker(
                         continue 'reconnect_loop;
                     }
                 };
-                let received = loop {
-                    match spool.feed(&mut buf) {
-                        Ok(true) => break Ok(()),
-                        Ok(false) => {}
-                        Err(e) => break Err(format!("writing the temp file: {e}")),
-                    }
-                    let res = read_from_master(&mut stream, &mut read_buf).await;
-                    match res {
-                        Ok(0) | Err(_) => {
-                            if is_timeout(&res) {
-                                log_bulk_timeout();
+                let mut rdb_read_buf = vec![0u8; 1 << 20];
+                let received = match spool.feed(&mut buf) {
+                    Ok(true) => Ok(()),
+                    Err(e) => Err(format!("writing the temp file: {e}")),
+                    Ok(false) => loop {
+                        let res = read_from_master(&mut stream, &mut rdb_read_buf).await;
+                        match res {
+                            Ok(0) | Err(_) => {
+                                if is_timeout(&res) {
+                                    log_bulk_timeout();
+                                }
+                                break Err("connection lost".to_string());
                             }
-                            break Err("connection lost".to_string());
+                            Ok(n) => {
+                                hub.last_master_io_secs
+                                    .store(unix_secs(), Ordering::Relaxed);
+                                match spool.feed_slice(&rdb_read_buf[..n]) {
+                                    Ok(Some(tail)) => {
+                                        if !tail.is_empty() {
+                                            buf.extend_from_slice(tail);
+                                        }
+                                        break Ok(());
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => break Err(format!("writing the temp file: {e}")),
+                                }
+                            }
                         }
-                        Ok(n) => {
-                            hub.last_master_io_secs
-                                .store(unix_secs(), Ordering::Relaxed);
-                            buf.extend_from_slice(&read_buf[..n]);
-                        }
-                    }
+                    },
                 };
                 let rdb_len = spool.written as u64;
                 let rdb_bytes = received.and_then(|()| {
@@ -5761,7 +5879,7 @@ async fn run_replica_worker(
                         .finish()
                         .map_err(|e| format!("mapping the temp file: {e}"))
                 });
-                let rdb_bytes = match rdb_bytes {
+                let (rdb_bytes, rdb_crc_verified) = match rdb_bytes {
                     Ok(b) => b,
                     Err(e) => {
                         crate::log_warning!("I/O error trying to sync with MASTER: {}", e);
@@ -5779,7 +5897,7 @@ async fn run_replica_worker(
                         continue 'reconnect_loop;
                     }
                 };
-                (rdb_bytes, rdb_len)
+                (rdb_bytes, rdb_len, rdb_crc_verified)
             };
             crate::log_notice!(
                 "MASTER <-> REPLICA sync: received {} bytes from master to disk",
@@ -5811,7 +5929,9 @@ async fn run_replica_worker(
                     })
                     .flatten();
                 let loaded = if async_loading.is_some() {
-                    router.restore_rdb_bytes_async(rdb_bytes).await
+                    router
+                        .restore_rdb_bytes_async_verified(rdb_bytes, rdb_crc_verified)
+                        .await
                 } else {
                     // The old dataset goes first, a piece at a time between
                     // clients (who get -LOADING), or in the background
@@ -5823,9 +5943,13 @@ async fn run_replica_worker(
                     // into a fresh one and swapping it in is the same as
                     // loading in place. Legacy-encoded files load blocking.
                     if crate::router::Router::can_load_async(&rdb_bytes) {
-                        router.restore_rdb_bytes_async(rdb_bytes).await
+                        router
+                            .restore_rdb_bytes_async_verified(rdb_bytes, rdb_crc_verified)
+                            .await
                     } else {
-                        router.restore_rdb_bytes(rdb_bytes).await
+                        router
+                            .restore_rdb_bytes_verified(rdb_bytes, rdb_crc_verified)
+                            .await
                     }
                 };
                 if let Some(side) = side {

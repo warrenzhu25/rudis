@@ -4426,7 +4426,7 @@ fn test_full_sync_load_replaces_dataset_or_leaves_it_empty() {
     // It reports the keys it loaded (INFO rdb_last_load_keys_loaded).
     assert_eq!(
         replica
-            .load_full_sync_rdb(&body(&chunk), 0, 1, None)
+            .load_full_sync_rdb(&body(&chunk), 0, 1, None, false)
             .unwrap(),
         1
     );
@@ -4436,7 +4436,7 @@ fn test_full_sync_load_replaces_dataset_or_leaves_it_empty() {
 
     // Valid checksum, but the record is cut short.
     let cut = body(&chunk[..chunk.len() - 1]);
-    assert!(replica.load_full_sync_rdb(&cut, 0, 1, None).is_err());
+    assert!(replica.load_full_sync_rdb(&cut, 0, 1, None, false).is_err());
     assert_eq!(replica.dbsize(), 0);
 }
 
