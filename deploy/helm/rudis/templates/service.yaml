@@ -16,7 +16,7 @@ spec:
       port: {{ .Values.service.tlsPort }}
       targetPort: tls
     {{- end }}
-    {{- if eq .Values.mode "cluster" }}
+    {{- if or (eq .Values.mode "cluster") (eq .Values.mode "ha") }}
     - name: cluster-bus
       port: {{ .Values.service.clusterBusPort }}
       targetPort: cluster-bus

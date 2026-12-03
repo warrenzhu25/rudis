@@ -18,9 +18,12 @@ data:
     maxmemory {{ .Values.rudis.maxmemory }}
     maxmemory-policy {{ .Values.rudis.maxmemoryPolicy }}
     {{- end }}
-    {{- if eq .Values.mode "cluster" }}
+    {{- if or (eq .Values.mode "cluster") (eq .Values.mode "ha") }}
     cluster-enabled yes
     cluster-config-file /var/lib/rudis/nodes.conf
+    {{- end }}
+    {{- if eq .Values.mode "ha" }}
+    cluster-replica-votes yes
     {{- end }}
     {{- if .Values.tls.enabled }}
     tls-port {{ .Values.service.tlsPort }}

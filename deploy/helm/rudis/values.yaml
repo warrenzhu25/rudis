@@ -9,7 +9,7 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
-# Deployment mode: "standalone" or "cluster"
+# Deployment mode: "standalone", "ha" (1M+2R built-in failover + Sentinel API), or "cluster"
 mode: standalone
 
 service:

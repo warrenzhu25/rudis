@@ -52,7 +52,7 @@ spec:
             - name: tls
               containerPort: {{ .Values.service.tlsPort }}
             {{- end }}
-            {{- if eq .Values.mode "cluster" }}
+            {{- if or (eq .Values.mode "cluster") (eq .Values.mode "ha") }}
             - name: cluster-bus
               containerPort: {{ .Values.service.clusterBusPort }}
             {{- end }}
