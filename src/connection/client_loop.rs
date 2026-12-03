@@ -2174,7 +2174,10 @@ pub(crate) async fn run_pubsub_loop<T: crate::transport::ClientTransport>(
 }
 
 /// A query buffer at least this large is dropped once drained.
-pub(crate) const QUERY_BUF_KEEP_BYTES: usize = 1 << 20;
+/// Kept at 512 KiB (4x the default 128 KiB ConnScratch buffer) so a 2 MiB
+/// BytesMut split by a ~1 MiB command (leaving ~980 KiB capacity) is still
+/// released instead of pinning the 2 MiB backing allocation.
+pub(crate) const QUERY_BUF_KEEP_BYTES: usize = 512 * 1024;
 
 /// Swaps a drained query buffer that grew past [`QUERY_BUF_KEEP_BYTES`]
 /// (one big command: a 5 MB argument grew it to ~8 MB) for a fresh one.
