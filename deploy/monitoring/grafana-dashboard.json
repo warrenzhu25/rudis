@@ -1,0 +1,201 @@
+{
+  "title": "Rudis Overview",
+  "uid": "rudis-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "refresh": "10s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": { "text": "Prometheus", "value": "Prometheus" }
+      },
+      {
+        "name": "instance",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "${datasource}" },
+        "query": "label_values(rudis_used_memory_bytes, instance)",
+        "includeAll": true,
+        "multi": true,
+        "refresh": 2
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Throughput (commands/sec)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "ops" } },
+      "targets": [
+        {
+          "expr": "sum by (instance) (rate(rudis_commands_processed_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Command Latency (p50 / p95 / p99)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(rudis_command_latency_seconds_bucket{instance=~\"$instance\"}[1m])))",
+          "legendFormat": "p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(rudis_command_latency_seconds_bucket{instance=~\"$instance\"}[1m])))",
+          "legendFormat": "p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(rudis_command_latency_seconds_bucket{instance=~\"$instance\"}[1m])))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Memory (Used vs RSS vs Maxmemory)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "bytes" } },
+      "targets": [
+        {
+          "expr": "rudis_used_memory_bytes{instance=~\"$instance\"}",
+          "legendFormat": "used {{instance}}"
+        },
+        {
+          "expr": "rudis_process_resident_memory_bytes{instance=~\"$instance\"}",
+          "legendFormat": "rss {{instance}}"
+        },
+        {
+          "expr": "rudis_max_memory_bytes{instance=~\"$instance\"} > 0",
+          "legendFormat": "maxmemory {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Connected Clients vs Maxclients",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "rudis_connected_clients{instance=~\"$instance\"}",
+          "legendFormat": "connected {{instance}}"
+        },
+        {
+          "expr": "rudis_max_clients{instance=~\"$instance\"}",
+          "legendFormat": "maxclients {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Per-Shard Memory Balance",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "bytes" } },
+      "targets": [
+        {
+          "expr": "rudis_shard_used_memory_bytes{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} shard {{shard}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Per-Shard Key Count",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "rudis_shard_keys{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} shard {{shard}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Top Commands (ops/sec)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "ops" } },
+      "targets": [
+        {
+          "expr": "topk(10, sum by (cmd) (rate(rudis_command_calls_total{instance=~\"$instance\"}[1m])))",
+          "legendFormat": "{{cmd}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Errors, Evictions & Expirations (/sec)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "sum by (error) (rate(rudis_errors_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "err:{{error}}"
+        },
+        {
+          "expr": "sum (rate(rudis_evicted_keys_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "evicted/s"
+        },
+        {
+          "expr": "sum (rate(rudis_expired_keys_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "expired/s"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Cross-Shard Mailbox Overflows & Isolated Panics",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 32 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "rate(rudis_mailbox_overflows_total{instance=~\"$instance\"}[5m])",
+          "legendFormat": "mailbox overflows/s {{instance}}"
+        },
+        {
+          "expr": "increase(rudis_isolated_panics_total{instance=~\"$instance\"}[5m])",
+          "legendFormat": "isolated panics (5m) {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Cached Lua Scripts & Tiered Keys",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 32 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "rudis_cached_scripts{instance=~\"$instance\"}",
+          "legendFormat": "cached scripts {{instance}}"
+        },
+        {
+          "expr": "rudis_tiered_keys{instance=~\"$instance\"}",
+          "legendFormat": "tiered keys {{instance}}"
+        }
+      ]
+    }
+  ]
+}
