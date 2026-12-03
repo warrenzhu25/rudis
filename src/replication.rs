@@ -4750,9 +4750,27 @@ fn find_rdb_eof_mark(buf: &[u8], mark: &[u8; RDB_EOF_MARK_LEN], from: usize) -> 
 /// for loading, as Redis replicas do by default (`repl-diskless-load
 /// disabled`). Holding it in memory meant a replica needed the dataset
 /// twice over during a full sync (the RDB, then what it loads into).
+/// Whether full-sync RDB spooling should stay entirely in memory (zero temp
+/// file / zero disk I/O): active when `repl-diskless-load` is enabled and no
+/// tight `maxmemory` cap is configured (otherwise the temp-file mmap keeps the
+/// RDB outside allocator accounting).
+fn diskless_memory_spool(port: u16) -> bool {
+    REPL_DISKLESS_LOAD.load(Ordering::Relaxed) != 0 && crate::tiering::get_max_memory(port) == 0
+}
+
+enum SpoolSink {
+    File {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    },
+    Memory(Vec<u8>),
+}
+
+/// Receives a full sync's RDB into a temp file (default, `repl-diskless-load
+/// disabled`) or directly in memory (`repl-diskless-load` enabled), computing
+/// its CRC64 incrementally while streaming.
 struct RdbSpool {
-    file: std::fs::File,
-    path: std::path::PathBuf,
+    sink: SpoolSink,
     header: RdbLen,
     written: usize,
     /// For `$EOF:` transfers: the last bytes seen, held back in case they
@@ -4767,6 +4785,33 @@ struct RdbSpool {
 }
 
 impl RdbSpool {
+    /// Picks in-memory diskless spooling when `repl-diskless-load` is on (and
+    /// `maxmemory` is unset), otherwise creates a temp file in `dir`.
+    fn create_for_sync(dir: &std::path::Path, port: u16, header: RdbLen) -> std::io::Result<Self> {
+        if diskless_memory_spool(port) {
+            Ok(Self::in_memory(header))
+        } else {
+            Self::create(dir, port, header)
+        }
+    }
+
+    /// An in-memory spool (zero disk I/O) for `repl-diskless-load` modes.
+    fn in_memory(header: RdbLen) -> Self {
+        let cap = match header {
+            RdbLen::Bytes(n) => n.min(64 << 20),
+            RdbLen::Mark(_) => 1 << 20,
+        };
+        RdbSpool {
+            sink: SpoolSink::Memory(Vec::with_capacity(cap)),
+            header,
+            written: 0,
+            carry: Vec::new(),
+            crc: 0,
+            tail: [0u8; 8],
+            tail_len: 0,
+        }
+    }
+
     /// A new spool file in `dir` for the server on `port`, removing any a
     /// previous attempt left behind.
     fn create(dir: &std::path::Path, port: u16, header: RdbLen) -> std::io::Result<Self> {
@@ -4788,8 +4833,7 @@ impl RdbSpool {
             .truncate(true)
             .open(&path)?;
         Ok(RdbSpool {
-            file,
-            path,
+            sink: SpoolSink::File { file, path },
             header,
             written: 0,
             carry: Vec::new(),
@@ -4799,12 +4843,23 @@ impl RdbSpool {
         })
     }
 
+    #[cfg(test)]
+    fn file_path(&self) -> Option<&std::path::Path> {
+        match &self.sink {
+            SpoolSink::File { path, .. } => Some(path.as_path()),
+            SpoolSink::Memory(_) => None,
+        }
+    }
+
     fn write_rdb_bytes(&mut self, slice: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
         if slice.is_empty() {
             return Ok(());
         }
-        self.file.write_all(slice)?;
+        match &mut self.sink {
+            SpoolSink::File { file, .. } => file.write_all(slice)?,
+            SpoolSink::Memory(buf) => buf.extend_from_slice(slice),
+        }
         self.written += slice.len();
         if self.tail_len + slice.len() <= 8 {
             self.tail[self.tail_len..self.tail_len + slice.len()].copy_from_slice(slice);
@@ -4914,13 +4969,20 @@ impl RdbSpool {
         }
     }
 
-    /// The received RDB, mapped, plus whether its RDB v5+ CRC64 checksum was
-    /// verified incrementally during transfer. The file is unlinked right away:
-    /// the mapping keeps it until the load is done.
-    fn finish(self) -> std::io::Result<(bytes::Bytes, bool)> {
-        let map = crate::aof::MappedFile::open(&self.path);
-        let _ = std::fs::remove_file(&self.path);
-        let bytes = bytes::Bytes::from_owner(map?);
+    /// The received RDB (mapped from disk or directly from memory), plus
+    /// whether its RDB v5+ CRC64 checksum was verified incrementally during
+    /// transfer. File-backed spools are unlinked right away: the mapping keeps
+    /// them alive until the load is done.
+    fn finish(mut self) -> std::io::Result<(bytes::Bytes, bool)> {
+        let sink = std::mem::replace(&mut self.sink, SpoolSink::Memory(Vec::new()));
+        let bytes = match sink {
+            SpoolSink::File { path, .. } => {
+                let map = crate::aof::MappedFile::open(&path);
+                let _ = std::fs::remove_file(&path);
+                bytes::Bytes::from_owner(map?)
+            }
+            SpoolSink::Memory(buf) => bytes::Bytes::from(buf),
+        };
         let mut crc_verified = false;
         if bytes.len() >= 18
             && bytes.starts_with(b"REDIS")
@@ -4943,7 +5005,9 @@ impl Drop for RdbSpool {
     fn drop(&mut self) {
         // A failed transfer: nothing left on disk (finish already unlinked
         // a complete one).
-        let _ = std::fs::remove_file(&self.path);
+        if let SpoolSink::File { path, .. } = &self.sink {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -5322,7 +5386,7 @@ async fn dual_channel_sync(
                 Err(e) => return Err(e.to_string()),
             }
         };
-        let mut spool = RdbSpool::create(&router.db_dir, router.port, header)
+        let mut spool = RdbSpool::create_for_sync(&router.db_dir, router.port, header)
             .map_err(|e| format!("opening the temp file: {e}"))?;
         // Bytes read since this future last let the stream reader run: on
         // the epoll driver a read of a socket that has data completes
@@ -5829,20 +5893,21 @@ async fn run_replica_worker(
 
                 // 6. Receive the RDB (`rdb_len` bytes, or up to the EOF mark)
                 // into a spool file.
-                let mut spool = match RdbSpool::create(&router.db_dir, router.port, rdb_header) {
-                    Ok(spool) => spool,
-                    Err(e) => {
-                        crate::log_warning!(
-                            "Opening the temp file for the RDB from MASTER failed: {}",
-                            e
-                        );
-                        if is_sync_cancelled(&cancel_rx) {
-                            break 'reconnect_loop;
+                let mut spool =
+                    match RdbSpool::create_for_sync(&router.db_dir, router.port, rdb_header) {
+                        Ok(spool) => spool,
+                        Err(e) => {
+                            crate::log_warning!(
+                                "Opening the temp file for the RDB from MASTER failed: {}",
+                                e
+                            );
+                            if is_sync_cancelled(&cancel_rx) {
+                                break 'reconnect_loop;
+                            }
+                            monoio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                            continue 'reconnect_loop;
                         }
-                        monoio::time::sleep(std::time::Duration::from_millis(1000)).await;
-                        continue 'reconnect_loop;
-                    }
-                };
+                    };
                 let mut rdb_read_buf = vec![0u8; 1 << 20];
                 let received = match spool.feed(&mut buf) {
                     Ok(true) => Ok(()),
