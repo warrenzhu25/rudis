@@ -2064,7 +2064,11 @@ pub(super) async fn execute_command_inner(
             false
         }
         Command::Sentinel(args) => {
-            crate::slowlog::handle_sentinel(&args, out);
+            if !crate::cluster::get_cluster_hub(router.base_port)
+                .handle_sentinel_discovery(&args, out)
+            {
+                crate::slowlog::handle_sentinel(&args, out);
+            }
             false
         }
         Command::Flushdb | Command::Flushall => {
