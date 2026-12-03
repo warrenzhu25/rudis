@@ -377,16 +377,47 @@ pub fn take_metrics_listener(port: u16) -> Option<std::net::TcpListener> {
     METRICS_LISTENERS.lock().as_mut()?.remove(&port)
 }
 
+/// Probe state passed to [`metrics_http_response_with_state`].
+#[derive(Debug, Clone, Copy)]
+pub struct ProbeState {
+    pub ready: bool,
+    pub is_master: bool,
+}
+
 /// The HTTP response for a request head: `GET /metrics` (Prometheus text),
-/// `GET /healthz` (liveness), `GET /readyz` (readiness, 200 or 503), 404 for
-/// other paths, 405 for other methods. `metrics` is only called for `/metrics`.
+/// `GET /healthz` (liveness), `GET /readyz` (readiness, 200 or 503),
+/// `GET /readyz/master` (200 only when ready and active master),
+/// `GET /readyz/replica` (200 only when ready and replica), 404 for other
+/// paths, 405 for other methods. `metrics` is only called for `/metrics`.
 pub fn metrics_http_response(request: &[u8], metrics: impl FnOnce() -> String) -> Vec<u8> {
-    metrics_http_response_with_ready(request, true, metrics)
+    metrics_http_response_with_state(
+        request,
+        ProbeState {
+            ready: true,
+            is_master: true,
+        },
+        metrics,
+    )
 }
 
 pub fn metrics_http_response_with_ready(
     request: &[u8],
     is_ready: bool,
+    metrics: impl FnOnce() -> String,
+) -> Vec<u8> {
+    metrics_http_response_with_state(
+        request,
+        ProbeState {
+            ready: is_ready,
+            is_master: true,
+        },
+        metrics,
+    )
+}
+
+pub fn metrics_http_response_with_state(
+    request: &[u8],
+    state: ProbeState,
     metrics: impl FnOnce() -> String,
 ) -> Vec<u8> {
     let line = request.split(|&b| b == b'\r' || b == b'\n').next();
@@ -401,13 +432,35 @@ pub fn metrics_http_response_with_ready(
         ),
         (Some(b"GET"), Some(b"/healthz")) => ("200 OK", "text/plain", "ok\n".to_string()),
         (Some(b"GET"), Some(b"/readyz")) => {
-            if is_ready {
+            if state.ready {
                 ("200 OK", "text/plain", "ready\n".to_string())
             } else {
                 (
                     "503 Service Unavailable",
                     "text/plain",
                     "not ready\n".to_string(),
+                )
+            }
+        }
+        (Some(b"GET"), Some(b"/readyz/master")) => {
+            if state.ready && state.is_master {
+                ("200 OK", "text/plain", "master\n".to_string())
+            } else {
+                (
+                    "503 Service Unavailable",
+                    "text/plain",
+                    "not master\n".to_string(),
+                )
+            }
+        }
+        (Some(b"GET"), Some(b"/readyz/replica")) => {
+            if state.ready && !state.is_master {
+                ("200 OK", "text/plain", "replica\n".to_string())
+            } else {
+                (
+                    "503 Service Unavailable",
+                    "text/plain",
+                    "not replica\n".to_string(),
                 )
             }
         }
@@ -502,20 +555,30 @@ async fn serve_metrics_conn(router: &crate::router::Router, mut stream: monoio::
     };
     let is_ready =
         !crate::replication::is_loading(router.base_port) && !crate::shutdown::is_shutting_down();
-    let response = metrics_http_response_with_ready(&request, is_ready, || {
-        // Fresh: `get_total_used_memory` just had every shard publish.
-        let shard_used: Vec<usize> = (0..router.num_shards)
-            .map(|s| router.tier_stats.published_shard_used(s))
-            .collect();
-        format_prometheus_metrics(router.base_port, used)
-            + &format_server_state_metrics(router)
-            + &format_shard_metrics(
-                &shard_keys,
-                &shard_used,
-                process_rss_bytes(),
-                crate::mailbox::MAILBOX_OVERFLOWS.load(Ordering::Relaxed),
-            )
-    });
+    let cluster = crate::cluster::get_cluster_hub(router.base_port);
+    let cluster_down = cluster.cluster_enabled.load(Ordering::Relaxed) && cluster.is_down();
+    let is_master = !crate::replication::cached_hub(router.base_port).is_slave() && !cluster_down;
+    let response = metrics_http_response_with_state(
+        &request,
+        ProbeState {
+            ready: is_ready,
+            is_master,
+        },
+        || {
+            // Fresh: `get_total_used_memory` just had every shard publish.
+            let shard_used: Vec<usize> = (0..router.num_shards)
+                .map(|s| router.tier_stats.published_shard_used(s))
+                .collect();
+            format_prometheus_metrics(router.base_port, used)
+                + &format_server_state_metrics(router)
+                + &format_shard_metrics(
+                    &shard_keys,
+                    &shard_used,
+                    process_rss_bytes(),
+                    crate::mailbox::MAILBOX_OVERFLOWS.load(Ordering::Relaxed),
+                )
+        },
+    );
     let _ = stream.write_all(response).await;
 }
 
@@ -593,6 +656,48 @@ mod tests {
             });
         assert!(not_ready.starts_with(b"HTTP/1.1 503 Service Unavailable\r\n"));
         assert!(not_ready.ends_with(b"\r\n\r\nnot ready\n"));
+
+        let master_ok = metrics_http_response_with_state(
+            b"GET /readyz/master HTTP/1.1\r\n\r\n",
+            ProbeState {
+                ready: true,
+                is_master: true,
+            },
+            || not_metrics(""),
+        );
+        assert!(master_ok.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(master_ok.ends_with(b"\r\n\r\nmaster\n"));
+
+        let master_on_replica = metrics_http_response_with_state(
+            b"GET /readyz/master HTTP/1.1\r\n\r\n",
+            ProbeState {
+                ready: true,
+                is_master: false,
+            },
+            || not_metrics(""),
+        );
+        assert!(master_on_replica.starts_with(b"HTTP/1.1 503 Service Unavailable\r\n"));
+
+        let replica_ok = metrics_http_response_with_state(
+            b"GET /readyz/replica HTTP/1.1\r\n\r\n",
+            ProbeState {
+                ready: true,
+                is_master: false,
+            },
+            || not_metrics(""),
+        );
+        assert!(replica_ok.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(replica_ok.ends_with(b"\r\n\r\nreplica\n"));
+
+        let replica_not_ready = metrics_http_response_with_state(
+            b"GET /readyz/replica HTTP/1.1\r\n\r\n",
+            ProbeState {
+                ready: false,
+                is_master: false,
+            },
+            || not_metrics(""),
+        );
+        assert!(replica_not_ready.starts_with(b"HTTP/1.1 503 Service Unavailable\r\n"));
     }
 
     #[test]
