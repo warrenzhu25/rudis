@@ -17,6 +17,16 @@ Rudis has been deployed!
    curl http://127.0.0.1:9121/readyz
    curl http://127.0.0.1:9121/metrics
 {{- end }}
+{{- if eq .Values.mode "ha" }}
+
+5. Bootstrap the 1M+2R HA group (first install only):
+   scripts/setup_ha.sh \
+     {{ include "rudis.fullname" . }}-0.{{ include "rudis.fullname" . }}-headless.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }} \
+     {{ include "rudis.fullname" . }}-1.{{ include "rudis.fullname" . }}-headless.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }} \
+     {{ include "rudis.fullname" . }}-2.{{ include "rudis.fullname" . }}-headless.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}
+   # Sentinel SDKs can then connect with master name "mymaster", or point an
+   # external LB at GET /readyz/master on port {{ .Values.service.metricsPort }}.
+{{- end }}
 {{- if .Values.tls.enabled }}
 
 4. Hot-reload rotated TLS certificates (e.g. cert-manager) without restart:

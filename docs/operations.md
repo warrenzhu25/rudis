@@ -97,8 +97,19 @@ A script runs on its shard's thread until it returns. Past `busy-reply-threshold
   B, C: CLUSTER REPLICATE <A's CLUSTER MYID>
   all:  cluster-replica-votes yes   (config file, or CONFIG SET)
   ```
+  Or run [`scripts/setup_ha.sh`](../scripts/setup_ha.sh) to automate these steps and verify quorum.
 
-  Clients must be cluster-aware (they find the new master through `CLUSTER SLOTS` and `MOVED`).
+  **Client discovery options (all work simultaneously with zero extra Sentinel processes):**
+  1. **Cluster-aware clients** (`CLUSTER SLOTS` / `MOVED`).
+  2. **Sentinel-aware clients** (`redis-py`, `go-redis`, `ioredis`, `Jedis`, `Lettuce`): with
+     `cluster-replica-votes yes`, the data nodes directly serve `SENTINEL GET-MASTER-ADDR-BY-NAME`,
+     `SENTINEL MASTERS`/`MASTER`, `SENTINEL REPLICAS`/`SLAVES`, `SENTINEL SENTINELS`,
+     `SENTINEL CKQUORUM`, `SENTINEL MYID` (master name `mymaster`) and publish `+switch-master` on
+     Pub/Sub upon failover.
+  3. **Plain single-endpoint clients behind a load balancer** (HAProxy, Envoy, cloud NLB): poll
+     `GET /readyz/master` on `--metrics-port` (`200 OK` only on the active, non-fenced master;
+     `503` on replicas and partitioned masters) and `GET /readyz/replica` for read pools.
+
   Replication is asynchronous, so writes the old master acknowledged but no replica received
   are lost at a failover, as with Sentinel; `min-replicas-to-write` / `WAIT` bound that.
 - In cluster mode, `CLUSTER FAILOVER` on a replica switches roles without losing
