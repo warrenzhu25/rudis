@@ -1,0 +1,15 @@
+apiVersion: v2
+name: rudis
+description: Thread-per-core Redis-compatible in-memory data store built on Linux io_uring
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/warrenzhu25/rudis
+sources:
+  - https://github.com/warrenzhu25/rudis
+keywords:
+  - redis
+  - valkey
+  - cache
+  - io_uring
+  - rust

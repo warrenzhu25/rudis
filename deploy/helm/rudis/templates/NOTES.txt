@@ -1,0 +1,24 @@
+Rudis has been deployed!
+
+1. Connect to Rudis from inside the cluster:
+   Host: {{ include "rudis.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local
+   Port: {{ .Values.service.port }}
+{{- if .Values.tls.enabled }}
+   TLS Port: {{ .Values.service.tlsPort }}
+{{- end }}
+
+2. Port-forward locally:
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "rudis.fullname" . }} 6379:{{ .Values.service.port }}
+{{- if .Values.metrics.enabled }}
+
+3. Inspect health & Prometheus metrics:
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "rudis.fullname" . }} 9121:{{ .Values.service.metricsPort }}
+   curl http://127.0.0.1:9121/healthz
+   curl http://127.0.0.1:9121/readyz
+   curl http://127.0.0.1:9121/metrics
+{{- end }}
+{{- if .Values.tls.enabled }}
+
+4. Hot-reload rotated TLS certificates (e.g. cert-manager) without restart:
+   kubectl -n {{ .Release.Namespace }} exec {{ include "rudis.fullname" . }}-0 -- kill -HUP 1
+{{- end }}
