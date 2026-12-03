@@ -118,6 +118,20 @@ async function ioredisSuite() {
     check(eq(await rc.mget('{t}a', '{t}b'), ['1', '2']), 'mget');
     rc.disconnect();
   });
+  await report(version, 'unixsocket', async () => {
+    const u = new Redis(process.env.RUDIS_UNIX_SOCKET);
+    check(await u.ping() === 'PONG', 'uds ping');
+    await u.set('io:uds', 'ok');
+    check(await u.get('io:uds') === 'ok', 'uds get');
+    u.disconnect();
+  });
+  await report(version, 'sentinel', async () => {
+    const haPort = Number(process.env.RUDIS_HA_PORT);
+    const sc = new Redis({ sentinels: [{ host: '127.0.0.1', port: haPort }], name: 'mymaster' });
+    await sc.set('io:ha', 'ok');
+    check(await sc.get('io:ha') === 'ok', 'sentinel get');
+    sc.disconnect();
+  });
   r.disconnect();
 }
 
