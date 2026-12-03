@@ -26,9 +26,11 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 SCENARIOS = ["strings", "collections", "pipeline", "transaction", "pubsub", "scripting",
-             "blocking", "streams", "scan", "resp3", "cluster"]
+             "blocking", "streams", "scan", "resp3", "cluster", "unixsocket", "sentinel"]
 STANDALONE_PORT = 16600
 CLUSTER_PORTS = [16610, 16612, 16614]
+HA_PORTS = [16620, 16622, 16624]
+UNIX_SOCK = ""
 
 NODE_VERSION = "v22.23.5"
 JEDIS = [("redis.clients", "jedis", "5.2.0"), ("org.apache.commons", "commons-pool2", "2.12.0"),
@@ -96,7 +98,8 @@ def start_servers(binary, cores, work):
             stdout=subprocess.DEVNULL, stderr=open(os.path.join(d, "err"), "w")))
         wait_port(port)
 
-    spawn(STANDALONE_PORT, ["--threads", "4"])
+    unix_sock = os.path.join(work, "rudis.sock")
+    spawn(STANDALONE_PORT, ["--threads", "4", "--unixsocket", unix_sock, "--unixsocketperm", "700"])
     ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
     for p in CLUSTER_PORTS:
         spawn(p, ["--threads", "1", "--cluster-enabled", "yes"])
@@ -111,12 +114,36 @@ def start_servers(binary, cores, work):
                and cmd(p, "CLUSTER", "NODES").count("connected") >= 3 for p in CLUSTER_PORTS):
             break
         time.sleep(0.2)
-    return procs
+
+    # 1M + 2R single-shard HA group with built-in Sentinel discovery API.
+    for p in HA_PORTS:
+        spawn(p, ["--threads", "1", "--cluster-enabled", "yes"])
+        cmd(p, "CONFIG", "SET", "cluster-replica-votes", "yes")
+    cmd(HA_PORTS[0], "CLUSTER", "DELSLOTSRANGE", 0, 16383)
+    cmd(HA_PORTS[0], "CLUSTER", "ADDSLOTSRANGE", 0, 16383)
+    for p in HA_PORTS[1:]:
+        cmd(HA_PORTS[0], "CLUSTER", "MEET", "127.0.0.1", p)
+    master_id = cmd(HA_PORTS[0], "CLUSTER", "MYID").splitlines()[1].strip()
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if cmd(HA_PORTS[0], "CLUSTER", "NODES").count("connected") >= 3:
+            break
+        time.sleep(0.2)
+    for p in HA_PORTS[1:]:
+        cmd(p, "CLUSTER", "REPLICATE", master_id)
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if "+OK 3 usable Sentinels" in cmd(HA_PORTS[0], "SENTINEL", "CKQUORUM", "mymaster"):
+            break
+        time.sleep(0.2)
+    return procs, unix_sock
 
 
 def run_suite(argv, env, cwd=None, timeout=600):
     env = {**os.environ, **env, "RUDIS_PORT": str(STANDALONE_PORT),
-           "RUDIS_CLUSTER_PORT": str(CLUSTER_PORTS[0])}
+           "RUDIS_CLUSTER_PORT": str(CLUSTER_PORTS[0]),
+           "RUDIS_HA_PORT": str(HA_PORTS[0]),
+           "RUDIS_UNIX_SOCKET": UNIX_SOCK}
     out = subprocess.run(argv, env=env, cwd=cwd, capture_output=True, text=True, timeout=timeout)
     rows = []
     for line in out.stdout.splitlines():
@@ -128,9 +155,17 @@ def run_suite(argv, env, cwd=None, timeout=600):
 
 
 def suite_redis_py(cache):
-    meta = json.load(urllib.request.urlopen("https://pypi.org/pypi/redis/json", timeout=60))
-    wheel = next(u["url"] for u in meta["urls"] if u["packagetype"] == "bdist_wheel")
-    whl = fetch(wheel, os.path.join(cache, os.path.basename(wheel)))
+    cached = sorted(
+        os.path.join(cache, f)
+        for f in os.listdir(cache)
+        if f.startswith("redis-") and f.endswith(".whl")
+    )
+    if cached:
+        whl = cached[-1]
+    else:
+        meta = json.load(urllib.request.urlopen("https://pypi.org/pypi/redis/json", timeout=60))
+        wheel = next(u["url"] for u in meta["urls"] if u["packagetype"] == "bdist_wheel")
+        whl = fetch(wheel, os.path.join(cache, os.path.basename(wheel)))
     return run_suite([sys.executable, os.path.join(HERE, "redis_py_suite.py")],
                      {"PYTHONPATH": whl})
 
@@ -226,7 +261,8 @@ def main():
     os.makedirs(work)
     rev = subprocess.run(["git", "-C", REPO, "rev-parse", "--short", "HEAD"],
                          capture_output=True, text=True).stdout.strip()
-    procs = start_servers(os.path.abspath(a.binary), a.cores, work)
+    global UNIX_SOCK
+    procs, UNIX_SOCK = start_servers(os.path.abspath(a.binary), a.cores, work)
     rows = []
     try:
         for name in a.clients.split(","):

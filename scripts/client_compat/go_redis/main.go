@@ -210,4 +210,20 @@ func main() {
 		must(rc.MSet(ctx, "{t}a", "1", "{t}b", "2").Result())
 		check(fmt.Sprint(must(rc.MGet(ctx, "{t}a", "{t}b").Result())) == "[1 2]", "mget")
 	})
+	report("unixsocket", func() {
+		u := redis.NewClient(&redis.Options{Network: "unix", Addr: os.Getenv("RUDIS_UNIX_SOCKET")})
+		defer u.Close()
+		check(must(u.Ping(ctx).Result()) == "PONG", "uds ping")
+		must(u.Set(ctx, "go:uds", "ok", 0).Result())
+		check(must(u.Get(ctx, "go:uds").Result()) == "ok", "uds get")
+	})
+	report("sentinel", func() {
+		fc := redis.NewFailoverClient(&redis.FailoverOptions{
+			MasterName:    "mymaster",
+			SentinelAddrs: []string{addr("RUDIS_HA_PORT")},
+		})
+		defer fc.Close()
+		must(fc.Set(ctx, "go:ha", "ok", 0).Result())
+		check(must(fc.Get(ctx, "go:ha").Result()) == "ok", "sentinel get")
+	})
 }

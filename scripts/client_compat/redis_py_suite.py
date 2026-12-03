@@ -13,9 +13,12 @@ import traceback
 
 import redis
 from redis.cluster import RedisCluster
+from redis.sentinel import Sentinel
 
 PORT = int(os.environ["RUDIS_PORT"])
 CLUSTER_PORT = int(os.environ["RUDIS_CLUSTER_PORT"])
+HA_PORT = int(os.environ["RUDIS_HA_PORT"])
+UNIX_SOCKET = os.environ["RUDIS_UNIX_SOCKET"]
 CLIENT = "redis-py"
 
 
@@ -169,8 +172,40 @@ def cluster():
     rc.close()
 
 
+def unixsocket():
+    r = redis.Redis(unix_socket_path=UNIX_SOCKET, decode_responses=True)
+    assert r.ping() is True
+    assert r.set("uds:k", "uds:v") is True
+    assert r.get("uds:k") == "uds:v"
+    p = r.pipeline(transaction=False)
+    for i in range(50):
+        p.set(f"uds:{i}", i)
+    assert all(p.execute())
+    r.close()
+
+
+def sentinel():
+    s = Sentinel([("127.0.0.1", HA_PORT)], socket_timeout=5.0)
+    master_addr = s.discover_master("mymaster")
+    assert master_addr == ("127.0.0.1", HA_PORT), master_addr
+    slaves = s.discover_slaves("mymaster")
+    assert len(slaves) == 2, slaves
+    m = s.master_for("mymaster", decode_responses=True)
+    assert m.set("ha:k", "ha:v") is True
+    assert m.get("ha:k") == "ha:v"
+    sl = s.slave_for("mymaster", decode_responses=True)
+    sl.readonly()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if sl.get("ha:k") == "ha:v":
+            break
+        time.sleep(0.05)
+    assert sl.get("ha:k") == "ha:v"
+
+
 for name, fn in [("strings", strings), ("collections", collections), ("pipeline", pipeline),
                  ("transaction", transaction), ("pubsub", pubsub), ("scripting", scripting),
                  ("blocking", blocking), ("streams", streams), ("scan", scan),
-                 ("resp3", resp3), ("cluster", cluster)]:
+                 ("resp3", resp3), ("cluster", cluster),
+                 ("unixsocket", unixsocket), ("sentinel", sentinel)]:
     report(name, fn)
