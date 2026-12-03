@@ -254,8 +254,9 @@ pub fn loading_before_serving() -> bool {
 }
 
 extern "C" fn handle_sighup(_sig: libc::c_int) {
-    // Async-signal-safe: only sets a flag the next log write checks.
+    // Async-signal-safe: only sets atomic flags checked by log writes / shard 0.
     crate::log::request_reopen();
+    crate::tls::request_reload();
 }
 
 static SHUTDOWN_SIGNALLED: AtomicBool = AtomicBool::new(false);

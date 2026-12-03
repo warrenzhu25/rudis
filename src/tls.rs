@@ -810,6 +810,100 @@ pub fn get_tls_runtime(base_port: u16) -> Arc<parking_lot::RwLock<TlsRuntimeStat
         .clone()
 }
 
+static TLS_RELOAD_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Async-signal-safe flag set by `SIGHUP` so shard 0 reloads TLS certificates
+/// from disk without restarting the server (e.g. K8s cert-manager rotation).
+pub fn request_reload() {
+    TLS_RELOAD_REQUESTED.store(true, Ordering::Release);
+}
+
+/// Takes a pending `SIGHUP` TLS reload request, if any.
+pub fn take_reload_request() -> bool {
+    TLS_RELOAD_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
+/// Reloads TLS certificates from disk for every active server runtime that has
+/// both `tls-cert-file` and `tls-key-file` configured. On failure, keeps the
+/// previous valid `ServerConfig` and logs a warning.
+pub fn reload_all_tls_runtimes() {
+    let runtimes: Vec<(u16, Arc<parking_lot::RwLock<TlsRuntimeState>>)> = {
+        let map = TLS_RUNTIMES.lock();
+        map.iter().map(|(&p, rt)| (p, rt.clone())).collect()
+    };
+    for (port, rt_lock) in runtimes {
+        let mut rt = rt_lock.write();
+        if rt.cert_file.is_none() || rt.key_file.is_none() {
+            continue;
+        }
+        match rt.rebuild_server_config() {
+            Ok(()) => {
+                crate::log_notice!("Reloaded TLS certificates on port {} (SIGHUP)", port);
+            }
+            Err(e) => {
+                crate::log_warning!(
+                    "Failed to reload TLS certificates on port {} (keeping previous config): {}",
+                    port,
+                    e
+                );
+            }
+        }
+    }
+}
+
+/// Atomically applies one or more TLS config parameters (`tls-cert-file`,
+/// `tls-key-file`, `tls-ca-cert-file`, `tls-auth-clients`) and rebuilds the
+/// `ServerConfig` once, so `CONFIG SET tls-cert-file <new> tls-key-file <new>`
+/// succeeds without an intermediate cert/key mismatch.
+pub fn apply_tls_config_batch(base_port: u16, updates: &[(&str, &str)]) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let tls_rt = get_tls_runtime(base_port);
+    let mut rt = tls_rt.write();
+    let prev_cert = rt.cert_file.clone();
+    let prev_key = rt.key_file.clone();
+    let prev_ca = rt.ca_cert_file.clone();
+    let prev_auth = rt.auth_clients;
+
+    let parse_path = |v: &str| {
+        if v.is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(v))
+        }
+    };
+
+    for &(name, val_str) in updates {
+        match name {
+            "tls-cert-file" => rt.cert_file = parse_path(val_str),
+            "tls-key-file" => rt.key_file = parse_path(val_str),
+            "tls-ca-cert-file" => rt.ca_cert_file = parse_path(val_str),
+            "tls-auth-clients" => match TlsAuthClients::parse(val_str) {
+                Ok(mode) => rt.auth_clients = mode,
+                Err(e) => {
+                    rt.cert_file = prev_cert;
+                    rt.key_file = prev_key;
+                    rt.ca_cert_file = prev_ca;
+                    rt.auth_clients = prev_auth;
+                    return Err(e);
+                }
+            },
+            _ => {}
+        }
+    }
+
+    if let Err(e) = rt.rebuild_server_config() {
+        rt.cert_file = prev_cert;
+        rt.key_file = prev_key;
+        rt.ca_cert_file = prev_ca;
+        rt.auth_clients = prev_auth;
+        return Err(format!("Unable to update TLS configuration: {}", e));
+    }
+    Ok(())
+}
+
 pub fn active_tls_server_config(base_port: u16) -> Option<Arc<ServerConfig>> {
     let map = TLS_RUNTIMES.lock();
     map.get(&base_port)
@@ -1310,6 +1404,83 @@ mod tests {
         assert!(try_handshake_with_client_config(srv_no.clone(), anon_client).is_ok());
         assert!(try_handshake_with_client_config(srv_no, valid_client).is_ok());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tls_hot_reload_batch_and_sighup() {
+        let dir = std::env::temp_dir().join(format!("rudis_tls_reload_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_pair = |prefix: &str| {
+            let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            let kp = rcgen::KeyPair::generate().unwrap();
+            let cert = params.self_signed(&kp).unwrap();
+            let cert_path = dir.join(format!("{prefix}.pem"));
+            let key_path = dir.join(format!("{prefix}.key"));
+            std::fs::write(&cert_path, cert.pem()).unwrap();
+            std::fs::write(&key_path, kp.serialize_pem()).unwrap();
+            (cert_path, key_path)
+        };
+
+        let (c1, k1) = write_pair("v1");
+        let (c2, k2) = write_pair("v2");
+        let port = 59123u16;
+
+        // 1. Atomic batch swap from empty -> v1
+        apply_tls_config_batch(
+            port,
+            &[
+                ("tls-cert-file", c1.to_str().unwrap()),
+                ("tls-key-file", k1.to_str().unwrap()),
+                ("tls-auth-clients", "no"),
+            ],
+        )
+        .unwrap();
+        let cfg1 = active_tls_server_config(port).unwrap();
+
+        // 2. Atomic batch swap v1 -> v2 (different cert + different key together)
+        apply_tls_config_batch(
+            port,
+            &[
+                ("tls-cert-file", c2.to_str().unwrap()),
+                ("tls-key-file", k2.to_str().unwrap()),
+            ],
+        )
+        .unwrap();
+        let cfg2 = active_tls_server_config(port).unwrap();
+        assert!(!Arc::ptr_eq(&cfg1, &cfg2));
+
+        // 3. Mismatched cert/key fails cleanly and keeps v2
+        let err = apply_tls_config_batch(
+            port,
+            &[
+                ("tls-cert-file", c1.to_str().unwrap()),
+                ("tls-key-file", k2.to_str().unwrap()),
+            ],
+        );
+        assert!(err.is_err());
+        let cfg_after_err = active_tls_server_config(port).unwrap();
+        assert!(Arc::ptr_eq(&cfg2, &cfg_after_err));
+
+        // 4. SIGHUP in-place rotation reloads new cert/key from same paths
+        std::fs::copy(&c1, &c2).unwrap();
+        std::fs::copy(&k1, &k2).unwrap();
+        request_reload();
+        assert!(take_reload_request());
+        assert!(!take_reload_request());
+        reload_all_tls_runtimes();
+        let cfg3 = active_tls_server_config(port).unwrap();
+        assert!(!Arc::ptr_eq(&cfg2, &cfg3));
+
+        // 5. Corrupt file on SIGHUP preserves previous valid ServerConfig
+        std::fs::write(&c2, b"not a pem").unwrap();
+        reload_all_tls_runtimes();
+        let cfg4 = active_tls_server_config(port).unwrap();
+        assert!(Arc::ptr_eq(&cfg3, &cfg4));
+
+        TLS_RUNTIMES.lock().remove(&port);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
