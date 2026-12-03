@@ -1243,7 +1243,7 @@ fn test_rdb_spool_writes_the_rdb_to_a_file() {
             assert!(done, "mark={with_mark} cut={cut}");
             assert_eq!(&buf[..], stream, "mark={with_mark} cut={cut}");
             assert_eq!(
-                std::fs::read(&spool.path).unwrap(),
+                std::fs::read(spool.file_path().unwrap()).unwrap(),
                 rdb,
                 "mark={with_mark} cut={cut}"
             );
@@ -1257,6 +1257,46 @@ fn test_rdb_spool_writes_the_rdb_to_a_file() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_rdb_spool_in_memory_diskless_and_crc() {
+    let mut rdb = Vec::new();
+    crate::redis_rdb::write_file_header(&mut rdb, 0);
+    rdb.push(crate::redis_rdb::OP_EOF);
+    let crc = crate::table::crc64(&rdb);
+    rdb.extend_from_slice(&crc.to_le_bytes());
+
+    let mark = *b"0123456789abcdef0123456789abcdef01234567";
+    let mut wire = rdb.clone();
+    wire.extend_from_slice(&mark);
+    wire.extend_from_slice(b"*1\r\n$4\r\nPING\r\n");
+
+    let mut spool = RdbSpool::in_memory(RdbLen::Mark(mark));
+    assert!(spool.file_path().is_none());
+    let mut tail = Vec::new();
+    let mut done = false;
+    for chunk in wire.chunks(17) {
+        if done {
+            tail.extend_from_slice(chunk);
+        } else if let Some(rest) = spool.feed_slice(chunk).unwrap() {
+            tail.extend_from_slice(rest);
+            done = true;
+        }
+    }
+    assert!(done);
+    assert_eq!(tail, b"*1\r\n$4\r\nPING\r\n");
+    let (loaded, crc_ok) = spool.finish().unwrap();
+    assert!(crc_ok, "valid RDB v5+ CRC64 must be verified incrementally");
+    assert_eq!(&loaded[..], &rdb[..]);
+
+    // Corrupt byte must NOT be marked crc_verified.
+    let mut bad = rdb.clone();
+    bad[10] ^= 0xff;
+    let mut spool_bad = RdbSpool::in_memory(RdbLen::Bytes(bad.len()));
+    assert!(spool_bad.feed_slice(&bad).unwrap().is_some());
+    let (_, bad_crc_ok) = spool_bad.finish().unwrap();
+    assert!(!bad_crc_ok);
 }
 
 #[test]
