@@ -73,3 +73,32 @@ Measured on 8 dedicated server physical cores (`taskset -c 0-7`, SMT siblings id
 | **256 KB** | 7.01 GB/s (p99 3.2 ms) | **8.13 GB/s** (p99 4.2 ms) | 8.84 GB/s (p99 2.9 ms) | 0.92x |
 | **1 MB** | 5.98 GB/s (p99 6.2 ms) | **8.16 GB/s** (p99 8.5 ms) | 7.17 GB/s (p99 6.5 ms) | **1.14x** |
 | **4 MB** | 6.57 GB/s (p99 22.7 ms) | **7.42 GB/s** (p99 31.2 ms) | 6.32 GB/s (p99 21.8 ms) | **1.17x** |
+
+## 4. NVMe Tiered L2/L3 KV Cache (Beyond-RAM Prefix Caching)
+
+When total prefix KV cache exceeds host RAM, enable Rudis's built-in NVMe `O_DIRECT` tiering so cold KV chunks spill to local NVMe instead of being evicted:
+
+```bash
+rudis \
+  --port 6379 \
+  --threads 8 \
+  --cluster-enabled yes \
+  --appendonly no \
+  --save "" \
+  --dir /mnt/nvme/rudis \
+  --maxmemory 64gb \
+  --maxmemory-policy allkeys-lru \
+  --tiered-offload-threshold 70 \
+  --tiered-upload-threshold 85 \
+  --metrics-port 9121
+```
+
+Monitor RAM vs. NVMe cache efficiency via `/metrics` (or import [`deploy/monitoring/grafana-dashboard.json`](../deploy/monitoring/grafana-dashboard.json)):
+- `rudis_ram_hits_total` / `rudis_ram_misses_total` — RAM prefix hit ratio vs. NVMe fetches
+- `rudis_tiered_keys` — KV chunks currently spilled to NVMe
+- `rudis_shard_used_memory_bytes` — verify uniform shard distribution across all worker cores
+
+## 5. Production High Availability & Kubernetes
+
+- **Kubernetes deployment**: use [`deploy/helm/rudis/`](../deploy/helm/rudis/) (`--set mode=cluster` for sharded multi-node KV caches, or `--set mode=ha --set replicaCount=3` for single-shard 1M+2R automatic failover with built-in Sentinel discovery and `/readyz/master` load-balancer probes).
+- **Zero-downtime TLS rotation**: mount cert-manager secrets and send `SIGHUP` (`kill -HUP 1`) to reload certificates in place without dropping active vLLM worker pools.
