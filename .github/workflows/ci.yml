@@ -228,3 +228,41 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+
+  packaging:
+    name: Helm, Monitoring & Deploy Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint and render Helm chart across all modes
+        run: |
+          helm lint deploy/helm/rudis
+          helm template test-standalone deploy/helm/rudis > /dev/null
+          helm template test-ha deploy/helm/rudis \
+            --set mode=ha \
+            --set replicaCount=3 \
+            --set podDisruptionBudget.enabled=true \
+            --set podDisruptionBudget.minAvailable=2 > /dev/null
+          helm template test-cluster deploy/helm/rudis \
+            --set mode=cluster \
+            --set replicaCount=6 \
+            --set tls.enabled=true \
+            --set tls.existingSecret=rudis-tls \
+            --set metrics.serviceMonitor.enabled=true \
+            --set metrics.prometheusRule.enabled=true > /dev/null
+
+      - name: Validate monitoring manifests and HA bootstrap script
+        run: |
+          python3 -c "
+          import json, yaml
+          json.load(open('deploy/monitoring/grafana-dashboard.json'))
+          yaml.safe_load(open('deploy/monitoring/prometheus-alerts.yaml'))
+          list(yaml.safe_load_all(open('deploy/k8s/statefulset.yaml')))
+          print('All deploy manifests valid')
+          "
+          bash -n scripts/setup_ha.sh
