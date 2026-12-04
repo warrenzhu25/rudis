@@ -337,8 +337,12 @@ if { [ "${1:-}" = --series ] || [ "${1:-}" = --pre-push ]; } && [ $# -eq 3 ]; th
         workflows)
             echo "== $2..$3 changes only docs and workflows: checking the workflow YAML"
             for f in $(git -C "$REPO" diff --name-only "$2" "$3" -- .github); do
-                git -C "$REPO" show "$3:$f" 2> /dev/null | python3 -c 'import sys, yaml; yaml.safe_load(sys.stdin)' \
-                    || { echo "CI FAILED: $f does not parse" >&2; exit 1; }
+                case "$f" in
+                    *.yml|*.yaml)
+                        git -C "$REPO" show "$3:$f" 2> /dev/null | python3 -c 'import sys, yaml; yaml.safe_load(sys.stdin)' \
+                            || { echo "CI FAILED: $f does not parse" >&2; exit 1; }
+                        ;;
+                esac
             done
             echo "CI PASSED ($tip_short, workflows only)"
             exit 0
