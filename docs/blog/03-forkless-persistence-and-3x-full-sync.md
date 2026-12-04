@@ -1,3 +1,5 @@
+> **Language:** **English** | [中文](zh-CN/03-forkless-persistence-and-3x-full-sync.md)
+
 # Part 3: Fork-less Snapshots, 3× Faster Full Sync, and Why `Vec<u8>` Lost to `memfd_create`
 
 *Part 3 of [How Rudis Works Internally](README.md).*

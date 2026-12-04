@@ -1,3 +1,5 @@
+> **Language:** **English** | [中文](zh-CN/06-testing-and-engineering-discipline.md)
+
 # Part 6: Testing a Database Like It Owes You Money
 
 *Part 6 of [How Rudis Works Internally](README.md).*

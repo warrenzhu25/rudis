@@ -1,3 +1,5 @@
+> **Language:** **English** | [中文](zh-CN/05-nvme-tiering-and-ai-workloads.md)
+
 # Part 5: Beyond RAM — NVMe Tiered Storage, HNSW Vector Search, and AI / vLLM Workloads
 
 *Part 5 of [How Rudis Works Internally](README.md).*

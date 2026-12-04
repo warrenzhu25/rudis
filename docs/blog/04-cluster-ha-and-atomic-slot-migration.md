@@ -1,3 +1,5 @@
+> **Language:** **English** | [中文](zh-CN/04-cluster-ha-and-atomic-slot-migration.md)
+
 # Part 4: Built-in Sentinel HA, Redis Cluster, and Atomic Slot Migration
 
 *Part 4 of [How Rudis Works Internally](README.md).*

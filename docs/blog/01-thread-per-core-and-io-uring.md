@@ -1,3 +1,5 @@
+> **Language:** **English** | [中文](zh-CN/01-thread-per-core-and-io-uring.md)
+
 # Part 1: Thread-per-Core, `io_uring`, and the Cross-Shard Mesh
 
 *Part 1 of [How Rudis Works Internally](README.md).*
