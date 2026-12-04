@@ -4,85 +4,158 @@
 
 *Part 1 of [How Rudis Works Internally](README.md).*
 
-Every Redis-compatible server eventually runs into the same question: **how do you use 16 or 64 CPU
-cores without drowning in lock contention?**
+Every Redis-compatible server eventually hits the same architectural wall: **how do you scale
+across 16–64 CPU cores without losing your gains to lock contention, cache-line bouncing, or
+cross-thread coordination?**
 
-The three engines in this space give three very different answers:
+The three modern engines take three fundamentally different paths:
 
-| Engine | Concurrency Model | Strengths | Trade-offs |
+| Dimension | Valkey 9.2 (`--io-threads N`) | Dragonfly v2.1 | Rudis |
 |---|---|---|---|
-| **Valkey 9.2** | Single command execution thread + N I/O threads (`--io-threads`) | Zero cross-core coordination on multi-key commands; simple, battle-tested | Write-heavy workloads (`SET`, `MSET`, `HSET`) hit the single main thread ceiling |
-| **Dragonfly v2.1** | Shared-nothing C++ fibers (Helio) on `io_uring` + DashTable + VLL locking | Scales well across cores; compact memory | C++ memory management; custom `DFLY FLOW` replication |
-| **Rudis** | Shared-nothing Rust async tasks (Monoio) on `io_uring` + lock-free per-core-pair mesh | Rust memory safety; Redis-native `PSYNC` & Cluster; aggressive cross-shard pipeline squashing | 7/8 of single-key requests on 8 cores still cross a core boundary unless pipelined or cluster-routed |
+| **Execution model** | 1 command thread + N I/O threads | Shared-nothing C++ fibers (Helio) on `io_uring` | Shared-nothing Rust async tasks (Monoio) on `io_uring` |
+| **Ingress balancing** | Main thread `accept()` → round-robin to I/O threads | `SO_REUSEPORT` per thread | `SO_REUSEPORT` per core (4-tuple kernel hash) |
+| **Cross-shard RPC** | None (single command thread owns all keys) | Proactor fiber messages + VLL | Lock-free per-core-pair SPSC ring mesh + `remote_batches` squashing |
+| **Cross-shard `MGET`/`MSET`** | Trivial (single-threaded) | VLL lock acquisition across touched shards | Optimistic lock-free 4-atomic seqlock (`XShardWriteGuard`) with VLL fallback |
+| **Replication wire** | Single-conn `PSYNC` + dual-channel | Custom per-shard `DFLY FLOW` | Standard Redis `PSYNC2` + dual-channel (+ master-side `DFLY FLOW`) |
 
-This post explains how Rudis's execution engine works, what numbers it actually achieves, and the
-hardest cross-shard problems we had to solve.
+This post digs into the actual mechanics inside Rudis's execution engine: how Monoio + `SO_REUSEPORT`
+boots, how `src/connection/squash.rs` turns N-command pipelines into O(shards) hops, how our
+4-atomic seqlock solved a **−98% `MSET` throughput collapse**, and what the 16-core EPYC numbers
+actually show.
 
 ---
 
-## 1. One Core, One Reactor, One Shard
+## 1. Booting a Shared-Nothing Core (`src/server.rs`)
 
-At startup, Rudis spawns `N` worker threads (default `min(cores, 8)`, configurable via `--threads`)
-and pins each thread to a dedicated physical CPU core. Each thread runs:
+At startup, Rudis spawns `N` worker OS threads (`--threads`, default `min(cores, 8)`) and pins
+worker `i` to physical core `i`. Each worker owns:
 
-1. **Its own `io_uring` event loop** (via [Monoio](https://github.com/bytedance/monoio)). If
-   `io_uring` is unavailable — for example inside Docker's default seccomp profile or an older
-   kernel — Rudis automatically falls back to `epoll` and logs the fallback at startup.
-2. **Its own `SO_REUSEPORT` listener socket** on port `6379` (or `--unixsocket`). The Linux kernel
-   hashes the client's 4-tuple and distributes incoming TCP connections across cores without any
-   central accept thread.
-3. **Its own disjoint slice of the keyspace (`RudisTable`)**. No `Arc<RwLock<HashMap>>`, no global
-   dictionary lock, no mutex on the hot path.
+1. **A Monoio `io_uring` runtime** (or `epoll` legacy driver if `io_uring_setup` returns `EPERM` /
+   `ENOSYS` — e.g., inside Docker's default seccomp profile). Every connection is a lightweight
+   `!Send` async task (`monoio::spawn`) — no `Arc<Mutex<...>>` is needed for per-connection state.
+2. **Its own `SO_REUSEPORT` TCP listener** (plus optional Unix domain socket listener via
+   `--unixsocket`, using Linux `/proc/self/fd` binding when paths exceed `SUN_LEN`).
+3. **Its own `Rc<RefCell<LocalDb>>`** (`RudisTable`, `TierManager`, `PubSub` shard, and `AofImage`
+   snapshot state). Because `LocalDb` is `!Send`, the Rust compiler *statically guarantees* that no
+   other thread can ever touch shard `i`'s hash table.
 
 ```text
-   Client TCP / Unix Socket
-              │
-    Kernel SO_REUSEPORT
-      ┌───────┴───────┐
-      ▼               ▼
- ┌─────────┐     ┌─────────┐
- │ Core 0  │     │ Core 1  │
- │ Monoio  │◄───►│ Monoio  │   ← Lock-free per-core-pair SPSC ring mesh
- │ Shard 0 │     │ Shard 1 │
- └─────────┘     └─────────┘
+                       Client TCP / Unix Socket
+                                  │
+                  Linux Kernel SO_REUSEPORT (4-tuple)
+                    ┌─────────────┴─────────────┐
+                    ▼                           ▼
+         ┌──────────────────────┐    ┌──────────────────────┐
+         │ Core 0 (pinned)      │    │ Core 1 (pinned)      │
+         │ Monoio io_uring loop │    │ Monoio io_uring loop │
+         │ Rc<RefCell<LocalDb>> │    │ Rc<RefCell<LocalDb>> │
+         │   ├─ RudisFlatTable  │◄──►│   ├─ RudisFlatTable  │
+         │   ├─ TierManager     │    │   ├─ TierManager     │
+         │   └─ PubSub shard    │    │   └─ PubSub shard    │
+         └──────────────────────┘    └──────────────────────┘
+                   ▲                           ▲
+                   └── Lock-free SPSC ring ────┘
+                       (ShardMessage → CompactResp 64 B)
 ```
 
-When a command arrives on Core 0, Rudis hashes the key (`hash(key) % N`):
-- **Local hit (1/N of requests):** executes synchronously on Core 0's `RudisTable` with zero
-  context switches and zero atomic synchronization.
-- **Remote hit ((N-1)/N of requests):** crosses a lock-free ring buffer to the owning shard core,
-  executes there, and returns a compact 64-byte `CompactResp` directly to Core 0's reply buffer.
+### Routing a Key
+`Router::target_shard_and_hash(key)` computes a single 64-bit hash `h` (honoring Redis Cluster
+`{hash_tag}` braces when present) and maps it to `target = shard_for_hash(h)`:
+- **Local hit (`1/N`):** executes synchronously against `local_db` with zero channel traffic.
+- **Remote hit (`(N-1)/N`):** pushes `(slot, key_hash, Command)` into the cross-shard mesh. Notice
+  we pass the **precomputed `key_hash`** across the ring so the owning shard never re-hashes the
+  key!
 
 ---
 
-## 2. How Rudis Handles the Cross-Shard Cost
+## 2. Pipeline Squashing: Turning 16 Hops into 1 Parallel Fan-Out (`src/connection/squash.rs`)
 
-On a 16-core server, **15 out of 16** single-key requests arrive on the "wrong" core. If you pay
-one channel round-trip per command, cross-core latency dominates. Rudis attacks this in three
-layers:
+On a 16-core machine, **15/16** of single-key requests arrive on a non-owning core. Sending one
+channel message per command would burn microseconds on ring wakeups and cache-line transfers.
 
-### Layer 1: Pipeline Squashing (`src/connection/squash.rs`)
-When a client pipelines 16 commands (or sends a 10-key `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`,
-or `TOUCH`), Rudis does **not** send 16 separate messages across the mesh. Instead:
-1. It parses the entire read batch in one pass.
-2. Local-shard commands execute immediately on the current thread.
-3. Remote-shard commands are **grouped by target shard** (`remote_batches[target_shard]`) and
-   flushed as **one message per touched shard** in parallel.
+Rudis's client loop drains up to `MAX_DRAIN_BATCH_CMDS` / `MAX_DRAIN_BATCH_BYTES` from the socket
+in a single `read()` and hands the entire batch to `try_squash_pipeline` (`src/connection/squash.rs`):
 
-A 16-command pipeline across 8 shards becomes at most 7 batched hops instead of 14 serial hops —
-and a 10-key `MGET` or `DEL` fans out to all touched shards in a single parallel round trip.
+```text
+Socket read() → [SET k1 v1, MGET a b c, DEL x y, GET k2, INCR cnt]
+                      │
+                      ▼  single linear pass over parsed commands
+   ┌──────────────────┼──────────────────────────────────────┐
+   ▼                  ▼                                      ▼
+Local shard        remote_batches[shard 1]               remote_batches[shard 3]
+executes inline    [GET b, DEL x, GET k2]                [SET k1 v1, GET a, DEL y, INCR cnt]
+into responses[]        │                                      │
+                        └─────── 1 batched ShardMessage ───────┘
+                                 flushed in parallel!
+```
 
-### Layer 2: In-Place Overwrites & Zero-Copy Reply Framing
-Hot-path `SET` overwrites same-length `CompactStr` values in place without reallocating, and
-single-key replies are framed into a stack-sized `CompactResp` (64 B) instead of heap-allocating a
-`Vec<u8>` per reply.
+Look closely at how multi-key commands are folded into the **exact same per-shard batches**:
+- **`MGET k1 k2 ... kn`:** Allocates `n` hidden slots at the tail of `responses[]`, executes local
+  keys immediately into those slots, pushes `Command::Get(k)` for remote keys into
+  `remote_batches[target]`, and records `(orig_idx, start_slot, n)` in `folded_mgets`. Once
+  `flush_remote_batches` returns, `squash.rs` stitches those `n` slots into a single RESP array at
+  `responses[orig_idx]`.
+- **`DEL` / `UNLINK` / `EXISTS` / `TOUCH`:** Same folding trick, recording `(orig_idx, start_slot, n)`
+  in `folded_int_sums` and summing the `INT_0`/`INT_1` replies into one integer reply.
+- **`MSET`:** Under the fast path (`write_fast_path`), local pairs write immediately and remote
+  pairs piggyback onto `remote_batches[target]` as `Command::Set`.
 
-### Layer 3: Lock-Free Cross-Shard `MGET` / `MSET` (`XShardWriteGuard`)
-This was one of the biggest design surprises in Rudis.
+Because per-shard rings are **strictly FIFO**, an earlier `SET k 1` followed by `MGET k ...` in the
+same pipeline is guaranteed to execute in order on `k`'s owning shard — **no intermediate barrier
+flush is required!**
 
 ---
 
-## 3. Real Benchmarks (16 Cores, AMD EPYC 7B13)
+## 3. Solving the −98% Cross-Shard `MSET` Collapse: The 4-Atomic Seqlock (`src/router.rs`)
+
+Standalone `MSET` (outside a single-key pipeline) must be **atomic with respect to concurrent
+cross-shard `MGET`**: a reader running `MGET k1 k2` must never observe the new `k1` paired with the
+old `k2`.
+
+Our first implementation took VLL (Very Lightweight Locking) locks on every shard touched by both
+`MGET` and `MSET`. Under concurrent `MSET` traffic, every `MSET` serialized behind every other
+`MSET` — **collapsing throughput by −98%**.
+
+Our fix (`src/router.rs:456-520`) is a **4-atomic optimistic seqlock with VLL fallback**:
+
+```rust
+static XSHARD_WRITERS: AtomicU64 = AtomicU64::new(0);
+static XSHARD_LOCKFREE_WRITERS: AtomicU64 = AtomicU64::new(0);
+static XSHARD_LOCKED_READERS: AtomicU64 = AtomicU64::new(0);
+static XSHARD_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+const XSHARD_READ_ATTEMPTS: usize = 3;
+
+impl XShardWriteGuard {
+    pub fn lock_free() -> Option<Self> {
+        XSHARD_LOCKFREE_WRITERS.fetch_add(1, Ordering::SeqCst);
+        if XSHARD_LOCKED_READERS.load(Ordering::SeqCst) > 0 {
+            XSHARD_LOCKFREE_WRITERS.fetch_sub(1, Ordering::SeqCst);
+            return None; // An MGET is reading under VLL locks; fall back to locks.
+        }
+        XSHARD_WRITERS.fetch_add(1, Ordering::SeqCst);
+        XSHARD_EPOCH.fetch_add(1, Ordering::SeqCst);
+        Some(Self { lock_free: true })
+    }
+}
+```
+
+How the two sides interact:
+1. **Common case (writes):** `mset_atomic` calls `XShardWriteGuard::lock_free()`. As long as
+   `XSHARD_LOCKED_READERS == 0`, it writes across shards **with zero shard locks**, bumping
+   `XSHARD_EPOCH` on entry and exit. Concurrent `MSET`s scale linearly!
+2. **Common case (reads):** `mget_atomic` reads `(epoch_before, writers_before)`, fetches all keys
+   in parallel, then reads `(epoch_after, writers_after)`. If `writers_before == 0 && epoch_before
+   == epoch_after`, the snapshot is linearizable — done in 1 round trip, zero locks!
+3. **Contention fallback (no starvation):** If a concurrent `MSET` raced with `MGET` for
+   `XSHARD_READ_ATTEMPTS` (3) tries, `MGET` enters `XShardLockedRead::begin()`: it increments
+   `XSHARD_LOCKED_READERS`, awaits `XSHARD_LOCKFREE_WRITERS == 0` in 20 µs `monoio::time::sleep`
+   steps, and then takes VLL locks in canonical shard-ID order (preventing deadlocks). New `MSET`s
+   see `XSHARD_LOCKED_READERS > 0` and take the same VLL locks until the reader finishes.
+
+---
+
+## 4. Real 16-Core Benchmarks (AMD EPYC 7B13)
 
 Measured with `scripts/benchmark_multicore_suite.py` (16 physical cores for server, 16 for
 `memtier_benchmark`, 64 connections, 1 KB values, 3 interleaved rounds of 5 s, medians):
@@ -96,38 +169,24 @@ Measured with `scripts/benchmark_multicore_suite.py` (16 physical cores for serv
 | `MGET` 10 random keys, pipeline 8 | **1,021,404 ops/s** | 423,544 ops/s | 352,942 ops/s | **+141.2%** |
 | `DEL` 10 random keys, pipeline 8 | **851,234 ops/s** | 403,231 ops/s | 651,653 ops/s | **+111.1%** |
 
-**The honest nuance:**
-- At **8 cores**, the race is much tighter: Rudis still beats Dragonfly (+1% to +121%), while
-  Valkey beats Rudis on unpipelined `SET` and 10-key `DEL` (where Valkey pays zero cross-core hops).
-- **Large-value `SET` (64 KB–256 KB)** on 8 cores sits at ~0.82×–0.88× Valkey because 7/8 of
-  incoming `Bytes` buffers are allocated on the ingress core's jemalloc arena and freed on the
-  owning shard core. At 4 MB (`vLLM` KV-cache block size), Rudis pulls ahead of Valkey (**5.26 vs.
-  5.03 GB/s, 1.05×**).
+**Where Rudis does NOT win (and why):**
+- **8 cores, unpipelined `SET` & 10-key `DEL`:** Valkey 9.2 beats Rudis because Valkey's single
+  command thread pays zero cross-core channel latency, whereas 7/8 of Rudis's requests hop across
+  the ring.
+- **8 cores, 64 KB–256 KB `SET`:** Rudis is **0.82×–0.88×** Valkey because 7/8 of incoming `Bytes`
+  buffers are allocated in the ingress core's jemalloc arena and freed in the owning shard's arena
+  (cross-thread deallocation). By 4 MB (vLLM KV-cache blocks), memory bandwidth dominates and Rudis
+  passes Valkey (**5.26 vs. 5.03 GB/s, 1.05×**).
 
 ---
 
-## 4. Challenges We Hit & How We Fixed Them
+## 5. One More Subtle Bug: The Pinned 984 KiB Query Buffer (`5db23c2`)
 
-### Challenge 1: VLL Locking on Cross-Shard `MSET` Tanked Throughput by −98%
-**Problem:** To make cross-shard `MGET` atomic against concurrent `MSET` (so a reader never sees
-half of an `MSET`), our first implementation acquired VLL (Very Lightweight Locking) locks on every
-touched shard for both `MGET` and `MSET`. Under concurrent `MSET` load, every `MSET` serialized
-behind every other `MSET`, **crashing throughput by 98%**.
-
-**Fix:** We switched `MSET` to an optimistic lock-free seqlock (`XShardWriteGuard` in
-`src/router.rs`). Normal `MSET`s bump an atomic counter (`XSHARD_LOCKFREE_WRITERS`) and write
-without taking any shard locks. A cross-shard `MGET` checks the sequence counter before and after
-reading; if a write raced with it, it retries up to a small bound and only *then* asks writers to
-drain and take VLL locks for that one read. Result: linear scaling on `MSET` AND linearizable
-`MGET` isolation.
-
-### Challenge 2: Split 2 MiB Client Query Buffers Staying Pinned
-**Problem:** Under bursty large-command traffic (like a 1.04 MiB `SADD`), `BytesMut` allocated a
-2 MiB buffer, split off 1.04 MiB, and left 984 KiB behind. Because our shrink threshold
-`QUERY_BUF_KEEP_BYTES` was 1 MiB, the 984 KiB tail stayed pinned on idle connections.
-
-**Fix:** Lowered `QUERY_BUF_KEEP_BYTES` to **512 KiB** and added a jemalloc thread-cache flush when
-large query buffers are released (`5db23c2`, `df147da`).
+Under bursty large-command workloads (like a 1.04 MiB `SADD`), `BytesMut` grew to 2 MiB, split off
+the 1.04 MiB command, and left **984 KiB** of spare capacity on the connection. Because our
+client-loop shrink threshold `QUERY_BUF_KEEP_BYTES` was `1 MiB`, `984 KiB < 1 MiB` meant the buffer
+was *never* shrunk on idle connections. Lowering `QUERY_BUF_KEEP_BYTES` to **512 KiB** and flushing
+jemalloc's thread cache on large-buffer release (`df147da`) eliminated the bloat.
 
 ---
 
