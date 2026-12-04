@@ -37,25 +37,40 @@ its own `io_uring` event loop: no global lock and no shared hash table on the re
 
 ## Quick start
 
-Linux only (`io_uring`). The Rust toolchain version is pinned in
-`rust-toolchain.toml`, and `rustup` installs it on first use.
+### Docker (multi-arch `amd64` / `arm64`)
 
 ```bash
-git clone https://github.com/warrenzhu25/rudis.git && cd rudis
-cargo build --release
-./target/release/rudis --port 6379          # one shard per core, up to 8 by default
-
+docker run --rm -p 6379:6379 -p 9121:9121 ghcr.io/warrenzhu25/rudis:v0.1.0
 redis-cli -p 6379 SET hello world           # any Redis client works
 redis-cli -p 6379 GET hello
 ```
 
-A cluster, a replica, persistence and the other options are under [Configuration](#configuration)
-and [Production Deployment](#production-deployment).
+### Prebuilt binaries
 
-Where `io_uring` is unavailable (an older kernel, or a seccomp profile that blocks it, such as
-Docker's default), Rudis runs on epoll instead and says so at startup. To get `io_uring` in a
-container, allow its system calls (`io_uring_setup`, `io_uring_enter`, `io_uring_register`) in the
-container's seccomp profile.
+Download a release tarball (`x86_64-linux-gnu`, `aarch64-linux-gnu`, or `aarch64-apple-darwin`) with its `.sha256` checksum from [GitHub Releases](https://github.com/warrenzhu25/rudis/releases/latest):
+
+```bash
+tar xzf rudis-v0.1.0-x86_64-linux-gnu.tar.gz && cd rudis-v0.1.0-x86_64-linux-gnu
+./rudis --port 6379                         # one shard per core, up to 8 by default
+```
+
+### Build from source
+
+The Rust toolchain version is pinned in `rust-toolchain.toml`, and `rustup` installs it on first use.
+
+```bash
+git clone https://github.com/warrenzhu25/rudis.git && cd rudis
+cargo build --release
+./target/release/rudis --port 6379
+```
+
+Next steps:
+- **Built-in HA (1M+2R, Sentinel-compatible):** [`scripts/setup_ha.sh`](scripts/setup_ha.sh) and [`docs/operations.md`](docs/operations.md)
+- **Kubernetes / Helm & Monitoring:** [`deploy/helm/rudis/`](deploy/helm/rudis/) and [`deploy/monitoring/`](deploy/monitoring/)
+- **Runnable AI / LLM examples:** [`examples/`](examples/) (HNSW semantic cache and vLLM/LMCache KV-cache benchmark)
+- **Full CLI, cluster, replication & persistence options:** [Configuration](#configuration) and [Production Deployment](#production-deployment)
+
+On Linux, Rudis uses `io_uring` by default. Where `io_uring` is unavailable (macOS, an older kernel, or a seccomp profile that blocks it, such as Docker's default), Rudis falls back cleanly to epoll/kqueue and logs that at startup. To enable `io_uring` in a container, allow its syscalls (`io_uring_setup`, `io_uring_enter`, `io_uring_register`) in the container's seccomp profile.
 
 ## How it's tested
 
