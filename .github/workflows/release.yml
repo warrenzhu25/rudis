@@ -1,10 +1,9 @@
 name: Release
 
-# Pushing a tag v* builds native release binaries (Linux x86_64, Linux aarch64,
-# macOS Apple Silicon) with the `dist` profile (fat LTO), publishes them with
-# SHA-256 sums to a GitHub Release whose notes come from CHANGELOG.md, and
-# builds/merges a native multi-arch (linux/amd64, linux/arm64) GHCR image
-# without QEMU emulation.
+# Pushing a tag v* builds native Linux release binaries (x86_64, aarch64) with
+# the `dist` profile (fat LTO), publishes them with SHA-256 sums to a GitHub
+# Release whose notes come from CHANGELOG.md, and builds/merges a native
+# multi-arch (linux/amd64, linux/arm64) GHCR image without QEMU emulation.
 
 on:
   push:
@@ -30,9 +29,6 @@ jobs:
           # Native ARM64 Linux runner (AWS Graviton / ARM servers).
           - target: aarch64-linux-gnu
             runner: ubuntu-24.04-arm
-          # Native Apple Silicon runner.
-          - target: aarch64-apple-darwin
-            runner: macos-14
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository

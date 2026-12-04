@@ -47,7 +47,7 @@ redis-cli -p 6379 GET hello
 
 ### Prebuilt binaries
 
-Download a release tarball (`x86_64-linux-gnu`, `aarch64-linux-gnu`, or `aarch64-apple-darwin`) with its `.sha256` checksum from [GitHub Releases](https://github.com/warrenzhu25/rudis/releases/latest):
+Download a Linux release tarball (`x86_64-linux-gnu` or `aarch64-linux-gnu`) with its `.sha256` checksum from [GitHub Releases](https://github.com/warrenzhu25/rudis/releases/latest):
 
 ```bash
 tar xzf rudis-v0.1.0-x86_64-linux-gnu.tar.gz && cd rudis-v0.1.0-x86_64-linux-gnu
