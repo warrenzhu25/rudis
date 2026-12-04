@@ -4,37 +4,52 @@
 
 *《[Rudis 内部原理](README.md)》系列第 3 篇。*
 
-Redis 和 Valkey 依赖 Unix `fork()` 实现 `BGSAVE`、`BGREWRITEAOF` 和主从全量同步。但在多线程 thread-per-core + `io_uring` 架构里，`fork()` 既不安全（活跃 `io_uring` 环和多线程状态不可安全继承），又会在高写入下引发内核写时复制（CoW）内存翻倍。
+Redis 和 Valkey 用 Unix `fork()` 解决 `BGSAVE`、`BGREWRITEAOF` 和 `+FULLRESYNC`。在单线程 C 进程里 `fork()` 很优雅，但在多线程 `io_uring` 引擎里，`fork()` 是禁区——活跃的 `io_uring` 句柄和多线程无法安全继承，高写入下的内核写时复制（CoW）页错误还可能让 RSS **直接翻倍**。
 
-Rudis 在**零 `fork()`** 的前提下实现了严格时间点一致的 RDB 快照与 100% 兼容 Redis/Valkey 的 `PSYNC` 全量同步。
-
----
-
-## 1. 无 `fork()` 时间点快照原理
-
-发起 `BGSAVE` 或 `+FULLRESYNC` 时：
-1. 所有 shard 做一次极短的协调切点（`AofImage` 快照 epoch），保证跨 shard `MSET` 和 `MULTI/EXEC` 事务要么完整落入快照，要么完整在快照之后。
-2. 每个 shard 在正常处理客户端请求的间隙，增量遍历自己的 `RawSegment`。
-3. 若客户端修改或删除了尚未序列化的 key，**shard 先把该 key 的旧值写入快照缓冲，再执行本次写操作**。
-
-语义与 `fork()` 完全等价，但**无子进程、无页表拷贝抖动、无 2× CoW 内存尖峰**。
+这篇下钻到 Rudis 的无 `fork()` 快照机制、全量同步 **3.14× 提速（594 MB/s）**的实操优化、`RdbSpool` 的滑动窗口流式 CRC64 与 `$EOF:` 状态机，以及为什么 `Vec<u8>` 无盘缓冲比落盘慢 35%、最终靠 Linux `memfd_create` 翻盘。
 
 ---
 
-## 2. 全量同步提速 3.14×（3.05 s → 0.97 s）
+## 1. 无 `fork()` 时间点快照（用户态 Copy-on-Write）
 
-第一版全量同步跑通了所有 Redis 复制 TCL 测试，但同步 **100 万 × 512 B（524 MB RDB / 577 MB RAM）** 耗时 **3.05 秒**。Profile 揪出三个经典瓶颈：
+没有 `fork()`，怎么在 `N` 个独立 shard 上做出严格时间点一致的 RDB？
 
-1. **主节点逐 shard 串行快照**：等 Shard 0 序列化并发完 TCP 再问 Shard 1，7 个核全程干等。
-2. **从节点 `$EOF:` 标记朴素扫描**：用 `buf.windows(40).position(...)` 找 40 字节 EOF 标记，524 MB 数据做了 **5.24 亿次 `memcmp` ≈ 烧掉 1.5 秒纯 CPU**！
-3. **8× 重复 CRC64 校验**：8 个 shard 并行加载 RDB 时，每个 shard 都独立把 524 MB 完整算了一遍 CRC64。
+1. **协调切点（`ReplicationHub::apply_token`）**：快照启动前短暂挡住跨 shard 写入，让所有 shard 在同一逻辑切点登记快照 epoch——跨 shard `MSET` 和 `MULTI/EXEC` 要么完整进 RDB，要么完整留在后续复制流里。
+2. **每 Shard 增量遍历**：各 shard 在正常处理客户端命令的间隙，按步遍历 `RawSegment` 产出 ~2 MiB 的 RDB v11 分块。
+3. **Key 级旧值钩子（Pre-Image CoW）**：快照期间如果客户端修改、覆盖、过期或删除了某个尚未序列化的 key，**shard 先把旧值序列化进快照缓冲并打标，再应用客户端写入**。
 
-### 优化方案（`9825e1c`）
-- **全 shard 并行快照**：所有 shard 并行序列化 ~2 MB 分块（每块前置 2 字节 `SELECTDB` 保证交错流仍是合法 RDB），就绪即发。
-- **SIMD EOF 扫描**：改用 `memchr::memmem::find`。
-- **流式增量 CRC64**：`RdbSpool` 在接收字节流时顺手算完 CRC64，校验通过后 8 个 shard 加载阶段直接跳过重复校验。
+语义与 `fork()` **100% 等价**，零子进程、零页表拷贝停顿，额外内存仅与快照期间实际被改动的 key 数量成正比。
 
-### 实测结果（8 核主 → 8 核从）
+---
+
+## 2. Profile 揪出三大瓶颈：3.049 s → 0.970 s（3.14×，594 MB/s）
+
+初版全量同步同步 **100 万 × 512 B（524 MB RDB / 577 MB RAM）** 耗时 **3.049 s**，Profile 暴露了三个硬瓶颈：
+
+1. **主节点逐 shard 串行快照**：问 Shard 0 要一块、等 TCP `write_all` 写完再问 Shard 1，7 个核全程围观。
+2. **从节点朴素扫描 `$EOF:` 烧掉 ~1.5 s**：用 `buf.windows(40).position(...)` 在 524 MB 数据流里找 40 字节 EOF 标记，做了 **5.24 亿次 `memcmp`**！
+3. **8× 重复 CRC64**：8 个 shard 并行加载 RDB 时，每个 shard 各自重算了一遍 524 MB 的 CRC64。
+
+### 三管齐下（`9825e1c`）
+1. **全 Shard 并行快照流水线**：主节点并行拉起所有 shard 的 `AofImage`；为保证交错分块仍是合法 RDB v11，每个 ~2 MiB 分块前插入 2 字节 `SELECTDB`（`0xFE <db>`），吃满多核与网卡。
+2. **SIMD EOF 扫描**：改用 `memchr::memmem::find` + 39 字节 `carry` 边界缓冲（处理跨 TCP `read()` 边界切开的 40 字节标记）。
+3. **流式增量 CRC64（`RdbSpool::write_rdb_bytes`）**：收包时将末尾 8 字节暂存在 `tail: [u8; 8]`（RDB v5+ 小端 CRC64 尾校验），其余字节实时喂给 `crc64_update(self.crc, ...)`：
+
+```rust
+// RdbSpool::finish() (src/replication.rs:5013)
+if bytes.len() >= 18
+    && bytes.starts_with(b"REDIS")
+    && crate::redis_rdb::header_version(&bytes).is_ok_and(|v| v >= 5)
+    && self.tail_len == 8
+{
+    let expected = u64::from_le_bytes(self.tail);
+    if expected == 0 || expected == self.crc {
+        crc_verified = true; // 8 个 shard 加载期直接跳过重复 CRC64！
+    }
+}
+```
+
+### 实测对比（8 核主 → 8 核从）
 
 | 数据集 | 优化前 | 优化后（`9825e1c`） | 提速 | 吞吐 |
 |---|---:|---:|---:|---:|
@@ -43,25 +58,29 @@ Rudis 在**零 `fork()`** 的前提下实现了严格时间点一致的 RDB 快�
 
 ---
 
-## 3. 双通道复制（`dual-channel-replication-enabled` / `repl-rdb-channel`）
+## 3. 为什么 `Vec<u8>` 比落盘慢 35%？Linux `memfd_create` 翻盘（`2e65902`）
 
-在 ~60 MB/s 持续写入 + 32 MB `client-output-buffer-limit replica` 限制下，单连接全量同步会把所有增量写堵在主节点缓冲里，反复触发限流断连、死循环 13–18 次都连不上；开启双通道复制后，RDB 走独立连接，增量写立刻流向从节点缓冲，**首次尝试 ~2.3 s 即成功建链**。
+实现 `repl-diskless-load=on-empty-db` 真无盘加载时，初版用 `SpoolSink::Memory(Vec<u8>)`，测试全绿，结果 545 MiB A/B 实测直接打脸：
+
+| 模式（100 万 × 512 B，545 MiB RAM） | 中位数耗时 | 吞吐 | 磁盘 I/O |
+|---|---:|---:|---|
+| `disabled`（临时文件 + `mmap`） | 1.127 s | 483.7 MiB/s | 写 524 MB 临时文件 |
+| `on-empty-db`（`Vec<u8>`） | **1.516 s（慢 35%！）** | 359.5 MiB/s | 零 |
+| **`on-empty-db`（`memfd_create` + `mmap`）** | **1.248 s（比 `Vec` 快 21%）** | **436.9 MiB/s** | **零** |
+
+**根因**：`$EOF:` 流不提前声明总长度，`Vec::with_capacity(1 MiB)` 一路倍增到 2、4、8、…、512、**1,024 MiB**，白白 `memcpy` 了 **~1.5 GB 内存** 并打乱 jemalloc 大块分配。
+
+**Linux `memfd_create` 方案（`src/replication.rs:4800`、`src/aof.rs:1553`）**：
+1. 调用 `libc::memfd_create(c"rudis-rdb-spool".as_ptr(), libc::MFD_CLOEXEC)` 创建匿名纯内存 fd；
+2. `file.write_all(slice)` 直接按 4 KiB 内核 shmem 页增长，**零扩容拷贝**；
+3. `finish()` 调用 `MappedFile::from_file(&file)`（`mmap(PROT_READ, MAP_PRIVATE)` + `madvise(MADV_SEQUENTIAL)`）O(1) 零拷贝映射成 `Bytes::from_owner(map)` 并关闭 fd。8 个 shard 加载完 `drop(Bytes)` 瞬间 `munmap` 100% 归还内存——**零磁盘 I/O、零临时文件、零 jemalloc 碎片**。
 
 ---
 
-## 4. 两个被实测和 CI 抓出来的经典翻车与修复
+## 4. 双通道复制与 ASM `SELECTDB` 串流事故
 
-### 翻车 1：纯内存 `Vec<u8>` 无盘加载反比写临时文件慢 35%
-实现 `repl-diskless-load=on-empty-db` 真无盘加载时，第一版直接用 `Vec<u8>` 缓冲 RDB，所有测试全绿——但一跑 545 MiB A/B 基准：
-- 写临时文件 + `mmap`：**1.13 s**
-- 纯内存 `Vec<u8>`：**1.52 s（慢了 35%！）**
-
-**原因**：`$EOF:` 流式传输事先不知道总长度，`Vec<u8>` 一路从 1 MB 倍增到 1,024 MB，累计多拷贝 **~1.5 GB 内存** 并引发 jemalloc 大块抖动。
-
-**解法（`2e65902`）**：在 Linux 上用 `libc::memfd_create("rudis-rdb-spool", MFD_CLOEXEC)` 创建匿名纯内存 fd，收完后 `MappedFile::from_file` O(1) 零拷贝 `mmap`。耗时立刻降回 **1.25 s**——**追平临时文件速度，且 0 磁盘 I/O、0 临时文件**。
-
-### 翻车 2：`SELECTDB` 字节串进原子槽迁移（ASM）流
-并行快照上线后，夜间 CI 的 `atomic-slot-migration` 报错：原因是 ASM 复用了 `AofImage` 分块逻辑，2 字节二进制 RDB `SELECTDB`（`0xFE 0x00`）被塞进了 ASM 的 RESP `RESTORE` 流。加上 `self.migration.is_none()` 守卫（`2249e22`）后立刻恢复全绿。
+- **双通道（`dual-channel-replication-enabled` / `repl-rdb-channel`）**：60 MB/s 持续写入 + 32 MB 从节点输出缓冲上限下，单通道死循环 13–18 次连不上；双通道把 RDB 与增量写拆成两条连接，**首次尝试 ~2.3 s 即建链**。
+- **ASM `SELECTDB` 回归（`2249e22`）**：并行快照上线后 `atomic-slot-migration` 报错，因为 `AofImage::start_migration` 复用了分块逻辑，把二进制 `SELECTDB`（`0xFE 0x00`）写进了 ASM 的 RESP `RESTORE` 流。加上 `self.migration.is_none()` 守卫后彻底修复。
 
 ---
 

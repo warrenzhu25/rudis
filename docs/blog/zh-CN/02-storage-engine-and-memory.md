@@ -4,76 +4,90 @@
 
 *《[Rudis 内部原理](README.md)》系列第 2 篇。*
 
-对内存数据库而言，**每个 key 多花 10 字节就是真金白银的云账单**。哪怕吞吐快一倍，如果内存多花 30%，用户依然会被成本劝退。
+对内存数据库而言，**每 key 的字节数就是云账单**。吞吐再快 4 倍，如果内存多占 30%，生产上依然算不过账。
 
-这篇拆解 Rudis 的存储引擎（`src/table.rs`、`src/compact.rs`），直面对比 Valkey 和 Dragonfly 的内存布局，并复盘我们如何揪出藏在“偶发测试失败”背后的 3.5 MiB 内存泄漏。
-
----
-
-## 1. 可扩展哈希（Extendible Hashing）：告别全局 Rehash
-
-经典 Redis/Valkey 使用 2 倍扩容的链式哈希表，需要维护 `ht[0]`/`ht[1]` 双表渐进式 rehash。
-
-Rudis 参考 Dragonfly 的 DashTable，每个 shard 维护一张 **可扩展哈希表（`RudisFlatTable`）**：
-- 顶层 `directory` 按哈希高位指向若干固定大小的 **1,024 槽 SIMD `RawSegment`**（约 48 KiB，常驻 L1/L2 缓存）+ 4 个溢出 stash 槽。
-- 每个 segment 用 1 字节 H2 指纹数组（`ctrl: Vec<u8>`）做 16 路 SIMD 并行探测，再用 2 字节索引（`slot_idx: Vec<u16>`）指向紧凑的 `entries: Vec<RudisEntry>` arena 和 `last_access: Vec<u16>` LRU/LFU 时钟。
-
-当某个 segment 写满时，**只分裂这一个 1,024 槽 segment**（微秒级），永远没有 GB 级全表扩容抖动。
+这篇直接把 `src/table.rs` 和 `src/compact.rs` 拆到 bit 级：16 路 SIMD 探测的 `RawSegment` 怎么组织、24 字节 `CompactKey` 如何内联 40-bit TTL、16 字节 `CompactStr` 如何做 SWAR 7-bit 位压缩、2 字节 `last_access` 如何零开销兼顾 LRU/LFU，以及我们怎么揪出 **3.5 MiB/条的 `slowlog` 泄漏**和 **150+ MiB 的 `Vec` 倍增尖峰**。
 
 ---
 
-## 2. 编译期锁死 40 字节的 `RudisEntry`
+## 1. 可扩展哈希（`RudisFlatTable`）vs. Redis `dict`
 
-Rudis 在编译期硬断言每条记录严格占 **40 字节**（`assert!(size_of::<RudisEntry>() == 40)`）：
+传统 Redis/Valkey 用全局 2 倍扩容的链式哈希表（`ht[0]`/`ht[1]` 渐进式 rehash），每个链表节点单独堆分配，cache 局部性差且有 allocator 头开销。
 
-```text
-┌────────────────────────────────────────────────────────────────┐
-│                     RudisEntry (40 字节)                        │
-├────────────────────────────────────┬───────────────────────────┤
-│         CompactKey (24 B)          │      RudisValue (16 B)    │
-│ • 纯内联：最长 23 B（0 堆分配）      │ • CompactStr (16 B)：      │
-│ • 内联+TTL：最长 18 B + 5 B 40-bit │   - 纯内联：最长 15 B      │
-│   毫秒级过期时间戳                  │   - 5/6/7-bit ASCII 压缩： │
-│ • 堆上：Box<[u8]>（TTL 前置 8 B）   │     最长 24 B 直接内联！    │
-│                                    │   - Heap / HeapPacked     │
-│                                    │   - Shared(Box<Bytes>)    │
-└────────────────────────────────────┴───────────────────────────┘
+Rudis 参考 Dragonfly DashTable，每个 shard 维护一张 `RudisFlatTable`（`src/table.rs:2604`）：
+- 顶层 `directory: Vec<u32>` 按哈希高 `global_depth` 位索引；
+- 固定 **1,024 槽 SIMD `RawSegment`**（`SEG_CAP = 1 << 10`，约 48 KiB，常驻 L1/L2）+ **4 个溢出 stash 槽**（`STASH_CAP = 4`）吸收局部哈希冲突；
+- Segment 内部用 5 个紧凑并行数组：
+  - `ctrl: Vec<u8>`：每槽 1 字节（`EMPTY` / `DELETED` / 7-bit H2 指纹），每次 16 字节 SIMD 并行比对（`GROUP_SIZE = 16`，`probe_group_match_del_empty`）；
+  - `slot_idx: Vec<u16>`：2 字节索引指向稠密 `entries` arena（探测期只扫热数组，命中指纹才读 40 字节条目）；
+  - `entries: Vec<RudisEntry>`：40 字节条目稠密数组；
+  - `last_access: Vec<u16>`：每条目 2 字节 LRU/LFU 双模时钟；
+  - `holes: Vec<u64>`：位图追踪已删空洞，O(1) 复用。
+
+写满时**只分裂单个 1,024 槽 segment**（微秒级，无全局停顿）；删除后若一对 buddy segment 合并总条目 `<= MERGE_MAX_ITEMS (256)`（远低于 7/8 分裂线，避免反复抖动），`shrink_step` 自动合并回收。
+
+---
+
+## 2. Bit 级内存布局：编译期锁死 40 字节的 `RudisEntry`
+
+Rudis 在编译期硬断言核心结构体尺寸（`src/table.rs:1426, 1661`，`src/compact.rs:84, 496`）：
+
+```rust
+const _: () = assert!(size_of::<CompactKey>() == 24);
+const _: () = assert!(size_of::<Option<CompactKey>>() == 24); // niche 优化！
+const _: () = assert!(size_of::<CompactStr>() == 16);
+const _: () = assert!(size_of::<RudisValue>() == 16);
+const _: () = assert!(size_of::<RudisEntry>() == 40);
 ```
 
-两个关键收益：
-1. **TTL 直接塞进 `CompactKey`**，不再像 Valkey 那样另开一张 `expires` 哈希表。无 TTL 的 key **0 字节额外开销**；≤18 字节且带 TTL 的 key 用 5 字节存 40-bit 毫秒时间戳（覆盖 ~34.8 年），依然 **0 堆分配**。
-2. **`CompactStr` 对短 ASCII 做 5/6/7-bit 位压缩**，最多把 24 字节字符串塞进 16 字节句柄；大 value（`>= SHARE_MIN`）惰性转为引用计数 `Bytes`，读取和复制零拷贝。
+### `CompactKey`（24 字节，内联 TTL，省掉独立 `expires` 表）
+Valkey 用独立的 `expires` 哈希表存过期时间（每个带 TTL 的 key 多一条 dict entry + 指针）。Rudis 把过期时间**直接塞进 `CompactKey`**：
+- `Inline` / `Inline23`：≤23 字节无 TTL key → **0 堆分配、0 TTL 开销**。
+- `InlineTtl` / `InlineTtl18`：≤18 字节**带 TTL** key，把 40-bit 毫秒级过期时间戳（`pack_ttl_ms`，覆盖 ~34.8 年，精确到 Redis 1 ms 粒度）直接塞进 5 字节尾槽——依然 **0 堆分配**！
+- `Heap` / `HeapTtl`：长 key 在堆内存前置 8 字节纳秒时间戳，查找时一次 cache miss 同时读出 key 和 TTL。
+
+### `CompactStr`（16 字节，内联 + SWAR 5/6/7-bit 位压缩 + 惰性 `Bytes`）
+- **纯内联**：最长 15 字节原始二进制（`Inline15`）。
+- **5-bit / 6-bit 内联 ASCII 压缩**：`Packed6A/B`（18–20 B）和 `Packed5A/B`（21–24 B）把最长 **24 字节** ASCII 直接塞进 16 字节句柄，0 堆分配。
+- **7-bit SWAR 堆压缩（`HeapPacked`）**：`pack7_u64` 用 3 次无分支位运算把 8 字节 ASCII 压成 7 字节，但**仅当 `alloc_class(packed_len(n)) < alloc_class(n)`（真正掉进更小的 jemalloc size class）时才启用**。
+- **惰性 `Shared(Box<Bytes>)`**：`>= SHARE_MIN` 的大 value 引用计数共享，`GET` 与复制零拷贝。
+
+### 2 字节双模 `last_access` 时钟（`src/table.rs:1821-1860`）
+每条目只花 **2 字节**（Valkey 为 3 字节 / 24-bit）：
+- **LRU 模式**：16-bit 粗粒度秒表（`lru_now().wrapping_sub(last)`，精确覆盖 ~18.2 小时）。
+- **LFU 模式（`LFU_ACTIVE = true`）**：高 8 位存上次衰减分钟（mod 256）、低 8 位存对数计数器（初始 `LFU_INIT_VAL = 5`，完全对齐 Redis `LFUDecrAndReturn`）。切换淘汰策略 **0 字节额外开销**。
 
 ---
 
 ## 3. 内存实测：Rudis vs. Valkey 9.2 vs. Dragonfly
 
-使用 `scripts/benchmark_memory.py` 实测（8 线程，全部填充**不可压缩的随机二进制字节**）：
+使用 `scripts/benchmark_memory.py`（8 线程，填充**不可压缩随机字节**，避免 `DEBUG POPULATE` 单字节重复失真）：
 
 | 数据集 | Rudis | Valkey 9.2.0 | Dragonfly v1.39 |
 |---|---:|---:|---:|
 | **1,000 万 key × 32 B** | **94.1 B/key** (0.90 GiB) | 89 B/key (0.85 GiB) | **87 B/key** (0.87 GiB) |
 | **100 万 key × 1 KiB** | **1,142 B/key** (1.09 GiB) | 1,346 B/key (1.27 GiB) | **1,116 B/key** (1.10 GiB) |
 
-**为什么两行数据呈现相反格局？**
-- **1 KiB 场景 Rudis 比 Valkey 省 15%**：Valkey 的 `sds` 头部 + `robj` 让 1,024 字节 value 越过 1 KiB 边界，掉进 jemalloc 的 **1,280 字节 size class**（每个 key 白白多花 256 字节）。Rudis 的裸 `Box<[u8]>` 刚好严丝合缝落在 1,024 字节 bin。
-- **32 B 随机二进制场景**：32 字节放不进 16 字节内联也无法 ASCII 压缩，需要一次 32 B 堆分配，总 RSS 94.1 B/key（比 Valkey 多约 5 B，但 1,000 万 key 导入仅需 **3.7–4.9 s，Valkey 需 14.3 s**）。
+**10M × 32 B 逐字节拆解（RSS `94.1 B/key`，`used_memory 85.3 B/key`）：**
+- `RudisEntry` (40 B) + `last_access` (2 B) = **42 B**
+- `ctrl` (1 B) + `slot_idx` (2 B)（~65–70% 装载率）= **~4.5 B**
+- `entries` arena 冗余（步进扩容 + `trim_step` 后约 4–6%）= **~2.5 B**
+- 32 B 随机 value（`Box<[u8]>`，jemalloc 32 B bin）= **32 B**
+- 目录/segment 头/jemalloc 页元数据 = **~13 B**。
+
+**为何 1 KiB 场景比 Valkey 省 15%**：Valkey 的 `sds` 头 + `\0` + `robj` 把 1,024 字节顶出 1 KiB 边界，掉进 jemalloc **1,280 字节 size class**（每 key 多浪费 256 B）；Rudis 裸 `Box<[u8]>` 刚好落在 1,024 B bin。
 
 ---
 
-## 4. 踩过的内存坑与修复
+## 4. 两个真实内存 Bug 与分配器调优
 
-### 坑 1：30% 偶发失败的 `unit/lazyfree` 藏着 3.5 MiB/条的 `slowlog` 泄漏
-**问题**：Redis 官方 `unit/lazyfree` 测试在 CI 里约 30% 概率失败，报错称 `UNLINK` 10 万元素集合后 RSS 降幅不够。
+### Bug 1：`unit/lazyfree` 30% 偶发失败背后的 3.5 MiB/条 `slowlog` 泄漏
+Redis 官方 `unit/lazyfree` 先 `SADD` 10 万元素再 `UNLINK` 检查 RSS 下降，CI 里 30% 失败。深挖抓出两个真 Bug：
+1. 10 万参数的 `SADD` 进了慢日志，`src/slowlog.rs` 克隆完 10 万个参数后只 `truncate(31)` 没 `shrink_to_fit()`，每条慢日志钉死 **3.5 MiB**！改为克隆前先截断（`2819ba4`）。
+2. jemalloc tcache 释放后滞留脏页。在 lazyfree `UNLINK`/`FLUSH` 后刷新 tcache（`df147da`）并设 `dirty_decay_ms=1000, muzzy_decay_ms=0`（`d6eb604`），`unit/lazyfree` 100% 稳定，10M key RSS 直降 ~10%。
 
-**根因**：根本不是测试抖动！测试里构造 10 万元素集合的 `SADD` 触发了慢日志，`src/slowlog.rs` 把 10 万个参数全克隆进 `Vec` 后只调了 `truncate(31)` 却没 `shrink_to_fit()`，导致每条慢日志死死钉住 **3.5 MiB 容量**！
-
-**修复**：克隆前先截断（`2819ba4`）、lazyfree `UNLINK`/`FLUSH` 后刷新 jemalloc tcache（`df147da`），并将 jemalloc 衰减调为 `dirty_decay_ms=1000, muzzy_decay_ms=0`（`d6eb604`）。`unit/lazyfree` 彻底 100% 稳定，10M key RSS 同步下降约 10%。
-
-### 坑 2：Segment 分裂后的 2× `Vec` 倍增尖峰
-**问题**：`RawSegment` 在 ~896 项分裂后，子 segment 精准预留 ~448 容量；但下一次插入触发 Rust `Vec::push` **直接 2× 倍增至 896**，瞬间多出 448 个空槽（~18 KiB/segment，1,000 万 key 下峰值多占 >150 MiB）。
-
-**修复**：改为 **64 槽有界步进扩容（`reserve_exact`）**，并将 `trim_step` 空闲回收阈值从 12.5% 收紧到 6.25%（`5326374`），消除批量导入峰值尖峰并将 10M×32B RSS 压至 **94.1 B/key**。
+### Bug 2：Segment 分裂后的 `Vec` 2× 倍增尖峰（`5326374`）
+`RawSegment` 在 ~896 项分裂后子段精准预留 ~448，但下一次 `entries.push` 直接 2× 倍增到 896，每段多浪费 ~18 KiB（10M key 下 >150 MiB）。改为 **64 槽有界 `reserve_exact` 步进扩容** 并将 `trim_step` 阈值从 12.5% 收紧到 6.25%，彻底消除峰值尖峰并把 10M×32B RSS 压到 **94.1 B/key**（导入 1,000 万 key 仅 **4.9 s，Valkey 需 14.3 s**）。
 
 ---
 
