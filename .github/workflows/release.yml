@@ -280,3 +280,105 @@ jobs:
           s.close()
           print("Helm kind PING OK")
           PY
+
+      - name: Smoke test Helm mode=ha (3-Pod failover in kind)
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          helm install rudis-ha "oci://ghcr.io/${{ github.repository_owner }}/charts/rudis" \
+            --namespace ha --create-namespace \
+            --version "$ver" \
+            --set mode=ha \
+            --set replicaCount=3 \
+            --set rudis.threads=1 \
+            --set "rudis.extraConfig=cluster-node-timeout 2000" \
+            --set persistence.enabled=false \
+            --set resources.requests.cpu=100m \
+            --set resources.requests.memory=128Mi \
+            --set resources.limits.memory=256Mi \
+            --set rudis.maxmemory=128mb \
+            --wait --timeout 180s
+          kubectl -n ha get pods -o wide
+          IP0=$(kubectl -n ha get pod rudis-ha-0 -o jsonpath='{.status.podIP}')
+          IP1=$(kubectl -n ha get pod rudis-ha-1 -o jsonpath='{.status.podIP}')
+          IP2=$(kubectl -n ha get pod rudis-ha-2 -o jsonpath='{.status.podIP}')
+          kubectl -n ha port-forward pod/rudis-ha-0 26379:6379 29121:9121 >/dev/null 2>&1 &
+          PF0=$!
+          kubectl -n ha port-forward pod/rudis-ha-1 26380:6379 29122:9121 >/dev/null 2>&1 &
+          PF1=$!
+          kubectl -n ha port-forward pod/rudis-ha-2 26381:6379 29123:9121 >/dev/null 2>&1 &
+          PF2=$!
+          trap 'kill $PF0 $PF1 $PF2 2>/dev/null || true' EXIT
+          sleep 2
+          IP0="$IP0" IP1="$IP1" IP2="$IP2" python3 - <<'PY'
+          import os, socket, subprocess, time, urllib.error, urllib.request
+
+          def cmd(port, *args):
+              s = socket.create_connection(("127.0.0.1", port), timeout=5)
+              f = s.makefile("rb")
+              buf = [f"*{len(args)}\r\n".encode()]
+              for a in args:
+                  b = str(a).encode()
+                  buf.append(f"${len(b)}\r\n".encode() + b + b"\r\n")
+              s.sendall(b"".join(buf))
+              def rd():
+                  line = f.readline()
+                  p, body = line[:1], line[1:].rstrip(b"\r\n")
+                  if p == b"+": return body.decode()
+                  if p == b"-": raise RuntimeError(body.decode())
+                  if p == b":": return int(body)
+                  if p == b"$":
+                      n = int(body)
+                      return None if n < 0 else f.read(n + 2)[:-2].decode()
+                  if p == b"*": return [rd() for _ in range(int(body))]
+                  raise RuntimeError(line)
+              try:
+                  return rd()
+              finally:
+                  f.close(); s.close()
+
+          def http_code(port, path):
+              try:
+                  with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=2) as r:
+                      return r.status
+              except urllib.error.HTTPError as e:
+                  return e.code
+              except Exception:
+                  return 0
+
+          ip0, ip1, ip2 = os.environ["IP0"], os.environ["IP1"], os.environ["IP2"]
+          cmd(26379, "CLUSTER", "ADDSLOTSRANGE", 0, 16383)
+          mid = cmd(26379, "CLUSTER", "MYID")
+          cmd(26379, "CLUSTER", "MEET", ip1, 6379)
+          cmd(26379, "CLUSTER", "MEET", ip2, 6379)
+          for _ in range(60):
+              if all("cluster_known_nodes:3" in cmd(p, "CLUSTER", "INFO") for p in (26379, 26380, 26381)):
+                  break
+              time.sleep(0.2)
+          cmd(26380, "CLUSTER", "REPLICATE", mid)
+          cmd(26381, "CLUSTER", "REPLICATE", mid)
+          for _ in range(60):
+              if http_code(29121, "/readyz/master") == 200 and http_code(29122, "/readyz/replica") == 200 and http_code(29123, "/readyz/replica") == 200:
+                  break
+              time.sleep(0.2)
+          assert http_code(29121, "/readyz/master") == 200
+          assert cmd(26379, "SET", "ha:k8s", "survived") == "OK"
+          assert cmd(26379, "WAIT", 1, 3000) >= 1
+          # Force-kill master pod rudis-ha-0
+          t0 = time.monotonic()
+          subprocess.run(["kubectl", "-n", "ha", "delete", "pod", "rudis-ha-0", "--grace-period=0", "--force"], check=True)
+          new_master = None
+          for _ in range(100):
+              for p, mp in ((26380, 29122), (26381, 29123)):
+                  if http_code(mp, "/readyz/master") == 200:
+                      new_master = p
+                      break
+              if new_master:
+                  break
+              time.sleep(0.2)
+          assert new_master is not None, "no replica promoted to master after killing rudis-ha-0"
+          rto = time.monotonic() - t0
+          assert cmd(new_master, "GET", "ha:k8s") == "survived"
+          assert cmd(new_master, "SET", "ha:post", "ok") == "OK"
+          addr = cmd(new_master, "SENTINEL", "GET-MASTER-ADDR-BY-NAME", "mymaster")
+          print(f"K8s mode=ha failover PASSED: new_master_pf={new_master} sentinel={addr} RTO={rto:.2f}s (0 lost writes)")
+          PY
