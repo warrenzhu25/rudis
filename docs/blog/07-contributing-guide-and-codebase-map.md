@@ -4,105 +4,123 @@
 
 *Part 7 of [How Rudis Works Internally](README.md).*
 
-Parts 1–6 explain *how* Rudis works. This guide gives you everything you need to **make your first
-PR** without hunting through 100k lines of Rust.
+Parts 1–6 explain *why* Rudis is built the way it is. This final guide is practical: if you want
+to fix a bug, implement a missing Redis command (like Issue #1 `CONFIG GET` or Issue #2 `CLUSTER
+MYSHARDID`), or optimize a hot path, here is the exact mental model, file map, command-wiring
+walkthrough, and set of invariants you need to land a clean first PR.
 
 ---
 
-## 1. Codebase Map (`src/` at a Glance)
+## Finding Your Way Around `src/`
 
-| Path | What It Owns | When You Touch It |
+Rudis's request path flows cleanly from network bytes down to a shard's local table and back.
+Keeping this vertical map in mind makes it easy to locate any feature in seconds:
+
+| Module(s) | Responsibility | Typical PRs |
 |---|---|---|
-| `src/main.rs`, `src/server.rs` | CLI flags, shard thread spawning, `io_uring`/epoll boot, background timers, TLS `SIGHUP` | New CLI/startup option or server lifecycle hook |
-| `src/config.rs`, `src/connection/config.rs` | `rudis.conf` parser, `CONFIG GET/SET/REWRITE`, `CONFIG_SET_DIRECTIVES` | Adding/fixing a config parameter (e.g. Issue #1) |
-| `src/resp.rs` | Zero-copy RESP2/RESP3/Memcached parser & `Command` enum | Adding a new command or argument flag |
-| `src/connection/client_loop.rs`, `squash.rs`, `resp_write.rs` | Client read/write loop, pipeline squashing (`remote_batches`), RESP2/RESP3 reply encoding | Fast-path batching, RESP3 framing, client limits |
-| `src/router.rs` | Key hashing, cross-shard mesh (`execute_remote*`), lock-free `MGET`/`MSET` (`XShardWriteGuard`), Pub/Sub fan-out | Multi-key or cross-shard command orchestration |
-| `src/shard.rs` | Per-shard actor loop (`ShardMessage`), `CompactResp` (64 B), command dispatch | Wiring a new `Command` to shard execution |
-| `src/table.rs`, `src/compact.rs`, `src/packedset.rs`, `src/zindex.rs` | `RudisFlatTable` (DashTable), `CompactKey` (24 B), `CompactStr` (16 B), data structures, LRU/LFU eviction | Data-type logic, TTL, memory layout (e.g. Issue #5) |
-| `src/aof.rs`, `src/aof/encode.rs`, `src/redis_rdb.rs` | RDB v11 save/load, AOF persistence, deterministic mutation re-encoding (`command_to_resp`) | Any new mutating command or persistence format |
-| `src/replication.rs` | `PSYNC2`, parallel full sync, dual-channel replication, `RdbSpool` (`memfd_create`), `WAIT`/`WAITAOF` | Replication protocol or failover sync (e.g. Issue #4) |
-| `src/cluster.rs` | Gossip, `CLUSTER *` commands, `MOVED`/`ASK`, ASM (`CLUSTER MIGRATION`), built-in Sentinel HA | Cluster commands or HA (e.g. Issues #2, #3) |
-| `src/scripting.rs`, `src/acl.rs`, `src/telemetry.rs` | Lua 5.4 VM & Functions, ACL users/rules, `/metrics` & `/healthz`/`/readyz` probes | Scripting, security, or HTTP observability |
-| `src/tiering.rs`, `src/search.rs` | Per-shard NVMe tiering (`TierManager`), HNSW vector search (`FT.*`) | Tiered storage or AI/vector features |
+| `src/main.rs`, `src/server.rs` | CLI parsing, shard thread pinning, `io_uring`/epoll boot, cron ticks, `SIGHUP` TLS reload | New startup flag or background maintenance task |
+| `src/config.rs`, `src/connection/config.rs` | `rudis.conf` parsing, `CONFIG GET/SET/REWRITE`, `CONFIG_SET_DIRECTIVES` | Adding or fixing a config knob (e.g. Issue #1) |
+| `src/resp.rs` | Zero-copy RESP2/RESP3/Memcached parser & `enum Command` | Adding a command variant or parsing new flags |
+| `src/connection/client_loop.rs`, `squash.rs`, `resp_write.rs` | Socket read/write loop, pipeline squashing (`remote_batches`), RESP2/RESP3 reply encoding | Batching fast paths, RESP3 framing, client limits |
+| `src/router.rs` | Key hashing (`target_shard_and_hash`), cross-shard mesh (`execute_remote*`), `XShardWriteGuard` seqlock | Multi-key or cross-shard orchestration |
+| `src/shard.rs` | Per-shard actor loop (`ShardMessage`), 64-byte `CompactResp`, command dispatch | Wiring a `Command` into shard execution |
+| `src/table.rs`, `src/compact.rs`, `src/packedset.rs`, `src/zindex.rs` | `RudisFlatTable` (DashTable), `CompactKey` (24 B), `CompactStr` (16 B), data types, LRU/LFU | Data-structure commands, TTLs, memory layout (Issue #5) |
+| `src/aof.rs`, `src/aof/encode.rs`, `src/redis_rdb.rs` | RDB v11 save/load, AOF persistence, deterministic mutation encoding (`command_to_resp`) | Any new mutating command or RDB/AOF change |
+| `src/replication.rs` | `PSYNC2`, parallel full sync, dual-channel replication, `RdbSpool` (`memfd_create`), `WAIT`/`WAITAOF` | Replication protocol or failover sync (Issue #4) |
+| `src/cluster.rs` | Gossip, `CLUSTER *`, `MOVED`/`ASK`, ASM (`CLUSTER MIGRATION`), built-in Sentinel HA | Cluster commands & HA (Issues #2, #3) |
+| `src/scripting.rs`, `src/acl.rs`, `src/telemetry.rs` | Lua 5.4 VM & Functions, ACL rules, `/metrics` & `/healthz`/`/readyz` probes | Scripting, security, HTTP observability |
+| `src/tiering.rs`, `src/search.rs` | Per-shard NVMe tiering (`TierManager`), multi-shard HNSW vector search (`FT.*`) | Tiered storage or AI/vector features |
 
 ---
 
-## 2. Walkthrough: Adding a New Redis Command End-to-End
+## Walkthrough: Adding a Redis Command End-to-End
 
-Suppose you want to add a new command (or implement a missing subcommand like `CLUSTER MYSHARDID`
-in Issue #2). Here is the exact checklist of places to touch:
+To make this concrete, imagine you are adding either a cluster subcommand (`CLUSTER MYSHARDID`) or
+a new key-level mutating command. Every command passes through the same six touchpoints:
 
-1. **Parse it (`src/resp.rs`):**
-   - Add a variant to `enum Command` (or extend an existing subcommand variant).
-   - Parse its arguments in `parse_command` (validate arity and types; return standard Redis errors
-     like `ERR wrong number of arguments for '<cmd>' command`).
-2. **Register metadata & ACLs (`src/command_table.rs` / `src/acl.rs`):**
-   - Register arity, flags (`readonly` / `write` / `fast`), key positions, and ACL categories so
-     `COMMAND`, `COMMAND DOCS`, `COMMAND INFO`, and `ACL` rules automatically know about it.
-3. **Route & execute (`src/connection/squash.rs`, `src/router.rs`, `src/shard.rs`, `src/table.rs`):**
-   - **Single-key command:** route by `router.target_shard_and_hash(key)` and implement the
-     operation on `RudisTable` (or `src/shard.rs`).
-   - **Server/cluster-level command (no key):** handle directly in `src/connection/` or
-     `src/cluster.rs`.
-   - **Multi-key command:** check `cross-shard-strict` behavior (see `docs/differences.md`) and
-     batch per shard via `router.execute_remote_many` or `squash.rs`.
-4. **Replicate & persist if mutating (`src/aof/encode.rs`):**
-   - Every mutating command **must** have an explicit deterministic encoding in `command_to_resp`
-     (e.g. convert relative TTLs like `EX 10` to absolute `PEXPIREAT`). There is no automatic
-     fallback — if you skip this step, AOF and replicas will silently miss the write!
-5. **Handle RESP2 vs. RESP3 replies (`src/connection/resp_write.rs`):**
-   - Check `CURRENT_CLIENT_RESP3` when returning maps (`%N`), sets (`~N`), doubles (`,`), or nulls
-     (`_\r\n` vs `$-1\r\n`).
-6. **Add tests:**
-   - Unit test in the module's `tests.rs` + end-to-end TCP test in `tests/e2e_commands.rs` (or
-     `tests/e2e_cluster.rs` / `tests/e2e_replication.rs`).
-   - If an official Redis TCL test covers it, run that suite directly (see §4).
+**Step 1 — Parse the wire command (`src/resp.rs`).** Add a variant to `enum Command` (or extend an
+existing subcommand enum) and parse it in `parse_command`. Always validate arity and argument types
+up front using Redis's standard error wording (`ERR wrong number of arguments for '<cmd>' command`),
+because official TCL suites assert exact error prefixes.
 
----
+**Step 2 — Register metadata and ACL categories (`src/command_table.rs`, `src/acl.rs`).** Declare
+the command's arity, flags (`readonly`, `write`, `fast`, `noscript`), key-spec positions, and ACL
+categories (`@read`, `@write`, `@keyspace`, `@admin`, etc.). This automatically keeps `COMMAND`,
+`COMMAND INFO`, `COMMAND DOCS`, and ACL user restrictions in sync.
 
-## 3. Five Golden Engineering Invariants
+**Step 3 — Route and execute (`src/connection/`, `src/router.rs`, `src/shard.rs`, `src/table.rs`).**
+- For a **single-key command**, route via `router.target_shard_and_hash(key)` and implement the
+  core logic on `RudisTable` (or `src/shard.rs`). If it's a hot single-key command, check whether
+  it can participate in `src/connection/squash.rs` without flushing `remote_batches`.
+- For a **server- or cluster-level command** with no key (like `CLUSTER MYSHARDID`), handle it
+  directly in `src/connection/` or `src/cluster.rs` without hopping across shards.
+- For a **multi-key command**, check `cross-shard-strict` semantics (documented in
+  `docs/differences.md`) and batch remote keys per shard using `router.execute_remote_many` or
+  `squash.rs` folding.
 
-Reviewers and CI strictly enforce these five rules:
+**Step 4 — Encode mutations deterministically for AOF & replication (`src/aof/encode.rs`).** This is
+the single most important rule for write commands: **Rudis has no generic fallback serializer for
+AOF or replication.** Every mutating command must have an explicit arm in `command_to_resp` that
+re-encodes the command into its deterministic effect (for example, turning relative `EX 10` into
+absolute `PEXPIREAT <ms>`, or turning random `SPOP` into `SREM <removed_member>`). If you forget
+this step, standalone tests will pass while AOF restart and replication tests silently diverge!
 
-1. **Never block a Monoio shard event loop:** Don't call `std::thread::sleep`, blocking `std::net`,
-   or heavy synchronous disk I/O on a request-handling shard task — use `monoio::time::sleep` or
-   async I/O so one slow client never stalls thousands of others on the same core.
-2. **Every `unsafe` block needs a `// SAFETY:` comment:** `#![deny(clippy::undocumented_unsafe_blocks)]`
-   is enabled crate-wide. If you touch `src/compact.rs` or `src/smallhash.rs`, also run
-   `scripts/miri_compact.sh` / `scripts/miri_smallhash.sh`.
-3. **Preserve compile-time struct sizes:** `RudisEntry == 40 B`, `RudisValue == 16 B`,
-   `CompactKey == 24 B`, `CompactResp == 64 B`. Any accidental growth multiplies across tens of
-   millions of keys.
-4. **Never hide bugs in `scripts/tcl_skips/`:** Only skip a Redis TCL test for a documented
-   architectural difference (e.g., no `fork()`), with a written explanation directly above the test
-   name.
-5. **One logical change per commit, Conventional Commit headers:** e.g. `feat(cluster): ...`,
-   `fix(commands): ...`, `perf(table): ...`.
+**Step 5 — Respect RESP2 vs. RESP3 (`src/connection/resp_write.rs`).** Whenever your command
+returns a map (`%N`), set (`~N`), floating-point double (`,`), or null (`_\r\n` vs `$-1\r\n`),
+check `CURRENT_CLIENT_RESP3` so RESP3 SDKs like `redis-py 8` and `valkey-glide` decode it natively.
+
+**Step 6 — Test at the right layer.** Add a fast unit test in the module's `tests.rs` and an
+end-to-end TCP test in `tests/e2e_commands.rs` (or `tests/e2e_cluster.rs` / `tests/e2e_replication.rs`).
+If Redis has a TCL suite covering the feature, run that suite directly against your release build.
 
 ---
 
-## 4. Running Tests & Benchmarks Locally
+## Five Engineering Invariants That Reviewers Strictly Enforce
+
+Understanding *why* these five rules exist will save you multiple review round trips:
+
+1. **Never block a Monoio shard event loop.** Every shard thread multiplexes hundreds or thousands
+   of client connections on one `io_uring`/epoll loop. Calling `std::thread::sleep`, blocking
+   `std::net`, or heavy synchronous file I/O inside a shard task stalls every other client on that
+   core. Always use `monoio::time::sleep` or async I/O.
+2. **Document every `unsafe` block with `// SAFETY:`.** The crate enables
+   `#![deny(clippy::undocumented_unsafe_blocks)]`, so clippy will fail any undocumented `unsafe`.
+   If your PR touches `src/compact.rs` or `src/smallhash.rs`, also run `scripts/miri_compact.sh`
+   or `scripts/miri_smallhash.sh` to verify there is zero undefined behavior.
+3. **Protect compile-time struct sizes.** `RudisEntry == 40 B`, `RudisValue == 16 B`,
+   `CompactKey == 24 B`, and `CompactResp == 64 B` are compile-time assertions. Adding 8 bytes to
+   `RudisEntry` adds +80 MB across 10 million keys.
+4. **Never hide a real bug in `scripts/tcl_skips/`.** Skip entries are exclusively for documented
+   architectural differences (like no `fork()`), with a clear comment explaining why.
+5. **One logical change per commit, with Conventional Commit headers.** Keep commits focused
+   (`feat(cluster): ...`, `fix(commands): ...`, `perf(table): ...`) so `git bisect` and
+   `--pre-push` per-commit checks stay fast and clean.
+
+---
+
+## Your Local Dev & Verification Loop
 
 ```bash
-# 1. Fast dev loop (formatting, clippy, 811 unit tests — ~10s)
+# 1. Fast inner loop (~10 seconds: formatting, clippy, 811 unit tests)
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --lib
 
-# 2. Run a specific end-to-end test file
+# 2. Targeted end-to-end TCP tests
 cargo build --bin rudis
-cargo test --test e2e_commands -- test_name
+cargo test --test e2e_commands -- my_new_test
 cargo test --test e2e_replication -- --test-threads=1
 
-# 3. Run an official Redis TCL suite against your release build
+# 3. Run a single official Redis TCL suite against your release build
 cargo build --release --bin rudis
 SKIP_BUILD=1 bash scripts/run_redis_test_suite.sh 16379 unit/type/string 1
 
-# 4. Run the pre-push gate before opening your PR
+# 4. Run the exact pre-push gate before opening your PR
 bash scripts/ci_local.sh --pre-push origin/main HEAD
 ```
 
-Ready to dive in? Check the [`good first issue`](https://github.com/warrenzhu25/rudis/labels/good%20first%20issue)
-and [`help wanted`](https://github.com/warrenzhu25/rudis/labels/help%20wanted) lists on GitHub —
-Issues **#1** (`CONFIG GET` gaps) and **#2** (`CLUSTER MYSHARDID`) are great first PRs.
+Ready to pick up your first issue? Browse [`good first issue`](https://github.com/warrenzhu25/rudis/labels/good%20first%20issue)
+and [`help wanted`](https://github.com/warrenzhu25/rudis/labels/help%20wanted) on GitHub —
+**Issue #1** (`CONFIG GET` gaps) and **Issue #2** (`CLUSTER MYSHARDID`) are self-contained,
+well-scoped first PRs, and the automated PR Pre-Review workflow will check your branch as soon as
+you open it.
