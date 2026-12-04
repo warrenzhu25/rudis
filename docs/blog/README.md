@@ -15,6 +15,7 @@ and real commits from the repository.
 
 ## Series Index
 
+- **Read as one single page (all 7 parts merged): [How Rudis Works Internally (Complete Edition)](how-rudis-works-internally-full.md)**
 - **Launch Essay (Show HN): [Testing a Redis-Compatible Database Like It Owes You Money](testing-a-database.md)**
 1. **[Part 1: Thread-per-Core, `io_uring`, and the Cross-Shard Mesh](01-thread-per-core-and-io-uring.md)**
    How Rudis partitions keys across cores without global locks, how pipeline squashing and
