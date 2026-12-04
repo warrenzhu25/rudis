@@ -216,3 +216,67 @@ jobs:
           helm lint deploy/helm/rudis
           helm package deploy/helm/rudis --version "$ver" --app-version "$ver"
           helm push "rudis-${ver}.tgz" "oci://ghcr.io/${{ github.repository_owner }}/charts"
+
+  smoke-e2e:
+    name: Smoke test Docker image and OCI Helm chart (kind)
+    needs: [docker-merge, helm]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Smoke test docker run (6379 RESP + 9121 probes)
+        run: |
+          IMAGE="ghcr.io/${{ github.repository }}:${{ github.ref_name }}"
+          docker pull "$IMAGE"
+          docker run -d --name rudis-smoke -p 6379:6379 -p 9121:9121 "$IMAGE"
+          trap 'docker logs rudis-smoke || true; docker rm -f rudis-smoke || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:9121/readyz >/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -sf http://127.0.0.1:9121/healthz
+          curl -sf http://127.0.0.1:9121/readyz
+          curl -sf http://127.0.0.1:9121/metrics | grep -q "rudis_"
+          UID_OUT="$(docker exec rudis-smoke id -u)"
+          test "$UID_OUT" = "1000"
+          python3 - <<'PY'
+          import socket
+          s = socket.create_connection(("127.0.0.1", 6379), timeout=5)
+          s.sendall(b"*3\r\n$3\r\nSET\r\n$5\r\nsmoke\r\n$2\r\nok\r\n")
+          assert s.recv(64) == b"+OK\r\n"
+          s.sendall(b"*2\r\n$3\r\nGET\r\n$5\r\nsmoke\r\n")
+          assert s.recv(64) == b"$2\r\nok\r\n"
+          s.close()
+          print("Docker RESP SET/GET OK")
+          PY
+
+      - name: Create kind Kubernetes cluster
+        uses: helm/kind-action@v1
+
+      - name: Smoke test OCI Helm chart install in kind
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          echo "$GHCR_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm install rudis "oci://ghcr.io/${{ github.repository_owner }}/charts/rudis" \
+            --version "$ver" \
+            --set persistence.enabled=false \
+            --set resources.requests.cpu=100m \
+            --set resources.requests.memory=256Mi \
+            --set resources.limits.memory=512Mi \
+            --set rudis.maxmemory=256mb \
+            --wait --timeout 180s
+          kubectl get pods,svc -l app.kubernetes.io/name=rudis
+          kubectl port-forward svc/rudis 16379:6379 >/dev/null 2>&1 &
+          PF_PID=$!
+          trap 'kill $PF_PID 2>/dev/null || true' EXIT
+          sleep 2
+          python3 - <<'PY'
+          import socket
+          s = socket.create_connection(("127.0.0.1", 16379), timeout=5)
+          s.sendall(b"*1\r\n$4\r\nPING\r\n")
+          assert s.recv(64) == b"+PONG\r\n"
+          s.close()
+          print("Helm kind PING OK")
+          PY
