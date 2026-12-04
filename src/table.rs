@@ -2494,6 +2494,21 @@ impl RawSegment {
             self.last_access[i] = access_word_new();
             i
         } else {
+            if self.entries.len() == self.entries.capacity() {
+                // Grow in bounded 64-entry steps (~2.5 KiB) instead of 2x
+                // doubling (which jumps ~448 -> ~896 on the first insert after
+                // a segment split, wasting ~18 KiB per segment and inflating
+                // peak/settled RSS on small-value datasets).
+                let max_cap = self.capacity + STASH_CAP;
+                let cur = self.entries.len();
+                let step = if cur < 64 {
+                    cur.max(8)
+                } else {
+                    64.min(max_cap.saturating_sub(cur)).max(1)
+                };
+                self.entries.reserve_exact(step);
+                self.last_access.reserve_exact(step);
+            }
             self.entries.push(entry);
             self.last_access.push(access_word_new());
             self.entries.len() - 1
@@ -2680,7 +2695,7 @@ impl RudisFlatTable {
             self.trim_cursor = (i + 1) % n;
             let seg = &mut self.segments[i];
             let cap = seg.entries.capacity();
-            if cap >= 64 && (cap - seg.items) * 8 > cap {
+            if cap >= 64 && (cap - seg.items) * 16 > cap {
                 freed += seg.trim_arena();
             }
         }
