@@ -1,3 +1,5 @@
+> **Language:** **English** | [中文](zh-CN/README.md)
+
 # How Rudis Works Internally — Engineering Blog Series
 
 Rudis's low-level reference docs in [`docs/internal/`](../internal/) cover all 21 subsystems in
@@ -13,6 +15,7 @@ and real commits from the repository.
 
 ## Series Index
 
+- **Launch Essay (Show HN): [Testing a Redis-Compatible Database Like It Owes You Money](testing-a-database.md)**
 1. **[Part 1: Thread-per-Core, `io_uring`, and the Cross-Shard Mesh](01-thread-per-core-and-io-uring.md)**
    How Rudis partitions keys across cores without global locks, how pipeline squashing and
    lock-free cross-shard `MGET`/`MSET` work, 16-core benchmarks vs. Dragonfly v2.1 & Valkey 9.2,
@@ -37,3 +40,7 @@ and real commits from the repository.
    89 unmodified Redis/Valkey TCL suites, a 7-SDK compatibility matrix (including `valkey-glide`),
    24/7 6-node cluster chaos soak, fuzzing, `memtier` A/B regression gates, cutting local CI from
    85 min to 16 min, and cutting multi-arch releases from 87 min (QEMU) to 6 min (native ARM64).
+7. **[Part 7: Contributor's Map — Codebase Layout, Adding a Command End-to-End, and Invariants](07-contributing-guide-and-codebase-map.md)**
+   File-by-file `src/` map, step-by-step checklist for adding a Redis command (parser → ACL →
+   routing → AOF/replication → RESP3 → tests), the 5 engineering invariants, and local test
+   commands for first-time contributors.

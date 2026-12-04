@@ -65,7 +65,7 @@ cargo build --release
 ```
 
 Next steps:
-- **How Rudis Works Internally (6-part blog series):** [`docs/blog/README.md`](docs/blog/README.md) (design vs. Valkey/Dragonfly, benchmarks, and bug war stories)
+- **How Rudis Works Internally (7-part blog series, [English](docs/blog/README.md) | [中文](docs/blog/zh-CN/README.md)):** architecture vs. Valkey/Dragonfly, benchmarks, bug war stories, and a contributor's codebase map
 - **Built-in HA (1M+2R, Sentinel-compatible):** [`scripts/setup_ha.sh`](scripts/setup_ha.sh) and [`docs/operations.md`](docs/operations.md)
 - **Kubernetes / Helm & Monitoring:** `helm install rudis oci://ghcr.io/warrenzhu25/charts/rudis --version 0.1.0` ([`deploy/helm/rudis/`](deploy/helm/rudis/) and [`deploy/monitoring/`](deploy/monitoring/))
 - **Runnable AI / LLM examples:** [`examples/`](examples/) (HNSW semantic cache and vLLM/LMCache KV-cache benchmark)

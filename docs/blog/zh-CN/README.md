@@ -1,0 +1,27 @@
+> **语言：** [English](../README.md) | **中文**
+
+# Rudis 内部原理 — 工程技术博客系列
+
+Rudis 在 [`docs/internal/`](../../internal/) 下有 21 篇源码级规格文档（约 1.3 MB），适合改具体模块时查阅，但不太适合从头通读。
+
+这个系列用通俗、直接的工程视角讲清楚：**Rudis 是怎么设计的**、**和 Valkey / Dragonfly 有什么本质区别**、**真实实测性能如何**，以及**我们踩过哪些坑、怎么修掉的**。所有数字均来自仓库内可复现的基准测试与真实 commit。
+
+---
+
+## 系列目录
+
+- **发布长文（Show HN 配套）：[像欠债一样测试一个 Redis 兼容数据库](testing-a-database.md)**
+1. **[第 1 篇：Thread-per-Core、`io_uring` 与跨 Shard Mesh](01-thread-per-core-and-io-uring.md)**
+   如何无全局锁跑满多核、pipeline squashing 与无锁跨 shard `MGET`/`MSET`、16 核实测对比 Dragonfly v2.1 & Valkey 9.2，以及为什么最初给跨 shard `MSET` 加锁把吞吐打崩了 98%。
+2. **[第 2 篇：存储引擎揭秘 — DashTable、40 字节条目与每字节内存攻坚](02-storage-engine-and-memory.md)**
+   无 stop-the-world 扩容的可扩展哈希、`CompactKey` (24 B) + `CompactStr` (16 B) 极致布局、10M×32B 94.1 B/key 与 1M×1KiB 1,142 B/key（比 Valkey 省 15%），以及 `unit/lazyfree` 30% 偶发失败如何牵出 3.5 MiB/条的 `slowlog` 泄漏。
+3. **[第 3 篇：无 `fork()` 快照、3× 全量同步加速与 `memfd_create` 反杀 `Vec<u8>`](03-forkless-persistence-and-3x-full-sync.md)**
+   无 `fork()` 一致性 RDB 快照、并行 shard 全量同步（3.05s → 0.97s，594 MB/s）、双通道复制，以及为什么纯内存 `Vec<u8>` 无盘加载反比落盘慢 35%、最终靠 Linux `memfd_create` 翻盘。
+4. **[第 4 篇：零 Sentinel 1M+2R 高可用、Redis Cluster 与原子槽迁移](04-cluster-ha-and-atomic-slot-migration.md)**
+   `cluster-replica-votes yes` + 内建 Sentinel 发现 API + `/readyz/master`、3.42s 平均写就绪 RTO 与 0 丢写、步进式 CoW `CLUSTER MIGRATION`，以及真实 SDK 和 `kind` 冒烟抓出来的 RESP3/Docker 生产 Bug。
+5. **[第 5 篇：超越内存 — NVMe 分层存储、HNSW 向量检索与 AI / vLLM 场景](05-nvme-tiering-and-ai-workloads.md)**
+   每 shard `io_uring` NVMe 分层、1–4 MiB vLLM / LMCache KV-Cache 大块零拷贝共享（4 MiB SET 5.26 GB/s），以及亚毫秒多 shard HNSW 语义缓存（p50 = 0.71 ms）。
+6. **[第 6 篇：5 层测试金字塔、85→16 分钟 CI 与 87→6 分钟多架构发版](06-testing-and-engineering-discipline.md)**
+   89 套官方 Redis/Valkey TCL 套件、7 大主流 SDK 矩阵（含 `valkey-glide`）、24/7 混沌 Soak、Fuzzing、`memtier` A/B 门禁，以及实机 `docker run` + `kind` `helm install` 端到端冒烟。
+7. **[第 7 篇：贡献者地图 — 代码结构、端到端新增命令与工程红线](07-contributing-guide-and-codebase-map.md)**
+   `src/` 逐模块速查、6 步端到端新增 Redis 命令清单（解析 → ACL → 路由 → AOF/复制 → RESP3 → 测试）、5 条工程红线与本地测试命令，帮助新贡献者快速提交第一个 PR。

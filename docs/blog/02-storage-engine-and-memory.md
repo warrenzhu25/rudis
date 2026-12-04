@@ -1,3 +1,5 @@
+> **Language:** **English** | [中文](zh-CN/02-storage-engine-and-memory.md)
+
 # Part 2: Inside the Storage Engine — DashTable, 40-Byte Entries, and Fighting for Every Byte
 
 *Part 2 of [How Rudis Works Internally](README.md).*
