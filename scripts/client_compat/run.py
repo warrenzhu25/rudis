@@ -192,9 +192,10 @@ def node_suite(cache, client):
     shutil.copy(os.path.join(HERE, "node", "suite.js"), work)
     env = {"PATH": bindir + os.pathsep + os.environ["PATH"]}
     if not os.path.isdir(os.path.join(work, "node_modules", "ioredis")) or \
-            not os.path.isdir(os.path.join(work, "node_modules", "redis")):
+            not os.path.isdir(os.path.join(work, "node_modules", "redis")) or \
+            not os.path.isdir(os.path.join(work, "node_modules", "@valkey", "valkey-glide")):
         subprocess.run([os.path.join(bindir, "npm"), "install", "--silent", "--no-audit",
-                        "--no-fund", "ioredis", "redis"], cwd=work, env={**os.environ, **env},
+                        "--no-fund", "ioredis", "redis", "@valkey/valkey-glide"], cwd=work, env={**os.environ, **env},
                        check=True)
     return run_suite([os.path.join(bindir, "node"), "suite.js", client], env, cwd=work)
 
@@ -215,6 +216,7 @@ SUITES = {
     "go-redis": suite_go_redis,
     "ioredis": lambda c: node_suite(c, "ioredis"),
     "node-redis": lambda c: node_suite(c, "node-redis"),
+    "valkey-glide": lambda c: node_suite(c, "valkey-glide"),
     "jedis": lambda c: java_suite(c, "jedis", JEDIS),
     "lettuce": lambda c: java_suite(c, "lettuce", LETTUCE),
 }

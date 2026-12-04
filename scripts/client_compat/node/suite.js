@@ -247,6 +247,171 @@ async function nodeRedisSuite() {
   await r.quit();
 }
 
-(which === 'ioredis' ? ioredisSuite() : nodeRedisSuite())
+async function valkeyGlideSuite() {
+  const glide = require('@valkey/valkey-glide');
+  const {
+    GlideClient,
+    GlideClusterClient,
+    Transaction,
+    Batch,
+    Script,
+    ProtocolVersion,
+    TimeUnit,
+    ConditionalChange,
+  } = glide;
+  const version = require('@valkey/valkey-glide/package.json').version;
+  const makeBatch = (atomic) => Batch ? new Batch(atomic) : new Transaction();
+  const runBatch = (client, b) => Batch ? client.exec(b, true) : client.exec(b);
+  const toMap = (h) => {
+    if (Array.isArray(h)) {
+      const m = {};
+      for (const e of h) m[String(e.field)] = String(e.value);
+      return m;
+    }
+    return h;
+  };
+  const r = await GlideClient.createClient({
+    addresses: [{ host: '127.0.0.1', port: PORT }],
+    protocol: ProtocolVersion.RESP3,
+  });
+  const fresh = () => GlideClient.createClient({
+    addresses: [{ host: '127.0.0.1', port: PORT }],
+    protocol: ProtocolVersion.RESP3,
+  });
+
+  await report(version, 'strings', async () => {
+    await r.flushall();
+    check(await r.set('s', 'v', { expiry: { type: TimeUnit.Seconds, count: 100 } }) === 'OK', 'set');
+    check(await r.get('s') === 'v', 'get');
+    const ttl = await r.ttl('s'); check(ttl > 0 && ttl <= 100, `ttl ${ttl}`);
+    check(await r.incrBy('n', 6) === 6, 'incrBy');
+    await r.mset({ a: '1', b: '2' });
+    check(eq(await r.mget(['a', 'b', 'missing']), ['1', '2', null]), 'mget');
+    const nx = await r.set('s', 'w', { conditionalSet: 'onlyIfDoesNotExist' });
+    check(nx === null && await r.get('s') === 'v', `set nx got=${JSON.stringify(nx)} val=${await r.get('s')}`);
+    check(await r.get('missing') === null, 'get missing');
+  });
+
+  await report(version, 'collections', async () => {
+    await r.hset('h', { f1: '1', f2: '2' });
+    const h = toMap(await r.hgetall('h'));
+    check(h.f1 === '1' && h.f2 === '2', `hgetall ${JSON.stringify(h)}`);
+    await r.rpush('l', ['a', 'b', 'c']);
+    check(eq(await r.lrange('l', 0, -1), ['a', 'b', 'c']), 'lrange');
+    await r.sadd('st', ['x', 'y']);
+    const sm = await r.smembers('st');
+    check((sm instanceof Set ? sm.size : sm.length) === 2, 'smembers');
+    await r.zadd('z', { m1: 1.5 });
+    check(await r.zscore('z', 'm1') === 1.5, 'zscore');
+  });
+
+  await report(version, 'pipeline', async () => {
+    let b = makeBatch(false);
+    for (let i = 0; i < 1000; i++) b.set(`p:${i}`, String(i));
+    await runBatch(r, b);
+    b = makeBatch(false);
+    for (let i = 0; i < 1000; i++) b.get(`p:${i}`);
+    const res = await runBatch(r, b);
+    check(res.every((v, i) => v === String(i)), 'pipelined gets');
+  });
+
+  await report(version, 'transaction', async () => {
+    await r.set('tx', '0');
+    const b = makeBatch(true);
+    b.incr('tx').incr('tx');
+    const res = await runBatch(r, b);
+    check(res[1] === 2, `multi/exec ${JSON.stringify(res)}`);
+  });
+
+  await report(version, 'pubsub', async () => {
+    const got = {};
+    const sub = await GlideClient.createClient({
+      addresses: [{ host: '127.0.0.1', port: PORT }],
+      protocol: ProtocolVersion.RESP3,
+      pubsubSubscriptions: {
+        channelsAndPatterns: {
+          [glide.GlideClientConfiguration.PubSubChannelModes.Exact]: new Set(['ch']),
+          [glide.GlideClientConfiguration.PubSubChannelModes.Pattern]: new Set(['pat.*']),
+        },
+        callback: (msg) => { got[String(msg.channel)] = String(msg.message); },
+      },
+    });
+    for (let i = 0; i < 25 && Object.keys(got).length < 2; i++) {
+      await r.publish('m1', 'ch');
+      await r.publish('m2', 'pat.x');
+      await sleep(200);
+    }
+    sub.close();
+    check(got.ch === 'm1' && got['pat.x'] === 'm2', JSON.stringify(got));
+  });
+
+  await report(version, 'scripting', async () => {
+    const setScript = new Script("return redis.call('SET', KEYS[1], ARGV[1])");
+    check(await r.invokeScript(setScript, { keys: ['lk'], args: ['lv'] }) === 'OK', 'invokeScript set');
+    const getScript = new Script("return redis.call('GET', KEYS[1])");
+    check(await r.invokeScript(getScript, { keys: ['lk'] }) === 'lv', 'invokeScript get');
+    await r.scriptFlush();
+    check(await r.invokeScript(getScript, { keys: ['lk'] }) === 'lv', 'invokeScript after flush');
+  });
+
+  await report(version, 'blocking', async () => {
+    await r.del(['bq']);
+    const b = await fresh();
+    setTimeout(() => r.rpush('bq', ['x']), 200);
+    const popped = await b.blpop(['bq'], 5);
+    b.close();
+    check(eq(popped, ['bq', 'x']), `blpop ${JSON.stringify(popped)}`);
+  });
+
+  await report(version, 'streams', async () => {
+    await r.del(['st']);
+    const id = await r.xadd('st', [['a', '1']]);
+    check(Boolean(id), 'xadd');
+    await r.xgroupCreate('st', 'g', '0');
+    const res = await r.xreadgroup('g', 'c1', { st: '>' });
+    check(res && Object.keys(res).length === 1, `xreadgroup ${JSON.stringify(res)}`);
+    check(await r.xack('st', 'g', [id]) === 1, 'xack');
+  });
+
+  await report(version, 'scan', async () => {
+    await r.flushall();
+    const b = makeBatch(false);
+    for (let i = 0; i < 500; i++) b.set(`scan:${i}`, '1');
+    await runBatch(r, b);
+    const seen = new Set();
+    let cursor = '0';
+    do {
+      const [next, keys] = await r.scan(cursor, { match: 'scan:*', count: 50 });
+      cursor = String(next);
+      for (const k of keys) seen.add(String(k));
+    } while (cursor !== '0');
+    check(seen.size === 500, `scan saw ${seen.size}`);
+  });
+
+  await report(version, 'resp3', async () => {
+    await r.hset('r3h', { f: '1' });
+    const h = toMap(await r.hgetall('r3h'));
+    check(h.f === '1', JSON.stringify(h));
+    await r.zadd('r3z', { a: 2.5 });
+    check(await r.zscore('r3z', 'a') === 2.5, 'zscore');
+    check(await r.get('missing') === null, 'null');
+  });
+
+  await report(version, 'cluster', async () => {
+    const rc = await GlideClusterClient.createClient({
+      addresses: [{ host: '127.0.0.1', port: CPORT }],
+      protocol: ProtocolVersion.RESP3,
+    });
+    for (let i = 0; i < 200; i++) await rc.set(`ck:${i}`, String(i));
+    for (let i = 0; i < 200; i++) check(await rc.get(`ck:${i}`) === String(i), `get ck:${i}`);
+    await rc.mset({ '{t}a': '1', '{t}b': '2' });
+    check(eq(await rc.mget(['{t}a', '{t}b']), ['1', '2']), 'mget');
+    rc.close();
+  });
+
+  r.close();
+}
+
+(which === 'ioredis' ? ioredisSuite() : which === 'valkey-glide' ? valkeyGlideSuite() : nodeRedisSuite())
   .catch((e) => { console.error(e); })
   .finally(() => setTimeout(() => process.exit(0), 100));
