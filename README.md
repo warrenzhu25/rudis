@@ -66,7 +66,7 @@ cargo build --release
 
 Next steps:
 - **Built-in HA (1M+2R, Sentinel-compatible):** [`scripts/setup_ha.sh`](scripts/setup_ha.sh) and [`docs/operations.md`](docs/operations.md)
-- **Kubernetes / Helm & Monitoring:** [`deploy/helm/rudis/`](deploy/helm/rudis/) and [`deploy/monitoring/`](deploy/monitoring/)
+- **Kubernetes / Helm & Monitoring:** `helm install rudis oci://ghcr.io/warrenzhu25/charts/rudis --version 0.1.0` ([`deploy/helm/rudis/`](deploy/helm/rudis/) and [`deploy/monitoring/`](deploy/monitoring/))
 - **Runnable AI / LLM examples:** [`examples/`](examples/) (HNSW semantic cache and vLLM/LMCache KV-cache benchmark)
 - **Full CLI, cluster, replication & persistence options:** [Configuration](#configuration) and [Production Deployment](#production-deployment)
 
