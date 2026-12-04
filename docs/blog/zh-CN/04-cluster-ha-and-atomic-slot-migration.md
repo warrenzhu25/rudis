@@ -4,35 +4,41 @@
 
 *《[Rudis 内部原理](README.md)》系列第 4 篇。*
 
-用 Redis/Valkey 跑 1 主 2 从高可用一直有运维税：要么多维护 **3 个独立 Sentinel 进程**（共 6 个进程、两套配置与监控），要么上 **6 节点 Cluster**（3 主 3 从，因为 Redis Cluster 只有主节点有投票权）。
+如果你在生产上想跑一套最经典的“1 主 + 2 从”高可用架构，传统 Redis/Valkey 会立刻向你收一笔每个 SRE 都深恶痛绝的运维税：要么在 3 个数据节点之外再额外部署 **3 个独立 Redis Sentinel 进程**（进程数翻倍、两套配置语法、两套监控告警、两套 TLS 证书轮换），要么咬牙上 **6 节点 Redis Cluster**（3 主 3 从，因为 Redis Cluster 规定只有持槽主节点才有投票权）。
 
-Rudis 既完整实现了分片 Redis Cluster（含 Redis 8.4 原子槽迁移），也把 1M+2R 高可用直接内建进了 3 个 Rudis 节点中。这篇拆解 `src/cluster.rs` 里的仲裁公式、脑裂隔离、`+switch-master` 推送循环和步进式 CoW 原子槽迁移。
+Rudis 既完整实现了分片 Redis Cluster（含 Redis 8.4 原子槽迁移），也把 1M+2R 高可用直接内建进了 3 个 Rudis 节点本身，彻底省掉 Sentinel 集群。这一篇我们以毫秒为单位跟踪一次 `SIGKILL` 切主在 `src/cluster.rs` 里的完整状态流转，拆解少数派 `CLUSTERDOWN` 脑裂隔离，复盘步进式 CoW 如何把原子槽迁移的 `PING` 卡顿从 **2.4 秒压到 <0.5 秒**，并分享 `redis-py 8` 和 `kind` Kubernetes 实机测试抓出的三个真实生产 Bug。
 
 ---
 
-## 1. 零 Sentinel 1M+2R 高可用：仲裁公式与脑裂隔离（`src/cluster.rs`）
+## 零 Sentinel 的 1M+2R 高可用（`src/cluster.rs`）
 
-开启 `--cluster-enabled yes --cluster-replica-votes yes` 后，3 节点组（1 主持有 `0..16383` 全槽 + 2 从）自主完成故障转移：
+只需给 3 个 Rudis 节点加上 `--cluster-enabled yes --cluster-replica-votes yes`，把 `0..16383` 全槽分给节点 0，让节点 1 和节点 2 执行 `CLUSTER REPLICATE`（或者直接跑 `scripts/setup_ha.sh`）。没有任何 Sentinel 进程，但这 3 个节点已经组成了一套自愈且原生兼容 Sentinel 协议的高可用组。
 
-### 投票权激活条件（`ClusterHub::replicas_vote`，`src/cluster.rs:4385`）
+整套机制的核心就藏在 `ClusterHub::replicas_vote` 这一行判断里（`src/cluster.rs:4385`）：
+
 ```rust
 pub fn replicas_vote(&self, me_serves: bool, nodes: &HashMap<String, ClusterNodeInfo>) -> bool {
     self.replica_votes.load(Ordering::Relaxed) && masters_serving(me_serves, nodes) < 3
 }
 ```
-- **当持槽主节点 `< 3` 个时**（如 1M+2R）：主从全员具备投票权，`failure_quorum = 3 / 2 + 1 = 2`。
-- **当持槽主节点 `>= 3` 个时**（标准分片 Cluster）：自动退回标准 Redis Cluster 仅主节点投票语义！
 
-### 自动切主状态机
-1. **故障判定（`note_unreachable`，`src/cluster.rs:4705`）**：当 `now - node.pong_recv > cluster_node_timeout` 时，存活从节点标记旧主 `PFAIL` 并通过 gossip 扩散；一旦 `pfail_reports + me >= 2`（两个存活从节点达成共识），升级为 `FAIL` 并广播 `FAIL <id>`。
-2. **按复制进度选举**：从节点递增 `current_epoch` 发起 `FAILOVER_AUTH_REQUEST`，投票者在同一 epoch 内只投一票且仅投给数据不落后的候选者。胜出者停掉旧同步链、调用 `repl.make_master()` 接管 `0..16383` 槽、写入 `+switch-master` 队列并广播 `FAILOVER_ANNOUNCE <my_id> <epoch> 0-16383`。
-3. **少数派脑裂隔离（`update_cluster_state`，`src/cluster.rs:4746`）**：若旧主只是网络分区而非宕机，它会立刻发现 `reachable_voters < size / 2 + 1`（1 < 2），置位 `cluster_down = true`（拒绝写入返回 `CLUSTERDOWN`），并把 HTTP `/readyz/master` 从 `200` 翻为 `503`。网络恢复后保持隔离 `rejoin_delay = node_timeout.clamp(500, 5000)` ms，学到更高 epoch 的新主后自动降级为从节点（`take_follow()`）。
+只要开启 `cluster-replica-votes` **且当前持槽主节点少于 3 个**（如 1M+2R），组内所有节点（主+从）都拥有投票权，多数派仲裁阈值为 `3 / 2 + 1 = 2`。而一旦未来业务扩容成 3 主以上的标准分片集群，`masters_serving` 达到 3，`replicas_vote` 自动关闭，无缝切回标准 Redis Cluster 的仅主节点投票语义——完全不需要改配置！
 
-### 内建 Sentinel 发现 + `+switch-master` 推送
-- `ClusterHub::handle_sentinel` 直接基于实时拓扑响应 `GET-MASTER-ADDR-BY-NAME`、`MASTERS`、`MASTER`、`REPLICAS`/`SLAVES`、`SENTINELS`、`CKQUORUM`、`MYID`（RESP3 客户端自动返回 `%N` map）。
-- Shard 0 每 100 ms 排空 `hub.take_switch_master_events()`（`src/server.rs:2937`），向 `+switch-master` 通道广播 `mymaster <old_ip> <old_port> <new_ip> <new_port>`，让 Sentinel SDK 毫秒级切流。
+### 毫秒级时间线：当 `n0` 吃下一记 `SIGKILL`
 
-### 混沌切主 RTO 实测（`scripts/soak_ha.py`，`cluster-node-timeout 2000`）
+我们跟着 `scripts/soak_ha.py` 的真实混沌演练（`cluster-node-timeout 2000`、持续 `WAIT 1` 确认写入）走一遍：
+
+1. **`t = 0.00 s` — 主节点骤死**：`n0` 瞬间被 `SIGKILL` 干掉。`n1` 和 `n2` 与 `n0` 的复制 TCP 连接立刻断开并开始重连，同时集群总线 gossip 循环不再收到 `n0` 的 `PONG`。
+2. **`t ≈ 2.00 s` — `PFAIL` → `FAIL` 仲裁（`note_unreachable`，`src/cluster.rs:4705`）**：一旦 `now - node.pong_recv > cluster_node_timeout`，存活的 `n1` 与 `n2` 各自把 `n0` 标为 `PFAIL` 并通过 gossip 互相通告。当 `pfail_reports + me >= 2`（两个存活投票者达成共识），`n0` 升级为 `FAIL` 并全网广播 `FAIL <n0_id>`。
+3. **`t ≈ 2.50–3.20 s` — 按复制进度选举**：存活从节点递增 `current_epoch`，携带自己的复制 offset 广播 `FAILOVER_AUTH_REQUEST`。每个投票者在同一 epoch 内只投一票，且只投给复制进度不落后于自己的候选者。数据最新的从节点拿到 `votes >= 2` 胜出。
+4. **`t ≈ 3.29 s` — 原子晋升与全网宣告**：胜出者（`n1`）停掉旧同步线程、调用 `repl.make_master()`、将自身角色切为 `"master"`、接管 `0..16383` 全槽、往 `+switch-master` 队列压入事件，并广播 `FAILOVER_ANNOUNCE <n1_id> <epoch> 0-16383`。与此同时，`n1` 的 HTTP `/readyz/master` 从 `503` 翻成 `200`，所有存活节点上的 `SENTINEL GET-MASTER-ADDR-BY-NAME mymaster` 全部指向 `n1`。
+5. **`t ≈ 3.38 s` — `+switch-master` Pub/Sub 推送**：Shard 0 上每 100 ms 运行一次的后台协程（`src/server.rs:2937`）排空 `hub.take_switch_master_events()`，向 `+switch-master` 频道发布 `mymaster <old_ip> <old_port> <new_ip> <new_port>`。订阅该频道的 Sentinel SDK 毫秒级切流，无需干等轮询周期。
+6. **旧主复活自动降级回流（`rejoin = 0.16–0.53 s`）**：`n0` 重启（或网络恢复）后看到 `n1` 带着更高的 `config_epoch` 掌管着 `0..16383`，自动通过 `take_follow()` 降级为从节点追赶 `n1`，并把 `/readyz/replica` 翻为 `200`。
+
+### 脑裂怎么办？少数派分区隔离（`update_cluster_state`）
+`SIGKILL` 只是最简单的故障，真正会丢数据的是**网络分区把 `n0` 孤立却没杀掉它**。Rudis 严格执行少数派隔离规则（`src/cluster.rs:4746`）：当持槽主节点发现 `reachable_voters < total_voters / 2 + 1`（1M+2R 下即 `1 < 2`），立刻置位 `cluster_down = true`，拒绝一切写命令返回 `-CLUSTERDOWN`，并把 `/readyz/master` 翻为 `503` 让负载均衡立刻摘流。网络恢复后，旧主还会维持 `rejoin_delay = node_timeout.clamp(500, 5000)` ms 的隔离窗口，确保学到新主的更高 epoch 并自动降级后才重新接流。
+
+`scripts/soak_ha.py` 3 轮连续强杀实测输出如下：
 
 ```text
 [Round 1] killed n0(:19100) -> elected n1(:19110) | sentinel=3.29s write=3.29s /readyz=3.29s +switch-master=3.38s rejoin=0.16s | verified=260/260 keys (0 loss)
@@ -44,24 +50,33 @@ HA CHAOS PASSED: 3/3 failovers, 0 lost writes (775 verified keys), write-ready R
 
 ---
 
-## 2. 步进式 CoW 原子槽迁移（ASM）
+## 步进式 CoW 原子槽迁移（ASM）
 
-Redis 8.4 的 `CLUSTER MIGRATION` 通过“快照 + 增量流 + 短暂写暂停交接”实现槽范围原子迁移。
+在多分片集群里，Redis 8.4 引入了 `CLUSTER MIGRATION IMPORT/CANCEL/STATUS`，通过“槽快照 + 增量流 + 短暂写暂停交接”实现整段槽位的原子迁移。
 
-由于没有 `fork()`，初版 ASM 一次性序列化整个待迁槽位，迁移 10 万 × 1 KB key 时曾把源节点 `PING` 卡死 **2.4 秒**（~5 s/GB）。重构后复用步进式 CoW 快照：
-- 每 shard 以 ~1 ms 步长穿插在正常请求间导出；
-- 背压上限控制在领先目标节点 **64 MiB** 以内；
-- 迁移期间对未导出 key 的写操作先吐出旧值再写，增量流有序送入目标同步缓冲。
-- 10 万 × 1 KB 迁移期间最慢 `PING` 从 **2.4 s 降至 <0.5 s**（debug 构建实测），并发 `INCR` 零丢失、零重复。
+由于没有 `fork()`，初版 ASM 一次性同步序列化待迁槽位的所有 key——迁移 10 万 × 1 KB key 时曾把源节点 `PING` 卡死 **2.4 秒**（约 5 秒/GB），在线扩缩容完全不可接受。
 
----
+我们将其重构为复用第 3 篇的步进式用户态 CoW 快照引擎：
+- 每 shard 以 **~1 ms 步长**穿插在正常客户端请求之间导出待迁槽位；
+- 背压严格限制领先目标节点的在途快照不超过 **64 MiB**，慢目标绝不会把源节点撑爆 OOM；
+- 迁移期间改到未导出 key 时先吐出旧值再写入，同时把增量写按序送进目标同步缓冲。
 
-## 3. 真实 SDK 与 `kind` 冒烟揪出的 3 个生产 Bug
-
-1. **`redis-py 8.1` RESP3 Sentinel 崩溃（`a0dc8f8`）**：`redis-py 8` 默认 RESP3，要求 `SENTINEL MASTERS`/`REPLICAS` 返回 RESP3 `%N` map 而非 RESP2 `*2N` 数组。检查 `CURRENT_CLIENT_RESP3` 后 7 大 SDK 全绿。
-2. **`nodes.conf` 掉电丢元数据（`src/cluster.rs:997`）**：原先 `fs::write` + `fs::rename` 缺 `sync_all()` 与父目录 `fsync`，ext4/xfs 掉电可能产生 0 字节 `nodes.conf`。已对齐 `aof.rs` 的完整双 `sync_all` 流程。
-3. **Docker `-p 9121:9121` 探针被拒（`8fa36c5`）**：在 `release.yml` 加上实机 `docker run` + `kind` `helm install` 冒烟后，当场抓出 `Dockerfile:67` 写了 `--metrics-bind 127.0.0.1` 导致宿主机 `curl` 报 `exit 56`。改为 `0.0.0.0` 后 Docker 与 K8s 探针一次全绿。
+同样 10 万 × 1 KB 迁移，源节点最慢 `PING` 从 **2.4 秒降到 <0.5 秒**（甚至是在 debug 构建下！），期间并发 `INCR` 零丢失、零重复。
 
 ---
 
-*下一篇：[第 5 篇：超越内存 — NVMe 分层存储、HNSW 向量检索与 AI / vLLM 场景](05-nvme-tiering-and-ai-workloads.md)。*
+## 真实 SDK 与 `kind` 实测抓出的 3 个生产 Bug
+
+只靠单测测高可用永远会漏网。下面三个货真价实的生产 Bug，全是在真实外部 SDK 与 Kubernetes 冒烟里浮出水面的：
+
+1. **`redis-py 8.1` RESP3 Sentinel 崩溃（`a0dc8f8`）**：首次跑兼容矩阵的 Sentinel 场景时，`redis-py 8.1` 直接报错 `AttributeError: 'list' object has no attribute 'items'`。原因是 `redis-py 8` 默认 RESP3，要求 `SENTINEL MASTERS`/`REPLICAS` 返回 RESP3 `%N` map，而我们原先无论客户端协议版本都吐 RESP2 `*2N` 扁平数组。在 `write_kv_map` 里检查 `CURRENT_CLIENT_RESP3` 后 6 行代码全线修通。
+2. **`nodes.conf` 掉电丢元数据（`src/cluster.rs:997`）**：生产审计发现 `nodes.conf` 先 `std::fs::write(&tmp)` 再 `std::fs::rename`，缺了 `file.sync_all()` 与父目录 `fsync`。ext4/xfs 在 `rename` 后瞬间掉电会产生 0 字节 `nodes.conf`，重启丢失 `currentEpoch` 与槽归属。现已对齐 `aof.rs` 的完整双 `sync_all` 流程。
+3. **Docker `-p 9121:9121` 探针被拒（`8fa36c5`）**：在 `.github/workflows/release.yml` 加上实机 `docker run` + `kind` `helm install` 冒烟后，`curl http://127.0.0.1:9121/healthz` 当场报 `exit 56`（Connection reset by peer）。一查日志，原来 `Dockerfile:67` 默认 `CMD` 写了 `--metrics-bind 127.0.0.1` 而不是 `0.0.0.0`，拦死了所有宿主机转发进来的连接！改完这一个参数，Docker 实机冒烟与 3-Pod `kind` `mode=ha` 切主测试全部一次绿灯。
+
+---
+
+## 小结
+
+高可用并不一定意味着多养一套 Sentinel 集群。通过“少于 3 主时开放从节点投票 + 内建 Sentinel 发现 API + 角色感知 `/readyz/master` HTTP 探针”，3 个 Rudis 节点就能在零额外进程下跑出 ~3.4 s 自动切主与零 `WAIT 1` 丢写。
+
+下一篇[第 5 篇](05-nvme-tiering-and-ai-workloads.md)我们走出纯内存边界：看 Rudis 如何用 `io_uring` + 4 KB `SmallBins` + 双水位防抖动把冷数据无缝下沉到 NVMe，如何以 5.26 GB/s 承载 1–4 MiB vLLM KV-Cache，以及多 shard HNSW 语义缓存如何做到 0.71 ms p50 延迟。

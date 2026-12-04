@@ -4,59 +4,84 @@
 
 *Part 4 of [How Rudis Works Internally](README.md).*
 
-Running a 1-master + 2-replica HA group with Redis or Valkey forces an operational tax: either run
-**3 extra Redis Sentinel daemons** (6 processes, two config surfaces, two failure domains) or run a
-**6-node Cluster** (3 masters + 3 replicas, because Redis Cluster only counts masters as voters).
+If you want a single master with two replicas in production on Redis or Valkey, you immediately
+run into an operational tax that every SRE knows by heart. You either deploy **three separate
+Redis Sentinel daemons** alongside your three data nodes — doubling your process count, adding a
+second configuration language, a second monitoring surface, and a second set of TLS certificates to
+rotate — or you deploy a **6-node Redis Cluster** (3 masters + 3 replicas), because Redis Cluster
+only lets slot-holding masters vote in failover elections.
 
 Rudis supports full sharded Redis Cluster (including Redis 8.4's Atomic Slot Migration), **and** it
-solves 1M+2R HA natively inside the 3 Rudis nodes with zero extra daemons. This post dives into
-the exact quorum math, split-brain fencing, `+switch-master` event delivery, and stepped CoW slot
-migration inside `src/cluster.rs`.
+eliminates the Sentinel daemon tax for 1-master + 2-replica deployments. In this fourth part of the
+series, we trace a `SIGKILL` master failover millisecond by millisecond inside `src/cluster.rs`,
+walk through how minority-partition `CLUSTERDOWN` fencing prevents split-brain writes, examine how
+stepped copy-on-write snapshots cut Atomic Slot Migration `PING` stalls from **2.4 s to <0.5 s**,
+and share three real production bugs caught by `redis-py 8` and live `kind` Kubernetes testing.
 
 ---
 
-## 1. Zero-Sentinel 1M+2R HA: Quorum Math & Split-Brain Fencing (`src/cluster.rs`)
+## Zero-Sentinel 1M+2R High Availability (`src/cluster.rs`)
 
-With `--cluster-enabled yes` and `--cluster-replica-votes yes`, a 3-node group (1 master holding
-slots `0..16383` + 2 replicas) governs itself:
+Start three Rudis nodes with `--cluster-enabled yes --cluster-replica-votes yes`, assign slots
+`0..16383` to node 0, and point nodes 1 and 2 at node 0 with `CLUSTER REPLICATE` (or run
+`scripts/setup_ha.sh`). No Sentinel process is running anywhere — yet the three nodes form a
+self-healing, Sentinel-API-compatible HA group.
 
-### Voter Activation Rule (`ClusterHub::replicas_vote`, `src/cluster.rs:4385`)
+The entire mechanism hinges on one tiny predicate (`ClusterHub::replicas_vote`, `src/cluster.rs:4385`):
+
 ```rust
 pub fn replicas_vote(&self, me_serves: bool, nodes: &HashMap<String, ClusterNodeInfo>) -> bool {
     self.replica_votes.load(Ordering::Relaxed) && masters_serving(me_serves, nodes) < 3
 }
 ```
-- **When `< 3` masters serve slots** (i.e. 1M+2R or 2M+2R): every node — master and replicas alike
-  — is a voter (`failure_quorum = voters / 2 + 1 = 3 / 2 + 1 = 2`).
-- **When `>= 3` masters serve slots** (a standard sharded Cluster): `replicas_vote` automatically
-  turns off and Rudis follows standard Redis Cluster master-only voting!
 
-### Step-by-Step Failover State Machine
-1. **Failure detection (`note_unreachable`, `src/cluster.rs:4705`):** When `now - node.pong_recv >
-   cluster_node_timeout`, each surviving replica marks the dead master `PFAIL` and gossips that
-   report. Once `pfail_reports + me >= 2` (both surviving replicas agree), the master transitions to
-   `FAIL` and `FAIL <id>` is broadcast.
-2. **Offset-ranked election:** Each surviving replica bumps `current_epoch`, broadcasts
-   `FAILOVER_AUTH_REQUEST`, and voters grant their vote for that epoch only once and only to a
-   candidate holding at least as much replication data. The winner stops its old sync link, calls
-   `repl.make_master()`, inherits slots `0..16383`, queues a `+switch-master` event, and broadcasts
-   `FAILOVER_ANNOUNCE <my_id> <epoch> 0-16383`.
-3. **Minority-partition fencing (`update_cluster_state`, `src/cluster.rs:4746`):** If the old
-   master is network-partitioned rather than crashed, it sees `reachable_voters < size / 2 + 1`
-   (1 < 2), immediately sets `cluster_down = true` (`CLUSTERDOWN`), stops accepting writes, and
-   flips HTTP `/readyz/master` from `200` to `503`. When connectivity returns, it stays fenced for
-   `rejoin_delay = node_timeout.clamp(500, 5000)` ms so it learns of the higher-epoch master and
-   demotes itself into a replica (`take_follow()`).
+When `cluster-replica-votes` is enabled **and fewer than 3 masters serve slots** (such as 1M+2R),
+every node in the group — master and replicas alike — becomes a voter, giving a majority quorum of
+`3 / 2 + 1 = 2`. The moment you scale out to a standard 3+ master sharded cluster, `masters_serving`
+reaches 3, `replicas_vote` automatically switches off, and Rudis follows standard Redis Cluster
+master-only voting with zero configuration changes!
 
-### Built-in Sentinel Discovery + `+switch-master` Pub/Sub
-- `ClusterHub::handle_sentinel` serves `GET-MASTER-ADDR-BY-NAME`, `MASTERS`, `MASTER`,
-  `REPLICAS`/`SLAVES`, `SENTINELS`, `CKQUORUM`, and `MYID` directly from live gossip state (with
-  RESP3 `%N` map encoding when `CURRENT_CLIENT_RESP3` is set).
-- Shard 0 runs a 100 ms background task (`src/server.rs:2937`) that drains
-  `hub.take_switch_master_events()` and publishes `mymaster <old_ip> <old_port> <new_ip> <new_port>`
-  to `+switch-master` so Sentinel SDKs switch immediately without waiting for their poll interval.
+### Millisecond-by-Millisecond: What Happens When `n0` Takes a `SIGKILL`
 
-### Measured Chaos RTO (`scripts/soak_ha.py`, `cluster-node-timeout 2000`)
+Let's follow an actual failover from our chaos test (`scripts/soak_ha.py`, with
+`cluster-node-timeout 2000` and continuous `WAIT 1` committed writes):
+
+1. **`t = 0.00 s` — Master killed.** `n0` dies instantly with `SIGKILL`. Both `n1` and `n2` lose
+   their replication TCP link to `n0` and begin retrying `CONNECT`, while their cluster bus gossip
+   loops stop receiving `PONG`s from `n0`.
+2. **`t ≈ 2.00 s` — `PFAIL` → `FAIL` quorum (`note_unreachable`, `src/cluster.rs:4705`).** Once
+   `now - node.pong_recv > cluster_node_timeout`, both `n1` and `n2` mark `n0` as `PFAIL` and
+   gossip that status to each other. As soon as `pfail_reports + me >= 2` (both surviving voters
+   agree), `n0` transitions to `FAIL` and `FAIL <n0_id>` is broadcast.
+3. **`t ≈ 2.50–3.20 s` — Offset-ranked election.** Each surviving replica increments
+   `current_epoch` and broadcasts `FAILOVER_AUTH_REQUEST` carrying its replication offset. Voters
+   grant at most one vote per epoch, and only to a candidate whose replication offset is at least
+   as high as their own. With `n1` and `n2` voting, the most up-to-date replica wins `votes >= 2`.
+4. **`t ≈ 3.29 s` — Atomic promotion & broadcast.** The winning replica (`n1`) terminates its dead
+   replication worker, calls `repl.make_master()`, updates its role to `"master"`, inherits slots
+   `0..16383`, queues a Sentinel `+switch-master` event, and broadcasts
+   `FAILOVER_ANNOUNCE <n1_id> <epoch> 0-16383`. Simultaneously, `/readyz/master` on `n1` flips from
+   HTTP `503` to `200`, and `SENTINEL GET-MASTER-ADDR-BY-NAME mymaster` returns `n1` on every
+   surviving node.
+5. **`t ≈ 3.38 s` — `+switch-master` Pub/Sub delivery.** A 100 ms background loop on Shard 0
+   (`src/server.rs:2937`) drains `hub.take_switch_master_events()` and publishes
+   `mymaster <old_ip> <old_port> <new_ip> <new_port>` on channel `+switch-master`. Sentinel SDKs
+   subscribed to that channel switch immediately without waiting for their polling timer.
+6. **Old master returns (`rejoin = 0.16–0.53 s`).** When `n0` restarts (or reconnects after a
+   network partition), it sees `n1`'s higher `config_epoch` owning `0..16383`, automatically
+   demotes itself via `take_follow()`, starts replicating from `n1`, and flips `/readyz/replica` to
+   `200`.
+
+### What About Split-Brain? Minority Partition Fencing (`update_cluster_state`)
+A `SIGKILL` is the easy failure mode; a **network partition** that isolates `n0` while keeping it
+alive is how databases lose writes. Rudis enforces Redis's minority rule (`src/cluster.rs:4746`):
+whenever a slot-serving master sees `reachable_voters < total_voters / 2 + 1` (for 1M+2R, `1 < 2`),
+it immediately sets `cluster_down = true`. From that moment on, `n0` rejects all data writes with
+`-CLUSTERDOWN` and flips `/readyz/master` to `503` so load balancers stop routing traffic to it.
+When the partition heals, `n0` stays fenced for `rejoin_delay = node_timeout.clamp(500, 5000)` ms
+so it has time to hear `n1`'s higher epoch and demote itself before accepting any command.
+
+Here is an actual 3-round chaos run from `scripts/soak_ha.py`:
 
 ```text
 [Round 1] killed n0(:19100) -> elected n1(:19110) | sentinel=3.29s write=3.29s /readyz=3.29s +switch-master=3.38s rejoin=0.16s | verified=260/260 keys (0 loss)
@@ -68,37 +93,63 @@ HA CHAOS PASSED: 3/3 failovers, 0 lost writes (775 verified keys), write-ready R
 
 ---
 
-## 2. Stepped Copy-on-Write Atomic Slot Migration (ASM)
+## Stepped Copy-on-Write Atomic Slot Migration (ASM)
 
-Redis 8.4 introduced `CLUSTER MIGRATION IMPORT/CANCEL/STATUS` to migrate slot ranges atomically via
-snapshot + incremental stream + brief write-pause handoff.
+For multi-shard Redis Cluster, Redis 8.4 introduced `CLUSTER MIGRATION IMPORT/CANCEL/STATUS` to
+move entire slot ranges atomically: the source sends a point-in-time snapshot of the slots,
+streams incremental writes while the destination imports, briefly pauses writes for handoff, and
+flips slot ownership cleanly.
 
-Because Rudis doesn't `fork()`, our first ASM prototype serialized the entire slot range in one
-shot — stalling `PING` on the source shard for **2.4 seconds** on 100k × 1 KB keys (~5 s/GB).
-We rewrote ASM to reuse our stepped CoW snapshot engine:
-- Each shard dumps migrating slots in ~1 ms steps interleaved with normal client traffic.
-- Backpressure caps in-flight snapshot data at **64 MiB** ahead of the destination.
-- Writes to not-yet-dumped keys emit their pre-image first, while live writes stream in order to
-  the destination's sync buffer.
-- Slowest `PING` during 100k × 1 KB migration dropped from **2.4 s to <0.5 s** (even in debug
-  builds), with zero lost or duplicated `INCR`s.
+Because Rudis doesn't `fork()`, our first ASM implementation serialized every key in the migrating
+slot range in one synchronous pass. On 100,000 × 1 KB keys, that stalled `PING` on the source shard
+for **2.4 seconds** (~5 seconds per GB of migrated keys) — completely unacceptable for live
+resharding.
 
----
+We rewrote ASM to reuse the same stepped userspace copy-on-write snapshot engine from Part 3:
+- Each shard walks its migrating slots in **~1 ms steps** interleaved with normal client commands.
+- Backpressure caps the snapshot buffer at **64 MiB** ahead of what the destination has consumed,
+  so a slow destination can never OOM the source.
+- Any client write to a not-yet-dumped key dumps its pre-image first, while the new write streams
+  in order to the destination's sync buffer.
 
-## 3. Three Production Bugs Caught by Real SDKs & `kind`
-
-1. **`redis-py 8.1` RESP3 Sentinel Crash (`a0dc8f8`):** `redis-py 8` defaults to RESP3 and expects
-   `SENTINEL MASTERS`/`REPLICAS` entries as RESP3 `%N` maps, not RESP2 `*2N` flat arrays. Checking
-   `CURRENT_CLIENT_RESP3` in `write_kv_map` fixed all RESP3 Sentinel SDKs immediately.
-2. **`nodes.conf` Power-Loss Durability (`src/cluster.rs:997`):** Writing `nodes.conf` with
-   `fs::write` + `fs::rename` without `file.sync_all()` + parent-directory `fsync` risks a 0-byte
-   `nodes.conf` on ext4/xfs power loss (losing `currentEpoch` and slot ownership). Fixed to match
-   `aof.rs`'s full `sync_all` + rename + dir `sync_all` sequence.
-3. **Docker `-p 9121:9121` Probe Failure (`8fa36c5`):** Adding live `docker run` + `kind`
-   `helm install` smoke tests to `release.yml` immediately caught `Dockerfile:67` binding
-   `--metrics-bind 127.0.0.1` instead of `0.0.0.0` (causing `curl` exit 56 from outside the
-   container). Fixing it to `0.0.0.0` turned both Docker and Kubernetes `kind` probes green.
+On the same 100k × 1 KB migration benchmark, the source's slowest `PING` dropped from **2.4 seconds
+to under 0.5 seconds** (even in a debug build!), while concurrent `INCR`s landed exactly once with
+zero loss or duplication.
 
 ---
 
-*Next up: [Part 5: Beyond RAM — NVMe Tiered Storage, HNSW Vector Search, and AI / vLLM Workloads](05-nvme-tiering-and-ai-workloads.md).*
+## Three Production Bugs Caught by Real SDKs & `kind`
+
+Testing HA with unit tests alone is never enough. Three real bugs only surfaced when we pointed
+real external SDKs and Kubernetes at Rudis:
+
+1. **`redis-py 8.1` RESP3 Sentinel crash (`a0dc8f8`):** On the first run of our 6-SDK compatibility
+   matrix's Sentinel scenario, `redis-py 8.1` threw `AttributeError: 'list' object has no attribute
+   'items'`. `redis-py 8` defaults to RESP3 and expects `SENTINEL MASTERS`/`REPLICAS` entries as
+   RESP3 `%N` maps, whereas our handler emitted RESP2 `*2N` flat arrays regardless of client
+   protocol. Checking `CURRENT_CLIENT_RESP3` in `write_kv_map` fixed RESP3 Sentinel SDKs in six
+   lines.
+2. **`nodes.conf` power-loss durability (`src/cluster.rs:997`):** Our production audit spotted that
+   `nodes.conf` was saved via `std::fs::write(&tmp)` followed by `std::fs::rename` — without
+   calling `file.sync_all()` or `fsync`ing the parent directory. On ext4/xfs, a power cut right
+   after `rename` can leave a 0-byte `nodes.conf`, wiping `currentEpoch` and slot ownership on
+   reboot. We aligned it with `aof.rs`'s full `sync_all` + `rename` + parent-dir `sync_all`.
+3. **Docker `-p 9121:9121` probe rejection (`8fa36c5`):** When we added a live `docker run` +
+   `kind` Kubernetes `helm install` smoke test to `.github/workflows/release.yml`, `curl
+   http://127.0.0.1:9121/healthz` immediately failed with exit code 56 (*Connection reset by
+   peer*). `Dockerfile:67`'s default `CMD` had `--metrics-bind 127.0.0.1` instead of `0.0.0.0`,
+   blocking every host-forwarded connection into the container! Fixing that single flag made both
+   `docker run` and our 3-Pod `kind` `mode=ha` failover smoke test pass end-to-end.
+
+---
+
+## Takeaways
+
+High availability doesn't have to require a separate Sentinel fleet. By letting replicas vote when
+fewer than 3 masters serve slots, speaking the Sentinel discovery protocol natively, and exposing
+role-aware `/readyz/master` HTTP probes, a 3-node Rudis deployment gives you ~3.4 s automatic
+failover with zero extra processes and zero lost `WAIT 1` writes.
+
+In [Part 5](05-nvme-tiering-and-ai-workloads.md), we go beyond RAM: how Rudis spills cold values to
+NVMe over `io_uring` without 4 KB write amplification or RAM thrashing, how it serves 1–4 MiB vLLM
+KV-cache blocks at 5.26 GB/s, and how multi-shard HNSW semantic caching hits 0.71 ms p50 latency.
