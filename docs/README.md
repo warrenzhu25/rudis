@@ -15,6 +15,7 @@ agents must uphold when touching this codebase.
 ## Documentation Index
 
 ### Core Architecture & Execution Model
+* **[How Rudis Works Internally (6-Part Blog Series)](blog/README.md)**: readable, narrative engineering series covering thread-per-core & `io_uring`, 40-byte storage & memory tuning, fork-less 3× full sync & `memfd_create`, built-in Sentinel HA & ASM, NVMe tiering / AI workloads, and testing/CI — with Valkey & Dragonfly comparisons, real benchmarks, and bug war stories.
 * **[Architecture & Threading Model](architecture.md)**: shared-nothing thread-per-core design on Linux `io_uring` (Monoio runtime), `SO_REUSEPORT` kernel ingress balancing, the lock-free cross-shard mesh, and the life of a command request.
 * **[Replication](replication.md)**: the two independent master-side protocols — standard single-connection `PSYNC` (used for all Rudis-to-Rudis replication) and Dragonfly-compatible per-shard `DFLY FLOW` (master-side only, for Dragonfly-protocol clients).
 * **[Pub/Sub Architecture](pub-sub.md)**: the striped shard-presence bitmask that avoids broadcasting every `PUBLISH` to every shard, and Redis 7 slot-bound sharded pub/sub (`SPUBLISH`/`SSUBSCRIBE`).

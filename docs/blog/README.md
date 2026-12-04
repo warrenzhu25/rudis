@@ -1,0 +1,39 @@
+# How Rudis Works Internally — Engineering Blog Series
+
+Rudis's low-level reference docs in [`docs/internal/`](../internal/) cover all 21 subsystems in
+source-file detail (~1.3 MB of specs). That's useful when modifying a specific module, but hard to
+read end-to-end if you just want to understand **how Rudis actually works**, **how it differs from
+Valkey and Dragonfly**, **what the real benchmark numbers look like**, and **what bugs and
+bottlenecks we hit along the way**.
+
+This 6-part series tells the full engineering story in plain English, grounded in measured numbers
+and real commits from the repository.
+
+---
+
+## Series Index
+
+1. **[Part 1: Thread-per-Core, `io_uring`, and the Cross-Shard Mesh](01-thread-per-core-and-io-uring.md)**
+   How Rudis partitions keys across cores without global locks, how pipeline squashing and
+   lock-free cross-shard `MGET`/`MSET` work, 16-core benchmarks vs. Dragonfly v2.1 & Valkey 9.2,
+   and why taking locks on cross-shard `MSET` initially killed throughput by 98%.
+2. **[Part 2: Inside the Storage Engine — DashTable, 40-Byte Entries, and Fighting for Every Byte](02-storage-engine-and-memory.md)**
+   Extendible hashing without stop-the-world resizes, `CompactKey` (24 B) + `CompactStr` (16 B)
+   memory layout, 94.1 B/key (32 B values) and 1,142 B/key (−15% vs. Valkey on 1 KiB values), and
+   how a 30% `unit/lazyfree` CI flake exposed a 3.5 MiB/entry `slowlog` leak.
+3. **[Part 3: Fork-less Snapshots, 3× Faster Full Sync, and Why `Vec<u8>` Lost to `memfd_create`](03-forkless-persistence-and-3x-full-sync.md)**
+   Point-in-time RDB snapshots without `fork()`, parallel shard full sync (3.05 s → 0.97 s,
+   594 MB/s), dual-channel replication, and why a naive in-memory `Vec<u8>` diskless spool was
+   35% slower than temp-file `mmap` until we switched to Linux `memfd_create`.
+4. **[Part 4: Built-in Sentinel HA, Redis Cluster, and Atomic Slot Migration](04-cluster-ha-and-atomic-slot-migration.md)**
+   Zero-Sentinel 1M+2R HA (`cluster-replica-votes yes`, Sentinel discovery API, `+switch-master`,
+   `/readyz/master`), 3.42 s failover RTO with 0 lost `WAIT 1` writes, stepped copy-on-write
+   `CLUSTER MIGRATION`, and the RESP3/Docker bugs caught by real SDK & `kind` tests.
+5. **[Part 5: Beyond RAM — NVMe Tiered Storage, HNSW Vector Search, and AI / vLLM Workloads](05-nvme-tiering-and-ai-workloads.md)**
+   Spilling cold values to NVMe over `io_uring`, zero-copy large-value sharing for 1–4 MiB vLLM /
+   LMCache KV-cache chunks (5.26 GB/s on 4 MiB SET), and sub-millisecond multi-shard HNSW
+   semantic caching (p50 = 0.71 ms).
+6. **[Part 6: Testing a Database Like It Owes You Money](06-testing-and-engineering-discipline.md)**
+   89 unmodified Redis/Valkey TCL suites, a 7-SDK compatibility matrix (including `valkey-glide`),
+   24/7 6-node cluster chaos soak, fuzzing, `memtier` A/B regression gates, cutting local CI from
+   85 min to 16 min, and cutting multi-arch releases from 87 min (QEMU) to 6 min (native ARM64).
