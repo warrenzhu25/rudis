@@ -186,7 +186,33 @@ jobs:
       - name: Create and push multi-arch manifest
         working-directory: /tmp/digests
         run: |
+          ver="${GITHUB_REF_NAME#v}"
           docker buildx imagetools create \
             -t "ghcr.io/${{ github.repository }}:${{ github.ref_name }}" \
+            -t "ghcr.io/${{ github.repository }}:${ver}" \
             -t "ghcr.io/${{ github.repository }}:latest" \
             $(printf 'ghcr.io/${{ github.repository }}@sha256:%s ' *)
+
+  helm:
+    name: Package and publish Helm chart (GHCR OCI)
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Package and push OCI Helm chart
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          helm lint deploy/helm/rudis
+          helm package deploy/helm/rudis --version "$ver" --app-version "$ver"
+          helm push "rudis-${ver}.tgz" "oci://ghcr.io/${{ github.repository_owner }}/charts"
