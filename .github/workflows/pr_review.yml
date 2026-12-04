@@ -1,0 +1,113 @@
+name: PR Pre-Review
+
+# Lightweight, fork-safe automated pre-review on pull requests targeting main.
+# Uses read-only permissions (never checks out untrusted PR code with write
+# tokens) and reports findings via job summary + workflow annotations.
+
+on:
+  pull_request:
+    branches: [ "main" ]
+    types: [ opened, edited, synchronize, reopened ]
+
+permissions:
+  contents: read
+
+jobs:
+  pre_review:
+    name: PR hygiene and review hints
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Inspect PR metadata and diff
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          title = os.environ.get("PR_TITLE", "").strip()
+          body = os.environ.get("PR_BODY", "").strip()
+          base = os.environ["BASE_SHA"]
+          head = os.environ["HEAD_SHA"]
+
+          warnings = []
+          notes = []
+
+          # 1. Conventional Commit PR title check (advisory)
+          cc_re = re.compile(r"^(feat|fix|perf|docs|test|ci|refactor|chore|deploy|build|style)(\([a-z0-9,._/-]+\))?(!)?: .+")
+          if not cc_re.match(title):
+              warnings.append(
+                  f"PR title `{title}` does not follow Conventional Commits "
+                  "(e.g. `fix(cluster): ...`, `feat(commands): ...`)."
+              )
+
+          # 2. Non-empty description
+          if len(body) < 15:
+              warnings.append("PR description is very short; please summarize the motivation and testing.")
+
+          # 3. Diff stats, new `unsafe` blocks, and TCL skip edits
+          numstat = subprocess.check_output(
+              ["git", "diff", "--numstat", f"{base}...{head}"], text=True
+          )
+          added = deleted = files = 0
+          touched_skips = []
+          for line in numstat.splitlines():
+              parts = line.split("\t")
+              if len(parts) != 3:
+                  continue
+              files += 1
+              a, d, path = parts
+              if a.isdigit():
+                  added += int(a)
+              if d.isdigit():
+                  deleted += int(d)
+              if path.startswith("scripts/tcl_skips/"):
+                  touched_skips.append(path)
+
+          if added + deleted > 1000:
+              notes.append(f"Large diff ({files} files, +{added}/-{deleted} lines): consider splitting into smaller commits if practical.")
+
+          if touched_skips:
+              notes.append(
+                  "Modified TCL skip list(s): " + ", ".join(f"`{p}`" for p in touched_skips)
+                  + " — ensure every skipped test has a written architectural reason."
+              )
+
+          diff_rs = subprocess.check_output(
+              ["git", "diff", "-U0", f"{base}...{head}", "--", "*.rs"], text=True, errors="replace"
+          )
+          new_unsafe = [
+              l[1:].strip()
+              for l in diff_rs.splitlines()
+              if l.startswith("+") and not l.startswith("+++") and re.search(r"\bunsafe\b", l)
+          ]
+          if new_unsafe:
+              notes.append(
+                  f"Diff introduces {len(new_unsafe)} line(s) containing `unsafe` — "
+                  "verify `// SAFETY:` comments and consider running `scripts/miri_*.sh` if touching compact/smallhash."
+              )
+
+          for w in warnings:
+              print(f"::warning::{w}")
+          for n in notes:
+              print(f"::notice::{n}")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a") as f:
+                  f.write("## PR Pre-Review Summary\n\n")
+                  f.write(f"- **Diff:** {files} file(s), +{added} / -{deleted} lines\n")
+                  if not warnings and not notes:
+                      f.write("- **Status:** No hygiene warnings or special review flags.\n")
+                  for w in warnings:
+                      f.write(f"- ⚠️ {w}\n")
+                  for n in notes:
+                      f.write(f"- ℹ️ {n}\n")
+          PY
