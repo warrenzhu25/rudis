@@ -64,4 +64,4 @@ ENTRYPOINT ["/usr/local/bin/rudis"]
 # Like the official redis image: protected mode would refuse every client
 # arriving over the container network, so it is disabled here. Set a password
 # (requirepass) before publishing the port beyond a trusted network.
-CMD ["--port", "6379", "--aof", "true", "--aof-dir", "/var/lib/rudis", "--protected-mode", "no", "--metrics-port", "9121", "--metrics-bind", "127.0.0.1"]
+CMD ["--port", "6379", "--aof", "true", "--aof-dir", "/var/lib/rudis", "--protected-mode", "no", "--metrics-port", "9121", "--metrics-bind", "0.0.0.0"]
