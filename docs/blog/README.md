@@ -8,14 +8,14 @@ read end-to-end if you just want to understand **how Rudis actually works**, **h
 Valkey and Dragonfly**, **what the real benchmark numbers look like**, and **what bugs and
 bottlenecks we hit along the way**.
 
-This 6-part series tells the full engineering story in plain English, grounded in measured numbers
+This 8-part series tells the full engineering story in plain English, grounded in measured numbers
 and real commits from the repository.
 
 ---
 
 ## Series Index
 
-- **Read as one single page (all 7 parts merged): [How Rudis Works Internally (Complete Edition)](how-rudis-works-internally-full.md)**
+- **Read as one single page (all 8 parts merged): [How Rudis Works Internally (Complete Edition)](how-rudis-works-internally-full.md)**
 - **Launch Essay (Show HN): [Testing a Redis-Compatible Database Like It Owes You Money](testing-a-database.md)**
 1. **[Part 1: Thread-per-Core, `io_uring`, and the Cross-Shard Mesh](01-thread-per-core-and-io-uring.md)**
    How Rudis partitions keys across cores without global locks, how pipeline squashing and
@@ -45,3 +45,8 @@ and real commits from the repository.
    File-by-file `src/` map, step-by-step checklist for adding a Redis command (parser → ACL →
    routing → AOF/replication → RESP3 → tests), the 5 engineering invariants, and local test
    commands for first-time contributors.
+8. **[Part 8: Profiling & Optimizing Every Subsystem with Linux `perf`](08-profiling-and-optimizing-subsystems.md)**
+   Full-subsystem benchmarks vs. Valkey 8.1.9 & Dragonfly v1.39 (RDB vs. 8-process Valkey, AOF
+   14.2× cold replay, Lua, Streams, JSON, Probabilistic, ACL/TLS 1.3), plus three `perf`-driven
+   optimization cycles: Pub/Sub +248% (9.27M deliv/s), HNSW KNN 4.1–5.4× (99.1% Recall@10),
+   Full-Text BM25 8.86× (18.5K QPS, beating Dragonfly), and Lua sandbox hardening.
