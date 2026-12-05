@@ -67,9 +67,10 @@ familiar with real Redis might expect, that is called out explicitly.
   process. It reduces general copy-on-write amplification risk but has no special interaction
   with RDB save specifically (there being no fork/CoW involved in RDB save to begin with).
 
-No specific memory (RSS), latency, or throughput benchmark figures are given in this document
-for the RDB save path — none have been independently measured for this rewrite, and prior
-figures in this file were not traceable to any benchmark artifact in the repository.
+For measured 8-core `BGSAVE` (idle and under heavy write load), process-tree CoW PSS spikes, and
+cold startup load benchmarks comparing Rudis against Valkey (1×8 and 8×1 multi-process) and
+Dragonfly (RDB and Native DFS) on 1M × 1 KB random data, see
+[`docs/benchmarks/rdb_snapshot.md`](benchmarks/rdb_snapshot.md).
 
 ---
 
