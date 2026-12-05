@@ -1300,11 +1300,15 @@ impl ShardDb {
             for meta in prev.id_to_meta.into_values() {
                 if !idx.key_to_id.contains_key(&meta.key) {
                     let key_str = String::from_utf8_lossy(&meta.key).to_string();
-                    let vecs = if meta.vector_fields.is_empty() {
-                        None
-                    } else {
-                        Some(meta.vector_fields)
-                    };
+                    let mut vmap = meta.vector_fields;
+                    for (field_name, vi) in &prev.vector_indices {
+                        if !vmap.contains_key(field_name)
+                            && let Some(v) = vi.get_vector(&meta.key)
+                        {
+                            vmap.insert(field_name.clone(), v.to_vec());
+                        }
+                    }
+                    let vecs = if vmap.is_empty() { None } else { Some(vmap) };
                     idx.add_document(&key_str, meta.fields, vecs);
                 }
             }

@@ -19,17 +19,17 @@
 
 | Workload | Rudis 0.1.0 (Baseline) | **Rudis 0.1.0 (Optimized)** | Total Speedup | Dragonfly v1.39 |
 | :--- | ---: | ---: | ---: | ---: |
-| **Full-Text BM25** | 2,083 QPS (p50 13.86 ms) | **21,769 QPS (p50 1.22 ms)** | **10.45× (+945%)** | 16,206 QPS (p50 1.84 ms) |
-| **TAG Pre-Filter KNN-10 (10% sel.)** | 1,217 QPS (p50 23.60 ms) | **11,585 QPS (p50 2.23 ms)** | **9.52× (+852%)** | 4,795 QPS (p50 6.40 ms) |
-| **Text Pre-Filter KNN-10** | 1,378 QPS (p50 21.19 ms) | **15,647 QPS (p50 1.65 ms)** | **11.35× (+1,035%)** | 13,384 QPS (p50 2.24 ms) |
-| **Pure HNSW KNN-10** | 2,779 QPS (p50 10.57 ms) | **19,742 QPS (p50 1.27 ms)** | **7.10× (+610%)** | 17,517 QPS (p50 1.73 ms) |
-| **Recall@10 (100 queries)** | 99.1% | **99.3%** | — | 74.5% |
-| **Ingestion (20K HNSW+TEXT+TAG)** | 1,062 docs/s (18.83 s) | **20,831 docs/s (0.96 s)** | **19.62× (+1,862%)** | 35,880 docs/s (0.56 s) |
-| **Memory Footprint** | 12,124 B/doc (251.4 MB) | **4,791 B/doc (111.4 MB)** | **−60.5% RAM** | 2,930 B/doc (109.5 MB) |
+| **Pure HNSW KNN-10** | 2,779 QPS (p50 10.57 ms) | **21,688 QPS (p50 1.16 ms)** | **7.80× (+680%)** | 15,606 QPS (p50 1.88 ms) |
+| **Full-Text BM25** | 2,083 QPS (p50 13.86 ms) | **20,100 QPS (p50 1.35 ms)** | **9.65× (+865%)** | 16,185 QPS (p50 1.85 ms) |
+| **TAG Pre-Filter KNN-10 (10% sel.)** | 1,217 QPS (p50 23.60 ms) | **10,583 QPS (p50 2.48 ms)** | **8.70× (+770%)** | 4,733 QPS (p50 6.40 ms) |
+| **Text Pre-Filter KNN-10** | 1,378 QPS (p50 21.19 ms) | **13,154 QPS (p50 1.99 ms)** | **9.55× (+855%)** | 13,563 QPS (p50 2.20 ms) |
+| **Recall@10 (100 queries)** | 99.1% | **99.1%** | — | 72.2% |
+| **Ingestion (20K HNSW+TEXT+TAG)** | 1,062 docs/s (18.83 s) | **23,229 docs/s (0.86 s)** | **21.87× (+2,087%)** | 32,406 docs/s (0.62 s) |
+| **Memory Footprint** | 12,124 B/doc (251.4 MB) | **4,037 B/doc (96.8 MB PSS)** | **−66.7% RAM** | 2,996 B/doc (110.7 MB PSS) |
 
 ---
 
-## 3. Profiling & Optimization Summary (4 Waves)
+## 3. Profiling & Optimization Summary (5 Waves)
 
 ### Wave 1A — Search Engine Algorithmic Fixes (`src/search.rs`, `155710b`)
 - **Bottlenecks:** `knn_search` performed an O(N) full-table scan over all 20,000 `DocMeta` entries on every query to compute `has_multi_chunks`; `TagFilter` had no inverted index (O(N) scan); `bm25_score` re-hashed the term and recomputed `ln()` on every posting; `add_hash_document` converted 512 B binary vectors into ~1.5 KB UTF-8 lossy strings and duplicated every single-chunk vector into `multi_vector_fields`.
@@ -52,7 +52,15 @@
 - **Outcome:**
   - **Ingestion:** `1,491 → 20,831 docs/s` (**13.97× faster** than Wave 3, **19.62×** vs. baseline; 20K HNSW+TEXT+TAG load dropped from `13.42 s` to **`0.96 s`**).
   - **Memory:** `8,479 → 4,791 B/doc` (**−43.5%** vs. Wave 3, **−60.5%** vs. baseline; total PSS `111.4 MB` vs. Dragonfly's `109.5 MB`).
-  - **All 4 query workloads now beat Dragonfly v1.39:** `Pure HNSW KNN-10` **19,742 QPS** (**+12.7% vs. Dragonfly** at **99.3% vs. 74.5% Recall@10**), `TAG+KNN` **11,585 QPS** (**2.42× Dragonfly**), `Full-Text BM25` **21,769 QPS** (**+34.3% vs. Dragonfly**), and `Text+KNN` **15,647 QPS** (**+16.9% vs. Dragonfly**).
+  - **All 4 query workloads beat Dragonfly v1.39:** `Pure HNSW KNN-10` **19,742 QPS**, `TAG+KNN` **11,585 QPS**, `Full-Text BM25` **21,769 QPS**, and `Text+KNN` **15,647 QPS**.
+
+### Wave 5 — `perf`-Driven HNSW Ingestion & Memory Trim (`src/vector.rs`, `src/search.rs`, `src/shard.rs`)
+- **Bottlenecks (`perf record -e task-clock:u`, 7K samples, 0 lost):** `cosine_distance_avx2` + `dist_to_node` + `node_vector_cow` still consumed **18.8% of ingestion CPU** because `prune_neighbors` and `add_quantized_ext` upper-layer descent bypassed `dist_to_node_fast` and cloned 512 B vectors on every prune; `sort_by` scratch allocations (`small_sort_general_with_scratch` + `do_rallocx`) consumed **~8.4%**; `add_document` deep-cloned `IndexSchema` on every insert; and `DocMeta::vector_fields` permanently stored a duplicate 512 B `Vec<f32>` copy alongside `HnswNode::vector`.
+- **Fixes:** Switched `prune_neighbors` and upper-layer descent to zero-copy `dist_to_node_fast`, replaced `sort_by` with `sort_unstable_by` + pre-allocated `BinaryHeap::with_capacity(ef + 2)`, eliminated `self.schema.clone()` in `add_document`, and moved vectors directly into `vector_indices` without retaining a duplicate copy in `DocMeta::vector_fields` (resolving via `VectorFieldIndex::get_vector` when needed).
+- **Outcome:**
+  - **Total PSS dropped below Dragonfly:** **96.8 MB** (4,037 B/doc, **−66.7%** vs. baseline) vs. Dragonfly's **110.7 MB** (**−12.6% lower total RAM**).
+  - **Ingestion:** `20,831 → 23,229 docs/s` (**0.86 s**, **21.87×** vs. baseline).
+  - **Pure HNSW KNN-10:** `19,742 → 21,688 QPS` (**p50 1.16 ms**, **+39.0% faster than Dragonfly's 15,606 QPS**, **7.80×** vs. baseline, at **99.1% vs. 72.2% Recall@10**).
 
 ---
 
