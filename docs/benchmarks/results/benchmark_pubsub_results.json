@@ -1,0 +1,143 @@
+{
+  "meta": {
+    "timestamp_utc": "2026-12-05T17:19:18Z",
+    "cores": 8,
+    "server_cpus": "8-15",
+    "client_cpus": "0-7",
+    "data_size_bytes": 64,
+    "test_time_secs": 8,
+    "versions": {
+      "rudis": "rudis 0.1.0 (1f4dc65c)",
+      "valkey": "8.1.9",
+      "dragonfly": "v1.39.0-699862e5da7cb29bf5642a1da422c4c78cefae38"
+    }
+  },
+  "engines": {
+    "Rudis": {
+      "publish_no_sub": {
+        "pub_ops_sec": 3384961.9,
+        "avg_lat_ms": 0.148,
+        "p50_ms": 0.135,
+        "p99_ms": 0.399,
+        "p99_9_ms": 1.455
+      },
+      "publish_fanout_100": {
+        "pub_ops_sec": 29978.7,
+        "avg_lat_ms": 2.13,
+        "p50_ms": 1.943,
+        "p99_ms": 4.895,
+        "p99_9_ms": 18.815,
+        "delivered_msgs": 23988800,
+        "delivered_msg_sec": 2661485.1
+      },
+      "publish_64ch_64sub": {
+        "pub_ops_sec": 393581.1,
+        "avg_lat_ms": 1.295,
+        "p50_ms": 1.215,
+        "p99_ms": 2.751,
+        "p99_9_ms": 14.079,
+        "delivered_msgs": 3149376,
+        "delivered_msg_sec": 349094.8
+      },
+      "spublish_64ch_64sub": {
+        "pub_ops_sec": 492306.3,
+        "avg_lat_ms": 1.034,
+        "p50_ms": 0.951,
+        "p99_ms": 2.543,
+        "p99_9_ms": 10.431,
+        "delivered_msgs": 3939104,
+        "delivered_msg_sec": 436543.8
+      },
+      "e2e_latency_100sub": {
+        "samples": 1000,
+        "p50_us": 160.0,
+        "p99_us": 518.0,
+        "p99_9_us": 902.4
+      }
+    },
+    "Valkey": {
+      "publish_no_sub": {
+        "pub_ops_sec": 856246.3,
+        "avg_lat_ms": 0.593,
+        "p50_ms": 0.575,
+        "p99_ms": 1.343,
+        "p99_9_ms": 4.223
+      },
+      "publish_fanout_100": {
+        "pub_ops_sec": 34811.7,
+        "avg_lat_ms": 1.833,
+        "p50_ms": 1.791,
+        "p99_ms": 3.807,
+        "p99_9_ms": 11.711,
+        "delivered_msgs": 27852000,
+        "delivered_msg_sec": 3090287.5
+      },
+      "publish_64ch_64sub": {
+        "pub_ops_sec": 555820.8,
+        "avg_lat_ms": 0.915,
+        "p50_ms": 0.895,
+        "p99_ms": 2.015,
+        "p99_9_ms": 6.271,
+        "delivered_msgs": 4446944,
+        "delivered_msg_sec": 492925.7
+      },
+      "spublish_64ch_64sub": {
+        "pub_ops_sec": 581990.1,
+        "avg_lat_ms": 0.874,
+        "p50_ms": 0.855,
+        "p99_ms": 1.903,
+        "p99_9_ms": 5.983,
+        "delivered_msgs": 4656400,
+        "delivered_msg_sec": 516020.9
+      },
+      "e2e_latency_100sub": {
+        "samples": 1000,
+        "p50_us": 194.4,
+        "p99_us": 395.3,
+        "p99_9_us": 1214.1
+      }
+    },
+    "Dragonfly": {
+      "publish_no_sub": {
+        "pub_ops_sec": 1798447.7,
+        "avg_lat_ms": 0.28,
+        "p50_ms": 0.263,
+        "p99_ms": 0.711,
+        "p99_9_ms": 2.127
+      },
+      "publish_fanout_100": {
+        "pub_ops_sec": 69185.0,
+        "avg_lat_ms": 0.92,
+        "p50_ms": 0.855,
+        "p99_ms": 2.447,
+        "p99_9_ms": 6.591,
+        "delivered_msgs": 55352100,
+        "delivered_msg_sec": 6141428.5
+      },
+      "publish_64ch_64sub": {
+        "pub_ops_sec": 510700.9,
+        "avg_lat_ms": 0.996,
+        "p50_ms": 0.863,
+        "p99_ms": 2.847,
+        "p99_9_ms": 6.559,
+        "delivered_msgs": 4086031,
+        "delivered_msg_sec": 452937.2
+      },
+      "spublish_64ch_64sub": {
+        "pub_ops_sec": 512596.3,
+        "avg_lat_ms": 0.993,
+        "p50_ms": 0.863,
+        "p99_ms": 2.719,
+        "p99_9_ms": 6.911,
+        "delivered_msgs": 4101320,
+        "delivered_msg_sec": 454739.1
+      },
+      "e2e_latency_100sub": {
+        "samples": 1000,
+        "p50_us": 271.1,
+        "p99_us": 733.5,
+        "p99_9_us": 1441.2
+      }
+    }
+  }
+}
