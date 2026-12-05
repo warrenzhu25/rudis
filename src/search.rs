@@ -1002,111 +1002,120 @@ impl InvertedIndex {
             self.remove_document(doc_id_str);
         }
 
-        let schema = match &self.schema {
-            Some(s) => s.clone(),
-            None => return,
-        };
-
         // Resolve and validate vector fields first: a document with an undecodable vector or a
         // dimension mismatch is rejected entirely (counted in `hash_indexing_failures`).
-        let provided = vectors.unwrap_or_default();
+        let mut provided = vectors.unwrap_or_default();
         let mut vector_fields: HashMap<String, Vec<f32>> = HashMap::new();
         let mut multi_vector_fields: HashMap<String, Vec<Vec<f32>>> = HashMap::new();
-        for sf in &schema.schema_fields {
-            let FieldType::Vector { dim, attrs, .. } = &sf.field_type else {
-                continue;
-            };
-            let candidate = provided
-                .get(&sf.alias)
-                .or_else(|| provided.get(&sf.identifier))
-                .cloned()
-                .map(Some)
-                .or_else(|| {
-                    fields
-                        .get(&sf.alias)
-                        .or_else(|| fields.get(&sf.identifier))
-                        .map(|s| decode_vector(s.as_bytes(), attrs.data_type, *dim))
-                });
-            match candidate {
-                None => {}
-                Some(Some(v)) if *dim == 0 || v.len() == *dim => {
-                    if provided.len() > 1 {
-                        let mut chunks = Vec::new();
-                        let mut chunk_idx = 1usize;
-                        while let Some(extra) = provided
-                            .get(&format!("{}#{}", sf.alias, chunk_idx))
-                            .or_else(|| provided.get(&format!("{}#{}", sf.identifier, chunk_idx)))
-                        {
-                            if *dim != 0 && extra.len() != *dim {
-                                self.indexing_failures += 1;
-                                return;
-                            }
-                            if chunks.is_empty() {
-                                chunks.push(v.clone());
-                            }
-                            chunks.push(extra.clone());
-                            chunk_idx += 1;
-                        }
-                        if chunks.len() > 1 {
-                            multi_vector_fields.insert(sf.alias.clone(), chunks);
-                        }
-                    }
-                    vector_fields.insert(sf.alias.clone(), v);
-                }
-                Some(_) => {
-                    self.indexing_failures += 1;
-                    return;
-                }
-            }
-        }
-
         let mut doc_len = 0;
         let mut numeric_fields = HashMap::new();
         let mut tag_fields = HashMap::new();
         let mut term_positions: HashMap<String, u32> = HashMap::new();
+        let mut validation_failed = false;
 
-        for (field_name, field_val) in &fields {
-            if let Some(ftype) = schema.fields.get(field_name) {
-                match ftype {
-                    FieldType::Text { nostem, .. } => {
-                        let tokens = tokenize_text(field_val, !*nostem);
+        if let Some(schema) = self.schema.as_ref() {
+            for sf in &schema.schema_fields {
+                let FieldType::Vector { dim, attrs, .. } = &sf.field_type else {
+                    continue;
+                };
+                let candidate = provided
+                    .remove(&sf.alias)
+                    .or_else(|| provided.remove(&sf.identifier))
+                    .map(Some)
+                    .or_else(|| {
+                        fields
+                            .get(&sf.alias)
+                            .or_else(|| fields.get(&sf.identifier))
+                            .map(|s| decode_vector(s.as_bytes(), attrs.data_type, *dim))
+                    });
+                match candidate {
+                    None => {}
+                    Some(Some(v)) if *dim == 0 || v.len() == *dim => {
+                        if !provided.is_empty() {
+                            let mut chunks = Vec::new();
+                            let mut chunk_idx = 1usize;
+                            while let Some(extra) = provided
+                                .remove(&format!("{}#{}", sf.alias, chunk_idx))
+                                .or_else(|| {
+                                    provided.remove(&format!("{}#{}", sf.identifier, chunk_idx))
+                                })
+                            {
+                                if *dim != 0 && extra.len() != *dim {
+                                    validation_failed = true;
+                                    break;
+                                }
+                                if chunks.is_empty() {
+                                    chunks.push(v.clone());
+                                }
+                                chunks.push(extra);
+                                chunk_idx += 1;
+                            }
+                            if validation_failed {
+                                break;
+                            }
+                            if chunks.len() > 1 {
+                                multi_vector_fields.insert(sf.alias.clone(), chunks);
+                            }
+                        }
+                        vector_fields.insert(sf.alias.clone(), v);
+                    }
+                    Some(_) => {
+                        validation_failed = true;
+                        break;
+                    }
+                }
+            }
+            if !validation_failed {
+                for (field_name, field_val) in &fields {
+                    if let Some(ftype) = schema.fields.get(field_name) {
+                        match ftype {
+                            FieldType::Text { nostem, .. } => {
+                                let tokens = tokenize_text(field_val, !*nostem);
+                                doc_len += tokens.len();
+                                for tok in tokens {
+                                    *term_positions.entry(tok).or_default() += 1;
+                                }
+                            }
+                            FieldType::Numeric { .. } => {
+                                if let Ok(num) = field_val.trim().parse::<f64>() {
+                                    numeric_fields.insert(field_name.clone(), num);
+                                }
+                            }
+                            FieldType::Tag {
+                                separator,
+                                casesensitive,
+                            } => {
+                                let mut tags = HashSet::new();
+                                for t in field_val.split(*separator) {
+                                    let clean = t.trim();
+                                    if !clean.is_empty() {
+                                        if *casesensitive {
+                                            tags.insert(clean.to_string());
+                                        } else {
+                                            tags.insert(clean.to_ascii_lowercase());
+                                        }
+                                    }
+                                }
+                                tag_fields.insert(field_name.clone(), tags);
+                            }
+                            FieldType::Vector { .. } => {}
+                        }
+                    } else if field_name != "$" {
+                        // Untyped text fallback
+                        let tokens = tokenize_text(field_val, true);
                         doc_len += tokens.len();
                         for tok in tokens {
                             *term_positions.entry(tok).or_default() += 1;
                         }
                     }
-                    FieldType::Numeric { .. } => {
-                        if let Ok(num) = field_val.trim().parse::<f64>() {
-                            numeric_fields.insert(field_name.clone(), num);
-                        }
-                    }
-                    FieldType::Tag {
-                        separator,
-                        casesensitive,
-                    } => {
-                        let mut tags = HashSet::new();
-                        for t in field_val.split(*separator) {
-                            let clean = t.trim();
-                            if !clean.is_empty() {
-                                if *casesensitive {
-                                    tags.insert(clean.to_string());
-                                } else {
-                                    tags.insert(clean.to_ascii_lowercase());
-                                }
-                            }
-                        }
-                        tag_fields.insert(field_name.clone(), tags);
-                    }
-                    FieldType::Vector { .. } => {}
-                }
-            } else if field_name != "$" {
-                // Untyped text fallback
-                let tokens = tokenize_text(field_val, true);
-                doc_len += tokens.len();
-                for tok in tokens {
-                    *term_positions.entry(tok).or_default() += 1;
                 }
             }
+        } else {
+            return;
+        }
+        if validation_failed {
+            self.indexing_failures += 1;
+            return;
         }
 
         let doc_id = self.free_ids.pop().unwrap_or_else(|| {
@@ -1125,24 +1134,28 @@ impl InvertedIndex {
             indexed_terms.push(term);
         }
 
-        for (field_name, vec) in &vector_fields {
-            if !self.vector_indices.contains_key(field_name)
+        let mut unindexed_vectors: HashMap<String, Vec<f32>> = HashMap::new();
+        for (field_name, vec) in vector_fields {
+            if !self.vector_indices.contains_key(&field_name)
+                && let Some(schema) = self.schema.as_ref()
                 && let Some(sf) = schema
                     .schema_fields
                     .iter()
-                    .find(|sf| &sf.alias == field_name)
+                    .find(|sf| sf.alias == field_name)
                 && let Some(vi) = build_vector_index(&schema.name, &sf.field_type, vec.len())
             {
                 self.vector_indices.insert(field_name.clone(), vi);
             }
-            if let Some(vi) = self.vector_indices.get_mut(field_name) {
-                let _ = vi.add(key_bytes.clone(), vec.clone());
-                if let Some(chunks) = multi_vector_fields.get(field_name) {
+            if let Some(vi) = self.vector_indices.get_mut(&field_name) {
+                let _ = vi.add(key_bytes.clone(), vec);
+                if let Some(chunks) = multi_vector_fields.get(&field_name) {
                     for (chunk_idx, chunk_vec) in chunks.iter().enumerate().skip(1) {
                         let chunk_key = Bytes::from(format!("{}\x00{}", doc_id_str, chunk_idx));
                         let _ = vi.add(chunk_key, chunk_vec.clone());
                     }
                 }
+            } else {
+                unindexed_vectors.insert(field_name, vec);
             }
         }
 
@@ -1178,7 +1191,7 @@ impl InvertedIndex {
             fields,
             numeric_fields,
             tag_fields,
-            vector_fields,
+            vector_fields: unindexed_vectors,
             multi_vector_fields,
             terms: indexed_terms,
         };
@@ -1260,14 +1273,12 @@ impl InvertedIndex {
             }
 
             // Remove from vector indices (including any extra chunk vectors)
-            for field_name in meta.vector_fields.keys() {
-                if let Some(hnsw) = self.vector_indices.get_mut(field_name) {
-                    hnsw.remove(&meta.key);
-                    if let Some(chunks) = meta.multi_vector_fields.get(field_name) {
-                        for chunk_idx in 1..chunks.len() {
-                            let chunk_key = Bytes::from(format!("{}\x00{}", key, chunk_idx));
-                            hnsw.remove(&chunk_key);
-                        }
+            for (field_name, hnsw) in &mut self.vector_indices {
+                hnsw.remove(&meta.key);
+                if let Some(chunks) = meta.multi_vector_fields.get(field_name) {
+                    for chunk_idx in 1..chunks.len() {
+                        let chunk_key = Bytes::from(format!("{}\x00{}", key, chunk_idx));
+                        hnsw.remove(&chunk_key);
                     }
                 }
             }
@@ -2356,6 +2367,7 @@ fn resolve_vec_key_doc_id(index: &InvertedIndex, vec_key: &Bytes) -> Option<DocI
 
 /// Computes the minimum vector distance across all indexed chunks of `doc` for `alias`.
 fn min_doc_vector_distance(
+    index: &InvertedIndex,
     doc: &DocMeta,
     alias: &str,
     query: &[f32],
@@ -2373,7 +2385,16 @@ fn min_doc_vector_distance(
             return best;
         }
     }
-    let v = doc.vector_fields.get(alias)?;
+    let v: &[f32] = doc
+        .vector_fields
+        .get(alias)
+        .map(Vec::as_slice)
+        .or_else(|| {
+            index
+                .vector_indices
+                .get(alias)
+                .and_then(|vi| vi.get_vector(&doc.key))
+        })?;
     (v.len() == query.len()).then(|| crate::vector::compute_distance(query, v, metric))
 }
 
@@ -2438,7 +2459,7 @@ fn vector_range_search(
     let brute_force_range = |ids: &mut dyn Iterator<Item = DocId>| -> Vec<(DocId, f32)> {
         ids.filter_map(|id| {
             let doc = index.id_to_meta.get(&id)?;
-            let d = min_doc_vector_distance(doc, alias, &effective_vec, metric)?;
+            let d = min_doc_vector_distance(index, doc, alias, &effective_vec, metric)?;
             (d <= effective_radius).then_some((id, d))
         })
         .collect()
@@ -2519,7 +2540,7 @@ fn knn_search(
         let mut dists: Vec<(DocId, f32)> = ids
             .filter_map(|id| {
                 let doc = index.id_to_meta.get(&id)?;
-                min_doc_vector_distance(doc, alias, &effective_vec, metric).map(|d| (id, d))
+                min_doc_vector_distance(index, doc, alias, &effective_vec, metric).map(|d| (id, d))
             })
             .collect();
         dists.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -2641,7 +2662,7 @@ fn knn_distances(
     }
     for doc_id in candidates.keys() {
         if let Some(doc) = index.id_to_meta.get(doc_id)
-            && let Some(d) = min_doc_vector_distance(doc, alias, &query, metric)
+            && let Some(d) = min_doc_vector_distance(index, doc, alias, &query, metric)
         {
             out.insert(*doc_id, d);
         }

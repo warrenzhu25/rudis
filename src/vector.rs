@@ -1731,7 +1731,8 @@ impl HnswIndex {
         }
 
         let mut curr_obj = self.entry_point.unwrap();
-        let mut curr_dist = self.dist_to_node(&vector, self.nodes[curr_obj].as_ref().unwrap());
+        let mut curr_dist =
+            self.dist_to_node_fast(&vector, inv_norm, self.nodes[curr_obj].as_ref().unwrap());
 
         // 1. Greedy search from top down to target_level + 1
         for lc in (target_level + 1..=self.max_layer).rev() {
@@ -1743,7 +1744,7 @@ impl HnswIndex {
                 {
                     for &neighbor in &curr_node.neighbors[lc] {
                         if let Some(n) = &self.nodes[neighbor] {
-                            let d = self.dist_to_node(&vector, n);
+                            let d = self.dist_to_node_fast(&vector, inv_norm, n);
                             if d < curr_dist {
                                 curr_dist = d;
                                 curr_obj = neighbor;
@@ -1808,20 +1809,34 @@ impl HnswIndex {
 
     fn prune_neighbors(&mut self, node_id: usize, layer: usize, max_neighbors: usize) {
         if let Some(node) = &self.nodes[node_id] {
-            let node_vec = self.node_vector_cow(node).into_owned();
-            let mut candidates: Vec<Candidate> = node.neighbors[layer]
-                .iter()
-                .filter_map(|&id| {
-                    self.nodes
-                        .get(id)
-                        .and_then(|opt| opt.as_ref())
-                        .map(|n| Candidate {
+            let fast_plain = !node.is_tiered
+                && node.pq.is_none()
+                && node.binary.is_none()
+                && node.quantized.is_none();
+            let mut candidates: Vec<Candidate> = Vec::with_capacity(node.neighbors[layer].len());
+            if fast_plain {
+                let node_vec = &node.vector;
+                let node_inv_norm = node.inv_norm;
+                for &id in &node.neighbors[layer] {
+                    if let Some(Some(n)) = self.nodes.get(id) {
+                        candidates.push(Candidate {
+                            id,
+                            distance: self.dist_to_node_fast(node_vec, node_inv_norm, n),
+                        });
+                    }
+                }
+            } else {
+                let node_vec = self.node_vector_cow(node);
+                for &id in &node.neighbors[layer] {
+                    if let Some(Some(n)) = self.nodes.get(id) {
+                        candidates.push(Candidate {
                             id,
                             distance: self.dist_to_node(&node_vec, n),
-                        })
-                })
-                .collect();
-            candidates.sort_by(|a, b| {
+                        });
+                    }
+                }
+            }
+            candidates.sort_unstable_by(|a, b| {
                 a.distance
                     .partial_cmp(&b.distance)
                     .unwrap_or(Ordering::Equal)
@@ -1845,8 +1860,9 @@ impl HnswIndex {
         } else {
             0.0
         };
-        let mut candidates = BinaryHeap::new();
-        let mut w = BinaryHeap::new(); // max-heap of closest elements found
+        let cap = ef.min(self.nodes.len()).saturating_add(2);
+        let mut candidates = BinaryHeap::with_capacity(cap);
+        let mut w = BinaryHeap::with_capacity(cap); // max-heap of closest elements found
 
         let initial_dist =
             self.dist_to_node_fast(query, q_inv_norm, self.nodes[entry_point].as_ref().unwrap());
@@ -1908,7 +1924,7 @@ impl HnswIndex {
                 distance: f.distance,
             })
             .collect();
-        results.sort_by(|a, b| {
+        results.sort_unstable_by(|a, b| {
             a.distance
                 .partial_cmp(&b.distance)
                 .unwrap_or(Ordering::Equal)
@@ -1930,8 +1946,9 @@ impl HnswIndex {
         } else {
             0.0
         };
-        let mut candidates = BinaryHeap::new();
-        let mut w: BinaryHeap<FurthestCandidate> = BinaryHeap::new();
+        let cap = ef.min(self.nodes.len()).saturating_add(2);
+        let mut candidates = BinaryHeap::with_capacity(cap);
+        let mut w: BinaryHeap<FurthestCandidate> = BinaryHeap::with_capacity(cap);
 
         let entry = self.nodes[entry_point].as_ref().unwrap();
         let initial_dist = self.dist_to_node_fast(query, q_inv_norm, entry);
@@ -1995,7 +2012,7 @@ impl HnswIndex {
                 distance: f.distance,
             })
             .collect();
-        results.sort_by(|a, b| {
+        results.sort_unstable_by(|a, b| {
             a.distance
                 .partial_cmp(&b.distance)
                 .unwrap_or(Ordering::Equal)

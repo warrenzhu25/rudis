@@ -1,6 +1,6 @@
 {
   "meta": {
-    "timestamp_utc": "2026-12-05T21:26:17Z",
+    "timestamp_utc": "2026-12-05T22:22:14Z",
     "num_docs": 20000,
     "dim": 128,
     "num_clusters": 50,
@@ -9,75 +9,75 @@
     "client_cpus": "0-7",
     "test_secs": 8,
     "versions": {
-      "rudis": "rudis 0.1.0 (ac89e30b)",
+      "rudis": "rudis 0.1.0 (f4377fb8)",
       "dragonfly": "v1.39.0-699862e5da7cb29bf5642a1da422c4c78cefae38"
     }
   },
   "engines": {
     "Rudis": {
       "ingestion": {
-        "elapsed_sec": 0.96,
-        "docs_per_sec": 20830.8,
-        "pss_mb": 111.4,
-        "bytes_per_doc": 4791.0
+        "elapsed_sec": 0.861,
+        "docs_per_sec": 23228.8,
+        "pss_mb": 96.8,
+        "bytes_per_doc": 4037.0
       },
       "knn_10": {
-        "qps": 19742.5,
-        "p50_ms": 1.268,
-        "p99_ms": 5.201,
-        "p99_9_ms": 10.192,
-        "recall_at_10_pct": 99.3
+        "qps": 21688.4,
+        "p50_ms": 1.164,
+        "p99_ms": 4.544,
+        "p99_9_ms": 10.592,
+        "recall_at_10_pct": 99.1
       },
       "tag_prefilter_knn_10": {
-        "qps": 11585.2,
-        "p50_ms": 2.234,
-        "p99_ms": 8.076,
-        "p99_9_ms": 15.994
+        "qps": 10582.6,
+        "p50_ms": 2.484,
+        "p99_ms": 8.8,
+        "p99_9_ms": 16.981
       },
       "bm25_text": {
-        "qps": 21769.2,
-        "p50_ms": 1.218,
-        "p99_ms": 4.501,
-        "p99_9_ms": 8.627
+        "qps": 20100.0,
+        "p50_ms": 1.346,
+        "p99_ms": 4.645,
+        "p99_9_ms": 9.141
       },
       "text_prefilter_knn_10": {
-        "qps": 15646.9,
-        "p50_ms": 1.645,
-        "p99_ms": 6.894,
-        "p99_9_ms": 11.218
+        "qps": 13154.0,
+        "p50_ms": 1.989,
+        "p99_ms": 8.024,
+        "p99_9_ms": 14.23
       }
     },
     "Dragonfly": {
       "ingestion": {
-        "elapsed_sec": 0.557,
-        "docs_per_sec": 35880.4,
-        "pss_mb": 109.5,
-        "bytes_per_doc": 2930.0
+        "elapsed_sec": 0.617,
+        "docs_per_sec": 32406.5,
+        "pss_mb": 110.7,
+        "bytes_per_doc": 2996.0
       },
       "knn_10": {
-        "qps": 17516.7,
-        "p50_ms": 1.725,
-        "p99_ms": 3.688,
-        "p99_9_ms": 14.619,
-        "recall_at_10_pct": 74.5
+        "qps": 15606.3,
+        "p50_ms": 1.878,
+        "p99_ms": 4.933,
+        "p99_9_ms": 15.153,
+        "recall_at_10_pct": 72.2
       },
       "tag_prefilter_knn_10": {
-        "qps": 4795.2,
-        "p50_ms": 6.396,
-        "p99_ms": 13.752,
-        "p99_9_ms": 23.159
+        "qps": 4732.7,
+        "p50_ms": 6.4,
+        "p99_ms": 14.671,
+        "p99_9_ms": 22.821
       },
       "bm25_text": {
-        "qps": 16206.3,
-        "p50_ms": 1.845,
-        "p99_ms": 4.413,
-        "p99_9_ms": 14.516
+        "qps": 16185.3,
+        "p50_ms": 1.849,
+        "p99_ms": 4.168,
+        "p99_9_ms": 16.082
       },
       "text_prefilter_knn_10": {
-        "qps": 13384.2,
-        "p50_ms": 2.239,
-        "p99_ms": 5.129,
-        "p99_9_ms": 14.814
+        "qps": 13563.2,
+        "p50_ms": 2.2,
+        "p99_ms": 4.963,
+        "p99_9_ms": 14.947
       }
     }
   }
