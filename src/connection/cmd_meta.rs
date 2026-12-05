@@ -712,15 +712,11 @@ pub fn target_shard_and_hash_of_cmd(cmd: &Command, num_shards: usize) -> Option<
     }
 }
 
-/// Re-indexes the full, binary-safe content of HASH `key` into local and global search indexes.
+/// Re-indexes the full, binary-safe content of HASH `key` into this shard's local search indexes.
+/// Every shard maintains its own `ShardDb::search_indices` lock-free; `Router::ft_search` /
+/// `Router::ft_info` / `Router::ft_aggregate` scatter-gather across shards.
 pub(crate) fn reindex_hash_for_search(db: &mut ShardDb, key: &[u8]) {
-    let raw = db.reindex_hash_local(key);
-    let key_str = String::from_utf8_lossy(key);
-    if raw.is_empty() {
-        crate::search::delete_document_hook(&key_str);
-    } else {
-        crate::search::index_document_hook(&key_str, &raw);
-    }
+    let _ = db.reindex_hash_local(key);
 }
 
 /// Calls `f` with each key a read command reads, for client tracking and

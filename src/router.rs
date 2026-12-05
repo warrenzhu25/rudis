@@ -4756,6 +4756,75 @@ impl Router {
         Ok(())
     }
 
+    pub async fn ft_info(&self, index: &str) -> Option<crate::search::SearchIndexStats> {
+        let mut combined: Option<crate::search::SearchIndexStats> = {
+            let db = self.local_db.borrow();
+            db.search_indices.get(index).map(|idx| idx.stats())
+        };
+        if self.num_shards > 1 {
+            let mut pending = Vec::new();
+            for (sid, sender) in self.senders.iter().enumerate() {
+                if sid != self.shard_id {
+                    let (tx, rx) = flume::bounded(1);
+                    let msg = ShardMessage::SearchInfo {
+                        index: index.to_string(),
+                        responder: tx,
+                    };
+                    if sender.send(msg).is_ok() {
+                        pending.push(rx);
+                    }
+                }
+            }
+            for rx in pending {
+                if let Ok(Some(st)) = rx.recv_async().await {
+                    match &mut combined {
+                        Some(acc) => acc.merge(st),
+                        None => combined = Some(st),
+                    }
+                }
+            }
+        }
+        if combined.is_none()
+            && let Some(idx_arc) = crate::search::get_search_index(index)
+        {
+            combined = Some(idx_arc.read().stats());
+        }
+        combined
+    }
+
+    pub async fn ft_add(
+        &self,
+        index: &str,
+        doc_id: String,
+        fields: Vec<(String, String)>,
+    ) -> Result<(), String> {
+        let target = self.target_shard(doc_id.as_bytes());
+        if target == self.shard_id {
+            let mut db = self.local_db.borrow_mut();
+            if let Some(idx) = db.search_indices.get_mut(index) {
+                let map: std::collections::HashMap<String, String> = fields.into_iter().collect();
+                idx.add_document(&doc_id, map, None);
+                Ok(())
+            } else {
+                Err(format!("Unknown Index name: {}", index))
+            }
+        } else {
+            let (tx, rx) = flume::bounded(1);
+            let msg = ShardMessage::SearchAddDoc {
+                index: index.to_string(),
+                doc_id,
+                fields,
+                responder: tx,
+            };
+            if self.senders[target].send(msg).is_err() {
+                return Err("Internal shard routing error".to_string());
+            }
+            rx.recv_async()
+                .await
+                .unwrap_or_else(|_| Err("Internal shard routing error".to_string()))
+        }
+    }
+
     pub async fn ft_search(
         &self,
         index: &str,

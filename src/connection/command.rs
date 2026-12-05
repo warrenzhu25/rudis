@@ -699,11 +699,6 @@ pub(super) async fn execute_command_inner(
             } else {
                 router.del_keys(keys.to_vec()).await
             };
-            if count > 0 {
-                for key in &keys {
-                    crate::search::delete_document_hook(&String::from_utf8_lossy(key));
-                }
-            }
             write_resp_integer(out, count as i64);
             false
         }
@@ -732,11 +727,6 @@ pub(super) async fn execute_command_inner(
                 .map(|(shard, ks)| (shard, Command::Unlink(smallvec::SmallVec::from_vec(ks))))
                 .collect();
             count += sum_remote_counts(router, remote).await;
-            if count > 0 {
-                for key in &keys {
-                    crate::search::delete_document_hook(&String::from_utf8_lossy(key));
-                }
-            }
             write_resp_integer(out, count as i64);
             false
         }
@@ -2367,7 +2357,7 @@ pub(super) async fn execute_command_inner(
         cmd @ Command::FtCreate { .. } => search::exec_ft_create(cmd, router, out).await,
         cmd @ Command::FtSearch { .. } => search::exec_ft_search(cmd, router, out).await,
         cmd @ Command::FtAggregate { .. } => search::exec_ft_aggregate(cmd, router, out).await,
-        cmd @ Command::FtInfo(..) => search::exec_ft_info(cmd, out).await,
+        cmd @ Command::FtInfo(..) => search::exec_ft_info(cmd, router, out).await,
         Command::FtDropIndex { index, dd } => {
             match router.drop_search_index(&index, dd).await {
                 Ok(()) => out.extend_from_slice(b"+OK\r\n"),
@@ -2381,7 +2371,7 @@ pub(super) async fn execute_command_inner(
             write_resp_bulk(out, repr.as_bytes());
             false
         }
-        cmd @ Command::FtAdd { .. } => search::exec_ft_add(cmd, out).await,
+        cmd @ Command::FtAdd { .. } => search::exec_ft_add(cmd, router, out).await,
         Command::FtList => {
             let names = crate::search::list_search_indices();
             write_resp_array_header(out, names.len());

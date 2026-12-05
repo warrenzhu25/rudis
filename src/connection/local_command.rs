@@ -325,7 +325,6 @@ pub fn execute_local_command(
                             crate::allocator::flush_thread_cache();
                         }
                         db.delete_document_local(&String::from_utf8_lossy(&keys[0]));
-                        crate::search::delete_document_hook(&String::from_utf8_lossy(&keys[0]));
                         changelog.record(cmd);
                         notify_keyspace_event(NOTIFY_GENERIC, "del", &keys[0]);
                         notify_stream_or_defer(db, &keys[0]);
@@ -346,7 +345,6 @@ pub fn execute_local_command(
                             any_lazy = true;
                         }
                         db.delete_document_local(&String::from_utf8_lossy(k));
-                        crate::search::delete_document_hook(&String::from_utf8_lossy(k));
                         notify_keyspace_event(NOTIFY_GENERIC, "del", k);
                         notify_stream_or_defer(db, k);
                     }
