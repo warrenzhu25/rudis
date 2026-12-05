@@ -241,6 +241,78 @@ In the steady state, `XSHARD_LOCKED_READERS` is `0`:
 
 ---
 
+## Inside `MGET` and `MSET`: Why Rudis Beats Dragonfly by +141%
+
+On 16 cores, `MGET 10 random keys, pipeline 8` is where Rudis opens its widest gap in the entire
+benchmark suite: **1,021,404 ops/sec vs. Dragonfly v2.1's 423,544 ops/sec (+141.2%)** and Valkey
+9.2's 352,942 ops/sec (+189%). That lead is not an accident of compiler flags — it comes from how
+Rudis structures `MGET` and `MSET` across **two distinct paths** (`src/connection/squash.rs` and
+`src/router.rs:2387-2755`) and what it deliberately avoids doing on every command.
+
+### Path A: Pipelined `MGET` / `MSET` Folding (`src/connection/squash.rs`)
+Think about what `MGET 10 random keys, pipeline 8` actually puts on the wire: a single TCP `read()`
+delivers **8 `MGET` commands = 80 random keys** spread across 16 shards.
+
+In a naive shard-per-core engine — or an engine that creates one multi-shard `Transaction`
+coordinator per command — those 8 `MGET`s become **8 separate multi-shard transactions**, each
+allocating a coordinator, acquiring shard locks or scheduling barriers, sending ~8 remote messages
+(`~64` messages total), and waiting on 8 separate completion barriers.
+
+Rudis does the exact opposite. As we saw in the pipeline trace above, `try_squash_pipeline`
+**dissolves all 8 `MGET`s into one flat per-shard fan-out**: all 80 keys are bucketed by target
+shard into the same `remote_batches[0..16]` array, local keys execute immediately on the ingress
+core, and **at most 15 batched messages** leave the core for the *entire* 8-command pipeline. All
+8 `MGET`s share **one single cross-core round-trip stall** instead of 8.
+
+### Path B: Standalone Scatter-Gather (`begin_mget_resp` / `begin_mset`, `src/router.rs`)
+Even when a client sends a standalone (unpipelined) `MGET` or `MSET` — or calls `write_mget_resp_atomic`
+/ `mset_atomic` — Rudis splits execution into a non-blocking **dispatch phase** (`begin_mget_resp`
+/ `begin_mset`) and a **completion phase** (`finish_mget_resp` / `finish_mset`) engineered for
+zero wasted work:
+
+```text
+Ingress Core 0: MGET k0..k9 (standalone)
+  1. Single-shard fast path?  --> all keys local: 0 channels, write directly to `out`
+  2. Bucket keys into pooled `mget_batch_pool` vectors (0 Vec allocs)
+  3. Acquire pooled `MgetDescriptor { results: [UnsafeCell<Option<Bytes>>; N], remaining: AtomicUsize }`
+  4. Fire `ShardMessage::ScatterMget` to touched remote shards (non-blocking)
+  5. IMMEDIATELY execute `local_keys` on Core 0 *while remote shards run in parallel!*
+  6. `wait_completed(cross_shard_spin(), &notify_rx)` (spin briefly before async park)
+  7. Each remote shard wrote directly into its disjoint `descriptor.results[idx]` slot (0 merge copy!)
+  8. Serialize `descriptor.results[0..N]` into `out`, recycle descriptor + batch Vecs to pools
+```
+
+Five subtle implementation details compound together here:
+
+1. **Zero-copy disjoint result slots (`UnsafeCell<Option<Bytes>>`):** When remote Shard 4 finishes
+   looking up its 2 keys (say original indices `2` and `7`), it does *not* allocate a reply `Vec`
+   to send back over a channel. It writes its `Option<Bytes>` directly into `descriptor.results[2]`
+   and `descriptor.results[7]` and decrements `remaining` with `Release` ordering (`finish_shard()`).
+   Once the coordinator observes completion (`Acquire`), it reads `results[0..total_keys]` linearly
+   with zero intermediate allocation or copy.
+2. **Local + remote execution overlap:** Core 0 dispatches all `ScatterMget` / `ScatterMset`
+   messages *before* touching its own `local_db`. By the time Core 0 finishes looking up its local
+   keys, the remote shards have already begun probing their segments in parallel.
+3. **Adaptive spin-before-park (`cross_shard_spin()`):** A cross-core ring hop takes ~1–3 µs.
+   Immediately parking the async task on a channel/futex would cost more in wakeup latency than the
+   remote lookup itself. `descriptor.wait_completed` spins briefly before falling back to
+   `notify_rx.recv().await`.
+4. **Thread-local object pooling:** `mget_batch_pool`, `mget_keys_pool`, `mset_batch_pool`,
+   `MgetDescriptor`, and notify channels are all recycled on the ingress core — eliminating
+   per-command heap churn.
+5. **No VLL transaction scheduler on the common path:** Dragonfly's multi-shard `MGET`/`MSET` runs
+   through its general VLL `Transaction` machinery (creating a transaction coordinator, scheduling
+   hops across shards, and touching per-shard `IntentLock` tables). Rudis skips all of that unless
+   a reader actually collides 3 times with a concurrent cross-shard write.
+
+**The honest trade-off:** In Rudis's lock-free `mset_atomic` path, two concurrent, uncoordinated
+`MSET`s from different clients that write overlapping keys are not serialized against each other
+(though `MGET` is still guaranteed never to see a torn `MSET`). That matches Redis's own contract
+for unsynchronized concurrent writes — and if you need strict multi-key ordering between writers,
+`MULTI/EXEC` or `{hash_tag}` co-location gives it.
+
+---
+
 ## Benchmarks: What 16 Cores Look Like (and Where We Still Lose)
 
 We measure multicore throughput with `scripts/benchmark_multicore_suite.py` on an AMD EPYC 7B13 VM

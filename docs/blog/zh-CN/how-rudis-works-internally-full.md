@@ -155,6 +155,44 @@ impl XShardWriteGuard {
 
 ---
 
+### 深潜 `MGET` 与 `MSET`：为什么 Rudis 比 Dragonfly 快 +141%
+
+在 16 核基准测试里，`MGET 10 random keys, pipeline 8` 是 Rudis 拉开最大身位的一项：**1,021,404 ops/s 对比 Dragonfly v2.1 的 423,544 ops/s（+141.2%）** 以及 Valkey 9.2 的 352,942 ops/s（+189%）。这绝不是编译参数的偶然，而是因为 Rudis 为 `MGET` / `MSET` 设计了**双层执行路径**（`src/connection/squash.rs` 与 `src/router.rs:2387-2755`），并在热路径上刻意省掉了昂贵的事务协调开销。
+
+#### 路径 A：Pipeline 场景的全局折叠（`src/connection/squash.rs`）
+先看 `MGET 10 random keys, pipeline 8` 实际往网卡上放了什么：单次 TCP `read()` 会一次性送来 **8 条 `MGET` = 80 个随机 key**，分散在 16 个 shard 上。
+
+如果引擎按“每条命令一个多 shard 事务协调器”来做，这 8 条 `MGET` 就会裂变成 **8 个独立多 shard 事务**：分配 8 个协调器、跑 8 轮锁/屏障调度、发约 `8 × 8 = 64` 条跨核消息、等 8 次独立完成屏障。
+
+Rudis 的做法正好相反：`try_squash_pipeline` **直接把整批 8 条 `MGET`（80 个 key）打平折叠进同一套 `remote_batches[0..16]`**。本地 key 立刻在入口核就地查完，远端 key 按目标 shard 合并后，整批 8 条 `MGET` **最多只发 15 条批量消息**，共享**唯一一次跨核往返等待**！
+
+#### 路径 B：独立 `MGET`/`MSET` 的零拷贝 Scatter-Gather（`begin_mget_resp` / `begin_mset`，`src/router.rs`）
+哪怕客户端发的是单条无 pipeline 的 `MGET`/`MSET`（或走 `write_mget_resp_atomic` / `mset_atomic`），Rudis 也把执行拆成非阻塞的**派发阶段**（`begin_mget_resp` / `begin_mset`）与**收尾阶段**（`finish_mget_resp` / `finish_mset`），把每一微秒都压榨干净：
+
+```text
+入口 Core 0：收到单条 MGET k0..k9
+  1. 单 shard 快路径？ --> 全部命中本核：0 channel 操作，直接写进 `out`
+  2. 从线程本地 `mget_batch_pool` 借出分桶数组（0 Vec 分配）
+  3. 从池中借出 `MgetDescriptor { results: [UnsafeCell<Option<Bytes>>; N], remaining: AtomicUsize }`
+  4. 向触达的远端 shard 非阻塞发射 `ShardMessage::ScatterMget`
+  5. 立刻在 Core 0 执行 `local_keys`（与远端 shard 真正并行重叠！）
+  6. `wait_completed(cross_shard_spin(), &notify_rx)`（先极短自旋再决定是否挂起）
+  7. 每个远端 shard 直接把结果写进各自不相交的 `descriptor.results[idx]` 槽（0 合并拷贝！）
+  8. 线性序列化 `descriptor.results[0..N]` 到 `out`，归还 descriptor 与分桶数组回对象池
+```
+
+五个工程细节叠加出惊人差距：
+
+1. **不相交槽位零拷贝写回（`UnsafeCell<Option<Bytes>>`）**：远端 Shard 4 查完自己的 2 个 key（假设原位置为 `2` 和 `7`）后，**不分配任何回包 `Vec`**，直接把 `Option<Bytes>` 写入 `descriptor.results[2]` 与 `descriptor.results[7]`，再以 `Release` 语义递减 `remaining`（`finish_shard()`）。协调核看到完成标志（`Acquire`）后直接顺序读取 `results[0..total_keys]`，零中间拷贝。
+2. **本地查表与远端 RPC 重叠执行**：Core 0 先把所有 `ScatterMget` / `ScatterMset` 全部发出去，再回过头查自己的 `local_db`。等 Core 0 查完本地 key，远端 shard 早就同步跑完一大半了。
+3. **自旋优先于挂起（`cross_shard_spin()`）**：一次核间 SPSC 往返只要 ~1–3 µs，如果立刻把异步任务挂起到 channel/futex 上，唤醒开销比查表本身还大。`wait_completed` 先短暂自旋，绝大多数情况下连一次异步唤醒都不用付。
+4. **全链路线程本地对象池**：`mget_batch_pool`、`mget_keys_pool`、`mset_batch_pool`、`MgetDescriptor` 与通知 channel 全部在入口核复用，单条命令几乎零堆分配。
+5. **常规路径彻底绕开 VLL 事务调度器**：Dragonfly 的多 shard `MGET`/`MSET` 每次都要走通用 VLL `Transaction` 框架（建事务对象、跨核调度 hop、操作每 shard 的 `IntentLock` 表）；而 Rudis 靠 `XShardWriteGuard` 在绝大多数场景下 **100% 无锁直通**，只有连续 3 次撞上并发跨核写才退回 VLL 锁。
+
+**坦诚说明取舍**：在 Rudis 的无锁 `mset_atomic` 路径下，两个不同客户端未同步并发执行且 key 重叠的 `MSET` 之间不保证严格串行顺序（但 `MGET` 依然绝不会看到撕裂的半个 `MSET`）。这与 Redis 本身对无同步并发写的契约一致；若业务需要写写强序，用 `MULTI/EXEC` 或 `{hash_tag}` 同分片即可。
+
+---
+
 ### 16 核真实基准：赢在哪，又输在哪
 
 以下数据来自 `scripts/benchmark_multicore_suite.py` 在 AMD EPYC 7B13 虚拟机上的实测（服务端 16 物理核、压测端 16 物理核、关闭超线程干扰、64 连接、1 KB value、3 轮 5 秒交错中位数），对比最新 **Dragonfly v2.1** 与 **Valkey 9.2.0**（`--io-threads 16`）：
@@ -208,13 +246,34 @@ if buf.capacity() >= QUERY_BUF_KEEP_BYTES { /* 丢弃并换回小缓冲 */ }
 
 ---
 
-### 为什么放弃 Redis `dict`，改用可扩展哈希
+### 为什么选择 `RudisFlatTable`：对比 Valkey `dict` 与 Dragonfly `DashTable`
 
-经典 Redis 与 Valkey 用一张全局 2 倍扩容的链式哈希表（`dict`）存数据。表满时分配双倍大小的 `ht[1]`，随后在每次命令间渐进式迁移。这套设计稳健跑了十五年，但有两个结构性开销：每个链表节点（`dictEntry`）都是一次独立堆分配，指针跳转破坏缓存局部性；而且 5,000 万 key 扩容期间，新旧两张表长期并存会拉高内存峰值。
+设计单 shard 哈希表时，摆在我们面前有三条路：照搬 Redis/Valkey 经典的链式 `dict`、复刻 Dragonfly 基于位移（displacement）的 `DashTable`，或者结合 Rust 所有权模型与无 `fork()` 快照需求，设计一套混合结构。把三者并排拆开，就能一眼看懂为什么我们最终选了 **`RudisFlatTable`**（`src/table.rs:2604`）：
 
-Rudis 参考 Dragonfly 的 DashTable，每个 shard 维护一张**可扩展哈希表**（`RudisFlatTable`，`src/table.rs:2604`）。整片 keyspace 被切分成一张按哈希高 `global_depth` 位索引的扁平目录 `directory: Vec<u32>`，指向若干固定大小的 **1,024 槽 SIMD `RawSegment`**（`SEG_CAP = 1 << 10`，约 48 KiB——刚好常驻单核 L1/L2 缓存）。每个 segment 还配有 **4 个溢出 stash 槽**（`STASH_CAP = 4`），防止极少数哈希冲突提前触发分裂。
+| 对比维度 | Valkey 9.2 (`dict` / `kvstore`) | Dragonfly (`DashTable`) | Rudis (`RudisFlatTable`) |
+|---|---|---|---|
+| **扩容机制** | 全局 2 倍扩容（`ht[0]` → `ht[1]` 双表渐进式 rehash） | 可扩展哈希：单段分裂（~48 KiB） | 可扩展哈希：单个 1,024 槽 `RawSegment` 分裂（~48 KiB）+ buddy 自动合并 |
+| **冲突与探测** | 堆分配链表指针跳转（`dictEntry*`） | 2-choice 14 槽桶 + 类 Cuckoo **displacement 位移** + 4 stash 桶 | **16 字节 SwissTable SIMD** 线性组探测 + 4 stash 槽（零位移） |
+| **条目存放** | 独立堆分配 `dictEntry` + `robj` + `sds` | 直接**内联**在桶槽位里 | **探测与存储解耦**：3 B 探测元数据（`ctrl`+`slot_idx`）+ 稠密 `entries` arena |
+| **空槽内存成本** | 8 B 桶指针 + 分配器碎片 | 整个桶槽宽度（~16–24 B） | **仅 3 字节**（`1 B ctrl + 2 B slot_idx`） |
+| **快照遍历** | 链表指针跳转 + OS `fork()` | 跨段扫描稀疏桶槽 | **连续遍历 `Vec<RudisEntry>`**（天然跳过空哈希槽！） |
 
-某个 segment 写满时，**只需要分裂这一个 1,024 槽 segment**（微秒级完成，零全局停顿、零双表并存）。反过来，大规模删除后只要一对 buddy segment 的存活条目降到 `<= MERGE_MAX_ITEMS`（256 项，仅为单段的 1/4，远低于 7/8 分裂线以避免反复抖动），`shrink_step` 会自动将它们合并回收。
+#### 为什么不用 Valkey 的 `dict`？
+经典 Redis/Valkey 的链式哈希表稳健跑了十五年，但每个 `dictEntry` 都是独立堆分配，查一次 key 要追好几次跨 cache line 的指针；5,000 万 key 扩容时 `ht[0]` 与 `ht[1]` 长期并存也会显著抬高内存水位。
+
+#### `RudisFlatTable` 与 Dragonfly `DashTable` 的本质差异（以及为何这样选）
+Dragonfly 和 Rudis 都采用了**可扩展哈希**（顶层 `directory` 按 64 位哈希高 `global_depth` 位索引，指向常驻 L1/L2 的固定大小 segment，分裂只在微秒级局部发生，彻底告别全局停顿）。但**在 segment 内部，两者的设计完全分道扬镳**：
+
+Dragonfly 的 `DashTable` 把 key/value *直接塞进* 固定 14 槽桶里，靠 2-choice 探测加 **displacement 位移**（插入满桶时把已有 key 腾挪到备选桶）把装载率推到 ~85–90%。这让它在极小 key 场景下非常紧凑，但代价是插入路径的位移逻辑更复杂、桶扫描更稀疏。
+
+Rudis 则在每个 `RawSegment`（`SEG_CAP = 1024`、`STASH_CAP = 4`）里把**探测元数据**与**数据本体**彻底解耦，带来四个实打实的工程收益：
+
+1. **零位移复杂度，最坏插入延迟可预测**：采用 16 字节 SwissTable SIMD 线性组探测（`ctrl: [u8; 1024 + 16]`）配 4 个溢出 stash 槽。插入永远不需要把已有 key 在桶间搬来搬去，代码更简洁，也让用户态写时复制快照游标干净得多。
+2. **空哈希槽只花 3 字节，轻松跑在 1.05 次平均探测的甜蜜点**：因为 40 字节 `RudisEntry` 和 2 字节 `last_access` 全部稠密排在 `entries` arena 里（删掉的位置通过 `holes: Vec<u64>` 位图 O(1) 复用），哈希槽层可以安稳运行在 **65–70% 装载率**——此时线性 SIMD 探测平均只需 **~1.05 组**（几乎总是一次 16 字节 L1 读取搞定！）——而 40 字节 `entries` arena 依然保持 **~95% 稠密**，根本不需要 displacement！
+3. **探测期极致缓存友好**：一次检查 16 个候选槽只读同一条 cache line 里的 16 个连续 `u8` 指纹，只有 7-bit H2 真的命中才去碰 40 字节 `RudisEntry`。
+4. **连续内存遍历，天生契合无 `fork()` 快照（`BGSAVE` / `FULLRESYNC` / `ASM`）**：导出快照或 `SCAN` 时直接线性扫稠密 `Vec<RudisEntry>`，既不追链表指针（Valkey），也不必跳过稀疏空桶；大规模删除后只要一对 buddy segment 合计降到 `<= MERGE_MAX_ITEMS`（256 项，远低于 7/8 分裂线，绝不反复抖动），`shrink_step` 自动合并回收。
+
+**坦诚说明与 Dragonfly 的取舍**：在 32 B 极小 key 上，Dragonfly 的内联 DashTable + LZF 压缩依然略占优势（不可压缩随机字节下 **87 B/key vs. Rudis 94.1 B/key**，高度可压缩重复文本差距更大）；而 Rudis 的解耦 arena 换来了更快的 pipeline `GET`/`MGET`（16 核 +47% / +141%）以及更干净的无 `fork()` 快照遍历。
 
 ---
 
