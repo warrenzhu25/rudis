@@ -450,6 +450,24 @@ RawSegment (1,024 main slots + 4 stash slots)
 └──────────────────────────────────────────────────────────┘
 ```
 
+#### What Is a `RawSegment`?
+
+If you are reading Rudis's storage code (`src/table.rs`) for the first time, **`RawSegment`** is the
+single most important struct to understand. Think of `RudisFlatTable` as a two-level book:
+- The **directory** (`Vec<Rc<RefCell<RawSegment>>>`, length $2^{\text{global\_depth}}$) is the
+  table of contents. Multiple adjacent directory slots can point to the same `RawSegment` until that
+  segment fills up.
+- Each **`RawSegment`** is one self-contained, fixed-ceiling mini hash table holding up to ~896 live
+  keys (backed by `1,024` SwissTable probe slots plus a small stash). Inside a `RawSegment`, probe
+  metadata (`ctrl` + `slot_idx`, fixed-size arrays) is separated from the actual payload storage
+  (`entries: Vec<RudisEntry>` and parallel `last_access: Vec<u16>`, which grow dynamically as keys
+  arrive).
+- When a `RawSegment` hits its load limit, Rudis allocates **one** new sibling `RawSegment`, bumps
+  both segments' `local_depth` by 1, re-distributes only those ~896 keys by their next hash bit, and
+  updates the directory pointers. The other 10,000 segments in the shard are never touched — which
+  is why Rudis has zero stop-the-world rehashes, and also why even a tiny per-segment `Vec`
+  over-allocation multiplies across thousands of segments (as we will see in Story 2 below).
+
 Watch what happens when `GET "user:42"` arrives with its precomputed 64-bit hash `h`:
 
 1. **Directory lookup (1 array load):** The top `global_depth` bits of `h` index `self.directory`,
@@ -561,34 +579,42 @@ seconds**.
 ### Two War Stories from Production Testing
 
 #### Story 1: The 30% `unit/lazyfree` CI Flake That Was Really a 3.5 MiB/Entry Leak
-For weeks, Redis's official `unit/lazyfree` TCL test failed roughly 30% of the time in CI. The test
-inserts 100,000 elements into a set with a single massive `SADD`, runs `UNLINK`, and checks that
-process RSS drops substantially. It would have been tempting to blame timing noise and bump a
-sleep.
 
-Instead, dumping allocator stats after the `UNLINK` showed something bizarre: the 100,000-element
-set *had* been freed, yet **3.5 MiB was still pinned inside the server**. Tracing the allocation
-site led straight to `src/slowlog.rs`! The 100,000-argument `SADD` was slow enough to trigger the
-slowlog. Our slowlog code cloned all 100,000 arguments into a `Vec<Bytes>` and then called
-`argv.truncate(31)` **without calling `shrink_to_fit()`** — leaving a 3.5 MiB backing array pinned
-inside every slowlog entry until 128 newer slow commands evicted it!
+- **Background:** Redis's official `unit/lazyfree` TCL test verifies that deleting a large collection
+  with `UNLINK` genuinely returns memory to the OS. The test builds a 100,000-element set with a
+  single massive `SADD` command, runs `UNLINK`, and asserts that process RSS drops substantially.
+- **Problem:** For weeks, `unit/lazyfree` failed ~30% of the time in CI. It was tempting to dismiss
+  it as jemalloc decay timing noise, but dumping allocator stats right after `UNLINK` showed
+  something bizarre: the 100,000-element set *had* been freed, yet **3.5 MiB remained permanently
+  pinned inside the server**. Tracing the allocation site led straight to `src/slowlog.rs`: the
+  100,000-argument `SADD` was slow enough to trigger the slowlog, and our slowlog recorder cloned
+  all 100,000 arguments into a `Vec<Bytes>` before calling `argv.truncate(31)` — **without calling
+  `shrink_to_fit()`**. That left a 3.5 MiB backing array trapped inside every slowlog entry until 128
+  newer slow commands evicted it!
+- **Fix:** Truncated `argv` *before* cloning (`2819ba4`), flushed jemalloc's thread-local cache
+  (`thread.tcache.flush`) after lazyfree `UNLINK`/`FLUSH` (`df147da`), and tuned jemalloc decay
+  (`dirty_decay_ms=1000, muzzy_decay_ms=0`, `d6eb604`).
+- **Outcome:** `unit/lazyfree` flipped from 30% flaky to **100% green**, and the same jemalloc decay
+  tuning cut 10M-key steady-state RSS by ~10%.
 
-Truncating *before* cloning (`2819ba4`), flushing jemalloc's thread-local cache after lazyfree
-`UNLINK`/`FLUSH` (`df147da`), and tuning jemalloc decay (`dirty_decay_ms=1000, muzzy_decay_ms=0`,
-`d6eb604`) turned `unit/lazyfree` 100% green and simultaneously cut 10M-key RSS by ~10%.
+#### Story 2: Eliminating 150+ MiB of `Vec` Doubling Spikes After `RawSegment` Splits (`5326374`)
 
-#### Story 2: Eliminating 150+ MiB of `Vec` Doubling Spikes After Segment Splits (`5326374`)
-When we audited why 10M × 32 B peak RSS spiked during bulk loads, we found an embarrassing default
-in `RawSegment::insert_at`. When a segment split at ~896 items, each child segment called
-`reserve_entries_exact(448)`. On the **very next** insert into that child, `self.entries.push(entry)`
-hit `len == capacity == 448` and Rust's `Vec` **doubled** capacity straight from `448 → 896` —
-instantly allocating 448 empty 40-byte slots (**~18 KiB wasted per segment**, or >150 MiB across
-10M keys!).
-
-Replacing 2× doubling with bounded **64-entry `reserve_exact` steps** (~2.5 KiB per step, capped at
-`SEG_CAP + STASH_CAP`) and tightening `trim_step`'s idle compaction threshold from 12.5% to 6.25%
-eliminated bulk-load doubling spikes and dropped settled 10M × 32 B RSS to **94.1 B/key** with
-zero throughput regression.
+- **Background:** Because `RudisFlatTable` stores 10 million keys across ~15,000 independent
+  `RawSegment`s, every `RawSegment`'s dynamic `entries: Vec<RudisEntry>` (40 B/slot) and
+  `last_access: Vec<u16>` (2 B/slot) vectors are multiplied 15,000×. During bulk-load profiling, we
+  noticed peak RSS surging far above steady-state `used_memory`.
+- **Problem:** Auditing `RawSegment::insert_at` exposed an expensive Rust `Vec` default. When a
+  `RawSegment` split at ~896 live keys into two ~448-key children, each child called
+  `reserve_entries_exact(448)`. On the **very next** insert into that child, `self.entries.push(entry)`
+  hit `len == capacity == 448` and Rust's `Vec` **doubled** capacity straight from `448 → 896` —
+  instantly allocating 448 empty 40-byte slots (**~18 KiB wasted per segment**, or **>150 MiB** of
+  unused RAM across 10M keys!).
+- **Fix:** Replaced `Vec`'s 2× doubling with bounded **64-entry `reserve_exact` step growth**
+  (~2.5 KiB per step, capped at `SEG_CAP + STASH_CAP`) for both `entries` and `last_access`, and
+  tightened `trim_step`'s idle compaction threshold from 12.5% to 6.25%.
+- **Outcome:** Bulk-load doubling spikes disappeared completely, settled 10M × 32 B RSS dropped to
+  **94.1 B/key** (`used_memory` **85.3 B/key**), and 10M-key fill time stayed at **4.9 s** with zero
+  throughput regression.
 
 ---
 
@@ -768,22 +794,40 @@ temp-file `mmap` with **zero disk I/O and zero jemalloc fragmentation**.
 
 ---
 
-### Dual-Channel Replication & The ASM `SELECTDB` Regression
+### Two Real-World Replication Bugs
 
-Two more replication lessons from production testing:
+#### Bug 1: Single-Connection `PSYNC` Disconnect Storm Under 60 MB/s Write Load
 
-- **Surviving 60 MB/s write storms during full sync (`dual-channel-replication-enabled` /
-  `repl-rdb-channel`):** With a 32 MB `client-output-buffer-limit replica` and 60 MB/s of live
-  writes during a full sync, single-connection `PSYNC` buffers every write on the master while the
-  RDB transfers, tripping the buffer limit 13–18 times in a row without ever linking. Like Valkey
-  8 / Redis 8, Rudis's dual-channel mode separates the RDB transfer onto a dedicated connection while
-  streaming live writes immediately to the replica's own buffer — linking on the **first attempt in
-  ~2.3 s**.
-- **The ASM `SELECTDB` bug (`2249e22`):** The night we landed parallel shard full sync, CI caught
-  a failure in `unit/cluster/atomic-slot-migration`. Why? `AofImage::start_migration` reused the
-  exact same chunked snapshot iterator, so our new 2-byte binary RDB `SELECTDB` (`0xFE 0x00`) was
-  getting injected straight into ASM's text RESP `RESTORE` stream! Guarding `SELECTDB` emission
-  with `self.migration.is_none()` fixed it cleanly.
+- **Background:** During an initial full sync, the master must send both the point-in-time RDB
+  snapshot and every new write that arrives while the replica is loading that RDB. In traditional
+  single-connection `PSYNC`, those live writes sit in the master's replica output buffer until the
+  entire RDB finishes transferring, bounded by `client-output-buffer-limit replica`.
+- **Problem:** Under a realistic 60 MB/s write stream with a 32 MB `client-output-buffer-limit
+  replica`, the master's output buffer overflowed before the RDB finished transferring. The master
+  killed the replica connection, the replica reconnected and restarted `PSYNC` from scratch, and
+  the cycle repeated **13–18 times in a row** without the replica ever linking.
+- **Fix:** Implemented Valkey 8 / Redis 8-compatible dual-channel replication
+  (`dual-channel-replication-enabled` / `repl-rdb-channel`): the replica opens a second TCP
+  connection dedicated to the RDB bulk stream so the primary replication socket can immediately
+  drain live writes into the replica's own buffer.
+- **Outcome:** Under the exact same 60 MB/s write storm and 32 MB limit, the replica now links on
+  the **first attempt in ~2.3 seconds** with zero output-buffer disconnects.
+
+#### Bug 2: The ASM `SELECTDB` Stream Corruption Regression (`2249e22`)
+
+- **Background:** `AofImage` (`src/shard.rs`) is Rudis's shared userspace copy-on-write snapshot
+  cursor. It powers three subsystems: `BGSAVE` (binary RDB), replica full sync (binary RDB), and
+  Redis 8.4 Atomic Slot Migration (`AofImage::start_migration`, which emits text RESP `RESTORE`
+  commands).
+- **Problem:** The night we landed parallel shard full sync — which prepends a 2-byte binary RDB
+  `SELECTDB` opcode (`0xFE 0x00`) to each shard chunk so interleaved RDB chunks stay valid — CI
+  immediately failed in `unit/cluster/atomic-slot-migration`. Because `AofImage::start_migration`
+  reused the exact same chunked snapshot iterator, those 2 binary bytes were injected straight into
+  ASM's text RESP stream, corrupting framing on the destination node.
+- **Fix:** Guarded `SELECTDB` emission with `self.migration.is_none()` so binary RDB opcodes are
+  only emitted for RDB snapshots and never for RESP migration streams.
+- **Outcome:** `unit/cluster/atomic-slot-migration` returned to 100% green on the very next run,
+  proving the value of gating every refactor on Redis's full cluster TCL suite.
 
 ---
 
@@ -903,26 +947,52 @@ zero loss or duplication.
 
 ### Three Production Bugs Caught by Real SDKs & `kind`
 
-Testing HA with unit tests alone is never enough. Three real bugs only surfaced when we pointed
-real external SDKs and Kubernetes at Rudis:
+Testing HA with unit tests alone is never enough. Three real production bugs only surfaced when we
+pointed external client SDKs, power-loss audits, and live Kubernetes clusters at Rudis:
 
-1. **`redis-py 8.1` RESP3 Sentinel crash (`a0dc8f8`):** On the first run of our 6-SDK compatibility
-   matrix's Sentinel scenario, `redis-py 8.1` threw `AttributeError: 'list' object has no attribute
-   'items'`. `redis-py 8` defaults to RESP3 and expects `SENTINEL MASTERS`/`REPLICAS` entries as
-   RESP3 `%N` maps, whereas our handler emitted RESP2 `*2N` flat arrays regardless of client
-   protocol. Checking `CURRENT_CLIENT_RESP3` in `write_kv_map` fixed RESP3 Sentinel SDKs in six
-   lines.
-2. **`nodes.conf` power-loss durability (`src/cluster.rs:997`):** Our production audit spotted that
-   `nodes.conf` was saved via `std::fs::write(&tmp)` followed by `std::fs::rename` — without
-   calling `file.sync_all()` or `fsync`ing the parent directory. On ext4/xfs, a power cut right
-   after `rename` can leave a 0-byte `nodes.conf`, wiping `currentEpoch` and slot ownership on
-   reboot. We aligned it with `aof.rs`'s full `sync_all` + `rename` + parent-dir `sync_all`.
-3. **Docker `-p 9121:9121` probe rejection (`8fa36c5`):** When we added a live `docker run` +
-   `kind` Kubernetes `helm install` smoke test to `.github/workflows/release.yml`, `curl
-   http://127.0.0.1:9121/healthz` immediately failed with exit code 56 (*Connection reset by
-   peer*). `Dockerfile:67`'s default `CMD` had `--metrics-bind 127.0.0.1` instead of `0.0.0.0`,
-   blocking every host-forwarded connection into the container! Fixing that single flag made both
-   `docker run` and our 3-Pod `kind` `mode=ha` failover smoke test pass end-to-end.
+#### Bug 1: `redis-py 8.1` RESP3 Sentinel Crash (`a0dc8f8`)
+
+- **Background:** Rudis implements Redis Sentinel's discovery commands (`SENTINEL MASTERS`,
+  `SENTINEL REPLICAS`, `SENTINEL GET-MASTER-ADDR-BY-NAME`) natively inside the server so existing
+  Sentinel clients work without separate Sentinel daemons.
+- **Problem:** On the very first run of our 7-SDK compatibility matrix's Sentinel scenario,
+  `redis-py 8.1` crashed with `AttributeError: 'list' object has no attribute 'items'`. Unlike
+  older RESP2 clients, `redis-py 8` negotiates RESP3 (`HELLO 3`) by default and expects each
+  Sentinel metadata record as a RESP3 `%N` map — whereas Rudis's handler always emitted RESP2
+  `*2N` flat arrays regardless of the connection's protocol version.
+- **Fix:** Checked `CURRENT_CLIENT_RESP3` inside `write_kv_map` so Sentinel discovery replies emit
+  RESP3 `%N` maps on RESP3 connections and `*2N` arrays on RESP2 connections (a 6-line fix).
+- **Outcome:** `redis-py 8.1` and every other RESP3/RESP2 Sentinel client passed all 13 scenarios
+  in our compatibility matrix cleanly.
+
+#### Bug 2: `nodes.conf` Power-Loss 0-Byte Truncation Risk (`src/cluster.rs:997`)
+
+- **Background:** In Redis Cluster and Rudis HA, `nodes.conf` stores the node's durable cluster
+  identity: `currentEpoch`, `configEpoch`, node IDs, replica relationships, and owned slot bitmaps.
+  Losing `nodes.conf` on reboot causes a node to rejoin with epoch 0 and forgotten topology.
+- **Problem:** During our pre-launch durability audit, we noticed `nodes.conf` was written via
+  `std::fs::write(&tmp)` followed immediately by `std::fs::rename(&tmp, &path)` — without calling
+  `file.sync_all()` on the temporary file or `fsync`ing the parent directory. On ext4/xfs with
+  delayed allocation, a sudden power cut right after `rename` can leave a 0-byte `nodes.conf` on
+  disk.
+- **Fix:** Replaced the plain write with `aof.rs`'s crash-safe pattern: write temp file →
+  `file.sync_all()` → `std::fs::rename` → `sync_parent_dir()`.
+- **Outcome:** Cluster topology state now has the exact same crash-consistency guarantee as RDB and
+  AOF persistence.
+
+#### Bug 3: Docker `-p 9121:9121` Health Probe Rejection (`8fa36c5`)
+
+- **Background:** Rudis exposes `/healthz`, `/readyz`, `/readyz/master`, and Prometheus `/metrics`
+  on port `9121` so Docker and Kubernetes can route traffic to the active master.
+- **Problem:** The very first time our release pipeline ran a live `docker run -p 6379:6379 -p
+  9121:9121` smoke test (`smoke-e2e` in `.github/workflows/release.yml`), `curl
+  http://127.0.0.1:9121/healthz` failed immediately with exit code 56 (*Connection reset by peer*).
+  `Dockerfile:67`'s default `CMD` had `--metrics-bind 127.0.0.1` instead of `0.0.0.0`, causing the
+  container's HTTP listener to reject every host-forwarded connection!
+- **Fix:** Changed `Dockerfile:67`'s default `--metrics-bind` from `127.0.0.1` to `0.0.0.0`.
+- **Outcome:** Both the live `docker run` check and our 3-Pod `kind` Kubernetes `mode=ha`
+  `kubectl delete pod --grace-period=0 --force` failover smoke test passed end-to-end before a
+  single external user ever pulled `v0.1.0`.
 
 ---
 
@@ -1050,19 +1120,48 @@ Running our zero-dependency example (`examples/semantic_cache/semantic_cache.py`
 
 ---
 
-### Hardening Against Multi-Tenant & Adversarial OOMs
+### Hardening Against Multi-Tenant OOMs & Lua Sandbox Escapes
 
-Before tagging `v0.1.0`, our production readiness audit closed three OOM vectors that matter
-especially in multi-tenant and AI workloads:
+Before and right after tagging `v0.1.0`, our production security and fuzzing audits closed four
+real-world multi-tenant vectors:
 
-1. **Bounded global `SCRIPT_CACHE` (`74ff0d9`):** Unique `EVAL` strings used to accumulate
-   indefinitely; `SCRIPT_CACHE` is now bounded at 10,000 entries / 64 MiB.
-2. **Lua VM hard memory limit (`set_memory_limit` in `src/scripting.rs`):** `lua-time-limit` alone
-   cannot stop a script that allocates gigabytes in 200 ms. Setting a hard `mlua` memory limit
-   turns runaway scripts into clean Redis errors instead of kernel OOM kills.
-3. **Hardened `FT.SEARCH` KNN parser (`e2e_commands.rs`):** Fuzzing discovered that
-   `KNN 9223372036854775807` attempted an unbounded heap allocation; `K` is now strictly capped at
-   parse time.
+#### Bug 1: Unbounded Global `SCRIPT_CACHE` Memory Growth (`74ff0d9`)
+
+- **Background:** Rudis caches `EVAL` script source strings by SHA-1 in a process-wide
+  `SCRIPT_CACHE` so subsequent `EVALSHA` calls avoid resending source code.
+- **Problem:** Applications that accidentally interpolate dynamic IDs into `EVAL` source text
+  (instead of passing them in `ARGV`) generated millions of unique SHA-1s, growing `SCRIPT_CACHE`
+  without bound until the server OOM'd.
+- **Fix:** Bounded `SCRIPT_CACHE` with FIFO eviction at **10,000 entries / 64 MiB**.
+- **Outcome:** Pathological dynamic-`EVAL` traffic stays strictly capped under 64 MiB while hot
+  `EVALSHA` scripts remain cached.
+
+#### Bug 2: Runaway Lua Heap Allocation & Sandbox Escape (`src/scripting.rs`)
+
+- **Background:** `EVAL` and `FCALL` run embedded Lua 5.4 via `mlua`. Earlier builds initialized
+  VMs with `Lua::new()` (`StdLib::ALL_SAFE`) and only stripped `dofile`, `loadfile`, `print`, and
+  `os.*` (except `os.clock`).
+- **Problem:** Two gaps existed: (1) `lua-time-limit` alone cannot stop a script that concatenates
+  gigabytes of strings inside 200 ms before the timeout fires; and (2) `mlua`'s `StdLib::ALL_SAFE`
+  still exposed `io` (`io.open`/`io.popen`), `package` (`package.loadlib`/`require`), and raw
+  binary `load()` (allowing precompiled Lua 5.4 bytecode).
+- **Fix:** Switched VM creation to `new_sandboxed_lua()` using `Lua::new_with(TABLE | STRING | UTF8
+  | MATH | COROUTINE | OS)` so `IO`, `PACKAGE`, and `DEBUG` are never loaded into the C Lua state,
+  wrapped `load` to enforce text-only `"t"` mode, and set a hard 256 MiB `set_memory_limit` cap.
+- **Outcome:** Runaway scripts return a clean Lua OOM error instead of triggering the Linux OOM
+  killer, and `test_lua_sandbox_blocks_unsafe_globals_and_bytecode_e2e` verifies that `io`,
+  `package`, `require`, `debug`, `os.execute`, binary `load`, and `_G` mutations are all blocked in
+  both `EVAL` and `FCALL`.
+
+#### Bug 3: `FT.SEARCH KNN 9223372036854775807` Fuzz-Discovered OOM (`e2e_commands.rs`)
+
+- **Background:** `FT.SEARCH` parses `[KNN <K> @vec $param]` and pre-allocates a top-`K` result
+  heap before scanning the HNSW graph.
+- **Problem:** Fuzzing sent `KNN 9223372036854775807` (`i64::MAX`), causing the parser to attempt
+  an unbounded heap allocation and crash the process.
+- **Fix:** Strictly capped `K` at parse time before any allocation occurs.
+- **Outcome:** Malformed or adversarial `KNN` queries are rejected immediately with a clean RESP
+  error and zero excess allocation.
 
 ---
 

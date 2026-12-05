@@ -183,22 +183,40 @@ temp-file `mmap` with **zero disk I/O and zero jemalloc fragmentation**.
 
 ---
 
-## Dual-Channel Replication & The ASM `SELECTDB` Regression
+## Two Real-World Replication Bugs
 
-Two more replication lessons from production testing:
+### Bug 1: Single-Connection `PSYNC` Disconnect Storm Under 60 MB/s Write Load
 
-- **Surviving 60 MB/s write storms during full sync (`dual-channel-replication-enabled` /
-  `repl-rdb-channel`):** With a 32 MB `client-output-buffer-limit replica` and 60 MB/s of live
-  writes during a full sync, single-connection `PSYNC` buffers every write on the master while the
-  RDB transfers, tripping the buffer limit 13–18 times in a row without ever linking. Like Valkey
-  8 / Redis 8, Rudis's dual-channel mode separates the RDB transfer onto a dedicated connection while
-  streaming live writes immediately to the replica's own buffer — linking on the **first attempt in
-  ~2.3 s**.
-- **The ASM `SELECTDB` bug (`2249e22`):** The night we landed parallel shard full sync, CI caught
-  a failure in `unit/cluster/atomic-slot-migration`. Why? `AofImage::start_migration` reused the
-  exact same chunked snapshot iterator, so our new 2-byte binary RDB `SELECTDB` (`0xFE 0x00`) was
-  getting injected straight into ASM's text RESP `RESTORE` stream! Guarding `SELECTDB` emission
-  with `self.migration.is_none()` fixed it cleanly.
+- **Background:** During an initial full sync, the master must send both the point-in-time RDB
+  snapshot and every new write that arrives while the replica is loading that RDB. In traditional
+  single-connection `PSYNC`, those live writes sit in the master's replica output buffer until the
+  entire RDB finishes transferring, bounded by `client-output-buffer-limit replica`.
+- **Problem:** Under a realistic 60 MB/s write stream with a 32 MB `client-output-buffer-limit
+  replica`, the master's output buffer overflowed before the RDB finished transferring. The master
+  killed the replica connection, the replica reconnected and restarted `PSYNC` from scratch, and
+  the cycle repeated **13–18 times in a row** without the replica ever linking.
+- **Fix:** Implemented Valkey 8 / Redis 8-compatible dual-channel replication
+  (`dual-channel-replication-enabled` / `repl-rdb-channel`): the replica opens a second TCP
+  connection dedicated to the RDB bulk stream so the primary replication socket can immediately
+  drain live writes into the replica's own buffer.
+- **Outcome:** Under the exact same 60 MB/s write storm and 32 MB limit, the replica now links on
+  the **first attempt in ~2.3 seconds** with zero output-buffer disconnects.
+
+### Bug 2: The ASM `SELECTDB` Stream Corruption Regression (`2249e22`)
+
+- **Background:** `AofImage` (`src/shard.rs`) is Rudis's shared userspace copy-on-write snapshot
+  cursor. It powers three subsystems: `BGSAVE` (binary RDB), replica full sync (binary RDB), and
+  Redis 8.4 Atomic Slot Migration (`AofImage::start_migration`, which emits text RESP `RESTORE`
+  commands).
+- **Problem:** The night we landed parallel shard full sync — which prepends a 2-byte binary RDB
+  `SELECTDB` opcode (`0xFE 0x00`) to each shard chunk so interleaved RDB chunks stay valid — CI
+  immediately failed in `unit/cluster/atomic-slot-migration`. Because `AofImage::start_migration`
+  reused the exact same chunked snapshot iterator, those 2 binary bytes were injected straight into
+  ASM's text RESP stream, corrupting framing on the destination node.
+- **Fix:** Guarded `SELECTDB` emission with `self.migration.is_none()` so binary RDB opcodes are
+  only emitted for RDB snapshots and never for RESP migration streams.
+- **Outcome:** `unit/cluster/atomic-slot-migration` returned to 100% green on the very next run,
+  proving the value of gating every refactor on Redis's full cluster TCL suite.
 
 ---
 

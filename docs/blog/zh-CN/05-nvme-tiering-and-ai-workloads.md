@@ -74,12 +74,30 @@ FT.SEARCH idx:llm_cache "@model:{gpt4o}=>[KNN 1 @embedding $vec]" PARAMS 2 vec <
 
 ---
 
-## 多租户与恶意输入防 OOM 加固
+## 多租户防 OOM 与 Lua 沙箱加固
 
-`v0.1.0` 发布前，生产审计顺手封堵了三个高危 OOM 入口：
-1. **全局 `SCRIPT_CACHE` 设硬上限（`74ff0d9`）**：最多 10,000 条 / 64 MiB，防随机 `EVAL` 无限膨胀；
-2. **Lua VM 硬内存上限（`set_memory_limit`）**：仅靠 `lua-time-limit` 挡不住 200 ms 内狂拼几 GB 字符串的脚本，加内存上限后直接返回干净报错而不触发内核 OOM Killer；
-3. **`FT.SEARCH` KNN 解析期限幅（`e2e_commands.rs`）**：Fuzzing 抓出 `KNN 9223372036854775807` 试图超大分配，已在解析期严格限幅。
+在 `v0.1.0` 发布前后，生产安全审计与 Fuzzing 陆续封堵了三个高危多租户风险点：
+
+### Bug 1：全局 `SCRIPT_CACHE` 无界膨胀（`74ff0d9`）
+
+- **背景：** Rudis 按 SHA-1 在进程级 `SCRIPT_CACHE` 中缓存 `EVAL` 脚本源码，避免后续 `EVALSHA` 重复传输。
+- **问题：** 如果业务代码误把动态 ID 直接拼进 `EVAL` 源码（而非走 `ARGV`），会不断生成上百万个不同 SHA-1，导致 `SCRIPT_CACHE` 无限膨胀直至触发 OOM。
+- **修复：** 为 `SCRIPT_CACHE` 加上 **10,000 条 / 64 MiB** 的 FIFO 硬上限。
+- **结果：** 异常动态 `EVAL` 流量被死死锁在 64 MiB 以内，热点 `EVALSHA` 脚本依然常驻缓存。
+
+### Bug 2：Lua 暴走分配与沙箱逃逸缺口（`src/scripting.rs`）
+
+- **背景：** `EVAL` 和 `FCALL` 通过 `mlua` 内嵌 Lua 5.4；早期用 `Lua::new()`（`StdLib::ALL_SAFE`）建 VM，只清掉了 `dofile`、`loadfile`、`print` 和 `os.*`（留 `os.clock`）。
+- **问题：** 存在两处隐患：① 仅靠 `lua-time-limit` 挡不住 200 ms 内狂拼几 GB 字符串的脚本；② `StdLib::ALL_SAFE` 仍暴露了 `io`（`io.open`/`io.popen`）、`package`（`package.loadlib`/`require`）以及接受二进制字节码的原生 `load()`。
+- **修复：** 改用 `new_sandboxed_lua()` 调用 `Lua::new_with(TABLE | STRING | UTF8 | MATH | COROUTINE | OS)` 从根源**不加载** `IO`、`PACKAGE`、`DEBUG` 到 C Lua 状态机；包装 `load` 强制纯文本 `"t"` 模式拦截字节码；并加上 256 MiB 硬堆上限 `set_memory_limit`。
+- **结果：** 失控脚本直接返回干净的 Lua OOM 报错而不触发内核 OOM Killer；`test_lua_sandbox_blocks_unsafe_globals_and_bytecode_e2e` 验证 `EVAL` 与 `FCALL` 均彻底封堵 `io`、`package`、`require`、`debug`、`os.execute`、二进制 `load` 及 `_G` 篡改。
+
+### Bug 3：Fuzzing 抓出的 `FT.SEARCH KNN 9223372036854775807` OOM（`e2e_commands.rs`）
+
+- **背景：** `FT.SEARCH` 解析 `[KNN <K> @vec $param]` 后会按 `K` 预分配 Top-K 结果堆。
+- **问题：** Fuzzing 构造出 `KNN 9223372036854775807`（`i64::MAX`），直接触发超大堆分配崩溃。
+- **修复：** 在解析期、任何分配发生前对 `K` 施加严格上限。
+- **结果：** 恶意或畸形 `KNN` 查询在入口即返回标准 RESP 错误，零多余内存分配。
 
 ---
 
