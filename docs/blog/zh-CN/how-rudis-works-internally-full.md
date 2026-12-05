@@ -16,16 +16,7 @@
 
 ---
 
-## 第 1 篇：Thread-per-Core、`io_uring` 与跨 Shard Mesh
-
-
-假设你租了一台 32 核 AMD EPYC 云主机，把一个 Redis 兼容服务器绑在 16 个物理核上，再用另外 16 个物理核跑 `memtier_benchmark`（64 连接、pipeline 深度 16）。如果被测对象是开启 `--io-threads 16` 的 Valkey 9.2，你会看到一个耐人寻味的现象：`GET` 能跑到 131 万 QPS，但 `SET` 却卡死在 **563,486 ops/sec**——15 个核忙着收发包和解析协议，但所有写命令依然挤在唯一一条主线程里排队。
-
-这正是 Redis 生态里最经典的架构张力。单线程事件循环成就了 Redis 最迷人的特性：任意多 key 命令（`MGET`、`MSET`、`MULTI/EXEC`、Lua）天然原子，因为根本没有第二个线程在跑。可一旦你想让 16 个甚至 64 个核同时执行命令，就必须在两条艰难路线里二选一：要么给共享哈希表加锁（然后眼睁睁看着 cache line 在核间来回颠簸，吞吐崩盘），要么把 keyspace 彻底切分，让每个核独占一份数据、核间只通过消息通信。
-
-Rudis 选择了第二条路：基于 Rust 与 Linux `io_uring` 的 **Shared-Nothing、Thread-per-Core 架构**（思路类似 Seastar 和 Dragonfly），同时完整保留标准 Redis 协议栈（`RESP2`/`RESP3`、`PSYNC2` 与 Redis Cluster）。作为系列开篇，这篇文章会带你走一遍 Rudis 单个核心如何靠 Rust 类型系统做到编译期无锁隔离，完整跟踪一条混合 pipeline 请求如何穿越跨核 Mesh，逐行拆解把跨 shard `MSET` 从 **−98% 吞吐暴跌** 里救回来的 4-atomic 乐观 seqlock，并坦诚分析 16 核实测里 Rudis 赢在哪、又在哪些场景下依然要付跨核税。
-
----
+## 第 1 篇：> **语言：** [English](../01-thread-per-core-and-io-uring.md) | **中文**
 
 ### 吃满 16 核的三条路线
 
@@ -237,14 +228,7 @@ if buf.capacity() >= QUERY_BUF_KEEP_BYTES { /* 丢弃并换回小缓冲 */ }
 
 ---
 
-## 第 2 篇：存储引擎揭秘 — DashTable、40 字节条目与每字节内存攻坚
-
-
-对于内存数据库而言，**每个 key 多占的字节数就是真金白银的云账单**。即便吞吐领先竞品两倍，如果存 1 亿个 key 要多花 30% 内存，生产团队依然会用脚投票。更棘手的是，内存问题往往不会在 5 秒压测里暴露——它们会伪装成凌晨三点的 RSS 缓涨、全表扩容引发的长尾毛刺，或者一个差点被当成“时序抖动”放过去的 30% CI 偶发失败。
-
-在[第 1 篇](01-thread-per-core-and-io-uring.md)里，我们看到每个 Rudis 核心独占一份无锁的 `Rc<RefCell<LocalDb>>`。这一篇直接把 `src/table.rs` 和 `src/compact.rs` 拆到比特级：可扩展哈希 `RudisFlatTable` 如何消灭全局 rehash、单次 `GET` 如何并行探测 16 个控制字节、`CompactKey` 与 `CompactStr` 怎么把 key、40-bit 过期时间和 SWAR 压缩字符串严丝合缝塞进编译期锁死的 **40 字节 `RudisEntry`**，为什么 1 KiB 场景 Rudis 比 Valkey 9.2 **省 15% 内存**，以及我们在测试里揪出的两个真实内存 Bug。
-
----
+## 第 2 篇：> **语言：** [English](../02-storage-engine-and-memory.md) | **中文**
 
 ### 为什么选择 `RudisFlatTable`：对比 Valkey `dict` 与 Dragonfly `DashTable`
 
@@ -373,16 +357,7 @@ Redis 和 Valkey 给 key 设置 TTL 时，会在独立的 `expires` 哈希表里
 
 ---
 
-## 第 3 篇：无 `fork()` 快照、3× 全量同步加速与 `memfd_create` 反杀 `Vec<u8>`
-
-
-十五年来，Redis 做持久化与主从复制的杀手锏一直是一个 Unix 系统调用：`fork()`。要做 RDB 快照（`BGSAVE`）或者给新从节点全量同步？调一次 `fork()`，让 Linux 虚拟内存子系统用写时复制（CoW）页表冻结出一份时间点快照，子进程慢慢写盘/发网，父进程照常服务客户端。
-
-在单线程 C 进程里，`fork()` 无比优雅；但在多线程 `io_uring` 引擎里，`fork()` 是绝对禁区——活跃的 `io_uring` 句柄和 16 条工作线程根本无法安全跨越 `fork()`，而且即便在 Redis 自己身上，高写入期间的内核 4 KiB CoW 页错误也常常把 RSS **直接打翻倍**并拖垮长尾延迟。
-
-这一篇会完整讲清楚 Rudis 如何在**零 `fork()`** 下产出严格时间点一致的 RDB 快照（同时保持 100% 兼容 Redis/Valkey `PSYNC2`），Profile 如何帮我们把全量同步提速 **3.14×**（3.049 s → 0.970 s，**594 MB/s**），以及为什么我们第一版号称“零磁盘 I/O”的 `Vec<u8>` 无盘缓冲竟然比写临时文件**慢了 35%**——直到换成 Linux `memfd_create` 才彻底翻盘。
-
----
+## 第 3 篇：> **语言：** [English](../03-forkless-persistence-and-3x-full-sync.md) | **中文**
 
 ### 没有 `fork()` 的时间点快照（用户态 Copy-on-Write）
 
@@ -395,6 +370,20 @@ Rudis 用三步**用户态写时复制快照**（`src/aof.rs` 与 `src/replicati
 3. **Key 级旧值钩子（Pre-Image CoW）**：快照进行期间，一旦有客户端修改、覆盖、过期或删除某个尚未遍历到的 key，**shard 先把该 key 的旧值序列化进快照缓冲并打标，再应用本次写操作**。
 
 对比 `fork()` 的取舍非常清晰：快照期间每次写只多一次极轻的分支判断，换来的是**零子进程、零页表拷贝停顿，以及仅与“快照期间实际被改动 key 数量”成正比的内存开销**——不会因为改了一个 16 字节 key 而牵连整张 4 KiB 内存页被复制。
+
+#### 实测 `BGSAVE` 与冷启动加载对比（100 万 × 1 KB 随机数据，8 物理核）
+
+为了在真实生产部署形态下验证这套取舍，我们在 8 物理核 + 真实 NVMe 磁盘上跑了 **100 万 × 1 KB 不可压缩随机数据（~1 GB）** 的 5 组对比（脚本 `scripts/benchmark_rdb.py`，完整报告见 [`docs/benchmarks/rdb_snapshot.md`](../../benchmarks/rdb_snapshot.md)），覆盖单进程 **Valkey 8.1.9 (1×8)**、单机 **8 进程 Valkey (8×1)** 以及 **Dragonfly v1.39**（标准 `.rdb` 与私有 `.dfs`）：
+
+| 引擎（8 物理核） | 空闲 `BGSAVE` | 写入下 `SET`（保留率） | 写入下 p99 / p99.9 | 写入下 CoW `+PSS` | 冷启动加载 |
+|---|---:|---:|---:|---:|---:|
+| **Rudis 0.1.0 (RDB)** | **1.97 s** (503.5 MB/s) | **1,311,704 /s (90.5%)** | **1.01 / 2.72 ms** | **+52.5 MB (+4.8%)** | **1.04 s** |
+| **Valkey 8.1.9 (1×8 RDB)** | 7.88 s (126.2 MB/s) | 194,114 /s (45.4%) | 7.78 / 16.89 ms | +224.1 MB (+17.1%) | 2.97 s |
+| **Valkey 8.1.9 (8×1 多进程)** | 1.25 s (791.8 MB/s) | 1,642,152 /s (87.0%) | 0.75 / 3.71 ms | **+941.4 MB (+70.6%!)** | 0.40 s |
+| **Dragonfly v1.39 (RDB)** | 17.40 s (57.1 MB/s) | 728,005 /s (80.2%) | 1.18 / 4.00 ms | +729.1 MB (+67.0%) | 2.78 s |
+| **Dragonfly v1.39 (Native DFS)** | 4.52 s (196.6 MB/s) | 624,114 /s (72.0%) | 1.65 / 5.38 ms | +29.0 MB (+2.7%) | 0.38 s |
+
+其中 **Valkey 8×1 多进程** 最能说明问题：拆成 8 个独立进程确实能让空闲保存（1.25 s）和冷启动加载（0.40 s）8 路并行，但在高写入负载下 8 个进程同时 `fork()`，几乎把整份 1 GB 数据集全部写脏——整机峰值内存从 **1,332.5 MB 暴涨到 2,273.9 MB（+941.4 MB，接近 2 倍内存）**，还失去了单入口和跨 key 原子命令。而 Rudis 保持单进程单端口与标准 `dump.rdb`，吞吐保留率最高（**90.5%**）、p99.9 最低（**2.72 ms**）、写入下保存仅 **2.02 s**，峰值内存增量仅 **+52.5 MB**（比 Valkey 8×1 省 **18 倍** CoW 尖峰、比 Dragonfly RDB 省 **13.9 倍**）。
 
 ---
 
@@ -481,14 +470,7 @@ if bytes.len() >= 18
 
 ---
 
-## 第 4 篇：零 Sentinel 1M+2R 高可用、Redis Cluster 与原子槽迁移
-
-
-如果你在生产上想跑一套最经典的“1 主 + 2 从”高可用架构，传统 Redis/Valkey 会立刻向你收一笔每个 SRE 都深恶痛绝的运维税：要么在 3 个数据节点之外再额外部署 **3 个独立 Redis Sentinel 进程**（进程数翻倍、两套配置语法、两套监控告警、两套 TLS 证书轮换），要么咬牙上 **6 节点 Redis Cluster**（3 主 3 从，因为 Redis Cluster 规定只有持槽主节点才有投票权）。
-
-Rudis 既完整实现了分片 Redis Cluster（含 Redis 8.4 原子槽迁移），也把 1M+2R 高可用直接内建进了 3 个 Rudis 节点本身，彻底省掉 Sentinel 集群。这一篇我们以毫秒为单位跟踪一次 `SIGKILL` 切主在 `src/cluster.rs` 里的完整状态流转，拆解少数派 `CLUSTERDOWN` 脑裂隔离，复盘步进式 CoW 如何把原子槽迁移的 `PING` 卡顿从 **2.4 秒压到 <0.5 秒**，并分享 `redis-py 8` 和 `kind` Kubernetes 实机测试抓出的三个真实生产 Bug。
-
----
+## 第 4 篇：> **语言：** [English](../04-cluster-ha-and-atomic-slot-migration.md) | **中文**
 
 ### 零 Sentinel 的 1M+2R 高可用（`src/cluster.rs`）
 
@@ -563,14 +545,7 @@ HA CHAOS PASSED: 3/3 failovers, 0 lost writes (775 verified keys), write-ready R
 
 ---
 
-## 第 5 篇：超越内存 — NVMe 分层存储、HNSW 向量检索与 AI / vLLM 场景
-
-
-过去十几年里，Redis 的典型负载高度可预测：几百万个几十字节的小 key（用户会话、限流计数器、排行榜），稳稳放进内存。但现代 AI 推理基础设施彻底颠覆了这个假设——跑 **vLLM + LMCache** 的推理集群会产生海量 **1–4 MiB 的 KV-Cache 张量块**，迅速打爆 GPU 显存和主机内存；而 Agent 与大模型网关则需要**亚毫秒级向量相似度检索**配合元数据预过滤，把语义相同的 prompt 拦在昂贵的模型推理之前。
-
-Rudis 没有让团队去拼凑三套独立系统（缓存 + NVMe 溢出库 + 向量库），而是把 per-shard NVMe 分层存储和多 shard HNSW 向量检索直接做进了同一个 thread-per-core 引擎。这一篇拆解 `src/tiering.rs` 与 `src/search.rs`：Rudis 如何在不产生 4 KiB 写放大和内存抖动的前提下把冷数据下沉到 NVMe、如何在 16 核下无锁精确统计全局 `maxmemory`，以及 vLLM KV-Cache 和语义缓存的真实表现。
-
----
+## 第 5 篇：> **语言：** [English](../05-nvme-tiering-and-ai-workloads.md) | **中文**
 
 ### Per-Shard NVMe 分层存储（`src/tiering.rs`）
 
@@ -653,14 +628,7 @@ Shared-nothing 并不止步于内存。把同样的每核隔离向下贯通到 `
 
 ---
 
-## 第 6 篇：5 层测试金字塔、85→16 分钟 CI 与 87→6 分钟多架构发版
-
-
-任何内存数据库都能截出一张漂亮的 5 秒 `memtier_benchmark` 柱状图。数据库工程真正难的地方，是在凌晨三点赢得信任：证明 `kill -9` 不会丢掉已确认写入、原子槽迁移后从节点不会悄悄漂移、恶意畸形 RESP 报文不会打崩 shard，以及一次常规重构不会悄悄让 `GET` 延迟回退 8%。
-
-这一篇我们拆解守卫每次合入 `main` 的 **5 层验证金字塔**，讲清楚我们怎么用 Linux 网络与 PID 命名空间把本地全量 CI 从 **85 分钟压到 ~16–20 分钟**，以及如何用原生 ARM64 runner 把包含实机 `docker run` 和 `kind` K8s 切主冒烟的多架构发版从 **87 分钟压到 6 分钟**。
-
----
+## 第 6 篇：> **语言：** [English](../06-testing-and-engineering-discipline.md) | **中文**
 
 ### 5 层验证金字塔
 
@@ -715,12 +683,7 @@ TCL 测试通过自带客户端走 RESP2，而生产应用通过各语言主流 
 
 ---
 
-## 第 7 篇：贡献者地图 — 代码结构、端到端新增命令与工程红线
-
-
-前 6 篇讲的是 Rudis **为什么**这样设计。这最后一篇面向动手：如果你想修一个 Bug、补一条缺失的 Redis 命令（比如 Issue #1 `CONFIG GET` 或 Issue #2 `CLUSTER MYSHARDID`），或者优化一条热路径，这里给出了提交第一个高质量 PR 所需的全部代码地图、6 步接入清单和工程红线。
-
----
+## 第 7 篇：> **语言：** [English](../07-contributing-guide-and-codebase-map.md) | **中文**
 
 ### 快速定位 `src/` 模块
 

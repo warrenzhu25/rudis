@@ -25,6 +25,7 @@ provenance note before quoting a figure from it.
 | **[`comprehensive_performance_guide.md`](comprehensive_performance_guide.md)** | Master whitepaper: payload-size sweep, pipeline-depth sweep, specialized engines (JSON, Streams, probabilistic, geo, vector, transactions), tail-latency SLAs, and a competitor summary. | Up to **8.40 GB/s (67.2 Gbps)** on 64 KB payload writes; competitor section (Section 6) is corrected in this revision to match `benchmark_common_commands_results.json` and `benchmark_multicore_results.json`. |
 | **[`production_benchmark_validation.md`](production_benchmark_validation.md)** | Regression check of steady-state SET/GET throughput after landing panic isolation, signal handling, `maxclients` limits, telemetry, and multi-key ACL enforcement. | **1,551,947 ops/sec** `SET` / **886,960 ops/sec** `GET` (8 physical cores, pipeline 16, 1 KB). `SET` shows no regression against the comparable configuration in `benchmark_vs_dragonfly_valkey.md`; `GET` reads 40.8% below that baseline's mean but within its documented high-variance band, and is flagged as inconclusive rather than confirmed. |
 | **[`scaling_and_profiling_report.md`](scaling_and_profiling_report.md)** | 1-32 core scaling curve for `SET`/`GET`/50:50 Mixed, plus a Linux `perf` CPU hotspot profile at 16 cores. | `GET` peaks at **4,251,151 ops/sec** (8 cores); no `pthread_mutex`/`futex`/CAS symbols appear in the top-30 profiled hotspots, consistent with the shared-nothing design. |
+| **[`rdb_snapshot.md`](rdb_snapshot.md)** | 5-way RDB snapshot & cold-load benchmark (1M × 1 KB random data, 8 cores): Rudis vs. Valkey (1×8 and 8×1 multi-process) vs. Dragonfly (RDB and Native DFS). | **1.97 s** idle `BGSAVE` (503.5 MB/s), **90.5%** write retention at **2.72 ms p99.9**, and only **+52.5 MB** active PSS spike (vs. **+941.4 MB** CoW spike on Valkey 8×1 multi-process and **+729.1 MB** on Dragonfly RDB). |
 
 ### Reading order
 
@@ -49,6 +50,7 @@ individual report when the two disagree.
 | `multi_command_comparison.md` (`benchmark_common_commands_results.json`) | `comprehensive_performance_guide.md` Sections 3-5 (payload/pipeline/engine sweeps write to an uncommitted `benchmark_logs/` directory) |
 | `benchmark_vs_dragonfly_valkey.md` (`benchmark_comparison_results.json`) | `geospatial_benchmark_vs_dragonfly.md` (writes to an uncommitted `benchmark_logs/geo_rudis_vs_dragonfly.json`) |
 | `tiered_storage.md` (`tiered_benchmark_results.json`, `tier_scaling_results.json`, `tier_dragonfly_comparison.json`) | `vector_search.md` (`vector_bench` prints to stdout only; no result file) |
+| `rdb_snapshot.md` (`benchmark_rdb_results.json`) | |
 | | `baseline.md`, `write_batching.md`, `squashed_scaling.md`, `pipeline_squashing.md` (console output transcribed directly into the report; no JSON artifact) |
 | | `production_benchmark_validation.md` (raw `memtier_benchmark` console output is reproduced verbatim in the report itself, but no separate result file exists) |
 | | `scaling_and_profiling_report.md` (`scripts/profile_and_benchmark.py` writes this Markdown file directly; there is no intermediate JSON to diff against) |

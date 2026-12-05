@@ -48,6 +48,30 @@ active, and in return you get **zero child processes, zero page-table duplicatio
 overhead proportional only to the keys actually mutated during the save** — not every 4 KiB page
 that happened to share a cache line with a mutated key.
 
+### Measured `BGSAVE` & Cold-Load Benchmark (1M × 1 KB Random Data, 8 Cores)
+
+To verify that trade-off against real production deployments, we benchmarked **1,000,000 × 1 KB
+random incompressible keys (~1 GB on real NVMe disk)** across 8 physical cores (`scripts/benchmark_rdb.py`,
+full report in [`docs/benchmarks/rdb_snapshot.md`](../benchmarks/rdb_snapshot.md)), comparing Rudis
+against single-process **Valkey 8.1.9 (1×8)**, **8-process Valkey (8×1 on one VM)**, and
+**Dragonfly v1.39** (both standard `.rdb` and native `.dfs`):
+
+| Engine (8 physical cores) | Idle `BGSAVE` | Active `SET` (Retention) | Active p99 / p99.9 | Active CoW `+PSS` | Cold Load |
+|---|---:|---:|---:|---:|---:|
+| **Rudis 0.1.0 (RDB)** | **1.97 s** (503.5 MB/s) | **1,311,704 /s (90.5%)** | **1.01 / 2.72 ms** | **+52.5 MB (+4.8%)** | **1.04 s** |
+| **Valkey 8.1.9 (1×8 RDB)** | 7.88 s (126.2 MB/s) | 194,114 /s (45.4%) | 7.78 / 16.89 ms | +224.1 MB (+17.1%) | 2.97 s |
+| **Valkey 8.1.9 (8×1 Multi-Proc)** | 1.25 s (791.8 MB/s) | 1,642,152 /s (87.0%) | 0.75 / 3.71 ms | **+941.4 MB (+70.6%!)** | 0.40 s |
+| **Dragonfly v1.39 (RDB)** | 17.40 s (57.1 MB/s) | 728,005 /s (80.2%) | 1.18 / 4.00 ms | +729.1 MB (+67.0%) | 2.78 s |
+| **Dragonfly v1.39 (Native DFS)** | 4.52 s (196.6 MB/s) | 624,114 /s (72.0%) | 1.65 / 5.38 ms | +29.0 MB (+2.7%) | 0.38 s |
+
+The **Valkey 8×1 multi-process** row is the most revealing: splitting Valkey into 8 processes lets
+idle save (1.25 s) and cold load (0.40 s) run 8-way parallel, but under active write traffic all 8
+processes `fork()` simultaneously and dirty nearly the entire dataset — blowing total VM memory
+from **1,332.5 MB → 2,273.9 MB (+941.4 MB, nearly 2× RAM)**. Rudis keeps a single endpoint and a
+single standard `dump.rdb`, retains **90.5%** write throughput at **2.72 ms p99.9**, finishes
+active `BGSAVE` in **2.02 s**, and uses **half the peak RAM** (**+52.5 MB**, an **18× smaller**
+memory spike than Valkey 8×1 and **13.9× smaller** than Dragonfly RDB).
+
 ---
 
 ## Profiling Full Sync: From 3.049 Seconds to 0.970 Seconds (3.14×)
