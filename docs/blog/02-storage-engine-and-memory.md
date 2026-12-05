@@ -97,6 +97,24 @@ RawSegment (1,024 main slots + 4 stash slots)
 └──────────────────────────────────────────────────────────┘
 ```
 
+### What Is a `RawSegment`?
+
+If you are reading Rudis's storage code (`src/table.rs`) for the first time, **`RawSegment`** is the
+single most important struct to understand. Think of `RudisFlatTable` as a two-level book:
+- The **directory** (`Vec<Rc<RefCell<RawSegment>>>`, length $2^{\text{global\_depth}}$) is the
+  table of contents. Multiple adjacent directory slots can point to the same `RawSegment` until that
+  segment fills up.
+- Each **`RawSegment`** is one self-contained, fixed-ceiling mini hash table holding up to ~896 live
+  keys (backed by `1,024` SwissTable probe slots plus a small stash). Inside a `RawSegment`, probe
+  metadata (`ctrl` + `slot_idx`, fixed-size arrays) is separated from the actual payload storage
+  (`entries: Vec<RudisEntry>` and parallel `last_access: Vec<u16>`, which grow dynamically as keys
+  arrive).
+- When a `RawSegment` hits its load limit, Rudis allocates **one** new sibling `RawSegment`, bumps
+  both segments' `local_depth` by 1, re-distributes only those ~896 keys by their next hash bit, and
+  updates the directory pointers. The other 10,000 segments in the shard are never touched — which
+  is why Rudis has zero stop-the-world rehashes, and also why even a tiny per-segment `Vec`
+  over-allocation multiplies across thousands of segments (as we will see in Story 2 below).
+
 Watch what happens when `GET "user:42"` arrives with its precomputed 64-bit hash `h`:
 
 1. **Directory lookup (1 array load):** The top `global_depth` bits of `h` index `self.directory`,
@@ -208,34 +226,42 @@ seconds**.
 ## Two War Stories from Production Testing
 
 ### Story 1: The 30% `unit/lazyfree` CI Flake That Was Really a 3.5 MiB/Entry Leak
-For weeks, Redis's official `unit/lazyfree` TCL test failed roughly 30% of the time in CI. The test
-inserts 100,000 elements into a set with a single massive `SADD`, runs `UNLINK`, and checks that
-process RSS drops substantially. It would have been tempting to blame timing noise and bump a
-sleep.
 
-Instead, dumping allocator stats after the `UNLINK` showed something bizarre: the 100,000-element
-set *had* been freed, yet **3.5 MiB was still pinned inside the server**. Tracing the allocation
-site led straight to `src/slowlog.rs`! The 100,000-argument `SADD` was slow enough to trigger the
-slowlog. Our slowlog code cloned all 100,000 arguments into a `Vec<Bytes>` and then called
-`argv.truncate(31)` **without calling `shrink_to_fit()`** — leaving a 3.5 MiB backing array pinned
-inside every slowlog entry until 128 newer slow commands evicted it!
+- **Background:** Redis's official `unit/lazyfree` TCL test verifies that deleting a large collection
+  with `UNLINK` genuinely returns memory to the OS. The test builds a 100,000-element set with a
+  single massive `SADD` command, runs `UNLINK`, and asserts that process RSS drops substantially.
+- **Problem:** For weeks, `unit/lazyfree` failed ~30% of the time in CI. It was tempting to dismiss
+  it as jemalloc decay timing noise, but dumping allocator stats right after `UNLINK` showed
+  something bizarre: the 100,000-element set *had* been freed, yet **3.5 MiB remained permanently
+  pinned inside the server**. Tracing the allocation site led straight to `src/slowlog.rs`: the
+  100,000-argument `SADD` was slow enough to trigger the slowlog, and our slowlog recorder cloned
+  all 100,000 arguments into a `Vec<Bytes>` before calling `argv.truncate(31)` — **without calling
+  `shrink_to_fit()`**. That left a 3.5 MiB backing array trapped inside every slowlog entry until 128
+  newer slow commands evicted it!
+- **Fix:** Truncated `argv` *before* cloning (`2819ba4`), flushed jemalloc's thread-local cache
+  (`thread.tcache.flush`) after lazyfree `UNLINK`/`FLUSH` (`df147da`), and tuned jemalloc decay
+  (`dirty_decay_ms=1000, muzzy_decay_ms=0`, `d6eb604`).
+- **Outcome:** `unit/lazyfree` flipped from 30% flaky to **100% green**, and the same jemalloc decay
+  tuning cut 10M-key steady-state RSS by ~10%.
 
-Truncating *before* cloning (`2819ba4`), flushing jemalloc's thread-local cache after lazyfree
-`UNLINK`/`FLUSH` (`df147da`), and tuning jemalloc decay (`dirty_decay_ms=1000, muzzy_decay_ms=0`,
-`d6eb604`) turned `unit/lazyfree` 100% green and simultaneously cut 10M-key RSS by ~10%.
+### Story 2: Eliminating 150+ MiB of `Vec` Doubling Spikes After `RawSegment` Splits (`5326374`)
 
-### Story 2: Eliminating 150+ MiB of `Vec` Doubling Spikes After Segment Splits (`5326374`)
-When we audited why 10M × 32 B peak RSS spiked during bulk loads, we found an embarrassing default
-in `RawSegment::insert_at`. When a segment split at ~896 items, each child segment called
-`reserve_entries_exact(448)`. On the **very next** insert into that child, `self.entries.push(entry)`
-hit `len == capacity == 448` and Rust's `Vec` **doubled** capacity straight from `448 → 896` —
-instantly allocating 448 empty 40-byte slots (**~18 KiB wasted per segment**, or >150 MiB across
-10M keys!).
-
-Replacing 2× doubling with bounded **64-entry `reserve_exact` steps** (~2.5 KiB per step, capped at
-`SEG_CAP + STASH_CAP`) and tightening `trim_step`'s idle compaction threshold from 12.5% to 6.25%
-eliminated bulk-load doubling spikes and dropped settled 10M × 32 B RSS to **94.1 B/key** with
-zero throughput regression.
+- **Background:** Because `RudisFlatTable` stores 10 million keys across ~15,000 independent
+  `RawSegment`s, every `RawSegment`'s dynamic `entries: Vec<RudisEntry>` (40 B/slot) and
+  `last_access: Vec<u16>` (2 B/slot) vectors are multiplied 15,000×. During bulk-load profiling, we
+  noticed peak RSS surging far above steady-state `used_memory`.
+- **Problem:** Auditing `RawSegment::insert_at` exposed an expensive Rust `Vec` default. When a
+  `RawSegment` split at ~896 live keys into two ~448-key children, each child called
+  `reserve_entries_exact(448)`. On the **very next** insert into that child, `self.entries.push(entry)`
+  hit `len == capacity == 448` and Rust's `Vec` **doubled** capacity straight from `448 → 896` —
+  instantly allocating 448 empty 40-byte slots (**~18 KiB wasted per segment**, or **>150 MiB** of
+  unused RAM across 10M keys!).
+- **Fix:** Replaced `Vec`'s 2× doubling with bounded **64-entry `reserve_exact` step growth**
+  (~2.5 KiB per step, capped at `SEG_CAP + STASH_CAP`) for both `entries` and `last_access`, and
+  tightened `trim_step`'s idle compaction threshold from 12.5% to 6.25%.
+- **Outcome:** Bulk-load doubling spikes disappeared completely, settled 10M × 32 B RSS dropped to
+  **94.1 B/key** (`used_memory` **85.3 B/key**), and 10M-key fill time stayed at **4.9 s** with zero
+  throughput regression.
 
 ---
 

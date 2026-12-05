@@ -129,19 +129,48 @@ Running our zero-dependency example (`examples/semantic_cache/semantic_cache.py`
 
 ---
 
-## Hardening Against Multi-Tenant & Adversarial OOMs
+## Hardening Against Multi-Tenant OOMs & Lua Sandbox Escapes
 
-Before tagging `v0.1.0`, our production readiness audit closed three OOM vectors that matter
-especially in multi-tenant and AI workloads:
+Before and right after tagging `v0.1.0`, our production security and fuzzing audits closed four
+real-world multi-tenant vectors:
 
-1. **Bounded global `SCRIPT_CACHE` (`74ff0d9`):** Unique `EVAL` strings used to accumulate
-   indefinitely; `SCRIPT_CACHE` is now bounded at 10,000 entries / 64 MiB.
-2. **Lua VM hard memory limit (`set_memory_limit` in `src/scripting.rs`):** `lua-time-limit` alone
-   cannot stop a script that allocates gigabytes in 200 ms. Setting a hard `mlua` memory limit
-   turns runaway scripts into clean Redis errors instead of kernel OOM kills.
-3. **Hardened `FT.SEARCH` KNN parser (`e2e_commands.rs`):** Fuzzing discovered that
-   `KNN 9223372036854775807` attempted an unbounded heap allocation; `K` is now strictly capped at
-   parse time.
+### Bug 1: Unbounded Global `SCRIPT_CACHE` Memory Growth (`74ff0d9`)
+
+- **Background:** Rudis caches `EVAL` script source strings by SHA-1 in a process-wide
+  `SCRIPT_CACHE` so subsequent `EVALSHA` calls avoid resending source code.
+- **Problem:** Applications that accidentally interpolate dynamic IDs into `EVAL` source text
+  (instead of passing them in `ARGV`) generated millions of unique SHA-1s, growing `SCRIPT_CACHE`
+  without bound until the server OOM'd.
+- **Fix:** Bounded `SCRIPT_CACHE` with FIFO eviction at **10,000 entries / 64 MiB**.
+- **Outcome:** Pathological dynamic-`EVAL` traffic stays strictly capped under 64 MiB while hot
+  `EVALSHA` scripts remain cached.
+
+### Bug 2: Runaway Lua Heap Allocation & Sandbox Escape (`src/scripting.rs`)
+
+- **Background:** `EVAL` and `FCALL` run embedded Lua 5.4 via `mlua`. Earlier builds initialized
+  VMs with `Lua::new()` (`StdLib::ALL_SAFE`) and only stripped `dofile`, `loadfile`, `print`, and
+  `os.*` (except `os.clock`).
+- **Problem:** Two gaps existed: (1) `lua-time-limit` alone cannot stop a script that concatenates
+  gigabytes of strings inside 200 ms before the timeout fires; and (2) `mlua`'s `StdLib::ALL_SAFE`
+  still exposed `io` (`io.open`/`io.popen`), `package` (`package.loadlib`/`require`), and raw
+  binary `load()` (allowing precompiled Lua 5.4 bytecode).
+- **Fix:** Switched VM creation to `new_sandboxed_lua()` using `Lua::new_with(TABLE | STRING | UTF8
+  | MATH | COROUTINE | OS)` so `IO`, `PACKAGE`, and `DEBUG` are never loaded into the C Lua state,
+  wrapped `load` to enforce text-only `"t"` mode, and set a hard 256 MiB `set_memory_limit` cap.
+- **Outcome:** Runaway scripts return a clean Lua OOM error instead of triggering the Linux OOM
+  killer, and `test_lua_sandbox_blocks_unsafe_globals_and_bytecode_e2e` verifies that `io`,
+  `package`, `require`, `debug`, `os.execute`, binary `load`, and `_G` mutations are all blocked in
+  both `EVAL` and `FCALL`.
+
+### Bug 3: `FT.SEARCH KNN 9223372036854775807` Fuzz-Discovered OOM (`e2e_commands.rs`)
+
+- **Background:** `FT.SEARCH` parses `[KNN <K> @vec $param]` and pre-allocates a top-`K` result
+  heap before scanning the HNSW graph.
+- **Problem:** Fuzzing sent `KNN 9223372036854775807` (`i64::MAX`), causing the parser to attempt
+  an unbounded heap allocation and crash the process.
+- **Fix:** Strictly capped `K` at parse time before any allocation occurs.
+- **Outcome:** Malformed or adversarial `KNN` queries are rejected immediately with a clean RESP
+  error and zero excess allocation.
 
 ---
 

@@ -107,11 +107,21 @@ if bytes.len() >= 18
 
 ---
 
-## 双通道复制与 ASM `SELECTDB` 串流教训
+## 两个真实的复制生产 Bug
 
-生产测试还带来两条同样值钱的复制经验：
-- **扛住全量同步期间 60 MB/s 写洪峰（`dual-channel-replication-enabled` / `repl-rdb-channel`）**：在 32 MB `client-output-buffer-limit replica` + 60 MB/s 持续写入下，单连接 `PSYNC` 会把增量写堵在主节点输出缓冲里，连续触发限流断连 13–18 次死活连不上；双通道把 RDB 传输和实时写流拆成两条连接，**首次尝试 ~2.3 s 即成功建链**。
-- **ASM `SELECTDB` 回归（`2249e22`）**：并行分片快照上线当晚，CI 的 `atomic-slot-migration` 立刻报错——因为 `AofImage::start_migration` 复用了同一套分块迭代器，2 字节二进制 `SELECTDB`（`0xFE 0x00`）被直接塞进了 ASM 的文本 RESP `RESTORE` 流！加上 `self.migration.is_none()` 守卫后干净修复。
+### Bug 1：60 MB/s 写洪峰下，单连接 `PSYNC` 连续断连 13–18 次
+
+- **背景：** 全量同步期间，主节点必须一边发 RDB 快照，一边把期间到达的新写入暂存在主节点的从库输出缓冲里（受 `client-output-buffer-limit replica` 限制），等 RDB 发完再补发增量流。
+- **问题：** 在 32 MB `client-output-buffer-limit replica` + 60 MB/s 持续写入的压测下，RDB 还没传完主节点输出缓冲就爆了，主节点直接踢掉从库；从库重连后重头 `PSYNC`，如此死循环**连续断连 13–18 次**，始终无法建链。
+- **修复：** 实现对齐 Valkey 8 / Redis 8 的双通道复制（`dual-channel-replication-enabled` / `repl-rdb-channel`），由从库单独开一条 TCP 连接专收 RDB 块，主复制连接立刻把实时写入流式推送给从库自身缓冲。
+- **结果：** 在同样的 60 MB/s 写洪峰与 32 MB 限流下，从库**首次尝试约 ~2.3 s 即稳定建链**，0 次输出缓冲踢线。
+
+### Bug 2：并行快照引发的 ASM `SELECTDB` 串流回归（`2249e22`）
+
+- **背景：** `AofImage`（`src/shard.rs`）是 Rudis 统一的用户态写时复制快照游标，同时服务 `BGSAVE`（二进制 RDB）、主从全量同步（二进制 RDB）以及 Redis 8.4 原子槽迁移（`AofImage::start_migration`，输出文本 RESP `RESTORE` 流）。
+- **问题：** 并行分片全量同步上线当晚，CI 的 `unit/cluster/atomic-slot-migration` 立刻飘红——我们为了保证多 shard 交错分片合法，在每块 RDB 前插入了 2 字节二进制 `SELECTDB`（`0xFE 0x00`），而 ASM 复用了同一套分块迭代器，导致这 2 字节二进制数据被直接塞进了 ASM 的文本 RESP 协议流里，瞬间破坏目标端帧解析。
+- **修复：** 为 `SELECTDB` 写入加上 `self.migration.is_none()` 守卫，确保二进制 RDB 指令只发给 RDB 快照而不进入 RESP 迁移流。
+- **结果：** `unit/cluster/atomic-slot-migration` 立即恢复 100% 通过，也印证了每次重构都跑完 Redis 官方集群 TCL 测试套的价值。
 
 ---
 

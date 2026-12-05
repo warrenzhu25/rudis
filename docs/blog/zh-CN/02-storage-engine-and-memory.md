@@ -57,6 +57,13 @@ RawSegment (1,024 主槽 + 4 溢出 stash 槽)
 └──────────────────────────────────────────────────────────┘
 ```
 
+### 什么是 `RawSegment`？
+
+如果你第一次翻开 Rudis 的存储源码（`src/table.rs`），**`RawSegment`** 是最核心的结构体。可以把 `RudisFlatTable` 想象成一本两级目录的书：
+- **目录数组 `directory`**（长度 $2^{\text{global\_depth}}$）是总目录；在某个分段还没装满前，多个相邻目录项会共享指向同一个 `RawSegment`。
+- 每个 **`RawSegment`** 就是一个自包含、容量封顶的迷你哈希表，最多存放约 ~896 个存活 key（底层配 `1,024` 个 SwissTable 探测槽 + 小型溢出区）。在 `RawSegment` 内部，定长探测元数据（`ctrl` + `slot_idx`）与真正存数据的动态数组（`entries: Vec<RudisEntry>` 与并行 `last_access: Vec<u16>`）彻底解耦。
+- 当某个 `RawSegment` 触达装载上限时，Rudis 只新分配**一个**兄弟 `RawSegment`，将两者的 `local_depth` 加 1，按下一位哈希比特把这 ~896 个 key 一分为二并更新目录指针。分片里其余上万个 `RawSegment` 纹丝不动——这既消灭了全局 rehash 停顿，也意味着 `RawSegment` 内部哪怕一点点 `Vec` 过度预分配，都会被上万个分段放大（见下方故事 2）。
+
 来看一条带着预计算 64 位哈希 `h` 的 `GET "user:42"` 如何落地：
 
 1. **目录定位（1 次数组访问）**：取 `h` 的高 `global_depth` 位索引 `self.directory`，直接拿到归属 `RawSegment`。
@@ -116,16 +123,18 @@ Redis 和 Valkey 给 key 设置 TTL 时，会在独立的 `expires` 哈希表里
 ## 两个真实的内存排障故事
 
 ### 故事 1：30% 偶发失败的 `unit/lazyfree` 背后竟是 3.5 MiB/条的泄漏
-连续几周，Redis 官方 `unit/lazyfree` 测试在 CI 里约 30% 概率挂掉：用例先用一条 10 万参数的巨型 `SADD` 建集合，再 `UNLINK` 检查 RSS 下降幅度。换作偷懒的做法，把 sleep 调大或者跳过就算了。
 
-但拉出 `UNLINK` 后的分配器统计一看，10 万元素集合确实删掉了，进程里却死死钉着 **3.5 MiB**！顺着分配点一路追到 `src/slowlog.rs`：原来那条 10 万参数的 `SADD` 太慢进了慢日志，我们的代码把 10 万个参数全克隆进 `Vec<Bytes>` 后只调了 `argv.truncate(31)`，**忘了 `shrink_to_fit()`**——于是每条慢日志都拖着一块 3.5 MiB 的空壳容量不放，直到被后续 128 条慢日志挤出去！
+- **背景：** Redis 官方 `unit/lazyfree` TCL 用例用来验证 `UNLINK` 删除大集合后内存是否真正归还给操作系统：用例先用一条 10 万参数的巨型 `SADD` 建集合，再执行 `UNLINK`，最后断言进程 RSS 显著下降。
+- **问题：** 连续几周，该用例在 CI 里约 30% 概率失败。拉出 `UNLINK` 后的分配器统计一看，10 万元素集合确实已释放，进程里却死死钉着 **3.5 MiB** 降不下去！顺着分配点追到 `src/slowlog.rs` 才真相大白：那条 10 万参数的 `SADD` 太慢进了慢日志，慢日志代码把 10 万个参数全克隆进 `Vec<Bytes>` 后只调了 `argv.truncate(31)`，**忘了 `shrink_to_fit()`**——每条慢日志都拖着一块 3.5 MiB 的空壳数组容量，直到被后续 128 条慢日志挤出去！
+- **修复：** 改为克隆前先截断（`2819ba4`），在 lazyfree `UNLINK`/`FLUSH` 后主动刷新 jemalloc `thread.tcache.flush`（`df147da`），并将 jemalloc 衰减调为 `dirty_decay_ms=1000, muzzy_decay_ms=0`（`d6eb604`）。
+- **结果：** `unit/lazyfree` 从 30% 偶发挂掉变为 **100% 稳定通过**，1,000 万 key 稳态 RSS 同步下降约 10%。
 
-改为克隆前先截断（`2819ba4`）、在 lazyfree `UNLINK`/`FLUSH` 后主动刷新 jemalloc tcache（`df147da`），并将 jemalloc 衰减设为 `dirty_decay_ms=1000, muzzy_decay_ms=0`（`d6eb604`）后，`unit/lazyfree` 彻底 100% 稳定，10M key RSS 同步降了约 10%。
+### 故事 2：消灭 `RawSegment` 分裂后的 150+ MiB `Vec` 倍增尖峰（`5326374`）
 
-### 故事 2：消灭 Segment 分裂后的 150+ MiB `Vec` 倍增尖峰（`5326374`）
-审计 10M × 32 B 批量导入时的峰值 RSS 时，我们在 `RawSegment::insert_at` 发现了一个隐蔽的默认行为：segment 在 ~896 项分裂后，子段精准调用 `reserve_entries_exact(448)`；紧接着下一次插入触发 `self.entries.push(entry)` 时，Rust `Vec` **直接 2× 倍增 `448 → 896`**——瞬间多出 448 个空 40 字节槽（每段浪费 ~18 KiB，1,000 万 key 下峰值多占 >150 MiB！）。
-
-将 2× 倍增改为 **64 槽有界 `reserve_exact` 步进扩容**（每次仅 ~2.5 KiB），同时把 `trim_step` 空闲回收阈值从 12.5% 收紧到 6.25% 后，峰值尖峰消失，稳态 10M×32B RSS 进一步压到 **94.1 B/key**，吞吐零回退。
+- **背景：** 在 1,000 万 key 规模下，`RudisFlatTable` 会切出约 15,000 个独立的 `RawSegment`，每个 `RawSegment` 里的 `entries: Vec<RudisEntry>`（40 B/槽）和 `last_access: Vec<u16>`（2 B/槽）都会被放大 15,000 倍。批量导入压测时，我们观察到峰值 RSS 远高于稳态 `used_memory`。
+- **问题：** 审计 `RawSegment::insert_at` 发现了一个隐蔽的 Rust `Vec` 默认行为：当 `RawSegment` 在 ~896 项分裂成两个 ~448 项的子段时，子段精准调用 `reserve_entries_exact(448)`；紧接着下一次插入触发 `self.entries.push(entry)` 时，`len == capacity == 448`，Rust `Vec` **直接 2× 倍增 `448 → 896`**——瞬间多分配 448 个空 40 字节槽（每段浪费 ~18 KiB，1,000 万 key 下白白多占 **>150 MiB**！）。
+- **修复：** 将 `entries` 和 `last_access` 的 2× 倍增改为 **64 槽有界 `reserve_exact` 步进扩容**（每次仅 ~2.5 KiB，上限 `SEG_CAP + STASH_CAP`），同时把 `trim_step` 空闲回收阈值从 12.5% 收紧到 6.25%。
+- **结果：** 批量导入峰值倍增尖峰彻底消失，1,000 万 × 32 B 稳态 RSS 压至 **94.1 B/key**（`used_memory` **85.3 B/key**），全量导入耗时保持 **4.9 s**、吞吐零回退。
 
 ---
 

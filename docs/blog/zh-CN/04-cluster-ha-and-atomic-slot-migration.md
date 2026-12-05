@@ -67,11 +67,28 @@ HA CHAOS PASSED: 3/3 failovers, 0 lost writes (775 verified keys), write-ready R
 
 ## 真实 SDK 与 `kind` 实测抓出的 3 个生产 Bug
 
-只靠单测测高可用永远会漏网。下面三个货真价实的生产 Bug，全是在真实外部 SDK 与 Kubernetes 冒烟里浮出水面的：
+只靠单测测高可用永远会漏网。下面三个货真价实的生产 Bug，全是在真实外部 SDK、掉电审计与 Kubernetes 冒烟测试里浮出水面的：
 
-1. **`redis-py 8.1` RESP3 Sentinel 崩溃（`a0dc8f8`）**：首次跑兼容矩阵的 Sentinel 场景时，`redis-py 8.1` 直接报错 `AttributeError: 'list' object has no attribute 'items'`。原因是 `redis-py 8` 默认 RESP3，要求 `SENTINEL MASTERS`/`REPLICAS` 返回 RESP3 `%N` map，而我们原先无论客户端协议版本都吐 RESP2 `*2N` 扁平数组。在 `write_kv_map` 里检查 `CURRENT_CLIENT_RESP3` 后 6 行代码全线修通。
-2. **`nodes.conf` 掉电丢元数据（`src/cluster.rs:997`）**：生产审计发现 `nodes.conf` 先 `std::fs::write(&tmp)` 再 `std::fs::rename`，缺了 `file.sync_all()` 与父目录 `fsync`。ext4/xfs 在 `rename` 后瞬间掉电会产生 0 字节 `nodes.conf`，重启丢失 `currentEpoch` 与槽归属。现已对齐 `aof.rs` 的完整双 `sync_all` 流程。
-3. **Docker `-p 9121:9121` 探针被拒（`8fa36c5`）**：在 `.github/workflows/release.yml` 加上实机 `docker run` + `kind` `helm install` 冒烟后，`curl http://127.0.0.1:9121/healthz` 当场报 `exit 56`（Connection reset by peer）。一查日志，原来 `Dockerfile:67` 默认 `CMD` 写了 `--metrics-bind 127.0.0.1` 而不是 `0.0.0.0`，拦死了所有宿主机转发进来的连接！改完这一个参数，Docker 实机冒烟与 3-Pod `kind` `mode=ha` 切主测试全部一次绿灯。
+### Bug 1：`redis-py 8.1` RESP3 Sentinel 崩溃（`a0dc8f8`）
+
+- **背景：** Rudis 在服务端内建了 `SENTINEL MASTERS`、`SENTINEL REPLICAS`、`SENTINEL GET-MASTER-ADDR-BY-NAME` 发现接口，让现有 Sentinel 客户端无需独立 Sentinel 进程即可自动切主。
+- **问题：** 首次跑 7-SDK 兼容矩阵的 Sentinel 场景时，`redis-py 8.1` 当场抛出 `AttributeError: 'list' object has no attribute 'items'`。原因是 `redis-py 8` 默认协商 RESP3（`HELLO 3`），要求每条 Sentinel 元数据返回 RESP3 `%N` map，而我们原先无论连接协议版本都吐 RESP2 `*2N` 扁平数组。
+- **修复：** 在 `write_kv_map` 里检查 `CURRENT_CLIENT_RESP3`，对 RESP3 连接吐 `%N` map、对 RESP2 连接吐 `*2N` 数组（仅 6 行代码）。
+- **结果：** `redis-py 8.1` 及全部 7 个 SDK 的 13 项兼容场景全线通过。
+
+### Bug 2：`nodes.conf` 掉电 0 字节截断风险（`src/cluster.rs:997`）
+
+- **背景：** 在 Redis Cluster 与 Rudis HA 中，`nodes.conf` 持久化保存节点身份、`currentEpoch`、`configEpoch`、主从关系与槽位位图；重启丢文件会导致节点以 epoch 0 回归并忘记拓扑。
+- **问题：** 上线前持久性审计发现，`nodes.conf` 先 `std::fs::write(&tmp)` 再立刻 `std::fs::rename`，既没对临时文件调 `file.sync_all()`，也没对父目录做 `fsync`。在 ext4/xfs 延迟分配下，`rename` 后瞬间掉电会留下 0 字节 `nodes.conf`。
+- **修复：** 对齐 `aof.rs` 的崩溃安全落盘流：写临时文件 → `file.sync_all()` → `std::fs::rename` → `sync_parent_dir()`。
+- **结果：** 集群拓扑持久化获得了与 RDB / AOF 同等级别的掉电一致性保障。
+
+### Bug 3：Docker `-p 9121:9121` 健康探针被拒（`8fa36c5`）
+
+- **背景：** Rudis 在 `9121` 端口提供 `/healthz`、`/readyz`、`/readyz/master` 与 Prometheus `/metrics`，供 Docker 和 Kubernetes 探活并把流量路由到当前主节点。
+- **问题：** `.github/workflows/release.yml` 首次跑通实机 `docker run -p 6379:6379 -p 9121:9121` 冒烟（`smoke-e2e`）时，`curl http://127.0.0.1:9121/healthz` 直接报 `exit 56`（Connection reset by peer）。排查发现 `Dockerfile:67` 默认 `CMD` 写了 `--metrics-bind 127.0.0.1` 而非 `0.0.0.0`，拦死了所有宿主机转发进容器的探测连接。
+- **修复：** 将 `Dockerfile:67` 默认参数改为 `--metrics-bind 0.0.0.0`。
+- **结果：** 实机 `docker run` 探针校验与 3-Pod `kind` Kubernetes `mode=ha` 强杀主 Pod 自动切主冒烟在 `v0.1.0` 发布前全部一次绿灯。
 
 ---
 

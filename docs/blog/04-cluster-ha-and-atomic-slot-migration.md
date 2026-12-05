@@ -120,26 +120,52 @@ zero loss or duplication.
 
 ## Three Production Bugs Caught by Real SDKs & `kind`
 
-Testing HA with unit tests alone is never enough. Three real bugs only surfaced when we pointed
-real external SDKs and Kubernetes at Rudis:
+Testing HA with unit tests alone is never enough. Three real production bugs only surfaced when we
+pointed external client SDKs, power-loss audits, and live Kubernetes clusters at Rudis:
 
-1. **`redis-py 8.1` RESP3 Sentinel crash (`a0dc8f8`):** On the first run of our 6-SDK compatibility
-   matrix's Sentinel scenario, `redis-py 8.1` threw `AttributeError: 'list' object has no attribute
-   'items'`. `redis-py 8` defaults to RESP3 and expects `SENTINEL MASTERS`/`REPLICAS` entries as
-   RESP3 `%N` maps, whereas our handler emitted RESP2 `*2N` flat arrays regardless of client
-   protocol. Checking `CURRENT_CLIENT_RESP3` in `write_kv_map` fixed RESP3 Sentinel SDKs in six
-   lines.
-2. **`nodes.conf` power-loss durability (`src/cluster.rs:997`):** Our production audit spotted that
-   `nodes.conf` was saved via `std::fs::write(&tmp)` followed by `std::fs::rename` — without
-   calling `file.sync_all()` or `fsync`ing the parent directory. On ext4/xfs, a power cut right
-   after `rename` can leave a 0-byte `nodes.conf`, wiping `currentEpoch` and slot ownership on
-   reboot. We aligned it with `aof.rs`'s full `sync_all` + `rename` + parent-dir `sync_all`.
-3. **Docker `-p 9121:9121` probe rejection (`8fa36c5`):** When we added a live `docker run` +
-   `kind` Kubernetes `helm install` smoke test to `.github/workflows/release.yml`, `curl
-   http://127.0.0.1:9121/healthz` immediately failed with exit code 56 (*Connection reset by
-   peer*). `Dockerfile:67`'s default `CMD` had `--metrics-bind 127.0.0.1` instead of `0.0.0.0`,
-   blocking every host-forwarded connection into the container! Fixing that single flag made both
-   `docker run` and our 3-Pod `kind` `mode=ha` failover smoke test pass end-to-end.
+### Bug 1: `redis-py 8.1` RESP3 Sentinel Crash (`a0dc8f8`)
+
+- **Background:** Rudis implements Redis Sentinel's discovery commands (`SENTINEL MASTERS`,
+  `SENTINEL REPLICAS`, `SENTINEL GET-MASTER-ADDR-BY-NAME`) natively inside the server so existing
+  Sentinel clients work without separate Sentinel daemons.
+- **Problem:** On the very first run of our 7-SDK compatibility matrix's Sentinel scenario,
+  `redis-py 8.1` crashed with `AttributeError: 'list' object has no attribute 'items'`. Unlike
+  older RESP2 clients, `redis-py 8` negotiates RESP3 (`HELLO 3`) by default and expects each
+  Sentinel metadata record as a RESP3 `%N` map — whereas Rudis's handler always emitted RESP2
+  `*2N` flat arrays regardless of the connection's protocol version.
+- **Fix:** Checked `CURRENT_CLIENT_RESP3` inside `write_kv_map` so Sentinel discovery replies emit
+  RESP3 `%N` maps on RESP3 connections and `*2N` arrays on RESP2 connections (a 6-line fix).
+- **Outcome:** `redis-py 8.1` and every other RESP3/RESP2 Sentinel client passed all 13 scenarios
+  in our compatibility matrix cleanly.
+
+### Bug 2: `nodes.conf` Power-Loss 0-Byte Truncation Risk (`src/cluster.rs:997`)
+
+- **Background:** In Redis Cluster and Rudis HA, `nodes.conf` stores the node's durable cluster
+  identity: `currentEpoch`, `configEpoch`, node IDs, replica relationships, and owned slot bitmaps.
+  Losing `nodes.conf` on reboot causes a node to rejoin with epoch 0 and forgotten topology.
+- **Problem:** During our pre-launch durability audit, we noticed `nodes.conf` was written via
+  `std::fs::write(&tmp)` followed immediately by `std::fs::rename(&tmp, &path)` — without calling
+  `file.sync_all()` on the temporary file or `fsync`ing the parent directory. On ext4/xfs with
+  delayed allocation, a sudden power cut right after `rename` can leave a 0-byte `nodes.conf` on
+  disk.
+- **Fix:** Replaced the plain write with `aof.rs`'s crash-safe pattern: write temp file →
+  `file.sync_all()` → `std::fs::rename` → `sync_parent_dir()`.
+- **Outcome:** Cluster topology state now has the exact same crash-consistency guarantee as RDB and
+  AOF persistence.
+
+### Bug 3: Docker `-p 9121:9121` Health Probe Rejection (`8fa36c5`)
+
+- **Background:** Rudis exposes `/healthz`, `/readyz`, `/readyz/master`, and Prometheus `/metrics`
+  on port `9121` so Docker and Kubernetes can route traffic to the active master.
+- **Problem:** The very first time our release pipeline ran a live `docker run -p 6379:6379 -p
+  9121:9121` smoke test (`smoke-e2e` in `.github/workflows/release.yml`), `curl
+  http://127.0.0.1:9121/healthz` failed immediately with exit code 56 (*Connection reset by peer*).
+  `Dockerfile:67`'s default `CMD` had `--metrics-bind 127.0.0.1` instead of `0.0.0.0`, causing the
+  container's HTTP listener to reject every host-forwarded connection!
+- **Fix:** Changed `Dockerfile:67`'s default `--metrics-bind` from `127.0.0.1` to `0.0.0.0`.
+- **Outcome:** Both the live `docker run` check and our 3-Pod `kind` Kubernetes `mode=ha`
+  `kubectl delete pod --grace-period=0 --force` failover smoke test passed end-to-end before a
+  single external user ever pulled `v0.1.0`.
 
 ---
 

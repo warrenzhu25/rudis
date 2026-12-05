@@ -277,6 +277,13 @@ RawSegment (1,024 主槽 + 4 溢出 stash 槽)
 └──────────────────────────────────────────────────────────┘
 ```
 
+#### 什么是 `RawSegment`？
+
+如果你第一次翻开 Rudis 的存储源码（`src/table.rs`），**`RawSegment`** 是最核心的结构体。可以把 `RudisFlatTable` 想象成一本两级目录的书：
+- **目录数组 `directory`**（长度 $2^{\text{global\_depth}}$）是总目录；在某个分段还没装满前，多个相邻目录项会共享指向同一个 `RawSegment`。
+- 每个 **`RawSegment`** 就是一个自包含、容量封顶的迷你哈希表，最多存放约 ~896 个存活 key（底层配 `1,024` 个 SwissTable 探测槽 + 小型溢出区）。在 `RawSegment` 内部，定长探测元数据（`ctrl` + `slot_idx`）与真正存数据的动态数组（`entries: Vec<RudisEntry>` 与并行 `last_access: Vec<u16>`）彻底解耦。
+- 当某个 `RawSegment` 触达装载上限时，Rudis 只新分配**一个**兄弟 `RawSegment`，将两者的 `local_depth` 加 1，按下一位哈希比特把这 ~896 个 key 一分为二并更新目录指针。分片里其余上万个 `RawSegment` 纹丝不动——这既消灭了全局 rehash 停顿，也意味着 `RawSegment` 内部哪怕一点点 `Vec` 过度预分配，都会被上万个分段放大（见下方故事 2）。
+
 来看一条带着预计算 64 位哈希 `h` 的 `GET "user:42"` 如何落地：
 
 1. **目录定位（1 次数组访问）**：取 `h` 的高 `global_depth` 位索引 `self.directory`，直接拿到归属 `RawSegment`。
@@ -336,16 +343,18 @@ Redis 和 Valkey 给 key 设置 TTL 时，会在独立的 `expires` 哈希表里
 ### 两个真实的内存排障故事
 
 #### 故事 1：30% 偶发失败的 `unit/lazyfree` 背后竟是 3.5 MiB/条的泄漏
-连续几周，Redis 官方 `unit/lazyfree` 测试在 CI 里约 30% 概率挂掉：用例先用一条 10 万参数的巨型 `SADD` 建集合，再 `UNLINK` 检查 RSS 下降幅度。换作偷懒的做法，把 sleep 调大或者跳过就算了。
 
-但拉出 `UNLINK` 后的分配器统计一看，10 万元素集合确实删掉了，进程里却死死钉着 **3.5 MiB**！顺着分配点一路追到 `src/slowlog.rs`：原来那条 10 万参数的 `SADD` 太慢进了慢日志，我们的代码把 10 万个参数全克隆进 `Vec<Bytes>` 后只调了 `argv.truncate(31)`，**忘了 `shrink_to_fit()`**——于是每条慢日志都拖着一块 3.5 MiB 的空壳容量不放，直到被后续 128 条慢日志挤出去！
+- **背景：** Redis 官方 `unit/lazyfree` TCL 用例用来验证 `UNLINK` 删除大集合后内存是否真正归还给操作系统：用例先用一条 10 万参数的巨型 `SADD` 建集合，再执行 `UNLINK`，最后断言进程 RSS 显著下降。
+- **问题：** 连续几周，该用例在 CI 里约 30% 概率失败。拉出 `UNLINK` 后的分配器统计一看，10 万元素集合确实已释放，进程里却死死钉着 **3.5 MiB** 降不下去！顺着分配点追到 `src/slowlog.rs` 才真相大白：那条 10 万参数的 `SADD` 太慢进了慢日志，慢日志代码把 10 万个参数全克隆进 `Vec<Bytes>` 后只调了 `argv.truncate(31)`，**忘了 `shrink_to_fit()`**——每条慢日志都拖着一块 3.5 MiB 的空壳数组容量，直到被后续 128 条慢日志挤出去！
+- **修复：** 改为克隆前先截断（`2819ba4`），在 lazyfree `UNLINK`/`FLUSH` 后主动刷新 jemalloc `thread.tcache.flush`（`df147da`），并将 jemalloc 衰减调为 `dirty_decay_ms=1000, muzzy_decay_ms=0`（`d6eb604`）。
+- **结果：** `unit/lazyfree` 从 30% 偶发挂掉变为 **100% 稳定通过**，1,000 万 key 稳态 RSS 同步下降约 10%。
 
-改为克隆前先截断（`2819ba4`）、在 lazyfree `UNLINK`/`FLUSH` 后主动刷新 jemalloc tcache（`df147da`），并将 jemalloc 衰减设为 `dirty_decay_ms=1000, muzzy_decay_ms=0`（`d6eb604`）后，`unit/lazyfree` 彻底 100% 稳定，10M key RSS 同步降了约 10%。
+#### 故事 2：消灭 `RawSegment` 分裂后的 150+ MiB `Vec` 倍增尖峰（`5326374`）
 
-#### 故事 2：消灭 Segment 分裂后的 150+ MiB `Vec` 倍增尖峰（`5326374`）
-审计 10M × 32 B 批量导入时的峰值 RSS 时，我们在 `RawSegment::insert_at` 发现了一个隐蔽的默认行为：segment 在 ~896 项分裂后，子段精准调用 `reserve_entries_exact(448)`；紧接着下一次插入触发 `self.entries.push(entry)` 时，Rust `Vec` **直接 2× 倍增 `448 → 896`**——瞬间多出 448 个空 40 字节槽（每段浪费 ~18 KiB，1,000 万 key 下峰值多占 >150 MiB！）。
-
-将 2× 倍增改为 **64 槽有界 `reserve_exact` 步进扩容**（每次仅 ~2.5 KiB），同时把 `trim_step` 空闲回收阈值从 12.5% 收紧到 6.25% 后，峰值尖峰消失，稳态 10M×32B RSS 进一步压到 **94.1 B/key**，吞吐零回退。
+- **背景：** 在 1,000 万 key 规模下，`RudisFlatTable` 会切出约 15,000 个独立的 `RawSegment`，每个 `RawSegment` 里的 `entries: Vec<RudisEntry>`（40 B/槽）和 `last_access: Vec<u16>`（2 B/槽）都会被放大 15,000 倍。批量导入压测时，我们观察到峰值 RSS 远高于稳态 `used_memory`。
+- **问题：** 审计 `RawSegment::insert_at` 发现了一个隐蔽的 Rust `Vec` 默认行为：当 `RawSegment` 在 ~896 项分裂成两个 ~448 项的子段时，子段精准调用 `reserve_entries_exact(448)`；紧接着下一次插入触发 `self.entries.push(entry)` 时，`len == capacity == 448`，Rust `Vec` **直接 2× 倍增 `448 → 896`**——瞬间多分配 448 个空 40 字节槽（每段浪费 ~18 KiB，1,000 万 key 下白白多占 **>150 MiB**！）。
+- **修复：** 将 `entries` 和 `last_access` 的 2× 倍增改为 **64 槽有界 `reserve_exact` 步进扩容**（每次仅 ~2.5 KiB，上限 `SEG_CAP + STASH_CAP`），同时把 `trim_step` 空闲回收阈值从 12.5% 收紧到 6.25%。
+- **结果：** 批量导入峰值倍增尖峰彻底消失，1,000 万 × 32 B 稳态 RSS 压至 **94.1 B/key**（`used_memory` **85.3 B/key**），全量导入耗时保持 **4.9 s**、吞吐零回退。
 
 ---
 
@@ -454,11 +463,21 @@ if bytes.len() >= 18
 
 ---
 
-### 双通道复制与 ASM `SELECTDB` 串流教训
+### 两个真实的复制生产 Bug
 
-生产测试还带来两条同样值钱的复制经验：
-- **扛住全量同步期间 60 MB/s 写洪峰（`dual-channel-replication-enabled` / `repl-rdb-channel`）**：在 32 MB `client-output-buffer-limit replica` + 60 MB/s 持续写入下，单连接 `PSYNC` 会把增量写堵在主节点输出缓冲里，连续触发限流断连 13–18 次死活连不上；双通道把 RDB 传输和实时写流拆成两条连接，**首次尝试 ~2.3 s 即成功建链**。
-- **ASM `SELECTDB` 回归（`2249e22`）**：并行分片快照上线当晚，CI 的 `atomic-slot-migration` 立刻报错——因为 `AofImage::start_migration` 复用了同一套分块迭代器，2 字节二进制 `SELECTDB`（`0xFE 0x00`）被直接塞进了 ASM 的文本 RESP `RESTORE` 流！加上 `self.migration.is_none()` 守卫后干净修复。
+#### Bug 1：60 MB/s 写洪峰下，单连接 `PSYNC` 连续断连 13–18 次
+
+- **背景：** 全量同步期间，主节点必须一边发 RDB 快照，一边把期间到达的新写入暂存在主节点的从库输出缓冲里（受 `client-output-buffer-limit replica` 限制），等 RDB 发完再补发增量流。
+- **问题：** 在 32 MB `client-output-buffer-limit replica` + 60 MB/s 持续写入的压测下，RDB 还没传完主节点输出缓冲就爆了，主节点直接踢掉从库；从库重连后重头 `PSYNC`，如此死循环**连续断连 13–18 次**，始终无法建链。
+- **修复：** 实现对齐 Valkey 8 / Redis 8 的双通道复制（`dual-channel-replication-enabled` / `repl-rdb-channel`），由从库单独开一条 TCP 连接专收 RDB 块，主复制连接立刻把实时写入流式推送给从库自身缓冲。
+- **结果：** 在同样的 60 MB/s 写洪峰与 32 MB 限流下，从库**首次尝试约 ~2.3 s 即稳定建链**，0 次输出缓冲踢线。
+
+#### Bug 2：并行快照引发的 ASM `SELECTDB` 串流回归（`2249e22`）
+
+- **背景：** `AofImage`（`src/shard.rs`）是 Rudis 统一的用户态写时复制快照游标，同时服务 `BGSAVE`（二进制 RDB）、主从全量同步（二进制 RDB）以及 Redis 8.4 原子槽迁移（`AofImage::start_migration`，输出文本 RESP `RESTORE` 流）。
+- **问题：** 并行分片全量同步上线当晚，CI 的 `unit/cluster/atomic-slot-migration` 立刻飘红——我们为了保证多 shard 交错分片合法，在每块 RDB 前插入了 2 字节二进制 `SELECTDB`（`0xFE 0x00`），而 ASM 复用了同一套分块迭代器，导致这 2 字节二进制数据被直接塞进了 ASM 的文本 RESP 协议流里，瞬间破坏目标端帧解析。
+- **修复：** 为 `SELECTDB` 写入加上 `self.migration.is_none()` 守卫，确保二进制 RDB 指令只发给 RDB 快照而不进入 RESP 迁移流。
+- **结果：** `unit/cluster/atomic-slot-migration` 立即恢复 100% 通过，也印证了每次重构都跑完 Redis 官方集群 TCL 测试套的价值。
 
 ---
 
@@ -529,11 +548,28 @@ HA CHAOS PASSED: 3/3 failovers, 0 lost writes (775 verified keys), write-ready R
 
 ### 真实 SDK 与 `kind` 实测抓出的 3 个生产 Bug
 
-只靠单测测高可用永远会漏网。下面三个货真价实的生产 Bug，全是在真实外部 SDK 与 Kubernetes 冒烟里浮出水面的：
+只靠单测测高可用永远会漏网。下面三个货真价实的生产 Bug，全是在真实外部 SDK、掉电审计与 Kubernetes 冒烟测试里浮出水面的：
 
-1. **`redis-py 8.1` RESP3 Sentinel 崩溃（`a0dc8f8`）**：首次跑兼容矩阵的 Sentinel 场景时，`redis-py 8.1` 直接报错 `AttributeError: 'list' object has no attribute 'items'`。原因是 `redis-py 8` 默认 RESP3，要求 `SENTINEL MASTERS`/`REPLICAS` 返回 RESP3 `%N` map，而我们原先无论客户端协议版本都吐 RESP2 `*2N` 扁平数组。在 `write_kv_map` 里检查 `CURRENT_CLIENT_RESP3` 后 6 行代码全线修通。
-2. **`nodes.conf` 掉电丢元数据（`src/cluster.rs:997`）**：生产审计发现 `nodes.conf` 先 `std::fs::write(&tmp)` 再 `std::fs::rename`，缺了 `file.sync_all()` 与父目录 `fsync`。ext4/xfs 在 `rename` 后瞬间掉电会产生 0 字节 `nodes.conf`，重启丢失 `currentEpoch` 与槽归属。现已对齐 `aof.rs` 的完整双 `sync_all` 流程。
-3. **Docker `-p 9121:9121` 探针被拒（`8fa36c5`）**：在 `.github/workflows/release.yml` 加上实机 `docker run` + `kind` `helm install` 冒烟后，`curl http://127.0.0.1:9121/healthz` 当场报 `exit 56`（Connection reset by peer）。一查日志，原来 `Dockerfile:67` 默认 `CMD` 写了 `--metrics-bind 127.0.0.1` 而不是 `0.0.0.0`，拦死了所有宿主机转发进来的连接！改完这一个参数，Docker 实机冒烟与 3-Pod `kind` `mode=ha` 切主测试全部一次绿灯。
+#### Bug 1：`redis-py 8.1` RESP3 Sentinel 崩溃（`a0dc8f8`）
+
+- **背景：** Rudis 在服务端内建了 `SENTINEL MASTERS`、`SENTINEL REPLICAS`、`SENTINEL GET-MASTER-ADDR-BY-NAME` 发现接口，让现有 Sentinel 客户端无需独立 Sentinel 进程即可自动切主。
+- **问题：** 首次跑 7-SDK 兼容矩阵的 Sentinel 场景时，`redis-py 8.1` 当场抛出 `AttributeError: 'list' object has no attribute 'items'`。原因是 `redis-py 8` 默认协商 RESP3（`HELLO 3`），要求每条 Sentinel 元数据返回 RESP3 `%N` map，而我们原先无论连接协议版本都吐 RESP2 `*2N` 扁平数组。
+- **修复：** 在 `write_kv_map` 里检查 `CURRENT_CLIENT_RESP3`，对 RESP3 连接吐 `%N` map、对 RESP2 连接吐 `*2N` 数组（仅 6 行代码）。
+- **结果：** `redis-py 8.1` 及全部 7 个 SDK 的 13 项兼容场景全线通过。
+
+#### Bug 2：`nodes.conf` 掉电 0 字节截断风险（`src/cluster.rs:997`）
+
+- **背景：** 在 Redis Cluster 与 Rudis HA 中，`nodes.conf` 持久化保存节点身份、`currentEpoch`、`configEpoch`、主从关系与槽位位图；重启丢文件会导致节点以 epoch 0 回归并忘记拓扑。
+- **问题：** 上线前持久性审计发现，`nodes.conf` 先 `std::fs::write(&tmp)` 再立刻 `std::fs::rename`，既没对临时文件调 `file.sync_all()`，也没对父目录做 `fsync`。在 ext4/xfs 延迟分配下，`rename` 后瞬间掉电会留下 0 字节 `nodes.conf`。
+- **修复：** 对齐 `aof.rs` 的崩溃安全落盘流：写临时文件 → `file.sync_all()` → `std::fs::rename` → `sync_parent_dir()`。
+- **结果：** 集群拓扑持久化获得了与 RDB / AOF 同等级别的掉电一致性保障。
+
+#### Bug 3：Docker `-p 9121:9121` 健康探针被拒（`8fa36c5`）
+
+- **背景：** Rudis 在 `9121` 端口提供 `/healthz`、`/readyz`、`/readyz/master` 与 Prometheus `/metrics`，供 Docker 和 Kubernetes 探活并把流量路由到当前主节点。
+- **问题：** `.github/workflows/release.yml` 首次跑通实机 `docker run -p 6379:6379 -p 9121:9121` 冒烟（`smoke-e2e`）时，`curl http://127.0.0.1:9121/healthz` 直接报 `exit 56`（Connection reset by peer）。排查发现 `Dockerfile:67` 默认 `CMD` 写了 `--metrics-bind 127.0.0.1` 而非 `0.0.0.0`，拦死了所有宿主机转发进容器的探测连接。
+- **修复：** 将 `Dockerfile:67` 默认参数改为 `--metrics-bind 0.0.0.0`。
+- **结果：** 实机 `docker run` 探针校验与 3-Pod `kind` Kubernetes `mode=ha` 强杀主 Pod 自动切主冒烟在 `v0.1.0` 发布前全部一次绿灯。
 
 ---
 
@@ -611,12 +647,30 @@ FT.SEARCH idx:llm_cache "@model:{gpt4o}=>[KNN 1 @embedding $vec]" PARAMS 2 vec <
 
 ---
 
-### 多租户与恶意输入防 OOM 加固
+### 多租户防 OOM 与 Lua 沙箱加固
 
-`v0.1.0` 发布前，生产审计顺手封堵了三个高危 OOM 入口：
-1. **全局 `SCRIPT_CACHE` 设硬上限（`74ff0d9`）**：最多 10,000 条 / 64 MiB，防随机 `EVAL` 无限膨胀；
-2. **Lua VM 硬内存上限（`set_memory_limit`）**：仅靠 `lua-time-limit` 挡不住 200 ms 内狂拼几 GB 字符串的脚本，加内存上限后直接返回干净报错而不触发内核 OOM Killer；
-3. **`FT.SEARCH` KNN 解析期限幅（`e2e_commands.rs`）**：Fuzzing 抓出 `KNN 9223372036854775807` 试图超大分配，已在解析期严格限幅。
+在 `v0.1.0` 发布前后，生产安全审计与 Fuzzing 陆续封堵了三个高危多租户风险点：
+
+#### Bug 1：全局 `SCRIPT_CACHE` 无界膨胀（`74ff0d9`）
+
+- **背景：** Rudis 按 SHA-1 在进程级 `SCRIPT_CACHE` 中缓存 `EVAL` 脚本源码，避免后续 `EVALSHA` 重复传输。
+- **问题：** 如果业务代码误把动态 ID 直接拼进 `EVAL` 源码（而非走 `ARGV`），会不断生成上百万个不同 SHA-1，导致 `SCRIPT_CACHE` 无限膨胀直至触发 OOM。
+- **修复：** 为 `SCRIPT_CACHE` 加上 **10,000 条 / 64 MiB** 的 FIFO 硬上限。
+- **结果：** 异常动态 `EVAL` 流量被死死锁在 64 MiB 以内，热点 `EVALSHA` 脚本依然常驻缓存。
+
+#### Bug 2：Lua 暴走分配与沙箱逃逸缺口（`src/scripting.rs`）
+
+- **背景：** `EVAL` 和 `FCALL` 通过 `mlua` 内嵌 Lua 5.4；早期用 `Lua::new()`（`StdLib::ALL_SAFE`）建 VM，只清掉了 `dofile`、`loadfile`、`print` 和 `os.*`（留 `os.clock`）。
+- **问题：** 存在两处隐患：① 仅靠 `lua-time-limit` 挡不住 200 ms 内狂拼几 GB 字符串的脚本；② `StdLib::ALL_SAFE` 仍暴露了 `io`（`io.open`/`io.popen`）、`package`（`package.loadlib`/`require`）以及接受二进制字节码的原生 `load()`。
+- **修复：** 改用 `new_sandboxed_lua()` 调用 `Lua::new_with(TABLE | STRING | UTF8 | MATH | COROUTINE | OS)` 从根源**不加载** `IO`、`PACKAGE`、`DEBUG` 到 C Lua 状态机；包装 `load` 强制纯文本 `"t"` 模式拦截字节码；并加上 256 MiB 硬堆上限 `set_memory_limit`。
+- **结果：** 失控脚本直接返回干净的 Lua OOM 报错而不触发内核 OOM Killer；`test_lua_sandbox_blocks_unsafe_globals_and_bytecode_e2e` 验证 `EVAL` 与 `FCALL` 均彻底封堵 `io`、`package`、`require`、`debug`、`os.execute`、二进制 `load` 及 `_G` 篡改。
+
+#### Bug 3：Fuzzing 抓出的 `FT.SEARCH KNN 9223372036854775807` OOM（`e2e_commands.rs`）
+
+- **背景：** `FT.SEARCH` 解析 `[KNN <K> @vec $param]` 后会按 `K` 预分配 Top-K 结果堆。
+- **问题：** Fuzzing 构造出 `KNN 9223372036854775807`（`i64::MAX`），直接触发超大堆分配崩溃。
+- **修复：** 在解析期、任何分配发生前对 `K` 施加严格上限。
+- **结果：** 恶意或畸形 `KNN` 查询在入口即返回标准 RESP 错误，零多余内存分配。
 
 ---
 
