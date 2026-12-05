@@ -63,16 +63,10 @@ pub fn run_sanity_checks_with_paths(
 ) -> SystemSanityReport {
     let mut warnings = Vec::new();
 
-    // 1. Check overcommit_memory (should be 1)
+    // 1. overcommit_memory is reported but not warned about: Redis wants 1
+    // because a background save forks, and rudis never forks (snapshots are
+    // copy-on-write shard images).
     let overcommit_memory = read_sysfs_int(overcommit_path).map(|v| v as i32);
-    if let Some(val) = overcommit_memory
-        && val != 1
-    {
-        warnings.push(format!(
-            "WARNING: /proc/sys/vm/overcommit_memory is set to {}. Redis/Rudis background saves may fail under low memory conditions. Fix: 'sysctl vm.overcommit_memory=1'",
-            val
-        ));
-    }
 
     // 2. Check somaxconn (should be >= 512, ideally >= 2048)
     let somaxconn = read_sysfs_int(somaxconn_path).map(|v| v as usize);
@@ -199,11 +193,12 @@ mod tests {
         );
 
         assert!(!report.is_optimal());
-        assert_eq!(report.warnings.len(), 4);
-        assert!(report.warnings[0].contains("overcommit_memory"));
-        assert!(report.warnings[1].contains("somaxconn"));
-        assert!(report.warnings[2].contains("Max open files"));
-        assert!(report.warnings[3].contains("Transparent Huge Pages"));
+        assert_eq!(report.overcommit_memory, Some(0));
+        // rudis never forks, so overcommit_memory 0 is not a warning.
+        assert_eq!(report.warnings.len(), 3);
+        assert!(report.warnings[0].contains("somaxconn"));
+        assert!(report.warnings[1].contains("Max open files"));
+        assert!(report.warnings[2].contains("Transparent Huge Pages"));
 
         let _ = fs::remove_dir_all(dir);
     }

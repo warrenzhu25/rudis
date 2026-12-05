@@ -931,7 +931,7 @@ check.
 
 | Check | Warns when | Why it matters |
 | :--- | :--- | :--- |
-| Memory overcommit | not set to 1 | Background saves (which fork) may fail. |
+| Memory overcommit | (reported, never warned) | Redis forks for background saves; rudis never forks. |
 | Listen backlog (`somaxconn`) | below 512 | Bursts of new connections may be refused. |
 | Open file limit | soft limit below 10,000 | Each client needs a file descriptor. |
 | Transparent Huge Pages | system default is "always" | Latency spikes; Rudis already disabled them for itself (§3.2), so this is about other processes and the system default. |
