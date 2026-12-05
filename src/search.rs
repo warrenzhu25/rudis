@@ -536,6 +536,10 @@ pub struct InvertedIndex {
     pub inverted: HashMap<String, Vec<Posting>>,
     // numeric field -> balanced RangeTree
     pub numeric_trees: HashMap<String, RangeTree>,
+    // tag field -> tag value -> sorted Vec<DocId> for O(matches) TAG filtering
+    pub tag_index: HashMap<String, HashMap<String, Vec<DocId>>>,
+    // vector alias -> count of docs with >1 vector chunks (avoids O(N) scan per KNN query)
+    pub multi_chunk_counts: HashMap<String, usize>,
     // key -> dense DocId
     pub key_to_id: HashMap<Bytes, DocId>,
     // doc_id -> metadata
@@ -859,6 +863,8 @@ impl InvertedIndex {
             schema: Some(schema),
             inverted: HashMap::new(),
             numeric_trees: HashMap::new(),
+            tag_index: HashMap::new(),
+            multi_chunk_counts: HashMap::new(),
             key_to_id: HashMap::new(),
             id_to_meta: HashMap::new(),
             vector_indices,
@@ -910,6 +916,7 @@ impl InvertedIndex {
                     }
                     None => failed = true,
                 }
+                continue;
             }
             str_fields.insert(fname, String::from_utf8_lossy(v).to_string());
         }
@@ -982,21 +989,28 @@ impl InvertedIndex {
             match candidate {
                 None => {}
                 Some(Some(v)) if *dim == 0 || v.len() == *dim => {
-                    let mut chunks = vec![v.clone()];
-                    let mut chunk_idx = 1usize;
-                    while let Some(extra) = provided
-                        .get(&format!("{}#{}", sf.alias, chunk_idx))
-                        .or_else(|| provided.get(&format!("{}#{}", sf.identifier, chunk_idx)))
-                    {
-                        if *dim != 0 && extra.len() != *dim {
-                            self.indexing_failures += 1;
-                            return;
+                    if provided.len() > 1 {
+                        let mut chunks = Vec::new();
+                        let mut chunk_idx = 1usize;
+                        while let Some(extra) = provided
+                            .get(&format!("{}#{}", sf.alias, chunk_idx))
+                            .or_else(|| provided.get(&format!("{}#{}", sf.identifier, chunk_idx)))
+                        {
+                            if *dim != 0 && extra.len() != *dim {
+                                self.indexing_failures += 1;
+                                return;
+                            }
+                            if chunks.is_empty() {
+                                chunks.push(v.clone());
+                            }
+                            chunks.push(extra.clone());
+                            chunk_idx += 1;
                         }
-                        chunks.push(extra.clone());
-                        chunk_idx += 1;
+                        if chunks.len() > 1 {
+                            multi_vector_fields.insert(sf.alias.clone(), chunks);
+                        }
                     }
                     vector_fields.insert(sf.alias.clone(), v);
-                    multi_vector_fields.insert(sf.alias.clone(), chunks);
                 }
                 Some(_) => {
                     self.indexing_failures += 1;
@@ -1091,11 +1105,30 @@ impl InvertedIndex {
             }
         }
 
+        for (field_name, chunks) in &multi_vector_fields {
+            if chunks.len() > 1 {
+                *self
+                    .multi_chunk_counts
+                    .entry(field_name.clone())
+                    .or_default() += 1;
+            }
+        }
+
         for (field_name, &num_val) in &numeric_fields {
             self.numeric_trees
                 .entry(field_name.clone())
                 .or_default()
                 .add(doc_id, num_val);
+        }
+
+        for (field_name, tags) in &tag_fields {
+            let field_map = self.tag_index.entry(field_name.clone()).or_default();
+            for tag in tags {
+                let list = field_map.entry(tag.clone()).or_default();
+                if let Err(pos) = list.binary_search(&doc_id) {
+                    list.insert(pos, doc_id);
+                }
+            }
         }
 
         let doc_meta = DocMeta {
@@ -1147,6 +1180,36 @@ impl InvertedIndex {
                 }
             }
 
+            // O(log M) removal directed by the document's tag fields
+            for (field_name, tags) in &meta.tag_fields {
+                if let Some(field_map) = self.tag_index.get_mut(field_name) {
+                    for tag in tags {
+                        if let Some(list) = field_map.get_mut(tag) {
+                            if let Ok(pos) = list.binary_search(&doc_id) {
+                                list.remove(pos);
+                            }
+                            if list.is_empty() {
+                                field_map.remove(tag);
+                            }
+                        }
+                    }
+                    if field_map.is_empty() {
+                        self.tag_index.remove(field_name);
+                    }
+                }
+            }
+
+            for (field_name, chunks) in &meta.multi_vector_fields {
+                if chunks.len() > 1
+                    && let Some(cnt) = self.multi_chunk_counts.get_mut(field_name)
+                {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        self.multi_chunk_counts.remove(field_name);
+                    }
+                }
+            }
+
             // Remove from vector indices (including any extra chunk vectors)
             for field_name in meta.vector_fields.keys() {
                 if let Some(hnsw) = self.vector_indices.get_mut(field_name) {
@@ -1162,24 +1225,36 @@ impl InvertedIndex {
         }
     }
 
-    pub fn bm25_score(&self, term: &str, posting: &Posting, doc_len: usize) -> f64 {
-        let n = self.inverted.get(term).map(|v| v.len()).unwrap_or(0);
-        if n == 0 || self.total_docs == 0 {
+    #[inline]
+    pub fn bm25_term_idf(&self, doc_freq: usize) -> f64 {
+        if doc_freq == 0 || self.total_docs == 0 {
             return 0.0;
         }
         let total_docs = self.total_docs as f64;
-        let idf = ((total_docs - n as f64 + 0.5) / (n as f64 + 0.5) + 1.0).ln();
+        let idf = ((total_docs - doc_freq as f64 + 0.5) / (doc_freq as f64 + 0.5) + 1.0).ln();
+        if idf <= 0.0 { 0.0001 } else { idf }
+    }
+
+    #[inline(always)]
+    pub fn bm25_score_with_idf(idf: f64, inv_avgdl: f64, term_freq: u32, doc_len: usize) -> f64 {
         if idf <= 0.0 {
-            return 0.0001;
+            return 0.0;
         }
-
-        let k1 = 1.2;
-        let b = 0.75;
-        let avgdl = self.avg_doc_len().max(1.0);
-        let freq = posting.term_freq as f64;
-        let tf = (freq * (k1 + 1.0)) / (freq + k1 * (1.0 - b + b * (doc_len as f64 / avgdl)));
-
+        const K1: f64 = 1.2;
+        const B: f64 = 0.75;
+        let freq = term_freq as f64;
+        let tf = (freq * (K1 + 1.0)) / (freq + K1 * (1.0 - B + B * (doc_len as f64 * inv_avgdl)));
         idf * tf
+    }
+
+    pub fn bm25_score(&self, term: &str, posting: &Posting, doc_len: usize) -> f64 {
+        let n = self.inverted.get(term).map(|v| v.len()).unwrap_or(0);
+        let idf = self.bm25_term_idf(n);
+        if idf <= 0.0 {
+            return 0.0;
+        }
+        let inv_avgdl = 1.0 / self.avg_doc_len().max(1.0);
+        Self::bm25_score_with_idf(idf, inv_avgdl, posting.term_freq, doc_len)
     }
 }
 
@@ -1937,24 +2012,40 @@ fn evaluate_ast(
             map
         }
         QueryAst::Term(t) => {
-            let mut map = HashMap::new();
             if let Some(postings) = index.inverted.get(t) {
+                let mut map = HashMap::with_capacity(postings.len());
+                let idf = index.bm25_term_idf(postings.len());
+                let inv_avgdl = 1.0 / index.avg_doc_len().max(1.0);
                 for p in postings {
                     if let Some(doc) = index.id_to_meta.get(&p.doc_id) {
-                        let score = index.bm25_score(t, p, doc.doc_len);
+                        let score = InvertedIndex::bm25_score_with_idf(
+                            idf,
+                            inv_avgdl,
+                            p.term_freq,
+                            doc.doc_len,
+                        );
                         map.insert(p.doc_id, score);
                     }
                 }
+                map
+            } else {
+                HashMap::new()
             }
-            map
         }
         QueryAst::Prefix(pfx) => {
             let mut map = HashMap::new();
+            let inv_avgdl = 1.0 / index.avg_doc_len().max(1.0);
             for (term, postings) in &index.inverted {
                 if term.starts_with(pfx) {
+                    let idf = index.bm25_term_idf(postings.len());
                     for p in postings {
                         if let Some(doc) = index.id_to_meta.get(&p.doc_id) {
-                            let score = index.bm25_score(term, p, doc.doc_len);
+                            let score = InvertedIndex::bm25_score_with_idf(
+                                idf,
+                                inv_avgdl,
+                                p.term_freq,
+                                doc.doc_len,
+                            );
                             *map.entry(p.doc_id).or_default() += score;
                         }
                     }
@@ -1963,16 +2054,25 @@ fn evaluate_ast(
             map
         }
         QueryAst::Exact(exact_term) => {
-            let mut map = HashMap::new();
             if let Some(postings) = index.inverted.get(exact_term) {
+                let mut map = HashMap::with_capacity(postings.len());
+                let idf = index.bm25_term_idf(postings.len());
+                let inv_avgdl = 1.0 / index.avg_doc_len().max(1.0);
                 for p in postings {
                     if let Some(doc) = index.id_to_meta.get(&p.doc_id) {
-                        let score = index.bm25_score(exact_term, p, doc.doc_len);
+                        let score = InvertedIndex::bm25_score_with_idf(
+                            idf,
+                            inv_avgdl,
+                            p.term_freq,
+                            doc.doc_len,
+                        );
                         map.insert(p.doc_id, score);
                     }
                 }
+                map
+            } else {
+                HashMap::new()
             }
-            map
         }
         QueryAst::FieldScope { field, inner } => {
             let sub_scores = evaluate_ast(index, inner, opts);
@@ -2014,15 +2114,18 @@ fn evaluate_ast(
         }
         QueryAst::TagFilter { field, tags } => {
             let mut map = HashMap::new();
-            for (&doc_id, doc) in &index.id_to_meta {
-                let tags_opt = doc
-                    .tag_fields
-                    .get(field)
-                    .or_else(|| field.strip_prefix("$.").and_then(|f| doc.tag_fields.get(f)));
-                if let Some(doc_tags) = tags_opt {
-                    let matched = tags.iter().any(|t| doc_tags.contains(t));
-                    if matched {
-                        map.insert(doc_id, 1.0);
+            let field_map = index.tag_index.get(field).or_else(|| {
+                field
+                    .strip_prefix("$.")
+                    .and_then(|f| index.tag_index.get(f))
+            });
+            if let Some(fm) = field_map {
+                for t in tags {
+                    if let Some(doc_ids) = fm.get(t) {
+                        map.reserve(doc_ids.len());
+                        for &doc_id in doc_ids {
+                            map.insert(doc_id, 1.0);
+                        }
                     }
                 }
             }
@@ -2065,6 +2168,64 @@ fn evaluate_ast(
                     return HashMap::new();
                 }
                 return eval_vec(Some(&filter));
+            }
+            // Fast path: when all clauses are Term/Exact, start from the smallest posting list
+            // and intersect subsequent posting lists directly without allocating intermediate maps.
+            if sub_asts
+                .iter()
+                .all(|s| matches!(s, QueryAst::Term(_) | QueryAst::Exact(_)))
+            {
+                let mut lists: Vec<&[Posting]> = Vec::with_capacity(sub_asts.len());
+                for s in sub_asts {
+                    let term = match s {
+                        QueryAst::Term(t) | QueryAst::Exact(t) => t,
+                        _ => unreachable!(),
+                    };
+                    match index.inverted.get(term) {
+                        Some(p) if !p.is_empty() => lists.push(p.as_slice()),
+                        _ => return HashMap::new(),
+                    }
+                }
+                lists.sort_unstable_by_key(|l| l.len());
+                let inv_avgdl = 1.0 / index.avg_doc_len().max(1.0);
+                let first = lists[0];
+                let idf0 = index.bm25_term_idf(first.len());
+                let mut current = HashMap::with_capacity(first.len());
+                for p in first {
+                    if let Some(doc) = index.id_to_meta.get(&p.doc_id) {
+                        current.insert(
+                            p.doc_id,
+                            InvertedIndex::bm25_score_with_idf(
+                                idf0,
+                                inv_avgdl,
+                                p.term_freq,
+                                doc.doc_len,
+                            ),
+                        );
+                    }
+                }
+                for postings in &lists[1..] {
+                    if current.is_empty() {
+                        break;
+                    }
+                    let idf = index.bm25_term_idf(postings.len());
+                    let mut next = HashMap::with_capacity(current.len().min(postings.len()));
+                    for p in *postings {
+                        if let Some(&prev_score) = current.get(&p.doc_id)
+                            && let Some(doc) = index.id_to_meta.get(&p.doc_id)
+                        {
+                            let s = InvertedIndex::bm25_score_with_idf(
+                                idf,
+                                inv_avgdl,
+                                p.term_freq,
+                                doc.doc_len,
+                            );
+                            next.insert(p.doc_id, prev_score + s);
+                        }
+                    }
+                    current = next;
+                }
+                return current;
             }
             let mut current = evaluate_ast(index, &sub_asts[0], opts);
             for sub in &sub_asts[1..] {
@@ -2285,11 +2446,7 @@ fn knn_search(
         })
         .unwrap_or(crate::vector::VectorMetric::Cosine);
 
-    let has_multi_chunks = index.id_to_meta.values().any(|m| {
-        m.multi_vector_fields
-            .get(alias)
-            .is_some_and(|c| c.len() > 1)
-    });
+    let has_multi_chunks = index.multi_chunk_counts.get(alias).copied().unwrap_or(0) > 0;
     let k_fetch = if has_multi_chunks {
         k.saturating_mul(4).max(k)
     } else {
@@ -2488,18 +2645,24 @@ pub fn execute_search(
             .unwrap_or(f32::INFINITY)
     };
 
-    // 2. Sort results
+    // 2. Sort results (use O(N) partial selection when LIMIT is much smaller than matches)
     let mut scored_docs: Vec<(DocId, f64)> = candidate_scores.into_iter().collect();
+    let need = opts.offset.saturating_add(opts.limit);
 
     if sort_by_knn {
-        scored_docs.sort_by(|a, b| {
+        let cmp = |a: &(DocId, f64), b: &(DocId, f64)| {
             let ord = dist_of(&a.0)
                 .partial_cmp(&dist_of(&b.0))
                 .unwrap_or(std::cmp::Ordering::Equal);
             if knn_asc { ord } else { ord.reverse() }
-        });
+        };
+        if need > 0 && need < scored_docs.len() {
+            scored_docs.select_nth_unstable_by(need, cmp);
+            scored_docs.truncate(need);
+        }
+        scored_docs.sort_by(cmp);
     } else if let Some((sort_field, asc)) = &opts.sortby {
-        scored_docs.sort_by(|a, b| {
+        let cmp = |a: &(DocId, f64), b: &(DocId, f64)| {
             let doc_a = index.id_to_meta.get(&a.0);
             let doc_b = index.id_to_meta.get(&b.0);
             let val_a = doc_a
@@ -2529,10 +2692,22 @@ pub fn execute_search(
                     .partial_cmp(&val_a)
                     .unwrap_or(std::cmp::Ordering::Equal)
             }
-        });
+        };
+        if need > 0 && need < scored_docs.len() {
+            scored_docs.select_nth_unstable_by(need, cmp);
+            scored_docs.truncate(need);
+        }
+        scored_docs.sort_by(cmp);
     } else {
         // Default sort by BM25 relevance score descending
-        scored_docs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let cmp = |a: &(DocId, f64), b: &(DocId, f64)| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+        };
+        if need > 0 && need < scored_docs.len() {
+            scored_docs.select_nth_unstable_by(need, cmp);
+            scored_docs.truncate(need);
+        }
+        scored_docs.sort_by(cmp);
     }
 
     // 3. Paginate
