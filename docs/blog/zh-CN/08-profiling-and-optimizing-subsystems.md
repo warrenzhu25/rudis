@@ -6,7 +6,7 @@
 
 只跑 `SET` 和 `GET` 的基准测试会掩盖一半真实数据库的性能短板。在 `v0.1.0` 发布后，我们对 Rudis 支持的**所有剩余核心子系统**做了一次全面体检——涵盖 RDB 快照（含 8 进程单机 Valkey）、AOF 持久化、Pub/Sub 与分片 Pub/Sub、RediSearch 与 HNSW 向量检索、Lua 脚本、Streams、JSON、概率结构、阻塞 `BLPOP` 以及 ACL / TLS 1.3——统一在 8 物理核（`[8-15]` 服务端、`[0-7]` 客户端）上正面对比 **Valkey 8.1.9** 与 **Dragonfly v1.39.0**。
 
-凡是落后的地方，我们绝不靠猜：直接上 `perf record -e task-clock:u` 抓热点符号、定位根因、外科手术式修复，再跑同轮 A/B 复测。三轮集中 Profile 优化下来，原本落后的 **Pub/Sub** 与 **RediSearch / HNSW** 直接拿到 **2.1×–8.9×** 提速，反超两位竞品。
+凡是落后的地方，我们绝不靠猜：直接上 `perf record -e task-clock:u` 抓热点符号、定位根因、外科手术式修复，再跑同轮 A/B 复测。四轮集中 Profile 与架构优化下来，原本落后的 **Pub/Sub** 与 **RediSearch / HNSW** 直接拿到 **2.1×–19.6×** 提速，在全部扇出与检索场景反超两位竞品。
 
 ---
 
@@ -76,6 +76,26 @@
 
 ---
 
+## 第四轮：消除全局 `SEARCH_INDICES` 锁与双写（写入提速 14.0×，四项查询全面反超 Dragonfly）
+
+- **背景：** 第三轮后 Rudis 已在 BM25 与 `TAG+KNN` 领先 Dragonfly，但 20K 文档 HNSW+TEXT+TAG 写入仍只有 **1,491 docs/s**（13.42 s vs Dragonfly 0.56 s），且单文档内存高达 **8,479 B/doc**（181.6 MB PSS vs Dragonfly 109.5 MB）。
+- **问题：** 审计 `src/connection/cmd_meta.rs`、`src/connection/local_command/json.rs` 与 `src/shard.rs::init_search_index` 后抓出了历史遗留的「双写」元凶：每个 `ShardDb` **早已**在本地无锁维护各自的 `search_indices`，`Router::ft_search` 也早已向各分片 scatter-gather——但每次 `HSET`、`JSON.SET`、`DEL` 与 `FT.CREATE` 回填仍同时调用全局 `SEARCH_INDICES` 的 `RwLock<InvertedIndex>`（`index_document_hook` / `delete_document_hook`），导致 8 核写入串行争抢一把全局写锁，还在内存里白白构建了一份 2 万节点的全局 HNSW 副本（约 63 MB 死内存，同时污染 L3 缓存与 TLB）。
+- **修复：**
+  1. 新增 `SearchIndexStats` 与 `ShardMessage::SearchInfo` / `Router::ft_info`（跨分片汇总统计）以及 `ShardMessage::SearchAddDoc` / `Router::ft_add`（按 `doc_id` 路由到所属分片），使读写命令彻底不再依赖全局文档副本。
+  2. 移除 `reindex_hash_for_search`、JSON 写路径、`DEL`/`UNLINK` 及 `init_search_index` 中所有全局 `index_document_hook` / `delete_document_hook` / `global_idx.write()` 双写，`SEARCH_INDICES` 仅保留轻量级 schema 注册表职责。
+- **结果（[`docs/benchmarks/search_hnsw.md`](../../benchmarks/search_hnsw.md)）：**
+
+| Search / HNSW 场景（20K × 128D，8 核） | Rudis 基线 | Rudis 第三轮 | **Rudis 第四轮** | 总提升 | Dragonfly v1.39 |
+|---|---:|---:|---:|---:|---:|
+| **写入建索引（20K HNSW+TEXT+TAG）** | 1,062 docs/s | 1,491 docs/s | **20,831 docs/s (0.96 s)** | **19.62×** | 35,880 docs/s (0.56 s) |
+| **内存占用** | 12,124 B/doc | 8,479 B/doc | **4,791 B/doc (111.4 MB)** | **−60.5%** | 2,930 B/doc (109.5 MB) |
+| **Pure HNSW KNN-10** | 2,779 QPS | 11,426 QPS | **19,742 QPS (99.3% Recall)** | **7.10×** | 17,517 QPS (74.5% Recall) |
+| **TAG Pre-Filter KNN-10** | 1,217 QPS | 7,700 QPS | **11,585 QPS** | **9.52×** | 4,795 QPS |
+| **Full-Text BM25** | 2,083 QPS | 18,464 QPS | **21,769 QPS** | **10.45×** | 16,206 QPS |
+| **Text Pre-Filter KNN-10** | 1,378 QPS | 11,735 QPS | **15,647 QPS** | **11.35×** | 13,384 QPS |
+
+---
+
 ## 安全加固彩蛋：堵死 Lua 沙箱逃逸口（`0f0d483`）
 
 - **背景：** 顺手审计 `src/scripting.rs` 时发现，`ScriptVm::new()` 用的是 `mlua::Lua::new()`（`StdLib::ALL_SAFE`）。
@@ -87,4 +107,4 @@
 
 ## 小结
 
-这轮优化再次印证了一条朴素的工程铁律：**跑真实全量基准 → `perf` 定位头号符号 → 精准修复 → 同轮 A/B 复测**。消灭逐条跨核 `flume` 往返让 Pub/Sub 飙升 **3.5×**；预计算 `inv_norm` 并用稠密数组 + foldhash 替换 `HashSet` 与 SipHash 让 Search/HNSW 飙升 **4×–8.9×**。下一阶段最明确的架构红利，是将 `SEARCH_INDICES` 的全局 `RwLock<InvertedIndex>` 分片到每个 shard，解锁 8 核并行 HNSW 写入建索引。
+这轮优化再次印证了一条朴素的工程铁律：**跑真实全量基准 → `perf` 定位头号符号 → 精准修复 → 同轮 A/B 复测**。消灭逐条跨核 `flume` 往返让 Pub/Sub 飙升 **3.5×**；预计算 `inv_norm`、稠密数组 + foldhash 替换 `HashSet` 与 SipHash，再加上移除全局 `SEARCH_INDICES` 锁与双写，让 Search/HNSW 拿到 **7.1×–19.6×** 跨越式提升——全部 4 项查询指标全面反超 Dragonfly v1.39，总内存几乎持平（111.4 vs 109.5 MB），Recall@10 高达 **99.3% vs 74.5%**。
