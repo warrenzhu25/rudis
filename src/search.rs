@@ -541,9 +541,11 @@ pub struct InvertedIndex {
     // vector alias -> count of docs with >1 vector chunks (avoids O(N) scan per KNN query)
     pub multi_chunk_counts: HashMap<String, usize>,
     // key -> dense DocId
-    pub key_to_id: HashMap<Bytes, DocId>,
+    pub key_to_id: hashbrown::HashMap<Bytes, DocId>,
     // doc_id -> metadata
-    pub id_to_meta: HashMap<DocId, DocMeta>,
+    pub id_to_meta: hashbrown::HashMap<DocId, DocMeta>,
+    // Dense array indexed by DocId -> doc_len + 1 (0 means deleted/absent) for O(1) BM25 scoring
+    pub doc_lens: Vec<u32>,
     // vector field -> FLAT or HNSW vector index
     pub vector_indices: HashMap<String, crate::vector::VectorFieldIndex>,
     pub next_doc_id: DocId,
@@ -865,8 +867,9 @@ impl InvertedIndex {
             numeric_trees: HashMap::new(),
             tag_index: HashMap::new(),
             multi_chunk_counts: HashMap::new(),
-            key_to_id: HashMap::new(),
-            id_to_meta: HashMap::new(),
+            key_to_id: hashbrown::HashMap::new(),
+            id_to_meta: hashbrown::HashMap::new(),
+            doc_lens: Vec::new(),
             vector_indices,
             next_doc_id: 1,
             free_ids: Vec::new(),
@@ -938,6 +941,12 @@ impl InvertedIndex {
     #[inline(always)]
     pub fn key_of(&self, doc_id: DocId) -> Option<&Bytes> {
         self.id_to_meta.get(&doc_id).map(|m| &m.key)
+    }
+
+    #[inline(always)]
+    pub fn doc_len_of(&self, doc_id: DocId) -> Option<usize> {
+        let v = *self.doc_lens.get(doc_id as usize)?;
+        if v == 0 { None } else { Some((v - 1) as usize) }
     }
 
     pub fn avg_doc_len(&self) -> f64 {
@@ -1144,6 +1153,11 @@ impl InvertedIndex {
 
         self.key_to_id.insert(key_bytes, doc_id);
         self.id_to_meta.insert(doc_id, doc_meta);
+        let idx_u = doc_id as usize;
+        if idx_u >= self.doc_lens.len() {
+            self.doc_lens.resize(idx_u + 1, 0);
+        }
+        self.doc_lens[idx_u] = (doc_len as u32).saturating_add(1);
         self.total_docs += 1;
         self.total_terms += doc_len;
     }
@@ -1156,6 +1170,9 @@ impl InvertedIndex {
         };
 
         if let Some(meta) = self.id_to_meta.remove(&doc_id) {
+            if let Some(slot) = self.doc_lens.get_mut(doc_id as usize) {
+                *slot = 0;
+            }
             self.total_docs = self.total_docs.saturating_sub(1);
             self.total_terms = self.total_terms.saturating_sub(meta.doc_len);
             self.free_ids.push(doc_id);
@@ -1998,14 +2015,13 @@ impl Default for SearchOptions {
     }
 }
 
-fn evaluate_ast(
-    index: &InvertedIndex,
-    ast: &QueryAst,
-    opts: &SearchOptions,
-) -> HashMap<DocId, f64> {
+/// Fast non-cryptographic `DocId -> score` map (foldhash via `hashbrown`) for query evaluation.
+type DocScoreMap = hashbrown::HashMap<DocId, f64>;
+
+fn evaluate_ast(index: &InvertedIndex, ast: &QueryAst, opts: &SearchOptions) -> DocScoreMap {
     match ast {
         QueryAst::MatchAll => {
-            let mut map = HashMap::with_capacity(index.id_to_meta.len());
+            let mut map = DocScoreMap::with_capacity(index.id_to_meta.len());
             for &doc_id in index.id_to_meta.keys() {
                 map.insert(doc_id, 1.0);
             }
@@ -2013,38 +2029,38 @@ fn evaluate_ast(
         }
         QueryAst::Term(t) => {
             if let Some(postings) = index.inverted.get(t) {
-                let mut map = HashMap::with_capacity(postings.len());
+                let mut map = DocScoreMap::with_capacity(postings.len());
                 let idf = index.bm25_term_idf(postings.len());
                 let inv_avgdl = 1.0 / index.avg_doc_len().max(1.0);
                 for p in postings {
-                    if let Some(doc) = index.id_to_meta.get(&p.doc_id) {
+                    if let Some(doc_len) = index.doc_len_of(p.doc_id) {
                         let score = InvertedIndex::bm25_score_with_idf(
                             idf,
                             inv_avgdl,
                             p.term_freq,
-                            doc.doc_len,
+                            doc_len,
                         );
                         map.insert(p.doc_id, score);
                     }
                 }
                 map
             } else {
-                HashMap::new()
+                DocScoreMap::new()
             }
         }
         QueryAst::Prefix(pfx) => {
-            let mut map = HashMap::new();
+            let mut map = DocScoreMap::new();
             let inv_avgdl = 1.0 / index.avg_doc_len().max(1.0);
             for (term, postings) in &index.inverted {
                 if term.starts_with(pfx) {
                     let idf = index.bm25_term_idf(postings.len());
                     for p in postings {
-                        if let Some(doc) = index.id_to_meta.get(&p.doc_id) {
+                        if let Some(doc_len) = index.doc_len_of(p.doc_id) {
                             let score = InvertedIndex::bm25_score_with_idf(
                                 idf,
                                 inv_avgdl,
                                 p.term_freq,
-                                doc.doc_len,
+                                doc_len,
                             );
                             *map.entry(p.doc_id).or_default() += score;
                         }
@@ -2055,42 +2071,38 @@ fn evaluate_ast(
         }
         QueryAst::Exact(exact_term) => {
             if let Some(postings) = index.inverted.get(exact_term) {
-                let mut map = HashMap::with_capacity(postings.len());
+                let mut map = DocScoreMap::with_capacity(postings.len());
                 let idf = index.bm25_term_idf(postings.len());
                 let inv_avgdl = 1.0 / index.avg_doc_len().max(1.0);
                 for p in postings {
-                    if let Some(doc) = index.id_to_meta.get(&p.doc_id) {
+                    if let Some(doc_len) = index.doc_len_of(p.doc_id) {
                         let score = InvertedIndex::bm25_score_with_idf(
                             idf,
                             inv_avgdl,
                             p.term_freq,
-                            doc.doc_len,
+                            doc_len,
                         );
                         map.insert(p.doc_id, score);
                     }
                 }
                 map
             } else {
-                HashMap::new()
+                DocScoreMap::new()
             }
         }
         QueryAst::FieldScope { field, inner } => {
-            let sub_scores = evaluate_ast(index, inner, opts);
-            let mut map = HashMap::new();
-            for (doc_id, score) in sub_scores {
-                if let Some(doc) = index.id_to_meta.get(&doc_id)
-                    && (doc.fields.contains_key(field)
-                        || field
-                            .strip_prefix("$.")
-                            .is_some_and(|f| doc.fields.contains_key(f)))
-                {
-                    map.insert(doc_id, score);
-                }
-            }
-            map
+            let mut sub_scores = evaluate_ast(index, inner, opts);
+            let stripped = field.strip_prefix("$.");
+            sub_scores.retain(|&doc_id, _| {
+                index.id_to_meta.get(&doc_id).is_some_and(|doc| {
+                    doc.fields.contains_key(field)
+                        || stripped.is_some_and(|f| doc.fields.contains_key(f))
+                })
+            });
+            sub_scores
         }
         QueryAst::NumericRange { field, min, max } => {
-            let mut map = HashMap::new();
+            let mut map = DocScoreMap::new();
             if let Some(tree) = get_numeric_tree(index, field) {
                 for doc_id in tree.range(*min, *max) {
                     map.insert(doc_id, 1.0);
@@ -2113,7 +2125,7 @@ fn evaluate_ast(
             map
         }
         QueryAst::TagFilter { field, tags } => {
-            let mut map = HashMap::new();
+            let mut map = DocScoreMap::new();
             let field_map = index.tag_index.get(field).or_else(|| {
                 field
                     .strip_prefix("$.")
@@ -2133,7 +2145,7 @@ fn evaluate_ast(
         }
         QueryAst::And(sub_asts) => {
             if sub_asts.is_empty() {
-                return HashMap::new();
+                return DocScoreMap::new();
             }
             // Hybrid query: evaluate the non-vector filter first and restrict the KNN /
             // VECTOR_RANGE search to it (pre-filtering).
@@ -2146,12 +2158,12 @@ fn evaluate_ast(
                     .filter(|(i, s)| *i != vec_pos && !matches!(s, QueryAst::MatchAll))
                     .map(|(_, s)| s)
                     .collect();
-                let eval_vec = |f: Option<&HashMap<DocId, f64>>| match &sub_asts[vec_pos] {
+                let eval_vec = |f: Option<&DocScoreMap>| match &sub_asts[vec_pos] {
                     QueryAst::KnnVector { .. } => knn_search(index, &sub_asts[vec_pos], opts, f),
                     QueryAst::VectorRange { .. } => {
                         vector_range_search(index, &sub_asts[vec_pos], opts, f)
                     }
-                    _ => HashMap::new(),
+                    _ => DocScoreMap::new(),
                 };
                 if others.is_empty() {
                     return eval_vec(None);
@@ -2165,7 +2177,7 @@ fn evaluate_ast(
                     filter.retain(|id, _| sub_map.contains_key(id));
                 }
                 if filter.is_empty() {
-                    return HashMap::new();
+                    return DocScoreMap::new();
                 }
                 return eval_vec(Some(&filter));
             }
@@ -2183,23 +2195,23 @@ fn evaluate_ast(
                     };
                     match index.inverted.get(term) {
                         Some(p) if !p.is_empty() => lists.push(p.as_slice()),
-                        _ => return HashMap::new(),
+                        _ => return DocScoreMap::new(),
                     }
                 }
                 lists.sort_unstable_by_key(|l| l.len());
                 let inv_avgdl = 1.0 / index.avg_doc_len().max(1.0);
                 let first = lists[0];
                 let idf0 = index.bm25_term_idf(first.len());
-                let mut current = HashMap::with_capacity(first.len());
+                let mut current = DocScoreMap::with_capacity(first.len());
                 for p in first {
-                    if let Some(doc) = index.id_to_meta.get(&p.doc_id) {
+                    if let Some(doc_len) = index.doc_len_of(p.doc_id) {
                         current.insert(
                             p.doc_id,
                             InvertedIndex::bm25_score_with_idf(
                                 idf0,
                                 inv_avgdl,
                                 p.term_freq,
-                                doc.doc_len,
+                                doc_len,
                             ),
                         );
                     }
@@ -2209,16 +2221,16 @@ fn evaluate_ast(
                         break;
                     }
                     let idf = index.bm25_term_idf(postings.len());
-                    let mut next = HashMap::with_capacity(current.len().min(postings.len()));
+                    let mut next = DocScoreMap::with_capacity(current.len().min(postings.len()));
                     for p in *postings {
                         if let Some(&prev_score) = current.get(&p.doc_id)
-                            && let Some(doc) = index.id_to_meta.get(&p.doc_id)
+                            && let Some(doc_len) = index.doc_len_of(p.doc_id)
                         {
                             let s = InvertedIndex::bm25_score_with_idf(
                                 idf,
                                 inv_avgdl,
                                 p.term_freq,
-                                doc.doc_len,
+                                doc_len,
                             );
                             next.insert(p.doc_id, prev_score + s);
                         }
@@ -2245,7 +2257,7 @@ fn evaluate_ast(
             current
         }
         QueryAst::Or(sub_asts) => {
-            let mut map = HashMap::new();
+            let mut map = DocScoreMap::new();
             for sub in sub_asts {
                 let sub_map = evaluate_ast(index, sub, opts);
                 for (id, score) in sub_map {
@@ -2256,7 +2268,7 @@ fn evaluate_ast(
         }
         QueryAst::Not(sub) => {
             let excluded = evaluate_ast(index, sub, opts);
-            let mut map = HashMap::new();
+            let mut map = DocScoreMap::new();
             for &doc_id in index.id_to_meta.keys() {
                 if !excluded.contains_key(&doc_id) {
                     map.insert(doc_id, 1.0);
@@ -2337,8 +2349,8 @@ fn vector_range_search(
     index: &InvertedIndex,
     vr: &QueryAst,
     opts: &SearchOptions,
-    filter: Option<&HashMap<DocId, f64>>,
-) -> HashMap<DocId, f64> {
+    filter: Option<&DocScoreMap>,
+) -> DocScoreMap {
     let QueryAst::VectorRange {
         field,
         radius,
@@ -2348,7 +2360,7 @@ fn vector_range_search(
         ..
     } = vr
     else {
-        return HashMap::new();
+        return DocScoreMap::new();
     };
     let effective_radius = radius_param
         .as_deref()
@@ -2356,7 +2368,7 @@ fn vector_range_search(
         .unwrap_or(*radius);
     let eps = epsilon.as_deref().and_then(|e| resolve_f32_param(e, opts));
     let effective_vec = knn_query_vector(index, field, &[], param_name, opts);
-    let mut map = HashMap::new();
+    let mut map = DocScoreMap::new();
     if effective_vec.is_empty() || effective_radius < 0.0 {
         return map;
     }
@@ -2412,8 +2424,8 @@ fn knn_search(
     index: &InvertedIndex,
     knn: &QueryAst,
     opts: &SearchOptions,
-    filter: Option<&HashMap<DocId, f64>>,
-) -> HashMap<DocId, f64> {
+    filter: Option<&DocScoreMap>,
+) -> DocScoreMap {
     let QueryAst::KnnVector {
         field,
         query_vec,
@@ -2422,14 +2434,14 @@ fn knn_search(
         ..
     } = knn
     else {
-        return HashMap::new();
+        return DocScoreMap::new();
     };
     let effective_vec = knn_query_vector(index, field, query_vec, param_name, opts);
     let k = knn.knn_k(opts).unwrap_or(10);
     let ef = ef_runtime
         .as_deref()
         .and_then(|e| resolve_usize_param(e, opts));
-    let mut map = HashMap::new();
+    let mut map = DocScoreMap::new();
     if effective_vec.is_empty() || k == 0 {
         return map;
     }
@@ -2545,7 +2557,7 @@ fn knn_distances(
     index: &InvertedIndex,
     ast: &QueryAst,
     opts: &SearchOptions,
-    candidates: &HashMap<DocId, f64>,
+    candidates: &DocScoreMap,
 ) -> Option<HashMap<DocId, f32>> {
     let (field, query_vec, param_name): (&str, &[f32], &str) = match ast.knn_clause()? {
         QueryAst::KnnVector {
