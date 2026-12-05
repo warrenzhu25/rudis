@@ -800,6 +800,8 @@ impl PubSubHub {
     pub fn publish(&self, channel: &[u8], message: &[u8]) -> usize {
         let mut count = 0;
         let mut limit = None;
+        let self_cid = CURRENT_COMMAND_CLIENT_ID.get();
+        let has_resp3 = !self.client_resp3.is_empty();
 
         // 1. Direct channel subscribers
         if let Some(subscribers) = self.channels.get(channel) {
@@ -807,7 +809,7 @@ impl PubSubHub {
             let mut frame_resp3: Option<Bytes> = None;
 
             for client_id in subscribers {
-                let is_resp3 = self.client_resp3.contains(client_id);
+                let is_resp3 = has_resp3 && self.client_resp3.contains(client_id);
                 let frame = if is_resp3 {
                     frame_resp3.get_or_insert_with(|| {
                         build_pubsub_frame(b"message", channel, message, true)
@@ -817,8 +819,7 @@ impl PubSubHub {
                         build_pubsub_frame(b"message", channel, message, false)
                     })
                 };
-                let is_self = CURRENT_COMMAND_CLIENT_ID.get() == Some(*client_id);
-                if is_self {
+                if self_cid == Some(*client_id) {
                     DEFERRED_SELF_PUBSUB.with(|d| d.borrow_mut().push(frame.clone()));
                     count += 1;
                 } else if let Some(tx) = self.clients.get(client_id)
@@ -836,7 +837,7 @@ impl PubSubHub {
                 let mut frame_resp3: Option<Bytes> = None;
 
                 for client_id in subscribers {
-                    let is_resp3 = self.client_resp3.contains(client_id);
+                    let is_resp3 = has_resp3 && self.client_resp3.contains(client_id);
                     let frame = if is_resp3 {
                         frame_resp3.get_or_insert_with(|| {
                             build_pubsub_pframe(pattern, channel, message, true)
@@ -846,8 +847,7 @@ impl PubSubHub {
                             build_pubsub_pframe(pattern, channel, message, false)
                         })
                     };
-                    let is_self = CURRENT_COMMAND_CLIENT_ID.get() == Some(*client_id);
-                    if is_self {
+                    if self_cid == Some(*client_id) {
                         DEFERRED_SELF_PUBSUB.with(|d| d.borrow_mut().push(frame.clone()));
                         count += 1;
                     } else if let Some(tx) = self.clients.get(client_id)
