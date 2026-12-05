@@ -31,7 +31,8 @@ struct Args {
     #[arg(long)]
     protected_mode: Option<String>,
 
-    /// Number of worker threads / shards (defaults to number of CPU cores)
+    /// Number of worker threads / shards (defaults to the number of CPU
+    /// cores, at most 8)
     #[arg(short, long)]
     threads: Option<usize>,
 
@@ -85,9 +86,9 @@ struct Args {
     cluster_enabled: Option<String>,
 
     /// Accept the experimental, non-Redis command families (JSON., BF., CF.,
-    /// CMS., TOPK., FT., SEMANTIC., CRDT., LLM., MCP., XDP.). Apart from JSON.,
-    /// SEMANTIC., BF., CF., CMS., TOPK. and CRDT., most of their writes are
-    /// not persisted to the AOF or replicated (yes|no, default no)
+    /// CMS., TOPK., FT., SEMANTIC., CRDT., LLM., MCP., XDP.). Their data is
+    /// persisted and replicated like any other key; see docs/experimental.md
+    /// (yes|no, default no)
     #[arg(long)]
     enable_experimental_commands: Option<String>,
 
