@@ -1012,10 +1012,71 @@ impl ProductQuantizer {
 }
 
 #[derive(Clone, Debug)]
+/// Zero-allocation, generation-stamped visited set for HNSW graph traversals.
+/// Replaces per-query `HashSet<usize>` (SipHash + heap allocation + rehash).
+struct VisitedTable {
+    marks: Vec<u32>,
+    epoch: u32,
+}
+
+impl VisitedTable {
+    fn new() -> Self {
+        Self {
+            marks: Vec::new(),
+            epoch: 0,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self, len: usize) {
+        if self.marks.len() < len {
+            self.marks.resize(len, 0);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.marks.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    /// Marks `id` visited; returns `true` if it was NOT previously visited.
+    #[inline(always)]
+    fn insert(&mut self, id: usize) -> bool {
+        if id >= self.marks.len() {
+            self.marks.resize(id + 1, 0);
+        }
+        let slot = &mut self.marks[id];
+        if *slot == self.epoch {
+            false
+        } else {
+            *slot = self.epoch;
+            true
+        }
+    }
+}
+
+thread_local! {
+    static HNSW_VISITED: std::cell::RefCell<VisitedTable> =
+        std::cell::RefCell::new(VisitedTable::new());
+}
+
+#[inline]
+fn vec_inv_norm(v: &[f32]) -> f32 {
+    let norm_sq = dot_product(v, v);
+    if norm_sq > 0.0 {
+        1.0 / norm_sq.sqrt()
+    } else {
+        0.0
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct HnswNode {
     pub id: usize,
     pub key: Bytes,
     pub vector: Vec<f32>,
+    /// Precomputed `1.0 / ||vector||_2` (or `0.0` for zero vectors) for 3x faster Cosine distance.
+    pub inv_norm: f32,
     pub quantized: Option<QuantizedVector>,
     pub binary: Option<Vec<u64>>,
     pub pq: Option<PQVector>,
@@ -1462,6 +1523,25 @@ impl HnswIndex {
     }
 
     #[inline]
+    fn dist_to_node_fast(&self, query: &[f32], q_inv_norm: f32, node: &HnswNode) -> f32 {
+        if node.pq.is_none() && node.binary.is_none() && node.quantized.is_none() && !node.is_tiered
+        {
+            return match self.metric {
+                VectorMetric::Cosine => {
+                    if q_inv_norm == 0.0 || node.inv_norm == 0.0 {
+                        1.0
+                    } else {
+                        1.0 - (dot_product(query, &node.vector) * q_inv_norm * node.inv_norm)
+                            .clamp(-1.0, 1.0)
+                    }
+                }
+                VectorMetric::L2 => l2_distance_sq(query, &node.vector),
+                VectorMetric::IP => -dot_product(query, &node.vector),
+            };
+        }
+        self.dist_to_node(query, node)
+    }
+
     pub fn dist_to_node(&self, query: &[f32], node: &HnswNode) -> f32 {
         if let Some(pq) = &node.pq
             && let Some(quantizer) = &self.pq_quantizer
@@ -1502,8 +1582,16 @@ impl HnswIndex {
                     .get(sel_id)
                     .and_then(|o| o.as_ref())
                     .is_none_or(|sel_node| {
-                        let sv = self.node_vector_cow(sel_node);
-                        let dist_to_sel = self.dist_to_node(&sv, cand_node);
+                        let dist_to_sel = if !sel_node.is_tiered
+                            && sel_node.pq.is_none()
+                            && sel_node.binary.is_none()
+                            && sel_node.quantized.is_none()
+                        {
+                            self.dist_to_node_fast(&sel_node.vector, sel_node.inv_norm, cand_node)
+                        } else {
+                            let sv = self.node_vector_cow(sel_node);
+                            self.dist_to_node(&sv, cand_node)
+                        };
                         cand.distance <= dist_to_sel
                     })
             });
@@ -1609,10 +1697,16 @@ impl HnswIndex {
             None
         };
 
+        let inv_norm = if self.metric == VectorMetric::Cosine {
+            vec_inv_norm(&vector)
+        } else {
+            0.0
+        };
         let node = HnswNode {
             id: new_id,
             key: key.clone(),
             vector: vector.clone(),
+            inv_norm,
             quantized,
             binary,
             pq,
@@ -1746,57 +1840,66 @@ impl HnswIndex {
         ef: usize,
         layer: usize,
     ) -> Vec<Candidate> {
-        let mut visited = HashSet::new();
+        let q_inv_norm = if self.metric == VectorMetric::Cosine {
+            vec_inv_norm(query)
+        } else {
+            0.0
+        };
         let mut candidates = BinaryHeap::new();
         let mut w = BinaryHeap::new(); // max-heap of closest elements found
 
-        let initial_dist = self.dist_to_node(query, self.nodes[entry_point].as_ref().unwrap());
+        let initial_dist =
+            self.dist_to_node_fast(query, q_inv_norm, self.nodes[entry_point].as_ref().unwrap());
 
-        visited.insert(entry_point);
-        candidates.push(Candidate {
-            id: entry_point,
-            distance: initial_dist,
-        });
-        w.push(FurthestCandidate {
-            id: entry_point,
-            distance: initial_dist,
-        });
+        HNSW_VISITED.with(|cell| {
+            let mut visited = cell.borrow_mut();
+            visited.reset(self.nodes.len());
+            visited.insert(entry_point);
+            candidates.push(Candidate {
+                id: entry_point,
+                distance: initial_dist,
+            });
+            w.push(FurthestCandidate {
+                id: entry_point,
+                distance: initial_dist,
+            });
 
-        while let Some(curr) = candidates.pop() {
-            if let Some(furthest) = w.peek()
-                && curr.distance > furthest.distance
-                && w.len() >= ef
-            {
-                break;
-            }
+            while let Some(curr) = candidates.pop() {
+                if let Some(furthest) = w.peek()
+                    && curr.distance > furthest.distance
+                    && w.len() >= ef
+                {
+                    break;
+                }
 
-            if let Some(node) = &self.nodes[curr.id]
-                && layer < node.neighbors.len()
-            {
-                for &nbr_id in &node.neighbors[layer] {
-                    if visited.insert(nbr_id)
-                        && let Some(nbr_node) = &self.nodes[nbr_id]
-                    {
-                        let d = self.dist_to_node(query, nbr_node);
-                        let furthest_dist = w.peek().map(|f| f.distance).unwrap_or(f32::MAX);
+                if let Some(node) = &self.nodes[curr.id]
+                    && layer < node.neighbors.len()
+                {
+                    for &nbr_id in &node.neighbors[layer] {
+                        if visited.insert(nbr_id)
+                            && let Some(nbr_node) = &self.nodes[nbr_id]
+                        {
+                            let d = self.dist_to_node_fast(query, q_inv_norm, nbr_node);
+                            let furthest_dist = w.peek().map(|f| f.distance).unwrap_or(f32::MAX);
 
-                        if d < furthest_dist || w.len() < ef {
-                            candidates.push(Candidate {
-                                id: nbr_id,
-                                distance: d,
-                            });
-                            w.push(FurthestCandidate {
-                                id: nbr_id,
-                                distance: d,
-                            });
-                            if w.len() > ef {
-                                w.pop();
+                            if d < furthest_dist || w.len() < ef {
+                                candidates.push(Candidate {
+                                    id: nbr_id,
+                                    distance: d,
+                                });
+                                w.push(FurthestCandidate {
+                                    id: nbr_id,
+                                    distance: d,
+                                });
+                                if w.len() > ef {
+                                    w.pop();
+                                }
                             }
                         }
                     }
                 }
             }
-        }
+        });
 
         let mut results: Vec<Candidate> = w
             .into_iter()
@@ -1822,59 +1925,68 @@ impl HnswIndex {
         ef: usize,
         filter: &dyn Fn(&Bytes) -> bool,
     ) -> Vec<Candidate> {
-        let mut visited = HashSet::new();
+        let q_inv_norm = if self.metric == VectorMetric::Cosine {
+            vec_inv_norm(query)
+        } else {
+            0.0
+        };
         let mut candidates = BinaryHeap::new();
         let mut w: BinaryHeap<FurthestCandidate> = BinaryHeap::new();
 
         let entry = self.nodes[entry_point].as_ref().unwrap();
-        let initial_dist = self.dist_to_node(query, entry);
-        visited.insert(entry_point);
-        candidates.push(Candidate {
-            id: entry_point,
-            distance: initial_dist,
-        });
-        if filter(&entry.key) {
-            w.push(FurthestCandidate {
+        let initial_dist = self.dist_to_node_fast(query, q_inv_norm, entry);
+
+        HNSW_VISITED.with(|cell| {
+            let mut visited = cell.borrow_mut();
+            visited.reset(self.nodes.len());
+            visited.insert(entry_point);
+            candidates.push(Candidate {
                 id: entry_point,
                 distance: initial_dist,
             });
-        }
-
-        while let Some(curr) = candidates.pop() {
-            if w.len() >= ef
-                && let Some(furthest) = w.peek()
-                && curr.distance > furthest.distance
-            {
-                break;
+            if filter(&entry.key) {
+                w.push(FurthestCandidate {
+                    id: entry_point,
+                    distance: initial_dist,
+                });
             }
-            if let Some(node) = &self.nodes[curr.id]
-                && !node.neighbors.is_empty()
-            {
-                for &nbr_id in &node.neighbors[0] {
-                    if visited.insert(nbr_id)
-                        && let Some(nbr_node) = &self.nodes[nbr_id]
-                    {
-                        let d = self.dist_to_node(query, nbr_node);
-                        let furthest_dist = w.peek().map(|f| f.distance).unwrap_or(f32::MAX);
-                        if w.len() < ef || d < furthest_dist {
-                            candidates.push(Candidate {
-                                id: nbr_id,
-                                distance: d,
-                            });
-                            if filter(&nbr_node.key) {
-                                w.push(FurthestCandidate {
+
+            while let Some(curr) = candidates.pop() {
+                if w.len() >= ef
+                    && let Some(furthest) = w.peek()
+                    && curr.distance > furthest.distance
+                {
+                    break;
+                }
+                if let Some(node) = &self.nodes[curr.id]
+                    && !node.neighbors.is_empty()
+                {
+                    for &nbr_id in &node.neighbors[0] {
+                        if visited.insert(nbr_id)
+                            && let Some(nbr_node) = &self.nodes[nbr_id]
+                        {
+                            let d = self.dist_to_node_fast(query, q_inv_norm, nbr_node);
+                            let furthest_dist = w.peek().map(|f| f.distance).unwrap_or(f32::MAX);
+                            if w.len() < ef || d < furthest_dist {
+                                candidates.push(Candidate {
                                     id: nbr_id,
                                     distance: d,
                                 });
-                                if w.len() > ef {
-                                    w.pop();
+                                if filter(&nbr_node.key) {
+                                    w.push(FurthestCandidate {
+                                        id: nbr_id,
+                                        distance: d,
+                                    });
+                                    if w.len() > ef {
+                                        w.pop();
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
+        });
 
         let mut results: Vec<Candidate> = w
             .into_iter()

@@ -29,6 +29,7 @@ provenance note before quoting a figure from it.
 | **[`pubsub.md`](pubsub.md)** | 5-workload Pub/Sub & Sharded Pub/Sub benchmark (8 cores, 64 B): Rudis vs. Valkey 8.1.9 vs. Dragonfly v1.39. | Leads all throughput workloads: **3.55M pub/s** no-sub (4.16× Valkey), **9.27M deliv/s** on 1→100 fan-out (+48% Dragonfly, 2.99× Valkey), **1.01M pub/s** on 64ch `PUBLISH` (2.09× Dragonfly), **1.06M pub/s** on 64ch `SPUBLISH` (2.07× Dragonfly), and **564 µs p99.9** E2E latency. |
 | **[`subsystems.md`](subsystems.md)** | Full subsystem coverage (8 cores): Lua (`EVAL`/`EVALSHA`/`FCALL`), Streams (`XADD`/`XREAD`), JSON, Probabilistic (`PFADD`/`PFCOUNT`/`BF`/`CMS`/`TOPK`), `BLPOP`, and ACL/TLS 1.3 overhead. | Beats Valkey & Dragonfly on Lua (332K–342K/s), Streams (4.4–4.7× Valkey), JSON (1.67–1.91M/s), and HLL (2.2–4.8×); `BF`/`CMS`/`TOPK` 2.2–2.5M/s; ~0% ACL/TLS 1.3 overhead. |
 | **[`aof_persistence.md`](aof_persistence.md)** | AOF `everysec`, active `BGREWRITEAOF`, and cold AOF replay (500K × 1 KB, 8 cores, real NVMe): Rudis vs. Valkey 8.1.9. | **2.21×** steady AOF throughput (520K vs. 235K/s), **2.92×** active rewrite throughput (84.4% retention), **2.7×** smaller PSS spike (+39.9 vs. +108 MB), and **14.2×** faster cold AOF replay (0.54 s vs. 7.63 s). |
+| **[`search_hnsw.md`](search_hnsw.md)** | End-to-end RediSearch & HNSW benchmark (20K × 128D clustered vectors, 8 cores): Rudis vs. Dragonfly v1.39. | After 2 optimization waves: **15,064 QPS** KNN-10 (**5.42×** vs. baseline, **1.69 ms p50** vs. Dragonfly 1.81 ms, **99.2% vs. 72.3% Recall@10**), **7,840 QPS** `TAG+KNN` (**+67.4% vs. Dragonfly**), and −30.2% RAM/doc. |
 
 ### Reading order
 
@@ -57,6 +58,7 @@ individual report when the two disagree.
 | `pubsub.md` (`benchmark_pubsub_results.json`) | |
 | `subsystems.md` (`benchmark_subsystems_results.json`) | |
 | `aof_persistence.md` (`benchmark_aof_results.json`) | |
+| `search_hnsw.md` (`benchmark_search_hnsw_results.json`) | |
 | | `baseline.md`, `write_batching.md`, `squashed_scaling.md`, `pipeline_squashing.md` (console output transcribed directly into the report; no JSON artifact) |
 | | `production_benchmark_validation.md` (raw `memtier_benchmark` console output is reproduced verbatim in the report itself, but no separate result file exists) |
 | | `scaling_and_profiling_report.md` (`scripts/profile_and_benchmark.py` writes this Markdown file directly; there is no intermediate JSON to diff against) |
