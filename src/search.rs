@@ -529,6 +529,38 @@ impl RangeTree {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SearchIndexStats {
+    pub schema: Option<IndexSchema>,
+    pub total_docs: usize,
+    pub num_terms: usize,
+    pub total_terms: usize,
+    pub indexing_failures: usize,
+    pub total_vec_bytes: usize,
+    /// field alias/identifier -> (dim, num_vectors)
+    pub vec_fields: HashMap<String, (usize, usize)>,
+}
+
+impl SearchIndexStats {
+    pub fn merge(&mut self, other: SearchIndexStats) {
+        if self.schema.is_none() {
+            self.schema = other.schema;
+        }
+        self.total_docs += other.total_docs;
+        self.num_terms += other.num_terms;
+        self.total_terms += other.total_terms;
+        self.indexing_failures += other.indexing_failures;
+        self.total_vec_bytes += other.total_vec_bytes;
+        for (k, (dim, count)) in other.vec_fields {
+            let entry = self.vec_fields.entry(k).or_insert((dim, 0));
+            if entry.0 == 0 && dim != 0 {
+                entry.0 = dim;
+            }
+            entry.1 += count;
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct InvertedIndex {
     pub schema: Option<IndexSchema>,
@@ -1239,6 +1271,24 @@ impl InvertedIndex {
                     }
                 }
             }
+        }
+    }
+
+    pub fn stats(&self) -> SearchIndexStats {
+        let mut vec_fields = HashMap::new();
+        let mut total_vec_bytes = 0usize;
+        for (k, vi) in &self.vector_indices {
+            total_vec_bytes += vi.memory_usage();
+            vec_fields.insert(k.clone(), (vi.dim(), vi.len()));
+        }
+        SearchIndexStats {
+            schema: self.schema.clone(),
+            total_docs: self.total_docs,
+            num_terms: self.inverted.len(),
+            total_terms: self.total_terms,
+            indexing_failures: self.indexing_failures,
+            total_vec_bytes,
+            vec_fields,
         }
     }
 

@@ -19,17 +19,17 @@
 
 | Workload | Rudis 0.1.0 (Baseline) | **Rudis 0.1.0 (Optimized)** | Total Speedup | Dragonfly v1.39 |
 | :--- | ---: | ---: | ---: | ---: |
-| **Full-Text BM25** | 2,083 QPS (p50 13.86 ms) | **18,464 QPS (p50 1.47 ms)** | **8.86× (+786%)** | 16,180 QPS (p50 1.87 ms) |
-| **TAG Pre-Filter KNN-10 (10% sel.)** | 1,217 QPS (p50 23.60 ms) | **7,700 QPS (p50 3.77 ms)** | **6.33× (+533%)** | 4,463 QPS (p50 6.84 ms) |
-| **Text Pre-Filter KNN-10** | 1,378 QPS (p50 21.19 ms) | **11,735 QPS (p50 2.36 ms)** | **8.52× (+752%)** | 13,185 QPS (p50 2.28 ms) |
-| **Pure HNSW KNN-10** | 2,779 QPS (p50 10.57 ms) | **11,426 QPS (p50 2.46 ms)** | **4.11× (+311%)** | 15,517 QPS (p50 1.92 ms) |
-| **Recall@10 (100 queries)** | 99.1% | **99.1%** | — | 72.9% |
-| **Ingestion (20K HNSW+TEXT+TAG)** | 1,062 docs/s (18.83 s) | **1,491 docs/s (13.42 s)** | **+40.4%** | 29,727 docs/s (0.67 s) |
-| **Memory Footprint** | 12,124 B/doc (251.4 MB) | **8,479 B/doc (181.6 MB)** | **−30.1% RAM** | 2,815 B/doc (105.3 MB) |
+| **Full-Text BM25** | 2,083 QPS (p50 13.86 ms) | **21,769 QPS (p50 1.22 ms)** | **10.45× (+945%)** | 16,206 QPS (p50 1.84 ms) |
+| **TAG Pre-Filter KNN-10 (10% sel.)** | 1,217 QPS (p50 23.60 ms) | **11,585 QPS (p50 2.23 ms)** | **9.52× (+852%)** | 4,795 QPS (p50 6.40 ms) |
+| **Text Pre-Filter KNN-10** | 1,378 QPS (p50 21.19 ms) | **15,647 QPS (p50 1.65 ms)** | **11.35× (+1,035%)** | 13,384 QPS (p50 2.24 ms) |
+| **Pure HNSW KNN-10** | 2,779 QPS (p50 10.57 ms) | **19,742 QPS (p50 1.27 ms)** | **7.10× (+610%)** | 17,517 QPS (p50 1.73 ms) |
+| **Recall@10 (100 queries)** | 99.1% | **99.3%** | — | 74.5% |
+| **Ingestion (20K HNSW+TEXT+TAG)** | 1,062 docs/s (18.83 s) | **20,831 docs/s (0.96 s)** | **19.62× (+1,862%)** | 35,880 docs/s (0.56 s) |
+| **Memory Footprint** | 12,124 B/doc (251.4 MB) | **4,791 B/doc (111.4 MB)** | **−60.5% RAM** | 2,930 B/doc (109.5 MB) |
 
 ---
 
-## 3. Profiling & Optimization Summary (3 Waves)
+## 3. Profiling & Optimization Summary (4 Waves)
 
 ### Wave 1A — Search Engine Algorithmic Fixes (`src/search.rs`, `155710b`)
 - **Bottlenecks:** `knn_search` performed an O(N) full-table scan over all 20,000 `DocMeta` entries on every query to compute `has_multi_chunks`; `TagFilter` had no inverted index (O(N) scan); `bm25_score` re-hashed the term and recomputed `ln()` on every posting; `add_hash_document` converted 512 B binary vectors into ~1.5 KB UTF-8 lossy strings and duplicated every single-chunk vector into `multi_vector_fields`.
@@ -41,11 +41,18 @@
 - **Fixes:** Precomputed `inv_norm: f32` on `HnswNode` (reducing Cosine distance to a single SIMD `dot_product` with zero `sqrt` and bypassing `node_vector_cow`), and replaced `HashSet<usize>` with a thread-local generation-stamped `VisitedTable` (`Vec<u32>` + `epoch`, zero heap allocation, zero `memset`, zero SipHash).
 - **Outcome:** `KNN-10` jumped to **11.4K–15.1K QPS** (**4.1×–5.4×** over baseline) with **99.1% Recall@10** vs. Dragonfly's 72.9%; ingestion rose **+40.4%**.
 
-### Wave 3 — `perf`-Driven BM25 & `evaluate_ast` Optimization (`src/search.rs`)
+### Wave 3 — `perf`-Driven BM25 & `evaluate_ast` Optimization (`src/search.rs`, `29246bf`)
 - **Bottlenecks (`perf record -e task-clock:u`, 38K samples):** `evaluate_ast` (47.3%), `std::collections::HashMap` SipHash on `u32` `DocId`s (16.2%), and `QueryAst::FieldScope` allocating a second `HashMap` + re-hashing every matching doc (13.7%) consumed >77% of CPU.
 - **Fixes:** Added dense `doc_lens: Vec<u32>` indexed by `DocId` (O(1) L2 array load instead of SipHash `id_to_meta` lookup), switched `DocScoreMap`, `id_to_meta`, and `key_to_id` to `hashbrown::HashMap` (foldhash), and made `QueryAst::FieldScope` mutate `sub_scores.retain(...)` in place.
-- **Outcome:** `Full-Text BM25` jumped **7,718 → 18,464 QPS (+139%, 8.86× vs. baseline — +14.1% faster than Dragonfly's 16,180 QPS!)**, `Text+KNN` jumped **7,238 → 11,735 QPS (+62%, 8.52× vs. baseline)**, and `TAG+KNN` reached **7,700 QPS (+72.5% faster than Dragonfly)**.
-- **Remaining architectural opportunity:** `SEARCH_INDICES` uses one global `RwLock<InvertedIndex>` shared across all 8 shards, which serializes multi-core `HSET` ingestion (~1.5 active cores out of 8). Sharding `InvertedIndex` per shard is the clear architectural next step for 8× ingestion scaling.
+- **Outcome:** `Full-Text BM25` jumped **7,718 → 18,464 QPS (+139%, 8.86× vs. baseline — +14.1% faster than Dragonfly)**, `Text+KNN` jumped **7,238 → 11,735 QPS (+62%)**, and `TAG+KNN` reached **7,700 QPS (+72.5% faster than Dragonfly)**.
+
+### Wave 4 — Eliminating Global `SEARCH_INDICES` Double-Indexing (Lock-Free Per-Shard Ingestion)
+- **Bottleneck:** Even though each `ShardDb` already owned a lock-free per-shard `search_indices` map and `Router::ft_search` scattered queries across shards, every `HSET`/`JSON.SET`/`DEL` and `FT.CREATE` backfill still called the legacy global `SEARCH_INDICES` `RwLock<InvertedIndex>` (`index_document_hook` / `delete_document_hook`). That serialized all 8 cores onto one global write lock during ingestion (~1.5 active cores out of 8) *and* built a second unused 20,000-node HNSW graph in RAM (~63 MB of dead memory polluting L3 cache and TLB).
+- **Fixes:** Added scatter-gather `Router::ft_info` (`ShardMessage::SearchInfo`) and shard-routed `Router::ft_add` (`ShardMessage::SearchAddDoc`), then removed all legacy global document double-indexing from `reindex_hash_for_search`, JSON mutation hooks, `DEL`/`UNLINK`, and `ShardDb::init_search_index` — leaving global `SEARCH_INDICES` strictly as a lightweight schema registry.
+- **Outcome:**
+  - **Ingestion:** `1,491 → 20,831 docs/s` (**13.97× faster** than Wave 3, **19.62×** vs. baseline; 20K HNSW+TEXT+TAG load dropped from `13.42 s` to **`0.96 s`**).
+  - **Memory:** `8,479 → 4,791 B/doc` (**−43.5%** vs. Wave 3, **−60.5%** vs. baseline; total PSS `111.4 MB` vs. Dragonfly's `109.5 MB`).
+  - **All 4 query workloads now beat Dragonfly v1.39:** `Pure HNSW KNN-10` **19,742 QPS** (**+12.7% vs. Dragonfly** at **99.3% vs. 74.5% Recall@10**), `TAG+KNN` **11,585 QPS** (**2.42× Dragonfly**), `Full-Text BM25` **21,769 QPS** (**+34.3% vs. Dragonfly**), and `Text+KNN` **15,647 QPS** (**+16.9% vs. Dragonfly**).
 
 ---
 

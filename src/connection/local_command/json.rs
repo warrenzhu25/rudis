@@ -25,7 +25,6 @@ pub(super) fn exec_json_set(
             if let Some(doc) = db.json_store.get(key).cloned() {
                 let k_str = String::from_utf8_lossy(key);
                 db.index_json_document_local(&k_str, &doc);
-                crate::search::index_json_document_hook(&k_str, &doc);
             }
             out.extend_from_slice(b"+OK\r\n");
         }
@@ -70,10 +69,8 @@ pub(super) fn exec_json_del(
         let k_str = String::from_utf8_lossy(key);
         if let Some(doc) = db.json_store.get(key).cloned() {
             db.index_json_document_local(&k_str, &doc);
-            crate::search::index_json_document_hook(&k_str, &doc);
         } else {
             db.delete_document_local(&k_str);
-            crate::search::delete_document_hook(&k_str);
         }
     }
     write_resp_integer(out, count as i64);
@@ -107,8 +104,8 @@ pub(super) fn exec_json_num_incr_by(
     match db.json_store.json_numincrby(key, path, *delta) {
         Ok(new_val) => {
             changelog.record(cmd);
-            if let Some(doc) = db.json_store.get(key) {
-                crate::search::index_json_document_hook(&String::from_utf8_lossy(key), doc);
+            if let Some(doc) = db.json_store.get(key).cloned() {
+                db.index_json_document_local(&String::from_utf8_lossy(key), &doc);
             }
             write_resp_bulk(out, new_val.as_bytes());
         }
@@ -131,8 +128,8 @@ pub(super) fn exec_json_num_mult_by(
     match db.json_store.json_nummultby(key, path, *factor) {
         Ok(res) => {
             changelog.record(cmd);
-            if let Some(doc) = db.json_store.get(key) {
-                crate::search::index_json_document_hook(&String::from_utf8_lossy(key), doc);
+            if let Some(doc) = db.json_store.get(key).cloned() {
+                db.index_json_document_local(&String::from_utf8_lossy(key), &doc);
             }
             write_resp_bulk(out, res.as_bytes());
         }
@@ -155,8 +152,8 @@ pub(super) fn exec_json_str_append(
     match db.json_store.json_strappend(key, path.as_deref(), value) {
         Ok(new_len) => {
             changelog.record(cmd);
-            if let Some(doc) = db.json_store.get(key) {
-                crate::search::index_json_document_hook(&String::from_utf8_lossy(key), doc);
+            if let Some(doc) = db.json_store.get(key).cloned() {
+                db.index_json_document_local(&String::from_utf8_lossy(key), &doc);
             }
             write_resp_integer(out, new_len as i64);
         }
@@ -195,8 +192,8 @@ pub(super) fn exec_json_arr_append(
     match db.json_store.json_arrappend(key, path, &val_refs) {
         Ok(new_len) => {
             changelog.record(cmd);
-            if let Some(doc) = db.json_store.get(key) {
-                crate::search::index_json_document_hook(&String::from_utf8_lossy(key), doc);
+            if let Some(doc) = db.json_store.get(key).cloned() {
+                db.index_json_document_local(&String::from_utf8_lossy(key), &doc);
             }
             write_resp_integer(out, new_len as i64);
         }
@@ -234,8 +231,8 @@ pub(super) fn exec_json_arr_pop(
     match db.json_store.json_arrpop(key, path.as_deref(), *index) {
         Some(popped) => {
             changelog.record(cmd);
-            if let Some(doc) = db.json_store.get(key) {
-                crate::search::index_json_document_hook(&String::from_utf8_lossy(key), doc);
+            if let Some(doc) = db.json_store.get(key).cloned() {
+                db.index_json_document_local(&String::from_utf8_lossy(key), &doc);
             }
             write_resp_bulk(out, popped.as_bytes());
         }
@@ -291,8 +288,8 @@ pub(super) fn exec_json_toggle(
     match db.json_store.json_toggle(key, path) {
         Ok(b) => {
             changelog.record(cmd);
-            if let Some(doc) = db.json_store.get(key) {
-                crate::search::index_json_document_hook(&String::from_utf8_lossy(key), doc);
+            if let Some(doc) = db.json_store.get(key).cloned() {
+                db.index_json_document_local(&String::from_utf8_lossy(key), &doc);
             }
             write_resp_bulk(out, b.as_bytes());
         }
@@ -315,8 +312,8 @@ pub(super) fn exec_json_clear(
     let cleared = db.json_store.json_clear(key, path.as_deref());
     if cleared > 0 {
         changelog.record(cmd);
-        if let Some(doc) = db.json_store.get(key) {
-            crate::search::index_json_document_hook(&String::from_utf8_lossy(key), doc);
+        if let Some(doc) = db.json_store.get(key).cloned() {
+            db.index_json_document_local(&String::from_utf8_lossy(key), &doc);
         }
     }
     write_resp_integer(out, cleared as i64);

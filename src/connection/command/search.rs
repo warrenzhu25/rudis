@@ -102,16 +102,13 @@ pub(super) async fn exec_ft_aggregate(cmd: Command, router: &Router, out: &mut V
     false
 }
 
-pub(super) async fn exec_ft_info(cmd: Command, out: &mut Vec<u8>) -> bool {
+pub(super) async fn exec_ft_info(cmd: Command, router: &Router, out: &mut Vec<u8>) -> bool {
     let Command::FtInfo(index) = cmd else {
         unreachable!()
     };
-    if let Some(idx_arc) = crate::search::get_search_index(&index) {
-        let idx = idx_arc.read();
-        if let Some(schema) = &idx.schema {
-            let total_vec_bytes: usize =
-                idx.vector_indices.values().map(|v| v.memory_usage()).sum();
-            let vec_mb = format!("{:.6}", total_vec_bytes as f64 / (1024.0 * 1024.0));
+    if let Some(stats) = router.ft_info(&index).await {
+        if let Some(schema) = &stats.schema {
+            let vec_mb = format!("{:.6}", stats.total_vec_bytes as f64 / (1024.0 * 1024.0));
 
             out.extend_from_slice(b"*20\r\n");
             write_resp_bulk(out, b"index_name");
@@ -137,12 +134,12 @@ pub(super) async fn exec_ft_info(cmd: Command, out: &mut Vec<u8>) -> bool {
                         algorithm,
                         attrs,
                     } => {
-                        let v_idx = idx
-                            .vector_indices
+                        let v_info = stats
+                            .vec_fields
                             .get(&sf.alias)
-                            .or_else(|| idx.vector_indices.get(&sf.identifier));
-                        let actual_dim = v_idx.map(|v| v.dim()).unwrap_or(*dim);
-                        let num_vecs = v_idx.map(|v| v.len()).unwrap_or(0);
+                            .or_else(|| stats.vec_fields.get(&sf.identifier));
+                        let actual_dim = v_info.map(|(d, _)| *d).filter(|&d| d > 0).unwrap_or(*dim);
+                        let num_vecs = v_info.map(|(_, c)| *c).unwrap_or(0);
                         out.extend_from_slice(b"*22\r\n");
                         write_resp_bulk(out, b"identifier");
                         write_resp_bulk(out, sf.identifier.as_bytes());
@@ -203,17 +200,17 @@ pub(super) async fn exec_ft_info(cmd: Command, out: &mut Vec<u8>) -> bool {
                 }
             }
             write_resp_bulk(out, b"num_docs");
-            write_resp_integer(out, idx.total_docs as i64);
+            write_resp_integer(out, stats.total_docs as i64);
             write_resp_bulk(out, b"num_terms");
-            write_resp_integer(out, idx.inverted.len() as i64);
+            write_resp_integer(out, stats.num_terms as i64);
             write_resp_bulk(out, b"total_inverted_index_blocks");
-            write_resp_integer(out, idx.total_terms as i64);
+            write_resp_integer(out, stats.total_terms as i64);
             write_resp_bulk(out, b"vector_index_sz_mb");
             write_resp_bulk(out, vec_mb.as_bytes());
             write_resp_bulk(out, b"indexing");
             write_resp_bulk(out, b"0");
             write_resp_bulk(out, b"hash_indexing_failures");
-            write_resp_integer(out, idx.indexing_failures as i64);
+            write_resp_integer(out, stats.indexing_failures as i64);
         } else {
             write_resp_null(out);
         }
@@ -223,7 +220,7 @@ pub(super) async fn exec_ft_info(cmd: Command, out: &mut Vec<u8>) -> bool {
     false
 }
 
-pub(super) async fn exec_ft_add(cmd: Command, out: &mut Vec<u8>) -> bool {
+pub(super) async fn exec_ft_add(cmd: Command, router: &Router, out: &mut Vec<u8>) -> bool {
     let Command::FtAdd {
         index,
         doc_id,
@@ -233,13 +230,9 @@ pub(super) async fn exec_ft_add(cmd: Command, out: &mut Vec<u8>) -> bool {
     else {
         unreachable!()
     };
-    if let Some(idx_arc) = crate::search::get_search_index(&index) {
-        let mut idx = idx_arc.write();
-        let map: std::collections::HashMap<String, String> = fields.into_iter().collect();
-        idx.add_document(&doc_id, map, None);
-        out.extend_from_slice(b"+OK\r\n");
-    } else {
-        out.extend_from_slice(format!("-ERR Unknown Index name: {}\r\n", index).as_bytes());
+    match router.ft_add(&index, doc_id, fields).await {
+        Ok(()) => out.extend_from_slice(b"+OK\r\n"),
+        Err(e) => out.extend_from_slice(format!("-ERR {}\r\n", e).as_bytes()),
     }
     false
 }

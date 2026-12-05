@@ -2331,6 +2331,28 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         };
                         let _ = responder.send(res);
                     }
+                    ShardMessage::SearchInfo { index, responder } => {
+                        let db = cross_shard_db.borrow();
+                        let res = db.search_indices.get(&index).map(|idx| idx.stats());
+                        let _ = responder.send(res);
+                    }
+                    ShardMessage::SearchAddDoc {
+                        index,
+                        doc_id,
+                        fields,
+                        responder,
+                    } => {
+                        let mut db = cross_shard_db.borrow_mut();
+                        let res = if let Some(idx) = db.search_indices.get_mut(&index) {
+                            let map: std::collections::HashMap<String, String> =
+                                fields.into_iter().collect();
+                            idx.add_document(&doc_id, map, None);
+                            Ok(())
+                        } else {
+                            Err(format!("Unknown Index name: {}", index))
+                        };
+                        let _ = responder.send(res);
+                    }
                     ShardMessage::FlushDb { db, responder } => {
                         crate::connection::CURRENT_DB.set(db);
                         let mut db_ref = cross_shard_db.borrow_mut();

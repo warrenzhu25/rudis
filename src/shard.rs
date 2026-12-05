@@ -757,6 +757,16 @@ pub enum ShardMessage {
         options: Box<crate::search::SearchOptions>,
         responder: flume::Sender<(usize, Vec<crate::search::SearchHit>)>,
     },
+    SearchInfo {
+        index: String,
+        responder: flume::Sender<Option<crate::search::SearchIndexStats>>,
+    },
+    SearchAddDoc {
+        index: String,
+        doc_id: String,
+        fields: Vec<(String, String)>,
+        responder: flume::Sender<Result<(), String>>,
+    },
     Keys {
         db: usize,
         pattern: Bytes,
@@ -1241,7 +1251,6 @@ impl ShardDb {
         let prefixes = schema.prefixes.clone();
         let prev_idx = self.search_indices.remove(&index_name);
         let mut idx = crate::search::InvertedIndex::new(schema.clone());
-        let global_idx = crate::search::get_search_index(&index_name);
 
         if on_type == "HASH" {
             let now = crate::clock::now();
@@ -1269,9 +1278,6 @@ impl ShardDb {
                 {
                     let key_str = String::from_utf8_lossy(&key);
                     idx.add_hash_document(&key_str, &raw);
-                    if let Some(ref g) = global_idx {
-                        g.write().add_hash_document(&key_str, &raw);
-                    }
                 }
             }
         } else if on_type == "JSON" {
@@ -1285,11 +1291,7 @@ impl ShardDb {
                 if matched {
                     let (extracted_fields, extracted_vectors) =
                         crate::search::extract_json_fields(&schema, doc);
-                    idx.add_document(&k_str, extracted_fields.clone(), extracted_vectors.clone());
-                    if let Some(ref g) = global_idx {
-                        g.write()
-                            .add_document(&k_str, extracted_fields, extracted_vectors);
-                    }
+                    idx.add_document(&k_str, extracted_fields, extracted_vectors);
                 }
             }
         }
@@ -1303,10 +1305,7 @@ impl ShardDb {
                     } else {
                         Some(meta.vector_fields)
                     };
-                    idx.add_document(&key_str, meta.fields.clone(), vecs.clone());
-                    if let Some(ref g) = global_idx {
-                        g.write().add_document(&key_str, meta.fields, vecs);
-                    }
+                    idx.add_document(&key_str, meta.fields, vecs);
                 }
             }
         }
