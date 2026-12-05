@@ -7,6 +7,17 @@ or the persistence format; such changes are called out under **Breaking**.
 
 ## [Unreleased]
 
+### Security
+
+- Scripts and functions can no longer reach the host. 0.1.0 built their Lua state with
+  `mlua::Lua::new()`, which loads `io` and `package`, so any client allowed to run `EVAL`,
+  `EVALSHA` or `FCALL` could run shell commands as the server's user (`io.popen`), read and
+  write files (`io.open`) and load native code (`package.loadlib`, `require`). The state now
+  loads only `coroutine`, `table`, `os` (reduced to `os.clock`), `string`, `utf8` and `math`,
+  and `load` accepts text chunks only, since Lua does not verify bytecode. Upgrade any 0.1.0
+  server that untrusted clients can reach, or until then deny scripting with an ACL rule
+  (`-@scripting`).
+
 ## [0.1.0] - 2026-12-03
 
 The first release. (First tagged on 2026-11-23, updated on 2026-11-27, and re-cut on 2026-12-03 with the production HA, replication, observability, and packaging additions below.)

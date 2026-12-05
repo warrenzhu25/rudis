@@ -93,23 +93,18 @@ Rudis sandboxes both `EVAL`/`EVALSHA`/`FCALL` and `FUNCTION LOAD` via `new_sandb
   `redis.call`'s argument and reply conversion round-trips through the exact same command
   parsing (`build_command`) and execution path (`execute_local_command`) every ordinary command
   uses — a script is not a separate, parallel command-processing path with its own semantics.
-- **Costs**: `EVAL`/`EVALSHA`/`FCALL` always execute against the local shard of whichever
-  connection issued them — there is no routing based on the command's declared `KEYS` at all
-  (unlike ordinary single-key commands, which are routed to the shard that owns the key). Every
-  `redis.call`/`redis.pcall` inside the script executes against that same local shard's keyspace
-  with no cross-shard redirection. Consequently, a script only behaves correctly if every key it
-  touches — `KEYS` arguments and anything else it happens to read or write — actually belongs to
-  the shard the connection is attached to; a script that touches a key belonging to a different
-  shard silently reads or writes that *other* key's slot in the *local* shard's keyspace, which
-  is simply the wrong data, not an error. Client-side routing (choosing which node/connection to
-  send an `EVAL` to based on its keys, the same discipline Redis Cluster requires of `EVAL`
-  callers generally) is required for correct behavior in a multi-shard deployment; the server
-  does not enforce or correct for it.
+- **Costs**: a script runs on one shard. `exec_eval` sends it to the shard that owns its first
+  declared key; a script with no declared keys starts on the connection's shard and moves to
+  the shard of the first key it touches. If the declared keys belong to different shards, the
+  script is refused with `CROSSSLOT` — even on a single, non-cluster server, where Redis would
+  run it. Libraries whose scripts use several keys without a hash tag (BullMQ's default key
+  prefix is one) fail this way unless their keys share a tag (`{bull}`) or the server runs with
+  `--threads 1`. See `docs/differences.md`.
 
 ## 3. Architecture Overview
 
 ```
-Client ──► FCALL my_lib my_func 1 mykey arg1 ──► fresh mlua::Lua VM
+Client ──► FCALL my_lib my_func 1 mykey arg1 ──► thread's mlua::Lua VM
                                                         │
                                           redis.call('SET', KEYS[1], ARGV[1])
                                                         │
@@ -121,12 +116,10 @@ Client ──► FCALL my_lib my_func 1 mykey arg1 ──► fresh mlua::Lua VM
 
 ## 4. Key Invariants
 
-1. **A fresh interpreter per call; no persistent VM or precompiled bytecode cache.** Both
-   `eval_script` and `call_function` construct a new `Lua` instance and let it drop at the end of
-   the call — there is no VM pooling and no cached compiled chunk. What is cached is the
-   script's **source text**, keyed by its SHA1 digest.
-2. **No sandboxing (§2.4).** This is a deliberate note, not an oversight to hide: document and
-   operate scripting accordingly until a sandboxing posture is added.
+1. **One Lua state per thread, reused across runs (`SCRIPT_VM`).** What is cached across
+   threads is the script's **source text**, keyed by its SHA1 digest.
+2. **Scripts can't reach the host (§2.4).** No `io`, `package`, `require` or `debug`, `os`
+   holds only `clock`, and `load` takes text chunks only.
 3. **Script execution is atomic relative to the local shard, not the whole cluster.** Atomicity
    is a natural consequence of the shard's single-threaded execution model, not an explicit lock
    or transaction scripting.rs adds — and it only extends to the one shard the script's `EVAL`/
