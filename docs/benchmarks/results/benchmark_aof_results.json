@@ -1,0 +1,64 @@
+{
+  "meta": {
+    "timestamp_utc": "2026-12-05T17:51:27Z",
+    "cores": 8,
+    "key_count": 500000,
+    "data_size_bytes": 1024,
+    "versions": {
+      "rudis": "rudis 0.1.0 (ec6d5ba8)",
+      "valkey": "8.1.9"
+    }
+  },
+  "engines": {
+    "Rudis_AOF": {
+      "steady_aof": {
+        "ops_sec": 520542.6,
+        "p50_ms": 0.279,
+        "p99_ms": 1.759,
+        "p99_9_ms": 7.999
+      },
+      "active_bgrewriteaof": {
+        "ops_sec": 439598.2,
+        "p50_ms": 0.287,
+        "p99_ms": 2.959,
+        "p99_9_ms": 15.999,
+        "retention_pct": 84.4,
+        "rewrite_sec": 1.455,
+        "base_pss_mb": 564.3,
+        "peak_pss_mb": 604.2,
+        "delta_pss_mb": 39.9
+      },
+      "cold_replay": {
+        "elapsed_sec": 0.536,
+        "loaded_keys": 500000,
+        "aof_size_mb": 3373.7,
+        "throughput_mb_s": 6294.7
+      }
+    },
+    "Valkey_1x8_AOF": {
+      "steady_aof": {
+        "ops_sec": 235167.4,
+        "p50_ms": 0.911,
+        "p99_ms": 6.687,
+        "p99_9_ms": 23.935
+      },
+      "active_bgrewriteaof": {
+        "ops_sec": 150359.1,
+        "p50_ms": 1.071,
+        "p99_ms": 9.535,
+        "p99_9_ms": 22.527,
+        "retention_pct": 63.9,
+        "rewrite_sec": 4.858,
+        "base_pss_mb": 663.1,
+        "peak_pss_mb": 771.1,
+        "delta_pss_mb": 108.0
+      },
+      "cold_replay": {
+        "elapsed_sec": 7.628,
+        "loaded_keys": 500000,
+        "aof_size_mb": 1401.1,
+        "throughput_mb_s": 183.7
+      }
+    }
+  }
+}

@@ -27,6 +27,8 @@ provenance note before quoting a figure from it.
 | **[`scaling_and_profiling_report.md`](scaling_and_profiling_report.md)** | 1-32 core scaling curve for `SET`/`GET`/50:50 Mixed, plus a Linux `perf` CPU hotspot profile at 16 cores. | `GET` peaks at **4,251,151 ops/sec** (8 cores); no `pthread_mutex`/`futex`/CAS symbols appear in the top-30 profiled hotspots, consistent with the shared-nothing design. |
 | **[`rdb_snapshot.md`](rdb_snapshot.md)** | 5-way RDB snapshot & cold-load benchmark (1M × 1 KB random data, 8 cores): Rudis vs. Valkey (1×8 and 8×1 multi-process) vs. Dragonfly (RDB and Native DFS). | **1.97 s** idle `BGSAVE` (503.5 MB/s), **90.5%** write retention at **2.72 ms p99.9**, and only **+52.5 MB** active PSS spike (vs. **+941.4 MB** CoW spike on Valkey 8×1 multi-process and **+729.1 MB** on Dragonfly RDB). |
 | **[`pubsub.md`](pubsub.md)** | 5-workload Pub/Sub & Sharded Pub/Sub benchmark (8 cores, 64 B): Rudis vs. Valkey 8.1.9 vs. Dragonfly v1.39. | Leads no-subscriber `PUBLISH` (**3.38M pub/s**, +88% vs. Dragonfly, 3.95× vs. Valkey) and E2E 1→100 delivery latency (**160 µs p50 / 902 µs p99.9**); trails Dragonfly on 1→100 fan-out throughput (2.66M vs. 6.14M deliv/s) and Valkey on 64ch `PUBLISH`/`SPUBLISH`, highlighting pipeline batching as a clear follow-up. |
+| **[`subsystems.md`](subsystems.md)** | Full subsystem coverage (8 cores): Lua (`EVAL`/`EVALSHA`/`FCALL`), Streams (`XADD`/`XREAD`), JSON, Probabilistic (`PFADD`/`PFCOUNT`/`BF`/`CMS`/`TOPK`), `BLPOP`, and ACL/TLS 1.3 overhead. | Beats Valkey & Dragonfly on Lua (332K–342K/s), Streams (4.4–4.7× Valkey), JSON (1.67–1.91M/s), and HLL (2.2–4.8×); `BF`/`CMS`/`TOPK` 2.2–2.5M/s; ~0% ACL/TLS 1.3 overhead. |
+| **[`aof_persistence.md`](aof_persistence.md)** | AOF `everysec`, active `BGREWRITEAOF`, and cold AOF replay (500K × 1 KB, 8 cores, real NVMe): Rudis vs. Valkey 8.1.9. | **2.21×** steady AOF throughput (520K vs. 235K/s), **2.92×** active rewrite throughput (84.4% retention), **2.7×** smaller PSS spike (+39.9 vs. +108 MB), and **14.2×** faster cold AOF replay (0.54 s vs. 7.63 s). |
 
 ### Reading order
 
@@ -53,6 +55,8 @@ individual report when the two disagree.
 | `tiered_storage.md` (`tiered_benchmark_results.json`, `tier_scaling_results.json`, `tier_dragonfly_comparison.json`) | `vector_search.md` (`vector_bench` prints to stdout only; no result file) |
 | `rdb_snapshot.md` (`benchmark_rdb_results.json`) | |
 | `pubsub.md` (`benchmark_pubsub_results.json`) | |
+| `subsystems.md` (`benchmark_subsystems_results.json`) | |
+| `aof_persistence.md` (`benchmark_aof_results.json`) | |
 | | `baseline.md`, `write_batching.md`, `squashed_scaling.md`, `pipeline_squashing.md` (console output transcribed directly into the report; no JSON artifact) |
 | | `production_benchmark_validation.md` (raw `memtier_benchmark` console output is reproduced verbatim in the report itself, but no separate result file exists) |
 | | `scaling_and_profiling_report.md` (`scripts/profile_and_benchmark.py` writes this Markdown file directly; there is no intermediate JSON to diff against) |

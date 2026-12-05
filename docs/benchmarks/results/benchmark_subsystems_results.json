@@ -1,0 +1,253 @@
+{
+  "meta": {
+    "timestamp_utc": "2026-12-05T17:47:18Z",
+    "cores": 8,
+    "server_cpus": "8-15",
+    "client_cpus": "0-7",
+    "test_secs": 6,
+    "versions": {
+      "rudis": "rudis 0.1.0 (ec6d5ba8)",
+      "valkey": "8.1.9",
+      "dragonfly": "v1.39.0-699862e5da7cb29bf5642a1da422c4c78cefae38"
+    }
+  },
+  "engines": {
+    "Rudis": {
+      "lua": {
+        "eval": {
+          "ops_sec": 332040.8,
+          "p50_ms": 0.711,
+          "p99_ms": 1.911,
+          "p99_9_ms": 7.295
+        },
+        "evalsha": {
+          "ops_sec": 342220.3,
+          "p50_ms": 0.703,
+          "p99_ms": 1.615,
+          "p99_9_ms": 6.719
+        },
+        "fcall": {
+          "ops_sec": 341406.1,
+          "p50_ms": 0.695,
+          "p99_ms": 1.759,
+          "p99_9_ms": 7.071
+        }
+      },
+      "streams": {
+        "xadd": {
+          "ops_sec": 1412975.6,
+          "p50_ms": 0.319,
+          "p99_ms": 1.047,
+          "p99_9_ms": 3.519
+        },
+        "xread": {
+          "ops_sec": 894280.9,
+          "p50_ms": 0.471,
+          "p99_ms": 1.959,
+          "p99_9_ms": 5.311
+        }
+      },
+      "json": {
+        "json_set": {
+          "ops_sec": 1669627.9,
+          "p50_ms": 0.271,
+          "p99_ms": 0.911,
+          "p99_9_ms": 2.927
+        },
+        "json_get": {
+          "ops_sec": 1906750.1,
+          "p50_ms": 0.215,
+          "p99_ms": 1.071,
+          "p99_9_ms": 3.135
+        }
+      },
+      "probabilistic": {
+        "pfadd": {
+          "ops_sec": 1632889.0,
+          "p50_ms": 0.279,
+          "p99_ms": 0.895,
+          "p99_9_ms": 2.639
+        },
+        "pfcount": {
+          "ops_sec": 2272762.9,
+          "p50_ms": 0.199,
+          "p99_ms": 0.623,
+          "p99_9_ms": 2.431
+        },
+        "bf_add": {
+          "ops_sec": 2497008.9,
+          "p50_ms": 0.183,
+          "p99_ms": 0.535,
+          "p99_9_ms": 2.271
+        },
+        "bf_exists": {
+          "ops_sec": 2459209.7,
+          "p50_ms": 0.175,
+          "p99_ms": 0.679,
+          "p99_9_ms": 2.655
+        },
+        "cms_incrby": {
+          "ops_sec": 2238391.2,
+          "p50_ms": 0.191,
+          "p99_ms": 0.743,
+          "p99_9_ms": 2.495
+        },
+        "topk_add": {
+          "ops_sec": 2359172.0,
+          "p50_ms": 0.191,
+          "p99_ms": 0.623,
+          "p99_9_ms": 2.447
+        }
+      },
+      "blocking": {
+        "blpop_ops_sec": 0.0,
+        "rpush_ops_sec": 0.0,
+        "wakeup_p50_us": 314.2,
+        "wakeup_p99_us": 968.5
+      }
+    },
+    "Valkey": {
+      "lua": {
+        "eval": {
+          "ops_sec": 299376.2,
+          "p50_ms": 0.815,
+          "p99_ms": 1.943,
+          "p99_9_ms": 6.111
+        },
+        "evalsha": {
+          "ops_sec": 328049.7,
+          "p50_ms": 0.759,
+          "p99_ms": 1.607,
+          "p99_9_ms": 5.407
+        },
+        "fcall": {
+          "ops_sec": 345944.6,
+          "p50_ms": 0.703,
+          "p99_ms": 1.743,
+          "p99_9_ms": 5.919
+        }
+      },
+      "streams": {
+        "xadd": {
+          "ops_sec": 321879.9,
+          "p50_ms": 1.583,
+          "p99_ms": 3.071,
+          "p99_9_ms": 7.839
+        },
+        "xread": {
+          "ops_sec": 189438.5,
+          "p50_ms": 2.575,
+          "p99_ms": 5.471,
+          "p99_9_ms": 11.711
+        }
+      },
+      "json": {
+        "unsupported": true
+      },
+      "probabilistic": {
+        "pfadd": {
+          "ops_sec": 727776.9,
+          "p50_ms": 0.679,
+          "p99_ms": 1.463,
+          "p99_9_ms": 4.383
+        },
+        "pfcount": {
+          "ops_sec": 949137.6,
+          "p50_ms": 0.519,
+          "p99_ms": 1.247,
+          "p99_9_ms": 4.511
+        }
+      },
+      "blocking": {
+        "blpop_ops_sec": 0.0,
+        "rpush_ops_sec": 0.0,
+        "wakeup_p50_us": 118.1,
+        "wakeup_p99_us": 299.3
+      }
+    },
+    "Dragonfly": {
+      "lua": {
+        "eval": {
+          "ops_sec": 134295.2,
+          "p50_ms": 1.599,
+          "p99_ms": 7.263,
+          "p99_9_ms": 15.487
+        },
+        "evalsha": {
+          "ops_sec": 142357.2,
+          "p50_ms": 1.495,
+          "p99_ms": 6.687,
+          "p99_9_ms": 17.919
+        },
+        "fcall": {
+          "unsupported": true
+        }
+      },
+      "streams": {
+        "xadd": {
+          "ops_sec": 1133169.1,
+          "p50_ms": 0.399,
+          "p99_ms": 1.263,
+          "p99_9_ms": 3.487
+        },
+        "xread": {
+          "ops_sec": 250180.4,
+          "p50_ms": 1.879,
+          "p99_ms": 4.735,
+          "p99_9_ms": 17.535
+        }
+      },
+      "json": {
+        "json_set": {
+          "ops_sec": 22895.8,
+          "p50_ms": 15.615,
+          "p99_ms": 126.463,
+          "p99_9_ms": 358.399
+        },
+        "json_get": {
+          "ops_sec": 22040.3,
+          "p50_ms": 16.191,
+          "p99_ms": 123.391,
+          "p99_9_ms": 294.911
+        }
+      },
+      "probabilistic": {
+        "pfadd": {
+          "ops_sec": 1469645.7,
+          "p50_ms": 0.311,
+          "p99_ms": 1.031,
+          "p99_9_ms": 3.199
+        },
+        "pfcount": {
+          "ops_sec": 475871.4,
+          "p50_ms": 0.879,
+          "p99_ms": 3.583,
+          "p99_9_ms": 7.999
+        }
+      },
+      "blocking": {
+        "blpop_ops_sec": 0.0,
+        "rpush_ops_sec": 0.0,
+        "wakeup_p50_us": 282.3,
+        "wakeup_p99_us": 543.5
+      }
+    }
+  },
+  "rudis_security": {
+    "plaintext": {
+      "ops_sec": 1048186.3,
+      "p50_ms": 0.081,
+      "p99_ms": 1.014
+    },
+    "acl": {
+      "ops_sec": 1118477.0,
+      "p50_ms": 0.082,
+      "p99_ms": 0.946
+    },
+    "tls13": {
+      "ops_sec": 1127253.8,
+      "p50_ms": 0.092,
+      "p99_ms": 0.433
+    }
+  }
+}
