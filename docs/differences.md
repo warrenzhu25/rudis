@@ -54,7 +54,7 @@ This document summarizes the architectural, operational, and semantic difference
   | `SINTER`/`SUNION`/`SDIFF` (and `*STORE`), `SINTERCARD`, `ZUNION`/`ZINTER`/`ZDIFF` (and `*STORE`), `ZINTERCARD`, `ZRANGESTORE`, `PFCOUNT`, `PFMERGE`, `LCS`, `SORT … STORE`, `GEOSEARCHSTORE` | **Not atomic**: the source keys are read from their shards one at a time (not one snapshot), then the destination, if any, is written. A write racing the command can be seen in some sources and not others. |
   | `LMPOP`, `ZMPOP`, `XREAD` over several keys | Each key is read or popped on its own shard; the command acts on the first key that has data, as Redis does, with no snapshot across keys. |
   | Blocking `BLMOVE`/`BRPOPLPUSH` | Woken when the source gets an element, then moved like `LMOVE`; if another client takes the element first, it blocks again for the rest of its timeout (Redis hands the element to the blocked client directly). |
-  | `EVAL`/`FCALL` | Refused with `CROSSSLOT`: a script runs on one shard. |
+  | `EVAL`/`FCALL` | Refused with `CROSSSLOT` when the declared keys live on different shards, even on a single non-cluster server: a script runs on one shard. Libraries that run multi-key scripts without a hash tag fail this way; BullMQ with its default `bull` prefix is one (give it `prefix: '{bull}'`). With `--threads 1` every key is on one shard and such scripts run as on Redis. |
 
   To make related keys atomic in every case, put them on one shard with a hash tag
   (`{user:1}:a`, `{user:1}:b`): commands on one shard are fully atomic, as in Redis. To have rudis
@@ -62,6 +62,18 @@ This document summarizes the architectural, operational, and semantic difference
   `CONFIG SET`): a multi-key command or a transaction whose keys live on different shards then fails
   with Redis Cluster's `CROSSSLOT` error instead of running with the weaker guarantees above.
   In cluster mode (`cluster-enabled yes`) such commands always get `CROSSSLOT`, as in Redis Cluster.
+
+### Lua Version
+* **Redis**: Lua 5.1, whose numbers are all doubles.
+* **Rudis**: Lua 5.4 (`mlua`), which has a separate integer subtype. Most scripts behave the same,
+  but a few results differ:
+  * `/` always returns a float, and a float with no fractional part converts to a string with
+    `.0`: `tostring(10/2)` is `"5.0"` in rudis and `"5"` in Redis. A script that builds a key
+    name or compares strings from the result of a division gets a different string; use `//` or
+    `math.floor` and `string.format('%d', n)`.
+  * `unpack` is available as in Redis (`table.unpack` too); `setfenv`, `getfenv` and `module`
+    are not.
+  * `cjson`, `cmsgpack` and `bit` are provided as in Redis; `struct` is not.
 
 ### Long-Running Scripts
 * **Redis**: While a script runs past `busy-reply-threshold`, Redis keeps processing events from
