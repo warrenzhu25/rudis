@@ -10,7 +10,7 @@ Rudis 在 [`docs/internal/`](../../internal/) 下有 21 篇源码级规格文档
 
 ## 系列目录
 
-- **单页完整合集（7 篇合一）：[Rudis 内部原理（完整合集版）](how-rudis-works-internally-full.md)**
+- **单页完整合集（8 篇合一）：[Rudis 内部原理（完整合集版）](how-rudis-works-internally-full.md)**
 - **发布长文（Show HN 配套）：[像欠债一样测试一个 Redis 兼容数据库](testing-a-database.md)**
 1. **[第 1 篇：Thread-per-Core、`io_uring` 与跨 Shard Mesh](01-thread-per-core-and-io-uring.md)**
    如何无全局锁跑满多核、pipeline squashing 与无锁跨 shard `MGET`/`MSET`、16 核实测对比 Dragonfly v2.1 & Valkey 9.2，以及为什么最初给跨 shard `MSET` 加锁把吞吐打崩了 98%。
@@ -26,3 +26,5 @@ Rudis 在 [`docs/internal/`](../../internal/) 下有 21 篇源码级规格文档
    89 套官方 Redis/Valkey TCL 套件、7 大主流 SDK 矩阵（含 `valkey-glide`）、24/7 混沌 Soak、Fuzzing、`memtier` A/B 门禁，以及实机 `docker run` + `kind` `helm install` 端到端冒烟。
 7. **[第 7 篇：贡献者地图 — 代码结构、端到端新增命令与工程红线](07-contributing-guide-and-codebase-map.md)**
    `src/` 逐模块速查、6 步端到端新增 Redis 命令清单（解析 → ACL → 路由 → AOF/复制 → RESP3 → 测试）、5 条工程红线与本地测试命令，帮助新贡献者快速提交第一个 PR。
+8. **[第 8 篇：用 Linux `perf` 全量体检与压榨每一个子系统](08-profiling-and-optimizing-subsystems.md)**
+   全子系统正面实测（RDB 对比 8 进程 Valkey、AOF 14.2× 冷启动回放、Lua/Streams/JSON/概率结构/TLS 1.3），以及三轮 `perf` 实战优化：Pub/Sub +248%（9.27M deliv/s）、HNSW KNN 4.1–5.4×（99.1% Recall@10）、全文 BM25 8.86×（18.5K QPS 反超 Dragonfly）与 Lua 沙箱加固。
