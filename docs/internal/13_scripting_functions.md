@@ -307,14 +307,18 @@ returning a Lua error table instead of raising an unhandled exception.
 
 The environment for `EVAL`, `EVALSHA` and `FCALL` is built like this:
 
-1. Create a Lua state with mlua's safe standard libraries: `coroutine`, `table`, `io`, `os`, `string`,
-   `utf8`, `math` and `package` (no `debug`).
+1. Create a sandboxed Lua state (`new_sandboxed_lua`) via `Lua::new_with` loading only `coroutine`,
+   `table`, `os`, `string`, `utf8`, and `math` — **`io`, `package` (`require`/`package.loadlib`),
+   and `debug` are never loaded into the C Lua state** — and cap the Lua heap with
+   `set_memory_limit(LUA_VM_MEMORY_LIMIT)`.
 2. Copy every global into a private table.
 3. Seed `math.randomseed` with the wall-clock nanoseconds XORed with a process-wide counter, so
    `math.random` differs per call.
-4. Add Lua 5.1 compatibility shims: a global `unpack` equal to `table.unpack`, and `loadstring(code,
-   name)` wrapping `load(code, name, "t")` (text chunks only).
-5. Remove `dofile`, `loadfile` and `print`, and strip `os` down to `os.clock`.
+4. Wrap `load` to enforce text-only (`"t"`) chunks (blocking precompiled binary Lua 5.4 bytecode),
+   and add Lua 5.1 compatibility shims: global `unpack` equal to `table.unpack` and `loadstring(code,
+   name)` forwarding to the wrapped `load(code, name, "t")`.
+5. Ensure `dofile`, `loadfile`, `print`, `io`, `package`, `require`, and `debug` are `nil`, and
+   strip `os` down to `os.clock`.
 6. Register `bit`, `cjson`, `cmsgpack` (§6.6) and the `redis` table, each wrapped in a read-only proxy
    (reads pass through, writes raise `Attempt to modify a readonly table`, and `pairs` and `#` work).
 7. Store the private globals table and the raw `redis` table in the Lua registry.
@@ -696,10 +700,11 @@ global write lock (a unit test covers the linear scaling).
   The `SHUTDOWN` handler sets that flag only at its end, after the replica wait, the client quiesce and
   the optional save. So a script that wrote ends only with a shutdown that gets that far without the busy
   shard (`SHUTDOWN NOSAVE`, as the `-BUSY` and `-UNKILLABLE` messages say) or by running to completion.
-* **Sandbox gaps compared with Redis.** In the `EVAL` and `FCALL` environment, `io`, `package`
-  (`require`), `coroutine`, stock `load`, `rawget`, `rawset` and `collectgarbage` remain reachable; only
-  `dofile`, `loadfile`, `print` and most of `os` are removed. (`FUNCTION LOAD` removes far more, but only
-  while loading.)
+* **Sandbox posture compared with Redis.** `io`, `package` (`require`), `debug`, `dofile`,
+  `loadfile`, `print`, binary `load`, and all `os.*` functions other than `os.clock` are blocked in
+  both `EVAL` and `FCALL` (`io`, `package`, and `debug` are never loaded into the C Lua VM).
+  `coroutine`, `rawget`, protected `rawset` (refuses `_G` and protected stdlib tables), and
+  `collectgarbage` remain available in `EVAL`/`FCALL` (`FUNCTION LOAD` strips them too).
 * `redis.log` is a no-op; `redis.breakpoint`, `redis.debug`, `redis.replicate_commands`, `redis.set_repl`
   and the `REPL_*` constants do not exist; `SCRIPT DEBUG` is not implemented.
 * `redis.setresp` accepts any value without validation, and the reply converter understands only RESP2

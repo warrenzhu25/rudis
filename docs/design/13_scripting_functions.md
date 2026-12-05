@@ -69,19 +69,22 @@ including a `SCRIPT KILL` sent on one of them. With several shards a new connect
 lands on another shard, and the kill reaches the script from there. With `--threads 1`, the way
 to stop a runaway script is to restart the server (`SIGTERM` ends the script, as above).
 
-### 2.4 Sandboxing and isolation model — stated honestly
+### 2.4 Sandboxing and isolation model
 
-**Rudis's Lua environment is not sandboxed.** Each `eval_script`/`call_function` invocation
-creates a fresh `mlua::Lua::new()` instance and does not strip, replace, or restrict any part of
-the default Lua 5.4 standard library — there is no removal of `os`, `io`, `package`, or
-`debug`. This is a materially different posture from upstream Redis, which
-maintains an explicit Lua sandbox (stripping filesystem/OS access, limiting available globals)
-specifically because `EVAL` is reachable by any client with command access. Until this changes,
-`EVAL`/`EVALSHA`/`FCALL` should be treated as requiring the same trust level as direct shell
-access to the host process — appropriate for an admin/trusted-operator feature, not for
-exposing to arbitrary or lower-trust clients. What *is* isolated is state between calls: because
-a brand-new interpreter is constructed and torn down for every invocation, there is no
-possibility of one script's global variables or state leaking into another's.
+Rudis sandboxes both `EVAL`/`EVALSHA`/`FCALL` and `FUNCTION LOAD` via `new_sandboxed_lua()` and
+`setup_redis_lua_env()` in `src/scripting.rs`:
+
+- **Restricted C Lua standard libraries:** `Lua::new_with` loads only `table`, `string`, `utf8`,
+  `math`, `coroutine`, and `os` — **`io`, `package` (`require`/`package.loadlib`), and `debug` are
+  never loaded into the Lua state**.
+- **Stripped unsafe globals & bytecode blocking:** `dofile`, `loadfile`, `print`, and all `os.*`
+  functions other than `os.clock` are removed; `load` and `loadstring` are wrapped to enforce
+  text-only (`"t"`) mode so precompiled Lua 5.4 binary bytecode cannot be loaded.
+- **Read-only `_G` and built-in tables:** `_G`, `string`, `table`, `math`, `os`, `coroutine`,
+  `utf8`, `redis`, `bit`, `cjson`, and `cmsgpack` are wrapped in read-only proxy metatables, and
+  `getmetatable`/`setmetatable`/`rawset` refuse to mutate `_G` or protected tables.
+- **Resource limits:** Each Lua VM has a hard 256 MB heap cap (`set_memory_limit`) and an
+  instruction-count hook enforcing `lua-time-limit` and `SCRIPT KILL` / `FUNCTION KILL`.
 
 ### 2.5 What server-side execution buys, and what it costs
 
