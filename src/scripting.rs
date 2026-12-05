@@ -1,6 +1,6 @@
 use crate::resp::Command;
 use bytes::Bytes;
-use mlua::{IntoLuaMulti, Lua, MultiValue, Value};
+use mlua::{IntoLuaMulti, Lua, LuaOptions, MultiValue, StdLib, Value};
 use parking_lot::RwLock;
 use sha1::{Digest, Sha1};
 use std::cell::RefCell;
@@ -12,6 +12,20 @@ use std::sync::atomic;
 /// Per-Lua-VM memory cap (256 MB) so a runaway script errors out instead of
 /// OOM-killing the server before `lua-time-limit` fires.
 const LUA_VM_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
+
+/// Creates a sandboxed Lua 5.4 VM that never loads `io`, `package` (`require` /
+/// `package.loadlib`), or `debug` into the C Lua state, and caps the Lua heap.
+fn new_sandboxed_lua() -> Result<Lua, String> {
+    let libs = StdLib::TABLE
+        | StdLib::STRING
+        | StdLib::UTF8
+        | StdLib::MATH
+        | StdLib::COROUTINE
+        | StdLib::OS;
+    let lua = Lua::new_with(libs, LuaOptions::default()).map_err(|e| e.to_string())?;
+    let _ = lua.set_memory_limit(LUA_VM_MEMORY_LIMIT);
+    Ok(lua)
+}
 
 /// Bounds on the global `SCRIPT_CACHE` so apps that interpolate dynamic values
 /// into `EVAL` source strings cannot grow memory without limit.
@@ -945,10 +959,7 @@ pub fn load_function(code: &str, replace: bool) -> Result<String, String> {
         }
     }
 
-    // Cap per-VM Lua heap so a runaway script returns a Lua OOM error
-    // instead of exhausting host memory before lua-time-limit fires.
-    let lua = Lua::new();
-    let _ = lua.set_memory_limit(LUA_VM_MEMORY_LIMIT);
+    let lua = new_sandboxed_lua()?;
     let real_g = lua.create_table().map_err(|e| e.to_string())?;
     let globals = lua.globals();
     for pair in globals.clone().pairs::<Value, Value>() {
@@ -1557,10 +1568,7 @@ impl Drop for VmLease {
 
 impl ScriptVm {
     fn new() -> Result<Self, String> {
-        // Cap per-VM Lua heap so a runaway script returns a Lua OOM error
-        // instead of exhausting host memory before lua-time-limit fires.
-        let lua = Lua::new();
-        let _ = lua.set_memory_limit(LUA_VM_MEMORY_LIMIT);
+        let lua = new_sandboxed_lua()?;
         let ctx = Rc::new(ScriptCtx {
             db: RefCell::new(None),
             aof: RefCell::new(None),
@@ -2261,26 +2269,61 @@ fn setup_redis_lua_env(lua: &Lua, ctx: &Rc<ScriptCtx>) -> Result<(), String> {
     let unpack_fn: mlua::Function = table_mod.get("unpack").map_err(|e| e.to_string())?;
     real_g.set("unpack", unpack_fn).map_err(|e| e.to_string())?;
 
+    // Wrap `load` to enforce text-only ("t") chunks so scripts cannot smuggle
+    // precompiled Lua 5.4 binary bytecode (a classic VM sandbox escape vector).
+    let orig_load: mlua::Function = real_g.get("load").map_err(|e| e.to_string())?;
+    let safe_load = lua
+        .create_function(
+            move |_,
+                  (chunk, chunkname, mode, env): (
+                Value,
+                Option<Value>,
+                Option<String>,
+                Option<Value>,
+            )| {
+                if let Some(ref m) = mode
+                    && !m.contains('t')
+                {
+                    return Ok((
+                        Value::Nil,
+                        Some("attempt to load a binary chunk (mode is 't')".to_string()),
+                    ));
+                }
+                let res: MultiValue = match env {
+                    Some(e) => orig_load.call((chunk, chunkname, "t", e))?,
+                    None => orig_load.call((chunk, chunkname, "t"))?,
+                };
+                let mut iter = res.into_iter();
+                let first = iter.next().unwrap_or(Value::Nil);
+                let second = iter.next().and_then(|v| match v {
+                    Value::String(s) => Some(s.to_string_lossy()),
+                    _ => None,
+                });
+                Ok((first, second))
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    real_g.set("load", safe_load).map_err(|e| e.to_string())?;
+
     let loadstring_fn = lua
         .create_function(|lua, (code, name): (Value, Option<String>)| {
             let load_fn: mlua::Function = lua.globals().get("load")?;
-            load_fn.call::<Value>((code, name, "t"))
+            load_fn.call::<MultiValue>((code, name, "t"))
         })
         .map_err(|e| e.to_string())?;
     real_g
         .set("loadstring", loadstring_fn)
         .map_err(|e| e.to_string())?;
 
-    let nil = Value::Nil;
-    real_g
-        .set("dofile", nil.clone())
-        .map_err(|e| e.to_string())?;
-    real_g
-        .set("loadfile", nil.clone())
-        .map_err(|e| e.to_string())?;
-    real_g
-        .set("print", nil.clone())
-        .map_err(|e| e.to_string())?;
+    // Defense in depth: ensure unsafe globals are nil even though IO/PACKAGE/DEBUG
+    // are never loaded into the Lua state by `new_sandboxed_lua()`.
+    for disallowed in [
+        "dofile", "loadfile", "print", "io", "package", "require", "debug",
+    ] {
+        real_g
+            .set(disallowed, Value::Nil)
+            .map_err(|e| e.to_string())?;
+    }
 
     if let Ok(os_tbl) = real_g.get::<mlua::Table>("os") {
         for pair in os_tbl.clone().pairs::<Value, Value>() {

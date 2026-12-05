@@ -1717,3 +1717,98 @@ fn test_hincrbyfloat_logged_as_hsetex_keepttl_e2e() {
     shutdown_and_wait(port, &mut srv.0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_lua_sandbox_blocks_unsafe_globals_and_bytecode_e2e() {
+    let port = 20331u16;
+    let port_s = port.to_string();
+    let mut srv = KillRudisOnDrop(spawn_rudis_listening(
+        &["--port", &port_s, "--threads", "2", "--no-pin"],
+        port,
+    ));
+    let mut c = connect_busy(port, 5);
+
+    // 1. Unsafe standard libraries and functions must not be accessible in EVAL.
+    for (label, script) in [
+        ("io.open", "return io.open('/etc/passwd', 'r')"),
+        ("io.popen", "return io.popen('id')"),
+        ("package", "return package.loadlib"),
+        ("require", "return require('os')"),
+        ("debug", "return debug.getinfo(1)"),
+        ("dofile", "return dofile('/etc/passwd')"),
+        ("loadfile", "return loadfile('/etc/passwd')"),
+        ("print", "return print('hi')"),
+        ("os.execute", "return os.execute('id')"),
+        ("os.getenv", "return os.getenv('PATH')"),
+        ("os.remove", "return os.remove('/tmp/nope')"),
+        ("os.exit", "return os.exit(0)"),
+        ("mutate _G", "_G.escaped = 1; return 1"),
+        ("mutate string", "string.hack = 1; return 1"),
+        ("rawset _G", "rawset(_G, 'escaped', 1); return 1"),
+        ("setmetatable _G", "setmetatable(_G, {}); return 1"),
+    ] {
+        let resp = resp_cmd(&mut c, &["EVAL", script, "0"]);
+        assert!(
+            resp.starts_with('-'),
+            "{label} should be blocked by Lua sandbox, got: {resp:?}"
+        );
+    }
+
+    // 2. Binary bytecode loading via `load` must be rejected; text `load` and `os.clock` still work.
+    let bin_resp = resp_cmd(
+        &mut c,
+        &[
+            "EVAL",
+            "local bc = string.dump(function() return 7 end); local fn, err = load(bc); return err",
+            "0",
+        ],
+    );
+    assert!(
+        bin_resp.contains("binary chunk"),
+        "binary load() must fail with binary chunk error, got: {bin_resp:?}"
+    );
+    let bin_mode_resp = resp_cmd(
+        &mut c,
+        &[
+            "EVAL",
+            "local fn, err = load('return 7', 'x', 'b'); return err",
+            "0",
+        ],
+    );
+    assert!(
+        bin_mode_resp.contains("binary chunk"),
+        "load(..., 'b') must fail with binary chunk error, got: {bin_mode_resp:?}"
+    );
+    assert_eq!(
+        resp_cmd(&mut c, &["EVAL", "return load('return 42')()", "0"]),
+        ":42\r\n"
+    );
+    let clock_resp = resp_cmd(&mut c, &["EVAL", "return type(os.clock())", "0"]);
+    assert_eq!(clock_resp, "$6\r\nnumber\r\n");
+
+    // 3. Same sandbox guarantees inside Redis 7 Functions (FCALL).
+    let lib = "#!lua name=sboxlib\n\
+        redis.register_function('try_io', function() return io.open('/etc/passwd', 'r') end)\n\
+        redis.register_function('try_pkg', function() return package.path end)\n\
+        redis.register_function('try_req', function() return require('io') end)\n\
+        redis.register_function('try_bc', function() local fn, err = load(string.dump(function() return 1 end)); return err end)\n";
+    assert_eq!(
+        resp_cmd(&mut c, &["FUNCTION", "LOAD", "REPLACE", lib]),
+        "$7\r\nsboxlib\r\n"
+    );
+    for func in ["try_io", "try_pkg", "try_req"] {
+        let resp = resp_cmd(&mut c, &["FCALL", func, "0"]);
+        assert!(
+            resp.starts_with('-'),
+            "FCALL {func} should be blocked by Lua sandbox, got: {resp:?}"
+        );
+    }
+    let fcall_bc = resp_cmd(&mut c, &["FCALL", "try_bc", "0"]);
+    assert!(
+        fcall_bc.contains("binary chunk"),
+        "FCALL binary load() must be blocked, got: {fcall_bc:?}"
+    );
+
+    drop(c);
+    shutdown_and_wait(port, &mut srv.0);
+}
