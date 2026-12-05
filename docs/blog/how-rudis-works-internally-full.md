@@ -2,23 +2,38 @@
 
 # How Rudis Works Internally (Complete Edition)
 
-This single-page edition combines all 7 parts of the [How Rudis Works Internally](README.md) engineering blog series: thread-per-core & `io_uring`, 40-byte storage & memory tuning, fork-less 3× full sync & `memfd_create`, zero-Sentinel 1M+2R HA & Atomic Slot Migration, NVMe tiering & AI/vLLM workloads, the 5-layer testing pyramid, and the contributor's codebase map.
-
-## Table of Contents
-
-- [Part 1: Thread-per-Core, `io_uring`, and the Cross-Shard Mesh](#part-1-thread-per-core-io_uring-and-the-cross-shard-mesh)
-- [Part 2: Inside the Storage Engine — DashTable, 40-Byte Entries, and Fighting for Every Byte](#part-2-inside-the-storage-engine-dashtable-40-byte-entries-and-fighting-for-every-byte)
-- [Part 3: Fork-less Snapshots, 3× Faster Full Sync, and Why `Vec<u8>` Lost to `memfd_create`](#part-3-fork-less-snapshots-3-faster-full-sync-and-why-vecu8-lost-to-memfd_create)
-- [Part 4: Built-in Sentinel HA, Redis Cluster, and Atomic Slot Migration](#part-4-built-in-sentinel-ha-redis-cluster-and-atomic-slot-migration)
-- [Part 5: Beyond RAM — NVMe Tiered Storage, HNSW Vector Search, and AI / vLLM Workloads](#part-5-beyond-ram-nvme-tiered-storage-hnsw-vector-search-and-ai-vllm-workloads)
-- [Part 6: Testing a Database Like It Owes You Money](#part-6-testing-a-database-like-it-owes-you-money)
-- [Part 7: Contributor's Map — Codebase Layout, Adding a Command End-to-End, and Invariants](#part-7-contributors-map-codebase-layout-adding-a-command-end-to-end-and-invariants)
+*All 8 parts merged into a single document. For individual chapters, see [README.md](README.md).*
 
 ---
 
-## Part 1: > **Language:** **English** | [中文](zh-CN/01-thread-per-core-and-io-uring.md)
+# Part 1: Thread-per-Core, `io_uring`, and the Cross-Shard Mesh
 
-### Three Ways to Use 16 Cores
+
+Suppose you rent a 32-core AMD EPYC VM, pin a Redis-compatible server to 16 physical cores, and
+point `memtier_benchmark` at it from the other 16 cores with 64 connections and a pipeline depth of
+16. If the server is Valkey 9.2 with `--io-threads 16`, something revealing happens: `GET` scales
+respectably to 1.31 million ops/sec, but `SET` hits a wall at **563,486 ops/sec**. Fifteen cores
+are busy parsing sockets and formatting replies, yet every single mutation still queues behind one
+command-execution thread.
+
+That single-thread bottleneck is the oldest design tension in the Redis ecosystem. Redis's
+single-threaded event loop is *why* multi-key commands (`MGET`, `MSET`, `MULTI/EXEC`, Lua) are
+effortlessly atomic — there is simply nobody else running. The moment you try to execute commands
+on 16 cores at once, you have to choose between two hard worlds: either put locks around a shared
+hash table (and watch cache lines bounce across cores until throughput collapses), or partition the
+keyspace so that each core owns its own slice exclusively and cores talk only by passing messages.
+
+Rudis chooses the second world — a **shared-nothing, thread-per-core architecture** in Rust on
+Linux `io_uring`, inspired by Seastar and Dragonfly, while keeping standard Redis wire protocols
+(`RESP2`/`RESP3`, `PSYNC2`, and Redis Cluster). In this first part of the series, we will walk
+through how a Rudis core boots and stays statically lock-free, trace a real pipelined request from
+`socket.read()` across the cross-shard mesh and back, unpack the 4-atomic seqlock that rescued us
+from a **−98% `MSET` throughput collapse**, and look honestly at both where Rudis beats Dragonfly
+and Valkey — and where it still pays a cross-core tax.
+
+---
+
+## Three Ways to Use 16 Cores
 
 Before looking at Rudis's internals, it helps to contrast the three architectures side by side. Each
 one makes a deliberate bet about what is expensive on modern multicore hardware.
@@ -41,7 +56,7 @@ Cluster tooling.
 
 ---
 
-### Inside a Single Rudis Core
+## Inside a Single Rudis Core
 
 When Rudis starts (`src/server.rs`), it spawns `N` worker OS threads (`--threads`, defaulting to
 `min(available_cores, 8)`) and pins thread `i` to physical core `i`. From that moment on, every
@@ -101,7 +116,7 @@ probe without hashing the key a second time.
 
 ---
 
-### The Cross-Shard Tax — and How Pipeline Squashing Defeats It
+## The Cross-Shard Tax — and How Pipeline Squashing Defeats It
 
 On a 16-core server, **15 out of every 16** single-key commands arrive on the wrong core. If a
 client sends a 16-command pipeline and Rudis dispatches each command one by one across the mesh, the
@@ -163,7 +178,7 @@ That folding machinery is why, on 16 cores, Rudis reaches **1,021,404 ops/sec on
 
 ---
 
-### Rescuing a −98% Collapse: The 4-Atomic Cross-Shard Seqlock
+## Rescuing a −98% Collapse: The 4-Atomic Cross-Shard Seqlock
 
 Pipeline squashing handles fast-path batches, but standalone cross-shard `MSET` and `MGET` have an
 additional semantic requirement: **snapshot isolation**. If Client A runs `MSET k1 new1 k2 new2`
@@ -231,7 +246,7 @@ In the steady state, `XSHARD_LOCKED_READERS` is `0`:
 
 ---
 
-### Inside `MGET` and `MSET`: Why Rudis Beats Dragonfly by +141%
+## Inside `MGET` and `MSET`: Why Rudis Beats Dragonfly by +141%
 
 On 16 cores, `MGET 10 random keys, pipeline 8` is where Rudis opens its widest gap in the entire
 benchmark suite: **1,021,404 ops/sec vs. Dragonfly v2.1's 423,544 ops/sec (+141.2%)** and Valkey
@@ -239,7 +254,7 @@ benchmark suite: **1,021,404 ops/sec vs. Dragonfly v2.1's 423,544 ops/sec (+141.
 Rudis structures `MGET` and `MSET` across **two distinct paths** (`src/connection/squash.rs` and
 `src/router.rs:2387-2755`) and what it deliberately avoids doing on every command.
 
-#### Path A: Pipelined `MGET` / `MSET` Folding (`src/connection/squash.rs`)
+### Path A: Pipelined `MGET` / `MSET` Folding (`src/connection/squash.rs`)
 Think about what `MGET 10 random keys, pipeline 8` actually puts on the wire: a single TCP `read()`
 delivers **8 `MGET` commands = 80 random keys** spread across 16 shards.
 
@@ -254,7 +269,7 @@ shard into the same `remote_batches[0..16]` array, local keys execute immediatel
 core, and **at most 15 batched messages** leave the core for the *entire* 8-command pipeline. All
 8 `MGET`s share **one single cross-core round-trip stall** instead of 8.
 
-#### Path B: Standalone Scatter-Gather (`begin_mget_resp` / `begin_mset`, `src/router.rs`)
+### Path B: Standalone Scatter-Gather (`begin_mget_resp` / `begin_mset`, `src/router.rs`)
 Even when a client sends a standalone (unpipelined) `MGET` or `MSET` — or calls `write_mget_resp_atomic`
 / `mset_atomic` — Rudis splits execution into a non-blocking **dispatch phase** (`begin_mget_resp`
 / `begin_mset`) and a **completion phase** (`finish_mget_resp` / `finish_mset`) engineered for
@@ -303,7 +318,7 @@ for unsynchronized concurrent writes — and if you need strict multi-key orderi
 
 ---
 
-### Benchmarks: What 16 Cores Look Like (and Where We Still Lose)
+## Benchmarks: What 16 Cores Look Like (and Where We Still Lose)
 
 We measure multicore throughput with `scripts/benchmark_multicore_suite.py` on an AMD EPYC 7B13 VM
 (16 physical cores for the server, 16 physical cores for `memtier_benchmark`, SMT siblings left
@@ -336,7 +351,7 @@ Equally important are the two places where Rudis does **not** win:
 
 ---
 
-### One Subtle Connection-Loop Bug Worth Sharing
+## One Subtle Connection-Loop Bug Worth Sharing
 
 While hunting down a 30% flake in Redis's `unit/lazyfree` test (more on the `slowlog` side of that
 story in Part 2), we stumbled across a subtle interaction in `client_loop.rs`.
@@ -356,7 +371,7 @@ buffers are released (`df147da`) closed that leak completely.
 
 ---
 
-### Takeaways
+## Takeaways
 
 Thread-per-core on `io_uring` gives you huge headroom on 16+ cores, especially for write-heavy and
 pipelined workloads, and Rust's `!Send` + `Rc<RefCell<LocalDb>>` makes shared-nothing isolation
@@ -371,9 +386,26 @@ itself: how Rudis packs keys, 40-bit TTLs, and SWAR-compressed values into 40-by
 
 ---
 
-## Part 2: > **Language:** **English** | [中文](zh-CN/02-storage-engine-and-memory.md)
+# Part 2: Inside the Storage Engine — DashTable, 40-Byte Entries, and Fighting for Every Byte
 
-### Why Rudis Chose `RudisFlatTable`: Valkey `dict` vs. Dragonfly `DashTable` vs. Rudis
+
+In an in-memory database, **bytes per key is literally your cloud bill**. You can beat every
+competitor by 2× on throughput, and production teams will still walk away if storing 100 million
+keys costs 30% more RAM. Worse, memory problems rarely show up in a 5-second microbenchmark — they
+ambush you at 3 AM as a slow RSS climb, a sudden stop-the-world rehash spike, or a "flaky" test
+that turns out to be a 3.5 MiB leak hiding in plain sight.
+
+In [Part 1](01-thread-per-core-and-io-uring.md), we saw how each Rudis core owns a private
+`Rc<RefCell<LocalDb>>` with zero locking on the hot path. In this second part, we open up
+`src/table.rs` and `src/compact.rs` down to the bit level: how Rudis's extendible-hashing
+`RudisFlatTable` eliminates global rehashes, how a single `GET` probes 16 control bytes at once,
+how `CompactKey` and `CompactStr` pack keys, 40-bit millisecond TTLs, and SWAR-compressed ASCII
+into a compile-time-enforced **40-byte `RudisEntry`**, why Rudis uses **15% less RAM than Valkey
+9.2 on 1 KiB values**, and the two real memory bugs we hunted down along the way.
+
+---
+
+## Why Rudis Chose `RudisFlatTable`: Valkey `dict` vs. Dragonfly `DashTable` vs. Rudis
 
 When designing the per-shard hash table, we had three real options on the table: port Redis /
 Valkey's classic chained `dict`, clone Dragonfly's displacement-based `DashTable`, or build a
@@ -388,13 +420,13 @@ makes it obvious why we chose the hybrid **`RudisFlatTable`** (`src/table.rs:260
 | **Empty-Slot Cost** | 8 B bucket pointer + allocator fragmentation | Full bucket slot width (~16–24 B) | **Only 3 bytes** (`1 B ctrl + 2 B slot_idx`) |
 | **Snapshot Walk** | Pointer chasing + OS `fork()` | Sparse bucket scan across segments | **Contiguous `Vec<RudisEntry>` scan** (skips zero empty hash slots!) |
 
-#### Why Not Valkey's `dict`?
+### Why Not Valkey's `dict`?
 Classic Redis and Valkey store every database in a power-of-two chained hash table. That design is
 simple and battle-tested, but every key-value node (`dictEntry`) is a separate heap allocation
 chasing pointers across cache lines, and doubling a 50-million-key table keeps both `ht[0]` and
 `ht[1]` alive in RAM simultaneously while rehashing slowly drains across millions of commands.
 
-#### How `RudisFlatTable` Differs from Dragonfly's `DashTable` — and Why
+### How `RudisFlatTable` Differs from Dragonfly's `DashTable` — and Why
 Both Dragonfly and Rudis use **extendible hashing** (`directory` indexed by the top `global_depth`
 bits of the 64-bit hash, pointing to L1/L2-cache-resident segments so splits happen locally in
 microseconds with zero global pause). Where they diverge sharply is **inside each segment**:
@@ -433,7 +465,7 @@ pipelined `GET`/`MGET` (+47% / +141% on 16 cores) and simpler fork-less snapshot
 
 ---
 
-### Tracing a Single `GET` Through a `RawSegment`
+## Tracing a Single `GET` Through a `RawSegment`
 
 Inside each `RawSegment`, Rudis separates hot probing metadata from the 40-byte key-value payload
 into five parallel compact arrays:
@@ -450,7 +482,7 @@ RawSegment (1,024 main slots + 4 stash slots)
 └──────────────────────────────────────────────────────────┘
 ```
 
-#### What Is a `RawSegment`?
+### What Is a `RawSegment`?
 
 If you are reading Rudis's storage code (`src/table.rs`) for the first time, **`RawSegment`** is the
 single most important struct to understand. Think of `RudisFlatTable` as a two-level book:
@@ -489,7 +521,7 @@ Watch what happens when `GET "user:42"` arrives with its precomputed 64-bit hash
 
 ---
 
-### Bit-Level Packing: Fitting Every Entry into 40 Bytes
+## Bit-Level Packing: Fitting Every Entry into 40 Bytes
 
 Every byte inside `RudisEntry` is guarded by compile-time assertions (`src/table.rs:1426, 1661`,
 `src/compact.rs:84, 496`). If a future refactor accidentally adds even one padding byte, the crate
@@ -503,7 +535,7 @@ const _: () = assert!(std::mem::size_of::<RudisValue>() == 16);
 const _: () = assert!(std::mem::size_of::<RudisEntry>() == 40);
 ```
 
-#### `CompactKey` (24 bytes): Inline Keys *and* Inline 40-Bit TTLs
+### `CompactKey` (24 bytes): Inline Keys *and* Inline 40-Bit TTLs
 In Redis and Valkey, setting a TTL on a key inserts a second entry into a separate `expires` hash
 table — paying another bucket pointer, key pointer, and 8-byte timestamp. Rudis eliminates the
 `expires` table entirely by embedding the deadline directly inside `CompactKey`:
@@ -518,7 +550,7 @@ table — paying another bucket pointer, key pointer, and 8-byte timestamp. Rudi
   8-byte nanosecond deadline onto the front of the same heap allocation so a single cache miss
   fetches both the key bytes and its expiry.
 
-#### `CompactStr` (16 bytes): Inline + SWAR 5/6/7-Bit Packing + Lazy `Bytes`
+### `CompactStr` (16 bytes): Inline + SWAR 5/6/7-Bit Packing + Lazy `Bytes`
 The 16-byte `RudisValue` wraps `CompactStr` (plus tagged handles for hashes, lists, sets, sorted
 sets, streams, and NVMe `TieredPointer`s). For strings, `CompactStr` uses four tiers:
 
@@ -537,7 +569,7 @@ sets, streams, and NVMe `TieredPointer`s). For strings, `CompactStr` uses four t
 4. **Lazy `Shared(Box<Bytes>)`:** Values `>= SHARE_MIN` are reference-counted so `GET` and
    replication never copy megabyte payloads.
 
-#### One 2-Byte Clock for Both LRU and LFU (`src/table.rs:1821-1860`)
+### One 2-Byte Clock for Both LRU and LFU (`src/table.rs:1821-1860`)
 Each live entry pays only **2 bytes** (`u16`) in `last_access` (Valkey pays 24 bits). Under LRU
 policies, those 16 bits hold coarse seconds (`lru_now().wrapping_sub(last)`, exact up to ~18.2
 hours). When a `*-lfu` policy is enabled (`LFU_ACTIVE = true`), the exact same 2 bytes switch to
@@ -547,7 +579,7 @@ Redis's `LFUDecrAndReturn`). Switching policies adds **zero bytes**.
 
 ---
 
-### Memory Benchmarks: Why Rudis Beats Valkey by 15% at 1 KiB (and Trails by 5 B at 32 B)
+## Memory Benchmarks: Why Rudis Beats Valkey by 15% at 1 KiB (and Trails by 5 B at 32 B)
 
 We measure memory honestly with `scripts/benchmark_memory.py` on 8 threads using **random,
 incompressible binary bytes** (never `DEBUG POPULATE`, which repeats a single byte and lets
@@ -576,9 +608,9 @@ seconds**.
 
 ---
 
-### Two War Stories from Production Testing
+## Two War Stories from Production Testing
 
-#### Story 1: The 30% `unit/lazyfree` CI Flake That Was Really a 3.5 MiB/Entry Leak
+### Story 1: The 30% `unit/lazyfree` CI Flake That Was Really a 3.5 MiB/Entry Leak
 
 - **Background:** Redis's official `unit/lazyfree` TCL test verifies that deleting a large collection
   with `UNLINK` genuinely returns memory to the OS. The test builds a 100,000-element set with a
@@ -597,7 +629,7 @@ seconds**.
 - **Outcome:** `unit/lazyfree` flipped from 30% flaky to **100% green**, and the same jemalloc decay
   tuning cut 10M-key steady-state RSS by ~10%.
 
-#### Story 2: Eliminating 150+ MiB of `Vec` Doubling Spikes After `RawSegment` Splits (`5326374`)
+### Story 2: Eliminating 150+ MiB of `Vec` Doubling Spikes After `RawSegment` Splits (`5326374`)
 
 - **Background:** Because `RudisFlatTable` stores 10 million keys across ~15,000 independent
   `RawSegment`s, every `RawSegment`'s dynamic `entries: Vec<RudisEntry>` (40 B/slot) and
@@ -618,7 +650,7 @@ seconds**.
 
 ---
 
-### Takeaways
+## Takeaways
 
 Winning on memory is a game of respecting allocator size classes and refusing to trust "flaky"
 memory tests. Extendible hashing eliminates stop-the-world rehashes, embedding 40-bit TTLs in
@@ -632,9 +664,29 @@ by **3.14×** (to 594 MB/s), and why a naive in-memory `Vec<u8>` diskless buffer
 
 ---
 
-## Part 3: > **Language:** **English** | [中文](zh-CN/03-forkless-persistence-and-3x-full-sync.md)
+# Part 3: Fork-less Snapshots, 3× Faster Full Sync, and Why `Vec<u8>` Lost to `memfd_create`
 
-### Point-in-Time Snapshots Without `fork()` (`AofImage` Userspace CoW)
+
+For fifteen years, Redis's secret weapon for persistence and replication has been a single Unix
+system call: `fork()`. Need an RDB snapshot (`BGSAVE`) or a full sync for a new replica? Call
+`fork()`, let the Linux virtual-memory subsystem freeze a point-in-time view of the heap via
+copy-on-write page tables, and stream the snapshot from the child while the parent keeps serving
+clients.
+
+On a single-threaded C process, `fork()` is brilliant. On a multi-threaded `io_uring` engine,
+`fork()` is a non-starter. You cannot safely inherit live `io_uring` rings or 16 running worker
+threads across `fork()`, and even in Redis itself, heavy write traffic during a `fork()` snapshot
+triggers thousands of kernel 4 KiB page-copy faults that can **double RSS** and spike tail latency.
+
+This third part of the series explains how Rudis builds exact point-in-time RDB snapshots and
+full-sync streams with **zero `fork()` calls** while remaining 100% wire-compatible with standard
+Redis/Valkey `PSYNC2`, how profiling cut full-sync wall-clock time by **3.14×** (3.049 s → 0.970 s,
+**594 MB/s**), and why our first "zero-disk-I/O" `Vec<u8>` diskless buffer turned out to be **35%
+slower than writing a temp file** — until we replaced it with Linux `memfd_create`.
+
+---
+
+## Point-in-Time Snapshots Without `fork()` (`AofImage` Userspace CoW)
 
 How do you freeze a consistent point in time across 8 or 16 shared-nothing shards without `fork()`
 and without pausing the server for seconds?
@@ -659,7 +711,7 @@ active, and in return you get **zero child processes, zero page-table duplicatio
 overhead proportional only to the keys actually mutated during the save** — not every 4 KiB page
 that happened to share a cache line with a mutated key.
 
-#### Measured `BGSAVE` & Cold-Load Benchmark (1M × 1 KB Random Data, 8 Cores)
+### Measured `BGSAVE` & Cold-Load Benchmark (1M × 1 KB Random Data, 8 Cores)
 
 To verify that trade-off against real production deployments, we benchmarked **1,000,000 × 1 KB
 random incompressible keys (~1 GB on real NVMe disk)** across 8 physical cores (`scripts/benchmark_rdb.py`,
@@ -685,7 +737,7 @@ memory spike than Valkey 8×1 and **13.9× smaller** than Dragonfly RDB).
 
 ---
 
-### Profiling Full Sync: From 3.049 Seconds to 0.970 Seconds (3.14×)
+## Profiling Full Sync: From 3.049 Seconds to 0.970 Seconds (3.14×)
 
 Our initial full-sync implementation passed Redis's replication TCL suites and bidirectional Valkey
 RDB compatibility tests, so we knew it was correct. Then we timed a realistic dataset: **1 million
@@ -708,7 +760,7 @@ the wall-clock time:
    and loaded their owned keys in parallel — and every single shard independently ran a full
    524 MB CRC64 pass over the file before loading!
 
-#### The Three-Part Fix (`9825e1c`)
+### The Three-Part Fix (`9825e1c`)
 
 First, we parallelized the master snapshot pipeline: all `N` shards serialize ~2 MiB chunks
 concurrently and feed a single TCP writer task. Because chunks from different shards arrive
@@ -750,7 +802,7 @@ Redis CRC error. When it matches (99.9999% of syncs), all 8 shards skip per-shar
 
 ---
 
-### Why In-Memory `Vec<u8>` Lost to Disk by 35% — And How `memfd_create` Won
+## Why In-Memory `Vec<u8>` Lost to Disk by 35% — And How `memfd_create` Won
 
 Right after that speedup, we tackled true diskless loading (`repl-diskless-load=on-empty-db` and
 `swapdb` when `maxmemory == 0`). Previously, Rudis always spooled the incoming RDB into a temp file
@@ -794,9 +846,9 @@ temp-file `mmap` with **zero disk I/O and zero jemalloc fragmentation**.
 
 ---
 
-### Two Real-World Replication Bugs
+## Two Real-World Replication Bugs
 
-#### Bug 1: Single-Connection `PSYNC` Disconnect Storm Under 60 MB/s Write Load
+### Bug 1: Single-Connection `PSYNC` Disconnect Storm Under 60 MB/s Write Load
 
 - **Background:** During an initial full sync, the master must send both the point-in-time RDB
   snapshot and every new write that arrives while the replica is loading that RDB. In traditional
@@ -813,7 +865,7 @@ temp-file `mmap` with **zero disk I/O and zero jemalloc fragmentation**.
 - **Outcome:** Under the exact same 60 MB/s write storm and 32 MB limit, the replica now links on
   the **first attempt in ~2.3 seconds** with zero output-buffer disconnects.
 
-#### Bug 2: The ASM `SELECTDB` Stream Corruption Regression (`2249e22`)
+### Bug 2: The ASM `SELECTDB` Stream Corruption Regression (`2249e22`)
 
 - **Background:** `AofImage` (`src/shard.rs`) is Rudis's shared userspace copy-on-write snapshot
   cursor. It powers three subsystems: `BGSAVE` (binary RDB), replica full sync (binary RDB), and
@@ -831,7 +883,7 @@ temp-file `mmap` with **zero disk I/O and zero jemalloc fragmentation**.
 
 ---
 
-### Takeaways
+## Takeaways
 
 Never assume "in-memory" beats "page cache + `mmap`" without benchmarking — `Vec<u8>` doubling on
 an unknown-length stream will quietly copy 3× your dataset while `memfd_create` gives you true
@@ -845,9 +897,26 @@ and the three real bugs caught by `redis-py 8` and live `kind` Kubernetes testin
 
 ---
 
-## Part 4: > **Language:** **English** | [中文](zh-CN/04-cluster-ha-and-atomic-slot-migration.md)
+# Part 4: Built-in Sentinel HA, Redis Cluster, and Atomic Slot Migration
 
-### Zero-Sentinel 1M+2R High Availability (`src/cluster.rs`)
+
+If you want a single master with two replicas in production on Redis or Valkey, you immediately
+run into an operational tax that every SRE knows by heart. You either deploy **three separate
+Redis Sentinel daemons** alongside your three data nodes — doubling your process count, adding a
+second configuration language, a second monitoring surface, and a second set of TLS certificates to
+rotate — or you deploy a **6-node Redis Cluster** (3 masters + 3 replicas), because Redis Cluster
+only lets slot-holding masters vote in failover elections.
+
+Rudis supports full sharded Redis Cluster (including Redis 8.4's Atomic Slot Migration), **and** it
+eliminates the Sentinel daemon tax for 1-master + 2-replica deployments. In this fourth part of the
+series, we trace a `SIGKILL` master failover millisecond by millisecond inside `src/cluster.rs`,
+walk through how minority-partition `CLUSTERDOWN` fencing prevents split-brain writes, examine how
+stepped copy-on-write snapshots cut Atomic Slot Migration `PING` stalls from **2.4 s to <0.5 s**,
+and share three real production bugs caught by `redis-py 8` and live `kind` Kubernetes testing.
+
+---
+
+## Zero-Sentinel 1M+2R High Availability (`src/cluster.rs`)
 
 Start three Rudis nodes with `--cluster-enabled yes --cluster-replica-votes yes`, assign slots
 `0..16383` to node 0, and point nodes 1 and 2 at node 0 with `CLUSTER REPLICATE` (or run
@@ -868,7 +937,7 @@ every node in the group — master and replicas alike — becomes a voter, givin
 reaches 3, `replicas_vote` automatically switches off, and Rudis follows standard Redis Cluster
 master-only voting with zero configuration changes!
 
-#### Millisecond-by-Millisecond: What Happens When `n0` Takes a `SIGKILL`
+### Millisecond-by-Millisecond: What Happens When `n0` Takes a `SIGKILL`
 
 Let's follow an actual failover from our chaos test (`scripts/soak_ha.py`, with
 `cluster-node-timeout 2000` and continuous `WAIT 1` committed writes):
@@ -899,7 +968,7 @@ Let's follow an actual failover from our chaos test (`scripts/soak_ha.py`, with
    demotes itself via `take_follow()`, starts replicating from `n1`, and flips `/readyz/replica` to
    `200`.
 
-#### What About Split-Brain? Minority Partition Fencing (`update_cluster_state`)
+### What About Split-Brain? Minority Partition Fencing (`update_cluster_state`)
 A `SIGKILL` is the easy failure mode; a **network partition** that isolates `n0` while keeping it
 alive is how databases lose writes. Rudis enforces Redis's minority rule (`src/cluster.rs:4746`):
 whenever a slot-serving master sees `reachable_voters < total_voters / 2 + 1` (for 1M+2R, `1 < 2`),
@@ -920,7 +989,7 @@ HA CHAOS PASSED: 3/3 failovers, 0 lost writes (775 verified keys), write-ready R
 
 ---
 
-### Stepped Copy-on-Write Atomic Slot Migration (ASM)
+## Stepped Copy-on-Write Atomic Slot Migration (ASM)
 
 For multi-shard Redis Cluster, Redis 8.4 introduced `CLUSTER MIGRATION IMPORT/CANCEL/STATUS` to
 move entire slot ranges atomically: the source sends a point-in-time snapshot of the slots,
@@ -945,12 +1014,12 @@ zero loss or duplication.
 
 ---
 
-### Three Production Bugs Caught by Real SDKs & `kind`
+## Three Production Bugs Caught by Real SDKs & `kind`
 
 Testing HA with unit tests alone is never enough. Three real production bugs only surfaced when we
 pointed external client SDKs, power-loss audits, and live Kubernetes clusters at Rudis:
 
-#### Bug 1: `redis-py 8.1` RESP3 Sentinel Crash (`a0dc8f8`)
+### Bug 1: `redis-py 8.1` RESP3 Sentinel Crash (`a0dc8f8`)
 
 - **Background:** Rudis implements Redis Sentinel's discovery commands (`SENTINEL MASTERS`,
   `SENTINEL REPLICAS`, `SENTINEL GET-MASTER-ADDR-BY-NAME`) natively inside the server so existing
@@ -965,7 +1034,7 @@ pointed external client SDKs, power-loss audits, and live Kubernetes clusters at
 - **Outcome:** `redis-py 8.1` and every other RESP3/RESP2 Sentinel client passed all 13 scenarios
   in our compatibility matrix cleanly.
 
-#### Bug 2: `nodes.conf` Power-Loss 0-Byte Truncation Risk (`src/cluster.rs:997`)
+### Bug 2: `nodes.conf` Power-Loss 0-Byte Truncation Risk (`src/cluster.rs:997`)
 
 - **Background:** In Redis Cluster and Rudis HA, `nodes.conf` stores the node's durable cluster
   identity: `currentEpoch`, `configEpoch`, node IDs, replica relationships, and owned slot bitmaps.
@@ -980,7 +1049,7 @@ pointed external client SDKs, power-loss audits, and live Kubernetes clusters at
 - **Outcome:** Cluster topology state now has the exact same crash-consistency guarantee as RDB and
   AOF persistence.
 
-#### Bug 3: Docker `-p 9121:9121` Health Probe Rejection (`8fa36c5`)
+### Bug 3: Docker `-p 9121:9121` Health Probe Rejection (`8fa36c5`)
 
 - **Background:** Rudis exposes `/healthz`, `/readyz`, `/readyz/master`, and Prometheus `/metrics`
   on port `9121` so Docker and Kubernetes can route traffic to the active master.
@@ -996,7 +1065,7 @@ pointed external client SDKs, power-loss audits, and live Kubernetes clusters at
 
 ---
 
-### Takeaways
+## Takeaways
 
 High availability doesn't have to require a separate Sentinel fleet. By letting replicas vote when
 fewer than 3 masters serve slots, speaking the Sentinel discovery protocol natively, and exposing
@@ -1009,15 +1078,32 @@ KV-cache blocks at 5.26 GB/s, and how multi-shard HNSW semantic caching hits 0.7
 
 ---
 
-## Part 5: > **Language:** **English** | [中文](zh-CN/05-nvme-tiering-and-ai-workloads.md)
+# Part 5: Beyond RAM — NVMe Tiered Storage, HNSW Vector Search, and AI / vLLM Workloads
 
-### Per-Shard NVMe Tiered Storage (`src/tiering.rs`)
+
+For most of Redis's history, workloads were predictable: millions of tiny keys (user sessions,
+rate-limit counters, leaderboards) that fit comfortably inside DRAM. Modern AI inference
+infrastructure turns that assumption upside down. An LLM serving cluster running **vLLM +
+LMCache** generates gigabytes of **1–4 MiB KV-cache tensor chunks** that rapidly exhaust GPU HBM
+and host DRAM, while agentic pipelines need **sub-millisecond vector similarity lookups** with
+metadata pre-filtering to avoid paying an LLM round trip for semantically identical prompts.
+
+Rather than forcing teams to stitch together a separate cache, a separate NVMe spill store, and a
+separate vector database, Rudis builds per-shard NVMe tiering and multi-shard HNSW vector search
+directly into the same thread-per-core engine. This fifth part opens up `src/tiering.rs` and
+`src/search.rs` to show how Rudis spills cold values to NVMe without 4 KiB write amplification or
+RAM thrashing, how it tracks global `maxmemory` across 16 cores with zero locking, and how it
+performs on real vLLM KV-cache and semantic-cache benchmarks.
+
+---
+
+## Per-Shard NVMe Tiered Storage (`src/tiering.rs`)
 
 When Rudis starts with `--maxmemory` and `--tier-path /mnt/nvme/rudis`, each shard opens its own
 private NVMe backing file and owns an independent `TierManager`. Just like the RAM path, there is
 no shared disk queue and no cross-core lock anywhere on the NVMe path.
 
-#### Solving 4 KiB Write Amplification with `SmallBins`
+### Solving 4 KiB Write Amplification with `SmallBins`
 High-performance NVMe tiering requires `O_DIRECT` I/O (bypassing the OS page cache so cold values
 don't silently double-consume RAM as page cache!). The catch with `O_DIRECT` is that every read and
 write must be aligned to `PAGE_SIZE = 4096` bytes. If you spill a 400-byte cold value into its own
@@ -1037,7 +1123,7 @@ value read (`GET`) touches NVMe asynchronously over `io_uring`, without stalling
 on the same core. `DEL`/`UNLINK` reclaims dead slab bytes for background GC, and `BGSAVE`
 transparently hydrates tiered values into standard RDB records so backups stay 100% portable.
 
-#### Two-Watermark Hysteresis: Stopping RAM Thrashing Dead in Its Tracks
+### Two-Watermark Hysteresis: Stopping RAM Thrashing Dead in Its Tracks
 A classic trap in naive tiered stores is **promotion thrashing**. Suppose `maxmemory` is 64 GiB and
 RAM is sitting at 99% full. A client reads a cold key from NVMe, the server promotes it back into
 RAM, which pushes RAM over 100% and immediately forces *another* key to spill to NVMe — turning
@@ -1051,7 +1137,7 @@ Rudis prevents thrashing with two distinct watermarks (`src/tiering.rs:47-48`):
    and streaming it straight to the client socket **without re-promoting it into RAM**. Hot keys
    stay hot, cold scans never evict your working set, and SSD write amplification stays flat.
 
-#### Lock-Free Global `maxmemory` Across 16 Cores (`CachePadded<ShardRealMem>`)
+### Lock-Free Global `maxmemory` Across 16 Cores (`CachePadded<ShardRealMem>`)
 In a shared-nothing engine, `maxmemory` is a *global* server limit, yet checking memory on every
 `SET` cannot afford 7–15 cross-core RPCs. Even trickier: because ingress core 0 allocates a
 request's `Bytes` buffer and owning core 5 frees it, individual shards can have *negative* net
@@ -1080,7 +1166,7 @@ headroom even before jemalloc returns dirty pages to the OS.
 
 ---
 
-### vLLM / LMCache KV-Cache Offloading in Practice
+## vLLM / LMCache KV-Cache Offloading in Practice
 
 LMCache offloads prefix KV-cache blocks (typically 1–4 MiB per chunk) over standard Redis
 `SET`/`GET` so multiple vLLM workers can share prefilled prompt states instead of recomputing
@@ -1099,7 +1185,7 @@ certificate rotation (`3631ea2`), see [`docs/vllm-kv-cache.md`](../vllm-kv-cache
 
 ---
 
-### Multi-Shard HNSW Vector Search & LLM Semantic Caching (`src/search.rs`)
+## Multi-Shard HNSW Vector Search & LLM Semantic Caching (`src/search.rs`)
 
 Enabled via `--enable-experimental-commands yes`, Rudis includes `FT.CREATE`, `FT.SEARCH`, HNSW
 vector indexing (`FLOAT32`, `COSINE` / `L2` / `IP`), `TAG` pre-filtering, and hybrid BM25 + KNN
@@ -1120,12 +1206,12 @@ Running our zero-dependency example (`examples/semantic_cache/semantic_cache.py`
 
 ---
 
-### Hardening Against Multi-Tenant OOMs & Lua Sandbox Escapes
+## Hardening Against Multi-Tenant OOMs & Lua Sandbox Escapes
 
 Before and right after tagging `v0.1.0`, our production security and fuzzing audits closed four
 real-world multi-tenant vectors:
 
-#### Bug 1: Unbounded Global `SCRIPT_CACHE` Memory Growth (`74ff0d9`)
+### Bug 1: Unbounded Global `SCRIPT_CACHE` Memory Growth (`74ff0d9`)
 
 - **Background:** Rudis caches `EVAL` script source strings by SHA-1 in a process-wide
   `SCRIPT_CACHE` so subsequent `EVALSHA` calls avoid resending source code.
@@ -1136,7 +1222,7 @@ real-world multi-tenant vectors:
 - **Outcome:** Pathological dynamic-`EVAL` traffic stays strictly capped under 64 MiB while hot
   `EVALSHA` scripts remain cached.
 
-#### Bug 2: Runaway Lua Heap Allocation & Sandbox Escape (`src/scripting.rs`)
+### Bug 2: Runaway Lua Heap Allocation & Sandbox Escape (`src/scripting.rs`)
 
 - **Background:** `EVAL` and `FCALL` run embedded Lua 5.4 via `mlua`. Earlier builds initialized
   VMs with `Lua::new()` (`StdLib::ALL_SAFE`) and only stripped `dofile`, `loadfile`, `print`, and
@@ -1153,7 +1239,7 @@ real-world multi-tenant vectors:
   `package`, `require`, `debug`, `os.execute`, binary `load`, and `_G` mutations are all blocked in
   both `EVAL` and `FCALL`.
 
-#### Bug 3: `FT.SEARCH KNN 9223372036854775807` Fuzz-Discovered OOM (`e2e_commands.rs`)
+### Bug 3: `FT.SEARCH KNN 9223372036854775807` Fuzz-Discovered OOM (`e2e_commands.rs`)
 
 - **Background:** `FT.SEARCH` parses `[KNN <K> @vec $param]` and pre-allocates a top-`K` result
   heap before scanning the HNSW graph.
@@ -1165,7 +1251,7 @@ real-world multi-tenant vectors:
 
 ---
 
-### Takeaways
+## Takeaways
 
 Shared-nothing doesn't stop at DRAM. Extending the same per-shard isolation down to `io_uring` NVMe
 files (with `SmallBins` packing, 60%/80% hysteresis watermarks, and cache-padded global memory
@@ -1178,9 +1264,24 @@ verification pyramid that keeps all of this trustworthy: 89 official Redis TCL s
 
 ---
 
-## Part 6: > **Language:** **English** | [中文](zh-CN/06-testing-and-engineering-discipline.md)
+# Part 6: Testing a Database Like It Owes You Money
 
-### The 5-Layer Verification Pyramid
+
+Any in-memory database can produce a flattering 5-second `memtier_benchmark` screenshot. The hard
+part of database engineering is earning the right to be trusted at 3 AM: proving that a `kill -9`
+never loses an acknowledged write, that a replica never silently diverges after an atomic slot
+migration, that an adversarial RESP packet cannot panic a shard, and that a performance refactor
+didn't quietly regress `GET` latency by 8%.
+
+In this sixth part of the series, we walk through the **5-layer verification pyramid** that gates
+every commit to Rudis's `main` branch, how we cut full local CI from **85 minutes to ~16–20
+minutes** using Linux network and PID namespaces, and how moving GitHub Actions from QEMU emulation
+to native ARM64 runners cut multi-arch releases — including live `docker run` and `kind` Kubernetes
+failover smoke tests — from **87 minutes to 6 minutes**.
+
+---
+
+## The 5-Layer Verification Pyramid
 
 No single test layer catches every class of database bug. Unit tests miss protocol framing;
 protocol tests miss long-running races; chaos soaks miss subtle performance regressions. Rudis
@@ -1194,14 +1295,14 @@ stacks five complementary layers:
 | **4. 24/7 Chaos Soak & Fuzzing** | 6-node cluster soak (`soak_cluster.py`) + 1M+2R HA chaos (`soak_ha.py`) + parser fuzzing (`RESP`, `RESTORE`, RDB/AOF, cluster bus) | Failover races, `KNN 2^63` OOM parser bug, replica divergence checks via `DEBUG DIGEST` |
 | **5. Automated `memtier` A/B Gate** | `scripts/check_perf_regression.py` compares candidate vs. `origin/main` in interleaved rounds before promotion | Accidental hot-path heap allocations, lock contention, `Vec` doubling slowdowns |
 
-#### The `scripts/tcl_skips/` Discipline
+### The `scripts/tcl_skips/` Discipline
 Borrowing Redis's own TCL suite is only honest if you refuse to cheat when tests fail. Every
 skipped test in Rudis lives in `scripts/tcl_skips/` with a written comment directly above it
 explaining the **architectural** reason it does not apply — for example, tests that kill a forked
 `BGSAVE` child process (Rudis has no `fork()`), or tests for unreleased Redis types (`ARSET`). If
 a test fails because Rudis's behavior is wrong, it is never skipped; it stays red until fixed.
 
-#### Real Clients Catch Real Wire Bugs
+### Real Clients Catch Real Wire Bugs
 TCL tests speak RESP2 through Redis's custom TCL client. Real applications speak RESP3 through
 opinionated SDKs. Maintaining `scripts/client_compat/run.py` across **7 mainstream SDKs**
 (Python, Go, Node.js, Java, and Valkey's official Rust-backed `valkey-glide`) has repeatedly paid
@@ -1212,7 +1313,7 @@ from hitting it on day one.
 
 ---
 
-### Cutting Local CI from 85 Minutes to ~16–20 Minutes
+## Cutting Local CI from 85 Minutes to ~16–20 Minutes
 
 A test suite that takes 85 minutes gets bypassed. Earlier in Rudis's life, running the full build,
 Rust e2e suites, coverage report, and all 89 Redis TCL suites serially took nearly an hour and a
@@ -1237,7 +1338,7 @@ We cut `scripts/ci_local.sh --full` down to **16–20 minutes** through three ch
 
 ---
 
-### Cutting Multi-Arch Releases from 87 Minutes to 6 Minutes (with Live `kind` Verification)
+## Cutting Multi-Arch Releases from 87 Minutes to 6 Minutes (with Live `kind` Verification)
 
 When we first added multi-arch (`linux/amd64` + `linux/arm64`) GHCR Docker publishing to
 `.github/workflows/release.yml`, it used QEMU user-mode emulation to compile Rust for `arm64` on
@@ -1268,7 +1369,7 @@ That `smoke-e2e` job paid for itself on its very first run by catching `Dockerfi
 
 ---
 
-### Takeaways
+## Takeaways
 
 Testing is not a phase you bolt on after the engine works — it *is* the product. Running Redis's
 own 89 TCL suites, 7 real SDKs, 24/7 chaos soak, `memtier` A/B gates, and live `docker run` +
@@ -1279,9 +1380,17 @@ Command End-to-End, and Invariants](07-contributing-guide-and-codebase-map.md).
 
 ---
 
-## Part 7: > **Language:** **English** | [中文](zh-CN/07-contributing-guide-and-codebase-map.md)
+# Part 7: Contributor's Map — Codebase Layout, Adding a Command End-to-End, and Invariants
 
-### Finding Your Way Around `src/`
+
+Parts 1–6 explain *why* Rudis is built the way it is. This final guide is practical: if you want
+to fix a bug, implement a missing Redis command (like Issue #1 `CONFIG GET` or Issue #2 `CLUSTER
+MYSHARDID`), or optimize a hot path, here is the exact mental model, file map, command-wiring
+walkthrough, and set of invariants you need to land a clean first PR.
+
+---
+
+## Finding Your Way Around `src/`
 
 Rudis's request path flows cleanly from network bytes down to a shard's local table and back.
 Keeping this vertical map in mind makes it easy to locate any feature in seconds:
@@ -1303,7 +1412,7 @@ Keeping this vertical map in mind makes it easy to locate any feature in seconds
 
 ---
 
-### Walkthrough: Adding a Redis Command End-to-End
+## Walkthrough: Adding a Redis Command End-to-End
 
 To make this concrete, imagine you are adding either a cluster subcommand (`CLUSTER MYSHARDID`) or
 a new key-level mutating command. Every command passes through the same six touchpoints:
@@ -1345,7 +1454,7 @@ If Redis has a TCL suite covering the feature, run that suite directly against y
 
 ---
 
-### Five Engineering Invariants That Reviewers Strictly Enforce
+## Five Engineering Invariants That Reviewers Strictly Enforce
 
 Understanding *why* these five rules exist will save you multiple review round trips:
 
@@ -1368,7 +1477,7 @@ Understanding *why* these five rules exist will save you multiple review round t
 
 ---
 
-### Your Local Dev & Verification Loop
+## Your Local Dev & Verification Loop
 
 ```bash
 # 1. Fast inner loop (~10 seconds: formatting, clippy, 811 unit tests)
@@ -1397,9 +1506,23 @@ you open it.
 
 ---
 
-## Part 8: > **Language:** **English** | [中文](zh-CN/08-profiling-and-optimizing-subsystems.md)
+# Part 8: Profiling & Optimizing Every Subsystem with Linux `perf`
 
-### Full-Subsystem Baseline: Where Rudis Already Led
+
+Benchmarking only `SET` and `GET` hides half of a real database. Once Rudis `v0.1.0` shipped, we
+audited **every remaining user-facing subsystem** — RDB snapshots (including 8-process single-VM
+Valkey), AOF persistence, Pub/Sub & Sharded Pub/Sub, RediSearch & HNSW vector search, Lua
+scripting, Streams, JSON, Probabilistic structures, Blocking `BLPOP`, and ACL / TLS 1.3 — on 8
+physical cores (`[8-15]` server, `[0-7]` client) against **Valkey 8.1.9** and **Dragonfly v1.39.0**.
+
+Wherever Rudis trailed, we refused to guess: we attached Linux `perf record -e task-clock:u`, read
+the exact CPU symbols, fixed the root cause, and re-ran the paired A/B benchmark. Four profiling
+cycles turned two lagging subsystems (**Pub/Sub** and **RediSearch/HNSW**) into **2.1×–19.6×
+speedups** that overtook both competitors across every query and fan-out workload.
+
+---
+
+## Full-Subsystem Baseline: Where Rudis Already Led
 
 Before touching a single line of hot-path code, the new subsystem suites
 ([`rdb_snapshot.md`](../benchmarks/rdb_snapshot.md), [`aof_persistence.md`](../benchmarks/aof_persistence.md),
@@ -1422,7 +1545,7 @@ Two areas clearly lagged on the initial runs: **Pub/Sub fan-out/multi-channel th
 
 ---
 
-### Cycle 1: Pub/Sub & Sharded Pub/Sub (+115% to +248%, `6740198`)
+## Cycle 1: Pub/Sub & Sharded Pub/Sub (+115% to +248%, `6740198`)
 
 - **Background:** Rudis's `PubSubHub` lives per-shard (`Rc<RefCell<PubSubHub>>`) and uses a
   lock-free `presence_table` bitmap to skip shards with zero subscribers on a channel. On the
@@ -1458,7 +1581,7 @@ Two areas clearly lagged on the initial runs: **Pub/Sub fan-out/multi-channel th
 
 ---
 
-### Cycle 2: RediSearch Algorithmic & HNSW `perf` Optimizations (`155710b`, `74cd336`)
+## Cycle 2: RediSearch Algorithmic & HNSW `perf` Optimizations (`155710b`, `74cd336`)
 
 - **Background:** Benchmarking **20,000 × 128D clustered FLOAT32 embeddings** (50 semantic
   clusters, exact brute-force ground truth over 100 queries) revealed a stark contrast: Rudis
@@ -1490,7 +1613,7 @@ Two areas clearly lagged on the initial runs: **Pub/Sub fan-out/multi-channel th
 
 ---
 
-### Cycle 3: Full-Text BM25 & `evaluate_ast` (8.86× to 18,464 QPS, `29246bf`)
+## Cycle 3: Full-Text BM25 & `evaluate_ast` (8.86× to 18,464 QPS, `29246bf`)
 
 - **Background:** Even after Cycle 2, Full-Text BM25 (`@title:(topic_k engine)`) sat at 7,718 QPS vs.
   Dragonfly's 16,180 QPS.
@@ -1509,7 +1632,40 @@ Two areas clearly lagged on the initial runs: **Pub/Sub fan-out/multi-channel th
 
 ---
 
-### Security Bonus: Closing the Lua Sandbox Gap (`0f0d483`)
+## Cycle 4: Eliminating Global `SEARCH_INDICES` Double-Indexing (14.0× Faster Ingestion, Beats Dragonfly on All 4 Queries)
+
+- **Background:** After Cycle 3, Rudis led Dragonfly on BM25 and `TAG+KNN`, yet 20K-doc HNSW+TEXT+TAG
+  ingestion still crawled at **1,491 docs/s** (13.42 s vs. Dragonfly's 0.56 s) and consumed
+  **8,479 B/doc** (181.6 MB PSS vs. Dragonfly's 109.5 MB).
+- **Problem:** Auditing `src/connection/cmd_meta.rs`, `src/connection/local_command/json.rs`, and
+  `src/shard.rs::init_search_index` revealed a costly legacy hangover: every `ShardDb` *already*
+  maintained its own lock-free per-shard `search_indices` map and `Router::ft_search` *already*
+  scattered queries across shards — yet every `HSET`, `JSON.SET`, `DEL`, and `FT.CREATE` backfill
+  *also* called `crate::search::index_document_hook` / `delete_document_hook` on the legacy global
+  `SEARCH_INDICES` `RwLock<InvertedIndex>`. That serialized all 8 cores onto one global write lock
+  during ingestion *and* built a second unused 20,000-node HNSW graph in RAM (~63 MB of dead memory
+  polluting L3 cache and TLB).
+- **Fix:**
+  1. Added `SearchIndexStats` + `ShardMessage::SearchInfo` / `Router::ft_info` (scatter-gather stats
+     across shards) and `ShardMessage::SearchAddDoc` / `Router::ft_add` (routed to `doc_id`'s owning
+     shard), so zero read or write command needs documents in the global `SEARCH_INDICES`.
+  2. Removed all global `index_document_hook` / `delete_document_hook` / `global_idx.write()` calls
+     from `reindex_hash_for_search`, JSON mutations, `DEL`/`UNLINK`, and `init_search_index` —
+     leaving `SEARCH_INDICES` strictly as a lightweight schema registry.
+- **Outcome ([`docs/benchmarks/search_hnsw.md`](../benchmarks/search_hnsw.md)):**
+
+| Search / HNSW Workload (20K × 128D, 8 Cores) | Rudis Baseline | Rudis Cycle 3 | **Rudis Cycle 4** | Total Gain | Dragonfly v1.39 |
+|---|---:|---:|---:|---:|---:|
+| **Ingestion (20K HNSW+TEXT+TAG)** | 1,062 docs/s | 1,491 docs/s | **20,831 docs/s (0.96 s)** | **19.62×** | 35,880 docs/s (0.56 s) |
+| **Memory Footprint** | 12,124 B/doc | 8,479 B/doc | **4,791 B/doc (111.4 MB)** | **−60.5%** | 2,930 B/doc (109.5 MB) |
+| **Pure HNSW KNN-10** | 2,779 QPS | 11,426 QPS | **19,742 QPS (99.3% Recall)** | **7.10×** | 17,517 QPS (74.5% Recall) |
+| **TAG Pre-Filter KNN-10** | 1,217 QPS | 7,700 QPS | **11,585 QPS** | **9.52×** | 4,795 QPS |
+| **Full-Text BM25** | 2,083 QPS | 18,464 QPS | **21,769 QPS** | **10.45×** | 16,206 QPS |
+| **Text Pre-Filter KNN-10** | 1,378 QPS | 11,735 QPS | **15,647 QPS** | **11.35×** | 13,384 QPS |
+
+---
+
+## Security Bonus: Closing the Lua Sandbox Gap (`0f0d483`)
 
 - **Background:** While auditing scripting performance, we inspected `src/scripting.rs` and found
   that `ScriptVm::new()` initialized VMs with `mlua::Lua::new()` (`StdLib::ALL_SAFE`).
@@ -1525,11 +1681,12 @@ Two areas clearly lagged on the initial runs: **Pub/Sub fan-out/multi-channel th
 
 ---
 
-### Takeaways
+## Takeaways
 
 Every major speedup in this pass followed the same discipline: **measure on realistic workloads,
 profile with `perf`, fix the exact top symbol, and verify with a paired A/B run**. Eliminating
-per-command cross-shard `flume` hops gave Pub/Sub a **3.5×** jump; precomputing `inv_norm` and
-replacing `HashSet` + SipHash with dense arrays and foldhash gave Search/HNSW a **4×–8.9×** jump.
-The next clear architectural win is sharding `SEARCH_INDICES`'s global `RwLock<InvertedIndex>` per
-shard to unlock 8× parallel HNSW ingestion.
+per-command cross-shard `flume` hops gave Pub/Sub a **3.5×** jump; precomputing `inv_norm`,
+replacing `HashSet` + SipHash with dense arrays and foldhash, and removing redundant global
+`SEARCH_INDICES` double-indexing gave Search/HNSW a **7.1×–19.6×** jump — overtaking Dragonfly v1.39
+on all four query workloads while matching its memory footprint and delivering **99.3% vs. 74.5%
+Recall@10**.

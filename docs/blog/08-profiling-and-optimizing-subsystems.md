@@ -11,9 +11,9 @@ scripting, Streams, JSON, Probabilistic structures, Blocking `BLPOP`, and ACL / 
 physical cores (`[8-15]` server, `[0-7]` client) against **Valkey 8.1.9** and **Dragonfly v1.39.0**.
 
 Wherever Rudis trailed, we refused to guess: we attached Linux `perf record -e task-clock:u`, read
-the exact CPU symbols, fixed the root cause, and re-ran the paired A/B benchmark. Three profiling
-cycles turned two lagging subsystems (**Pub/Sub** and **RediSearch/HNSW**) into **2.1×–8.9×
-speedups** that overtook both competitors.
+the exact CPU symbols, fixed the root cause, and re-ran the paired A/B benchmark. Four profiling
+cycles turned two lagging subsystems (**Pub/Sub** and **RediSearch/HNSW**) into **2.1×–19.6×
+speedups** that overtook both competitors across every query and fan-out workload.
 
 ---
 
@@ -127,6 +127,39 @@ Two areas clearly lagged on the initial runs: **Pub/Sub fan-out/multi-channel th
 
 ---
 
+## Cycle 4: Eliminating Global `SEARCH_INDICES` Double-Indexing (14.0× Faster Ingestion, Beats Dragonfly on All 4 Queries)
+
+- **Background:** After Cycle 3, Rudis led Dragonfly on BM25 and `TAG+KNN`, yet 20K-doc HNSW+TEXT+TAG
+  ingestion still crawled at **1,491 docs/s** (13.42 s vs. Dragonfly's 0.56 s) and consumed
+  **8,479 B/doc** (181.6 MB PSS vs. Dragonfly's 109.5 MB).
+- **Problem:** Auditing `src/connection/cmd_meta.rs`, `src/connection/local_command/json.rs`, and
+  `src/shard.rs::init_search_index` revealed a costly legacy hangover: every `ShardDb` *already*
+  maintained its own lock-free per-shard `search_indices` map and `Router::ft_search` *already*
+  scattered queries across shards — yet every `HSET`, `JSON.SET`, `DEL`, and `FT.CREATE` backfill
+  *also* called `crate::search::index_document_hook` / `delete_document_hook` on the legacy global
+  `SEARCH_INDICES` `RwLock<InvertedIndex>`. That serialized all 8 cores onto one global write lock
+  during ingestion *and* built a second unused 20,000-node HNSW graph in RAM (~63 MB of dead memory
+  polluting L3 cache and TLB).
+- **Fix:**
+  1. Added `SearchIndexStats` + `ShardMessage::SearchInfo` / `Router::ft_info` (scatter-gather stats
+     across shards) and `ShardMessage::SearchAddDoc` / `Router::ft_add` (routed to `doc_id`'s owning
+     shard), so zero read or write command needs documents in the global `SEARCH_INDICES`.
+  2. Removed all global `index_document_hook` / `delete_document_hook` / `global_idx.write()` calls
+     from `reindex_hash_for_search`, JSON mutations, `DEL`/`UNLINK`, and `init_search_index` —
+     leaving `SEARCH_INDICES` strictly as a lightweight schema registry.
+- **Outcome ([`docs/benchmarks/search_hnsw.md`](../benchmarks/search_hnsw.md)):**
+
+| Search / HNSW Workload (20K × 128D, 8 Cores) | Rudis Baseline | Rudis Cycle 3 | **Rudis Cycle 4** | Total Gain | Dragonfly v1.39 |
+|---|---:|---:|---:|---:|---:|
+| **Ingestion (20K HNSW+TEXT+TAG)** | 1,062 docs/s | 1,491 docs/s | **20,831 docs/s (0.96 s)** | **19.62×** | 35,880 docs/s (0.56 s) |
+| **Memory Footprint** | 12,124 B/doc | 8,479 B/doc | **4,791 B/doc (111.4 MB)** | **−60.5%** | 2,930 B/doc (109.5 MB) |
+| **Pure HNSW KNN-10** | 2,779 QPS | 11,426 QPS | **19,742 QPS (99.3% Recall)** | **7.10×** | 17,517 QPS (74.5% Recall) |
+| **TAG Pre-Filter KNN-10** | 1,217 QPS | 7,700 QPS | **11,585 QPS** | **9.52×** | 4,795 QPS |
+| **Full-Text BM25** | 2,083 QPS | 18,464 QPS | **21,769 QPS** | **10.45×** | 16,206 QPS |
+| **Text Pre-Filter KNN-10** | 1,378 QPS | 11,735 QPS | **15,647 QPS** | **11.35×** | 13,384 QPS |
+
+---
+
 ## Security Bonus: Closing the Lua Sandbox Gap (`0f0d483`)
 
 - **Background:** While auditing scripting performance, we inspected `src/scripting.rs` and found
@@ -147,7 +180,8 @@ Two areas clearly lagged on the initial runs: **Pub/Sub fan-out/multi-channel th
 
 Every major speedup in this pass followed the same discipline: **measure on realistic workloads,
 profile with `perf`, fix the exact top symbol, and verify with a paired A/B run**. Eliminating
-per-command cross-shard `flume` hops gave Pub/Sub a **3.5×** jump; precomputing `inv_norm` and
-replacing `HashSet` + SipHash with dense arrays and foldhash gave Search/HNSW a **4×–8.9×** jump.
-The next clear architectural win is sharding `SEARCH_INDICES`'s global `RwLock<InvertedIndex>` per
-shard to unlock 8× parallel HNSW ingestion.
+per-command cross-shard `flume` hops gave Pub/Sub a **3.5×** jump; precomputing `inv_norm`,
+replacing `HashSet` + SipHash with dense arrays and foldhash, and removing redundant global
+`SEARCH_INDICES` double-indexing gave Search/HNSW a **7.1×–19.6×** jump — overtaking Dragonfly v1.39
+on all four query workloads while matching its memory footprint and delivering **99.3% vs. 74.5%
+Recall@10**.
