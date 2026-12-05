@@ -256,6 +256,78 @@ In the steady state, `XSHARD_LOCKED_READERS` is `0`:
 
 ---
 
+### Inside `MGET` and `MSET`: Why Rudis Beats Dragonfly by +141%
+
+On 16 cores, `MGET 10 random keys, pipeline 8` is where Rudis opens its widest gap in the entire
+benchmark suite: **1,021,404 ops/sec vs. Dragonfly v2.1's 423,544 ops/sec (+141.2%)** and Valkey
+9.2's 352,942 ops/sec (+189%). That lead is not an accident of compiler flags — it comes from how
+Rudis structures `MGET` and `MSET` across **two distinct paths** (`src/connection/squash.rs` and
+`src/router.rs:2387-2755`) and what it deliberately avoids doing on every command.
+
+#### Path A: Pipelined `MGET` / `MSET` Folding (`src/connection/squash.rs`)
+Think about what `MGET 10 random keys, pipeline 8` actually puts on the wire: a single TCP `read()`
+delivers **8 `MGET` commands = 80 random keys** spread across 16 shards.
+
+In a naive shard-per-core engine — or an engine that creates one multi-shard `Transaction`
+coordinator per command — those 8 `MGET`s become **8 separate multi-shard transactions**, each
+allocating a coordinator, acquiring shard locks or scheduling barriers, sending ~8 remote messages
+(`~64` messages total), and waiting on 8 separate completion barriers.
+
+Rudis does the exact opposite. As we saw in the pipeline trace above, `try_squash_pipeline`
+**dissolves all 8 `MGET`s into one flat per-shard fan-out**: all 80 keys are bucketed by target
+shard into the same `remote_batches[0..16]` array, local keys execute immediately on the ingress
+core, and **at most 15 batched messages** leave the core for the *entire* 8-command pipeline. All
+8 `MGET`s share **one single cross-core round-trip stall** instead of 8.
+
+#### Path B: Standalone Scatter-Gather (`begin_mget_resp` / `begin_mset`, `src/router.rs`)
+Even when a client sends a standalone (unpipelined) `MGET` or `MSET` — or calls `write_mget_resp_atomic`
+/ `mset_atomic` — Rudis splits execution into a non-blocking **dispatch phase** (`begin_mget_resp`
+/ `begin_mset`) and a **completion phase** (`finish_mget_resp` / `finish_mset`) engineered for
+zero wasted work:
+
+```text
+Ingress Core 0: MGET k0..k9 (standalone)
+  1. Single-shard fast path?  --> all keys local: 0 channels, write directly to `out`
+  2. Bucket keys into pooled `mget_batch_pool` vectors (0 Vec allocs)
+  3. Acquire pooled `MgetDescriptor { results: [UnsafeCell<Option<Bytes>>; N], remaining: AtomicUsize }`
+  4. Fire `ShardMessage::ScatterMget` to touched remote shards (non-blocking)
+  5. IMMEDIATELY execute `local_keys` on Core 0 *while remote shards run in parallel!*
+  6. `wait_completed(cross_shard_spin(), &notify_rx)` (spin briefly before async park)
+  7. Each remote shard wrote directly into its disjoint `descriptor.results[idx]` slot (0 merge copy!)
+  8. Serialize `descriptor.results[0..N]` into `out`, recycle descriptor + batch Vecs to pools
+```
+
+Five subtle implementation details compound together here:
+
+1. **Zero-copy disjoint result slots (`UnsafeCell<Option<Bytes>>`):** When remote Shard 4 finishes
+   looking up its 2 keys (say original indices `2` and `7`), it does *not* allocate a reply `Vec`
+   to send back over a channel. It writes its `Option<Bytes>` directly into `descriptor.results[2]`
+   and `descriptor.results[7]` and decrements `remaining` with `Release` ordering (`finish_shard()`).
+   Once the coordinator observes completion (`Acquire`), it reads `results[0..total_keys]` linearly
+   with zero intermediate allocation or copy.
+2. **Local + remote execution overlap:** Core 0 dispatches all `ScatterMget` / `ScatterMset`
+   messages *before* touching its own `local_db`. By the time Core 0 finishes looking up its local
+   keys, the remote shards have already begun probing their segments in parallel.
+3. **Adaptive spin-before-park (`cross_shard_spin()`):** A cross-core ring hop takes ~1–3 µs.
+   Immediately parking the async task on a channel/futex would cost more in wakeup latency than the
+   remote lookup itself. `descriptor.wait_completed` spins briefly before falling back to
+   `notify_rx.recv().await`.
+4. **Thread-local object pooling:** `mget_batch_pool`, `mget_keys_pool`, `mset_batch_pool`,
+   `MgetDescriptor`, and notify channels are all recycled on the ingress core — eliminating
+   per-command heap churn.
+5. **No VLL transaction scheduler on the common path:** Dragonfly's multi-shard `MGET`/`MSET` runs
+   through its general VLL `Transaction` machinery (creating a transaction coordinator, scheduling
+   hops across shards, and touching per-shard `IntentLock` tables). Rudis skips all of that unless
+   a reader actually collides 3 times with a concurrent cross-shard write.
+
+**The honest trade-off:** In Rudis's lock-free `mset_atomic` path, two concurrent, uncoordinated
+`MSET`s from different clients that write overlapping keys are not serialized against each other
+(though `MGET` is still guaranteed never to see a torn `MSET`). That matches Redis's own contract
+for unsynchronized concurrent writes — and if you need strict multi-key ordering between writers,
+`MULTI/EXEC` or `{hash_tag}` co-location gives it.
+
+---
+
 ### Benchmarks: What 16 Cores Look Like (and Where We Still Lose)
 
 We measure multicore throughput with `scripts/benchmark_multicore_suite.py` on an AMD EPYC 7B13 VM
@@ -343,28 +415,63 @@ into a compile-time-enforced **40-byte `RudisEntry`**, why Rudis uses **15% less
 
 ---
 
-### Why We Replaced Redis's `dict` with Extendible Hashing
+### Why Rudis Chose `RudisFlatTable`: Valkey `dict` vs. Dragonfly `DashTable` vs. Rudis
 
-Classic Redis and Valkey store every database in a single power-of-two chained hash table (`dict`).
-When the table fills up, it allocates a second bucket array twice as large (`ht[1]`) and
-incrementally rehashes buckets from `ht[0]` into `ht[1]` across subsequent commands. That design
-worked remarkably well for fifteen years, but it carries two structural costs: every key-value node
-(`dictEntry`) is a separate heap allocation chasing pointers across cache lines, and doubling a
-50-million-key table still creates a long memory-overhead tail while both tables coexist.
+When designing the per-shard hash table, we had three real options on the table: port Redis /
+Valkey's classic chained `dict`, clone Dragonfly's displacement-based `DashTable`, or build a
+hybrid tailored to Rust's ownership model and fork-less snapshots. Comparing all three side by side
+makes it obvious why we chose the hybrid **`RudisFlatTable`** (`src/table.rs:2604`):
 
-Following Dragonfly's DashTable architecture, each Rudis shard instead stores its keys in an
-**extendible hash table** (`RudisFlatTable`, `src/table.rs:2604`). Rather than one giant hash
-table, the keyspace is broken into a flat `directory: Vec<u32>` indexed by the top `global_depth`
-bits of each key's 64-bit hash, pointing to fixed-size **1,024-slot SIMD `RawSegment`s**
-(`SEG_CAP = 1 << 10`, ~48 KiB each — small enough to sit comfortably inside a core's L1/L2 cache).
-Each segment also keeps **4 overflow stash slots** (`STASH_CAP = 4`) so an unlucky local collision
-never triggers a premature split.
+| Design Axis | Valkey 9.2 (`dict` / `kvstore`) | Dragonfly (`DashTable`) | Rudis (`RudisFlatTable`) |
+|---|---|---|---|
+| **Growth / Resize** | Global power-of-two doubling (`ht[0]` → `ht[1]` incremental rehash) | Extendible hashing: split one fixed segment (~48 KiB) | Extendible hashing: split one 1,024-slot `RawSegment` (~48 KiB) + buddy merge |
+| **Collision / Probing** | Heap-allocated linked-list chains (`dictEntry*` pointer chasing) | 2-choice 14-slot buckets + cuckoo-like **displacement** + 4 stash buckets | **16-byte SwissTable SIMD** linear group probing + 4 stash slots (no displacement) |
+| **Entry Storage** | Separate heap `dictEntry` + `robj` + `sds` allocations | Stored **inline** inside bucket slots | **Decoupled**: 3 B probe metadata (`ctrl` + `slot_idx`) + dense `entries` arena |
+| **Empty-Slot Cost** | 8 B bucket pointer + allocator fragmentation | Full bucket slot width (~16–24 B) | **Only 3 bytes** (`1 B ctrl + 2 B slot_idx`) |
+| **Snapshot Walk** | Pointer chasing + OS `fork()` | Sparse bucket scan across segments | **Contiguous `Vec<RudisEntry>` scan** (skips zero empty hash slots!) |
 
-When a single segment fills up, **only that 1,024-slot segment splits into two** — a few
-microseconds of local work with zero global pause and zero second table. Conversely, after a mass
-delete, when two buddy segments drop to `<= MERGE_MAX_ITEMS` (`256` combined entries, a quarter
-of a segment — far below the 7/8 split point so they never ping-pong), `shrink_step` merges them
-back into one segment and reclaims the directory/segment overhead.
+#### Why Not Valkey's `dict`?
+Classic Redis and Valkey store every database in a power-of-two chained hash table. That design is
+simple and battle-tested, but every key-value node (`dictEntry`) is a separate heap allocation
+chasing pointers across cache lines, and doubling a 50-million-key table keeps both `ht[0]` and
+`ht[1]` alive in RAM simultaneously while rehashing slowly drains across millions of commands.
+
+#### How `RudisFlatTable` Differs from Dragonfly's `DashTable` — and Why
+Both Dragonfly and Rudis use **extendible hashing** (`directory` indexed by the top `global_depth`
+bits of the 64-bit hash, pointing to L1/L2-cache-resident segments so splits happen locally in
+microseconds with zero global pause). Where they diverge sharply is **inside each segment**:
+
+Dragonfly's `DashTable` stores keys and values *directly inside* fixed-size 14-slot buckets and
+uses 2-choice probing plus **displacement** (evicting an existing key to its alternate bucket on
+insert) to push bucket load factors up to ~85–90%. That gives DashTable slightly tighter memory on
+tiny values — but at the cost of complex displacement mutations and sparser bucket scanning.
+
+Rudis instead decouples **probing** from **storage** inside every `RawSegment` (`SEG_CAP = 1024`,
+`STASH_CAP = 4`):
+
+1. **Zero displacement complexity & rock-solid worst-case insert latency:** Probing uses 16-byte
+   SwissTable SIMD linear group scanning (`ctrl: [u8; 1024 + 16]`) with 4 overflow stash slots. An
+   insert never shuffles existing keys between buckets, which keeps insert latency predictable and
+   makes userspace copy-on-write snapshot cursors drastically simpler.
+2. **Empty hash slots cost only 3 bytes instead of 42 bytes:** Because the 40-byte `RudisEntry`
+   and 2-byte `last_access` live in a **dense `entries` arena** (with freed slots recycled in O(1)
+   via a `holes: Vec<u64>` bitset), we can run the hash table at a comfortable **65–70% load
+   factor** — where linear SIMD probing averages **~1.05 groups per lookup** (almost always a
+   single 16-byte L1 cache read!) — while the 40-byte `entries` arena stays **~95% dense** without
+   needing displacement!
+3. **Cache-hot SIMD probing:** Checking 16 candidate slots reads 16 contiguous `u8` fingerprint
+   bytes in one cache line and never touches a single 40-byte `RudisEntry` until a 7-bit H2 tag
+   actually matches.
+4. **Contiguous iteration for fork-less snapshots (`BGSAVE` / `FULLRESYNC` / `ASM`):** Walking live
+   keys for a snapshot or `SCAN` iterates the dense `entries` vector linearly rather than chasing
+   linked-list pointers (Valkey) or stepping over empty bucket slots. And after mass deletes, when
+   two buddy segments drop to `<= MERGE_MAX_ITEMS` (`256` combined entries, far below the 7/8 split
+   point so they never ping-pong), `shrink_step` merges them back into one segment automatically.
+
+**The honest trade-off vs. Dragonfly:** Dragonfly's inline DashTable + LZF compression still edges
+out Rudis on tiny 32 B keys (**87 B/key vs. Rudis's 94.1 B/key** on incompressible random bytes,
+and more on highly compressible repeated text), whereas Rudis's decoupled arena gives faster
+pipelined `GET`/`MGET` (+47% / +141% on 16 cores) and simpler fork-less snapshot iteration.
 
 ---
 

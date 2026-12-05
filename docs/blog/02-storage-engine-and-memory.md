@@ -20,28 +20,63 @@ into a compile-time-enforced **40-byte `RudisEntry`**, why Rudis uses **15% less
 
 ---
 
-## Why We Replaced Redis's `dict` with Extendible Hashing
+## Why Rudis Chose `RudisFlatTable`: Valkey `dict` vs. Dragonfly `DashTable` vs. Rudis
 
-Classic Redis and Valkey store every database in a single power-of-two chained hash table (`dict`).
-When the table fills up, it allocates a second bucket array twice as large (`ht[1]`) and
-incrementally rehashes buckets from `ht[0]` into `ht[1]` across subsequent commands. That design
-worked remarkably well for fifteen years, but it carries two structural costs: every key-value node
-(`dictEntry`) is a separate heap allocation chasing pointers across cache lines, and doubling a
-50-million-key table still creates a long memory-overhead tail while both tables coexist.
+When designing the per-shard hash table, we had three real options on the table: port Redis /
+Valkey's classic chained `dict`, clone Dragonfly's displacement-based `DashTable`, or build a
+hybrid tailored to Rust's ownership model and fork-less snapshots. Comparing all three side by side
+makes it obvious why we chose the hybrid **`RudisFlatTable`** (`src/table.rs:2604`):
 
-Following Dragonfly's DashTable architecture, each Rudis shard instead stores its keys in an
-**extendible hash table** (`RudisFlatTable`, `src/table.rs:2604`). Rather than one giant hash
-table, the keyspace is broken into a flat `directory: Vec<u32>` indexed by the top `global_depth`
-bits of each key's 64-bit hash, pointing to fixed-size **1,024-slot SIMD `RawSegment`s**
-(`SEG_CAP = 1 << 10`, ~48 KiB each — small enough to sit comfortably inside a core's L1/L2 cache).
-Each segment also keeps **4 overflow stash slots** (`STASH_CAP = 4`) so an unlucky local collision
-never triggers a premature split.
+| Design Axis | Valkey 9.2 (`dict` / `kvstore`) | Dragonfly (`DashTable`) | Rudis (`RudisFlatTable`) |
+|---|---|---|---|
+| **Growth / Resize** | Global power-of-two doubling (`ht[0]` → `ht[1]` incremental rehash) | Extendible hashing: split one fixed segment (~48 KiB) | Extendible hashing: split one 1,024-slot `RawSegment` (~48 KiB) + buddy merge |
+| **Collision / Probing** | Heap-allocated linked-list chains (`dictEntry*` pointer chasing) | 2-choice 14-slot buckets + cuckoo-like **displacement** + 4 stash buckets | **16-byte SwissTable SIMD** linear group probing + 4 stash slots (no displacement) |
+| **Entry Storage** | Separate heap `dictEntry` + `robj` + `sds` allocations | Stored **inline** inside bucket slots | **Decoupled**: 3 B probe metadata (`ctrl` + `slot_idx`) + dense `entries` arena |
+| **Empty-Slot Cost** | 8 B bucket pointer + allocator fragmentation | Full bucket slot width (~16–24 B) | **Only 3 bytes** (`1 B ctrl + 2 B slot_idx`) |
+| **Snapshot Walk** | Pointer chasing + OS `fork()` | Sparse bucket scan across segments | **Contiguous `Vec<RudisEntry>` scan** (skips zero empty hash slots!) |
 
-When a single segment fills up, **only that 1,024-slot segment splits into two** — a few
-microseconds of local work with zero global pause and zero second table. Conversely, after a mass
-delete, when two buddy segments drop to `<= MERGE_MAX_ITEMS` (`256` combined entries, a quarter
-of a segment — far below the 7/8 split point so they never ping-pong), `shrink_step` merges them
-back into one segment and reclaims the directory/segment overhead.
+### Why Not Valkey's `dict`?
+Classic Redis and Valkey store every database in a power-of-two chained hash table. That design is
+simple and battle-tested, but every key-value node (`dictEntry`) is a separate heap allocation
+chasing pointers across cache lines, and doubling a 50-million-key table keeps both `ht[0]` and
+`ht[1]` alive in RAM simultaneously while rehashing slowly drains across millions of commands.
+
+### How `RudisFlatTable` Differs from Dragonfly's `DashTable` — and Why
+Both Dragonfly and Rudis use **extendible hashing** (`directory` indexed by the top `global_depth`
+bits of the 64-bit hash, pointing to L1/L2-cache-resident segments so splits happen locally in
+microseconds with zero global pause). Where they diverge sharply is **inside each segment**:
+
+Dragonfly's `DashTable` stores keys and values *directly inside* fixed-size 14-slot buckets and
+uses 2-choice probing plus **displacement** (evicting an existing key to its alternate bucket on
+insert) to push bucket load factors up to ~85–90%. That gives DashTable slightly tighter memory on
+tiny values — but at the cost of complex displacement mutations and sparser bucket scanning.
+
+Rudis instead decouples **probing** from **storage** inside every `RawSegment` (`SEG_CAP = 1024`,
+`STASH_CAP = 4`):
+
+1. **Zero displacement complexity & rock-solid worst-case insert latency:** Probing uses 16-byte
+   SwissTable SIMD linear group scanning (`ctrl: [u8; 1024 + 16]`) with 4 overflow stash slots. An
+   insert never shuffles existing keys between buckets, which keeps insert latency predictable and
+   makes userspace copy-on-write snapshot cursors drastically simpler.
+2. **Empty hash slots cost only 3 bytes instead of 42 bytes:** Because the 40-byte `RudisEntry`
+   and 2-byte `last_access` live in a **dense `entries` arena** (with freed slots recycled in O(1)
+   via a `holes: Vec<u64>` bitset), we can run the hash table at a comfortable **65–70% load
+   factor** — where linear SIMD probing averages **~1.05 groups per lookup** (almost always a
+   single 16-byte L1 cache read!) — while the 40-byte `entries` arena stays **~95% dense** without
+   needing displacement!
+3. **Cache-hot SIMD probing:** Checking 16 candidate slots reads 16 contiguous `u8` fingerprint
+   bytes in one cache line and never touches a single 40-byte `RudisEntry` until a 7-bit H2 tag
+   actually matches.
+4. **Contiguous iteration for fork-less snapshots (`BGSAVE` / `FULLRESYNC` / `ASM`):** Walking live
+   keys for a snapshot or `SCAN` iterates the dense `entries` vector linearly rather than chasing
+   linked-list pointers (Valkey) or stepping over empty bucket slots. And after mass deletes, when
+   two buddy segments drop to `<= MERGE_MAX_ITEMS` (`256` combined entries, far below the 7/8 split
+   point so they never ping-pong), `shrink_step` merges them back into one segment automatically.
+
+**The honest trade-off vs. Dragonfly:** Dragonfly's inline DashTable + LZF compression still edges
+out Rudis on tiny 32 B keys (**87 B/key vs. Rudis's 94.1 B/key** on incompressible random bytes,
+and more on highly compressible repeated text), whereas Rudis's decoupled arena gives faster
+pipelined `GET`/`MGET` (+47% / +141% on 16 cores) and simpler fork-less snapshot iteration.
 
 ---
 

@@ -10,13 +10,34 @@
 
 ---
 
-## 为什么放弃 Redis `dict`，改用可扩展哈希
+## 为什么选择 `RudisFlatTable`：对比 Valkey `dict` 与 Dragonfly `DashTable`
 
-经典 Redis 与 Valkey 用一张全局 2 倍扩容的链式哈希表（`dict`）存数据。表满时分配双倍大小的 `ht[1]`，随后在每次命令间渐进式迁移。这套设计稳健跑了十五年，但有两个结构性开销：每个链表节点（`dictEntry`）都是一次独立堆分配，指针跳转破坏缓存局部性；而且 5,000 万 key 扩容期间，新旧两张表长期并存会拉高内存峰值。
+设计单 shard 哈希表时，摆在我们面前有三条路：照搬 Redis/Valkey 经典的链式 `dict`、复刻 Dragonfly 基于位移（displacement）的 `DashTable`，或者结合 Rust 所有权模型与无 `fork()` 快照需求，设计一套混合结构。把三者并排拆开，就能一眼看懂为什么我们最终选了 **`RudisFlatTable`**（`src/table.rs:2604`）：
 
-Rudis 参考 Dragonfly 的 DashTable，每个 shard 维护一张**可扩展哈希表**（`RudisFlatTable`，`src/table.rs:2604`）。整片 keyspace 被切分成一张按哈希高 `global_depth` 位索引的扁平目录 `directory: Vec<u32>`，指向若干固定大小的 **1,024 槽 SIMD `RawSegment`**（`SEG_CAP = 1 << 10`，约 48 KiB——刚好常驻单核 L1/L2 缓存）。每个 segment 还配有 **4 个溢出 stash 槽**（`STASH_CAP = 4`），防止极少数哈希冲突提前触发分裂。
+| 对比维度 | Valkey 9.2 (`dict` / `kvstore`) | Dragonfly (`DashTable`) | Rudis (`RudisFlatTable`) |
+|---|---|---|---|
+| **扩容机制** | 全局 2 倍扩容（`ht[0]` → `ht[1]` 双表渐进式 rehash） | 可扩展哈希：单段分裂（~48 KiB） | 可扩展哈希：单个 1,024 槽 `RawSegment` 分裂（~48 KiB）+ buddy 自动合并 |
+| **冲突与探测** | 堆分配链表指针跳转（`dictEntry*`） | 2-choice 14 槽桶 + 类 Cuckoo **displacement 位移** + 4 stash 桶 | **16 字节 SwissTable SIMD** 线性组探测 + 4 stash 槽（零位移） |
+| **条目存放** | 独立堆分配 `dictEntry` + `robj` + `sds` | 直接**内联**在桶槽位里 | **探测与存储解耦**：3 B 探测元数据（`ctrl`+`slot_idx`）+ 稠密 `entries` arena |
+| **空槽内存成本** | 8 B 桶指针 + 分配器碎片 | 整个桶槽宽度（~16–24 B） | **仅 3 字节**（`1 B ctrl + 2 B slot_idx`） |
+| **快照遍历** | 链表指针跳转 + OS `fork()` | 跨段扫描稀疏桶槽 | **连续遍历 `Vec<RudisEntry>`**（天然跳过空哈希槽！） |
 
-某个 segment 写满时，**只需要分裂这一个 1,024 槽 segment**（微秒级完成，零全局停顿、零双表并存）。反过来，大规模删除后只要一对 buddy segment 的存活条目降到 `<= MERGE_MAX_ITEMS`（256 项，仅为单段的 1/4，远低于 7/8 分裂线以避免反复抖动），`shrink_step` 会自动将它们合并回收。
+### 为什么不用 Valkey 的 `dict`？
+经典 Redis/Valkey 的链式哈希表稳健跑了十五年，但每个 `dictEntry` 都是独立堆分配，查一次 key 要追好几次跨 cache line 的指针；5,000 万 key 扩容时 `ht[0]` 与 `ht[1]` 长期并存也会显著抬高内存水位。
+
+### `RudisFlatTable` 与 Dragonfly `DashTable` 的本质差异（以及为何这样选）
+Dragonfly 和 Rudis 都采用了**可扩展哈希**（顶层 `directory` 按 64 位哈希高 `global_depth` 位索引，指向常驻 L1/L2 的固定大小 segment，分裂只在微秒级局部发生，彻底告别全局停顿）。但**在 segment 内部，两者的设计完全分道扬镳**：
+
+Dragonfly 的 `DashTable` 把 key/value *直接塞进* 固定 14 槽桶里，靠 2-choice 探测加 **displacement 位移**（插入满桶时把已有 key 腾挪到备选桶）把装载率推到 ~85–90%。这让它在极小 key 场景下非常紧凑，但代价是插入路径的位移逻辑更复杂、桶扫描更稀疏。
+
+Rudis 则在每个 `RawSegment`（`SEG_CAP = 1024`、`STASH_CAP = 4`）里把**探测元数据**与**数据本体**彻底解耦，带来四个实打实的工程收益：
+
+1. **零位移复杂度，最坏插入延迟可预测**：采用 16 字节 SwissTable SIMD 线性组探测（`ctrl: [u8; 1024 + 16]`）配 4 个溢出 stash 槽。插入永远不需要把已有 key 在桶间搬来搬去，代码更简洁，也让用户态写时复制快照游标干净得多。
+2. **空哈希槽只花 3 字节，轻松跑在 1.05 次平均探测的甜蜜点**：因为 40 字节 `RudisEntry` 和 2 字节 `last_access` 全部稠密排在 `entries` arena 里（删掉的位置通过 `holes: Vec<u64>` 位图 O(1) 复用），哈希槽层可以安稳运行在 **65–70% 装载率**——此时线性 SIMD 探测平均只需 **~1.05 组**（几乎总是一次 16 字节 L1 读取搞定！）——而 40 字节 `entries` arena 依然保持 **~95% 稠密**，根本不需要 displacement！
+3. **探测期极致缓存友好**：一次检查 16 个候选槽只读同一条 cache line 里的 16 个连续 `u8` 指纹，只有 7-bit H2 真的命中才去碰 40 字节 `RudisEntry`。
+4. **连续内存遍历，天生契合无 `fork()` 快照（`BGSAVE` / `FULLRESYNC` / `ASM`）**：导出快照或 `SCAN` 时直接线性扫稠密 `Vec<RudisEntry>`，既不追链表指针（Valkey），也不必跳过稀疏空桶；大规模删除后只要一对 buddy segment 合计降到 `<= MERGE_MAX_ITEMS`（256 项，远低于 7/8 分裂线，绝不反复抖动），`shrink_step` 自动合并回收。
+
+**坦诚说明与 Dragonfly 的取舍**：在 32 B 极小 key 上，Dragonfly 的内联 DashTable + LZF 压缩依然略占优势（不可压缩随机字节下 **87 B/key vs. Rudis 94.1 B/key**，高度可压缩重复文本差距更大）；而 Rudis 的解耦 arena 换来了更快的 pipeline `GET`/`MGET`（16 核 +47% / +141%）以及更干净的无 `fork()` 快照遍历。
 
 ---
 
