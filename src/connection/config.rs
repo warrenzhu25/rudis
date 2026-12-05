@@ -1228,6 +1228,11 @@ fn validate_config_set_value(router: &Router, name: &str, val: &str) -> Result<(
         | "databases"
         | "enable-debug-command"
         | "enable-module-command" => Err(failed("can't set immutable config")),
+        // Redis 7 refuses these unless enable-protected-configs allows it:
+        // pointing `dir` at a directory of the client's choosing is the
+        // classic way to make a server write files there. rudis can't move
+        // its data directory at run time either, so it always refuses.
+        "dir" => Err(failed("can't set protected config")),
         "loglevel" => crate::log::validate_loglevel(val).map_err(failed),
         "log-format" => crate::log::validate_log_format(val).map_err(failed),
         "log-timestamp-format" => crate::log::validate_log_timestamp_format(val).map_err(failed),

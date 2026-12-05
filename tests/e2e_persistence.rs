@@ -2189,6 +2189,13 @@ fn test_dbfilename_is_used_for_save_and_load_e2e() {
     assert!(
         resp_cmd(&mut c, &["CONFIG", "SET", "dbfilename", "../escape.rdb"]).starts_with("-ERR")
     );
+    // `dir` is a protected config, as in Redis 7: refused, and unchanged.
+    let r = resp_cmd(&mut c, &["CONFIG", "SET", "dir", "/tmp"]);
+    assert!(r.starts_with("-ERR") && r.contains("protected"), "{r}");
+    assert_eq!(
+        resp_cmd(&mut c, &["CONFIG", "GET", "dir"]),
+        format!("*2\r\n$3\r\ndir\r\n${}\r\n{}\r\n", canon.len(), canon)
+    );
     drop(c);
     let _ = child.kill();
     let _ = child.wait();
