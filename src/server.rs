@@ -1289,6 +1289,32 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                     if crate::shard::aof_image_active() {
                                         crate::connection::images_before_command(&db, cmd);
                                     }
+                                    if let Command::Publish {
+                                        ref channel,
+                                        ref message,
+                                    } = *cmd
+                                    {
+                                        let count =
+                                            cross_shard_pubsub.borrow().publish(channel, message);
+                                        writer.write_slot(
+                                            idx,
+                                            crate::shard::CompactResp::from_integer(count as i64),
+                                        );
+                                        break 'item;
+                                    }
+                                    if let Command::Spublish {
+                                        ref channel,
+                                        ref message,
+                                    } = *cmd
+                                    {
+                                        let count =
+                                            cross_shard_pubsub.borrow().spublish(channel, message);
+                                        writer.write_slot(
+                                            idx,
+                                            crate::shard::CompactResp::from_integer(count as i64),
+                                        );
+                                        break 'item;
+                                    }
                                     if !has_tracking && let Command::Get(ref key) = *cmd {
                                         match db.table.get_compact_with_hash(key.as_ref(), key_hash) {
                                             Ok(Some(resp)) => {

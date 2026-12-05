@@ -1072,6 +1072,59 @@ pub(crate) async fn execute_commands_squashed_inner(
                 remote_batches[target].push((idx, key_hash, cmd));
                 remote_targets.insert(target);
             }
+        } else if let Command::Spublish { channel, message } = cmd {
+            stat_run.note("SPUBLISH");
+            propagate_publish(b"SPUBLISH", &channel, &message);
+            let slot = crate::router::key_slot(&channel);
+            let target = router.target_shard_for_slot(slot);
+            if target == router.shard_id {
+                let count = router.pubsub.borrow().spublish(&channel, &message);
+                responses[idx] = CompactResp::from_integer(count as i64);
+            } else {
+                remote_batches[target].push((idx, 0, Command::Spublish { channel, message }));
+                remote_targets.insert(target);
+            }
+        } else if let Command::Publish { channel, message } = cmd {
+            stat_run.note("PUBLISH");
+            propagate_publish(b"PUBLISH", &channel, &message);
+            let local_count = router.pubsub.borrow().publish(&channel, &message);
+            let mut has_remote = false;
+            for sid in 0..router.num_shards {
+                if sid != router.shard_id
+                    && router.presence_table.is_shard_interested(sid, &channel)
+                {
+                    has_remote = true;
+                    break;
+                }
+            }
+            if !has_remote {
+                responses[idx] = CompactResp::from_integer(local_count as i64);
+            } else {
+                let start = responses.len();
+                responses.push(CompactResp::from_integer(local_count as i64));
+                for (sid, batch) in remote_batches
+                    .iter_mut()
+                    .enumerate()
+                    .take(router.num_shards)
+                {
+                    if sid != router.shard_id
+                        && router.presence_table.is_shard_interested(sid, &channel)
+                    {
+                        let slot = responses.len();
+                        responses.push(CompactResp::INT_0);
+                        batch.push((
+                            slot,
+                            0,
+                            Command::Publish {
+                                channel: channel.clone(),
+                                message: message.clone(),
+                            },
+                        ));
+                        remote_targets.insert(sid);
+                    }
+                }
+                folded_int_sums.push((idx, start, responses.len() - start));
+            }
         } else if let Command::Mget(keys) = cmd {
             stat_run.note("MGET");
             // Fold into the per-shard batches as one GET per key, each with its
