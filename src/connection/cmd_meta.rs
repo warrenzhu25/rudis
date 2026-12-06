@@ -716,7 +716,7 @@ pub fn target_shard_and_hash_of_cmd(cmd: &Command, num_shards: usize) -> Option<
 /// Every shard maintains its own `ShardDb::search_indices` lock-free; `Router::ft_search` /
 /// `Router::ft_info` / `Router::ft_aggregate` scatter-gather across shards.
 pub(crate) fn reindex_hash_for_search(db: &mut ShardDb, key: &[u8]) {
-    let _ = db.reindex_hash_local(key);
+    db.reindex_hash_local(key);
 }
 
 /// Calls `f` with each key a read command reads, for client tracking and

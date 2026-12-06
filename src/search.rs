@@ -428,13 +428,23 @@ pub struct Posting {
 #[derive(Debug, Clone)]
 pub struct DocMeta {
     pub key: Bytes,
-    pub doc_len: usize, // total tokens
-    pub fields: HashMap<String, String>,
-    pub numeric_fields: HashMap<String, f64>,
-    pub tag_fields: HashMap<String, HashSet<String>>,
-    pub vector_fields: HashMap<String, Vec<f32>>,
-    pub multi_vector_fields: HashMap<String, Vec<Vec<f32>>>,
+    pub doc_len: u32, // total tokens
+    pub fields: hashbrown::HashMap<String, String>,
+    pub numeric_fields: Option<Box<hashbrown::HashMap<String, f64>>>,
+    pub tag_fields: Option<Box<hashbrown::HashMap<String, HashSet<String>>>>,
+    pub vector_fields: Option<Box<hashbrown::HashMap<String, Vec<f32>>>>,
+    pub multi_vector_fields: Option<Box<hashbrown::HashMap<String, Vec<Vec<f32>>>>>,
     pub terms: Vec<String>,
+}
+
+impl DocMeta {
+    #[inline]
+    pub fn get_numeric(&self, field: &str) -> Option<f64> {
+        let map = self.numeric_fields.as_deref()?;
+        map.get(field)
+            .copied()
+            .or_else(|| field.strip_prefix("$.").and_then(|f| map.get(f).copied()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1007,10 +1017,10 @@ impl InvertedIndex {
         let mut provided = vectors.unwrap_or_default();
         let mut vector_fields: HashMap<String, Vec<f32>> = HashMap::new();
         let mut multi_vector_fields: HashMap<String, Vec<Vec<f32>>> = HashMap::new();
-        let mut doc_len = 0;
-        let mut numeric_fields = HashMap::new();
-        let mut tag_fields = HashMap::new();
-        let mut term_positions: HashMap<String, u32> = HashMap::new();
+        let mut doc_len = 0usize;
+        let mut numeric_fields: hashbrown::HashMap<String, f64> = hashbrown::HashMap::new();
+        let mut tag_fields: hashbrown::HashMap<String, HashSet<String>> = hashbrown::HashMap::new();
+        let mut term_positions: hashbrown::HashMap<String, u32> = hashbrown::HashMap::new();
         let mut validation_failed = false;
 
         if let Some(schema) = self.schema.as_ref() {
@@ -1134,7 +1144,7 @@ impl InvertedIndex {
             indexed_terms.push(term);
         }
 
-        let mut unindexed_vectors: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut unindexed_vectors: hashbrown::HashMap<String, Vec<f32>> = hashbrown::HashMap::new();
         for (field_name, vec) in vector_fields {
             if !self.vector_indices.contains_key(&field_name)
                 && let Some(schema) = self.schema.as_ref()
@@ -1187,12 +1197,13 @@ impl InvertedIndex {
 
         let doc_meta = DocMeta {
             key: key_bytes.clone(),
-            doc_len,
-            fields,
-            numeric_fields,
-            tag_fields,
-            vector_fields: unindexed_vectors,
-            multi_vector_fields,
+            doc_len: doc_len as u32,
+            fields: fields.into_iter().collect(),
+            numeric_fields: (!numeric_fields.is_empty()).then(|| Box::new(numeric_fields)),
+            tag_fields: (!tag_fields.is_empty()).then(|| Box::new(tag_fields)),
+            vector_fields: (!unindexed_vectors.is_empty()).then(|| Box::new(unindexed_vectors)),
+            multi_vector_fields: (!multi_vector_fields.is_empty())
+                .then(|| Box::new(multi_vector_fields.into_iter().collect())),
             terms: indexed_terms,
         };
 
@@ -1219,7 +1230,7 @@ impl InvertedIndex {
                 *slot = 0;
             }
             self.total_docs = self.total_docs.saturating_sub(1);
-            self.total_terms = self.total_terms.saturating_sub(meta.doc_len);
+            self.total_terms = self.total_terms.saturating_sub(meta.doc_len as usize);
             self.free_ids.push(doc_id);
 
             // O(1) removal directed by the document's indexed terms
@@ -1233,41 +1244,47 @@ impl InvertedIndex {
             }
 
             // O(log N) removal directed by the document's numeric fields
-            for (field_name, &num_val) in &meta.numeric_fields {
-                if let Some(tree) = self.numeric_trees.get_mut(field_name) {
-                    tree.remove(doc_id, num_val);
-                    if tree.is_empty() {
-                        self.numeric_trees.remove(field_name);
+            if let Some(num_map) = meta.numeric_fields.as_deref() {
+                for (field_name, &num_val) in num_map {
+                    if let Some(tree) = self.numeric_trees.get_mut(field_name) {
+                        tree.remove(doc_id, num_val);
+                        if tree.is_empty() {
+                            self.numeric_trees.remove(field_name);
+                        }
                     }
                 }
             }
 
             // O(log M) removal directed by the document's tag fields
-            for (field_name, tags) in &meta.tag_fields {
-                if let Some(field_map) = self.tag_index.get_mut(field_name) {
-                    for tag in tags {
-                        if let Some(list) = field_map.get_mut(tag) {
-                            if let Ok(pos) = list.binary_search(&doc_id) {
-                                list.remove(pos);
-                            }
-                            if list.is_empty() {
-                                field_map.remove(tag);
+            if let Some(tag_map) = meta.tag_fields.as_deref() {
+                for (field_name, tags) in tag_map {
+                    if let Some(field_map) = self.tag_index.get_mut(field_name) {
+                        for tag in tags {
+                            if let Some(list) = field_map.get_mut(tag) {
+                                if let Ok(pos) = list.binary_search(&doc_id) {
+                                    list.remove(pos);
+                                }
+                                if list.is_empty() {
+                                    field_map.remove(tag);
+                                }
                             }
                         }
-                    }
-                    if field_map.is_empty() {
-                        self.tag_index.remove(field_name);
+                        if field_map.is_empty() {
+                            self.tag_index.remove(field_name);
+                        }
                     }
                 }
             }
 
-            for (field_name, chunks) in &meta.multi_vector_fields {
-                if chunks.len() > 1
-                    && let Some(cnt) = self.multi_chunk_counts.get_mut(field_name)
-                {
-                    *cnt = cnt.saturating_sub(1);
-                    if *cnt == 0 {
-                        self.multi_chunk_counts.remove(field_name);
+            if let Some(mv_map) = meta.multi_vector_fields.as_deref() {
+                for (field_name, chunks) in mv_map {
+                    if chunks.len() > 1
+                        && let Some(cnt) = self.multi_chunk_counts.get_mut(field_name)
+                    {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            self.multi_chunk_counts.remove(field_name);
+                        }
                     }
                 }
             }
@@ -1275,7 +1292,11 @@ impl InvertedIndex {
             // Remove from vector indices (including any extra chunk vectors)
             for (field_name, hnsw) in &mut self.vector_indices {
                 hnsw.remove(&meta.key);
-                if let Some(chunks) = meta.multi_vector_fields.get(field_name) {
+                if let Some(chunks) = meta
+                    .multi_vector_fields
+                    .as_deref()
+                    .and_then(|m| m.get(field_name))
+                {
                     for chunk_idx in 1..chunks.len() {
                         let chunk_key = Bytes::from(format!("{}\x00{}", key, chunk_idx));
                         hnsw.remove(&chunk_key);
@@ -2170,12 +2191,7 @@ fn evaluate_ast(index: &InvertedIndex, ast: &QueryAst, opts: &SearchOptions) -> 
                 }
             } else {
                 for (&doc_id, doc) in &index.id_to_meta {
-                    let num_val = doc.numeric_fields.get(field).copied().or_else(|| {
-                        field
-                            .strip_prefix("$.")
-                            .and_then(|f| doc.numeric_fields.get(f).copied())
-                    });
-                    if let Some(val) = num_val
+                    if let Some(val) = doc.get_numeric(field)
                         && val >= *min
                         && val <= *max
                     {
@@ -2373,7 +2389,11 @@ fn min_doc_vector_distance(
     query: &[f32],
     metric: crate::vector::VectorMetric,
 ) -> Option<f32> {
-    if let Some(chunks) = doc.multi_vector_fields.get(alias) {
+    if let Some(chunks) = doc
+        .multi_vector_fields
+        .as_deref()
+        .and_then(|m| m.get(alias))
+    {
         let mut best: Option<f32> = None;
         for v in chunks {
             if v.len() == query.len() {
@@ -2387,7 +2407,8 @@ fn min_doc_vector_distance(
     }
     let v: &[f32] = doc
         .vector_fields
-        .get(alias)
+        .as_deref()
+        .and_then(|m| m.get(alias))
         .map(Vec::as_slice)
         .or_else(|| {
             index
@@ -2536,15 +2557,34 @@ fn knn_search(
         k
     };
 
+    let q_inv_norm = if metric == crate::vector::VectorMetric::Cosine {
+        crate::vector::vec_inv_norm(&effective_vec)
+    } else {
+        0.0
+    };
     let brute_force = |ids: &mut dyn Iterator<Item = DocId>| -> Vec<(DocId, f32)> {
         let mut dists: Vec<(DocId, f32)> = ids
             .filter_map(|id| {
                 let doc = index.id_to_meta.get(&id)?;
-                min_doc_vector_distance(index, doc, alias, &effective_vec, metric).map(|d| (id, d))
+                let d = if !has_multi_chunks
+                    && let Some(vi) = vi_opt
+                    && let Some(fast_d) =
+                        vi.distance_to_key_fast(&doc.key, &effective_vec, q_inv_norm)
+                {
+                    fast_d
+                } else {
+                    min_doc_vector_distance(index, doc, alias, &effective_vec, metric)?
+                };
+                Some((id, d))
             })
             .collect();
-        dists.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        dists.truncate(k);
+        if dists.len() > k {
+            dists.select_nth_unstable_by(k, |a, b| {
+                a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            dists.truncate(k);
+        }
+        dists.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         dists
     };
 
@@ -2565,16 +2605,27 @@ fn knn_search(
             if small || matches!(vi, crate::vector::VectorFieldIndex::Flat(_)) {
                 brute_force(&mut f.keys().copied())
             } else {
-                let pred = |key: &Bytes| {
-                    resolve_vec_key_doc_id(index, key).is_some_and(|id| f.contains_key(&id))
-                };
-                let mut found = dedup_min_distance(
-                    vi.search_filtered(&effective_vec, k_fetch, ef, Some(&pred))
-                        .into_iter()
-                        .filter_map(|(key, d)| {
-                            resolve_vec_key_doc_id(index, &key).map(|id| (id, d))
-                        }),
-                );
+                let raw_hits =
+                    if !has_multi_chunks && let crate::vector::VectorFieldIndex::Hnsw(hnsw) = vi {
+                        let mut bits = vec![0u64; hnsw.node_capacity().div_ceil(64)];
+                        for &doc_id in f.keys() {
+                            if let Some(doc) = index.id_to_meta.get(&doc_id)
+                                && let Some(nid) = hnsw.node_id_of(&doc.key)
+                            {
+                                bits[nid >> 6] |= 1u64 << (nid & 63);
+                            }
+                        }
+                        hnsw.search_filtered_by_bitset(&effective_vec, k_fetch, ef, &bits)
+                    } else {
+                        let pred = |key: &Bytes| {
+                            resolve_vec_key_doc_id(index, key).is_some_and(|id| f.contains_key(&id))
+                        };
+                        vi.search_filtered(&effective_vec, k_fetch, ef, Some(&pred))
+                    };
+                let mut found =
+                    dedup_min_distance(raw_hits.into_iter().filter_map(|(key, d)| {
+                        resolve_vec_key_doc_id(index, &key).map(|id| (id, d))
+                    }));
                 found.truncate(k);
                 if found.len() < k.min(f.len()) {
                     // The filtered traversal could not reach enough matching nodes (e.g. the
@@ -2749,22 +2800,10 @@ pub fn execute_search(
             let doc_a = index.id_to_meta.get(&a.0);
             let doc_b = index.id_to_meta.get(&b.0);
             let val_a = doc_a
-                .and_then(|d| {
-                    d.numeric_fields.get(sort_field).copied().or_else(|| {
-                        sort_field
-                            .strip_prefix("$.")
-                            .and_then(|f| d.numeric_fields.get(f).copied())
-                    })
-                })
+                .and_then(|d| d.get_numeric(sort_field))
                 .unwrap_or(f64::NEG_INFINITY);
             let val_b = doc_b
-                .and_then(|d| {
-                    d.numeric_fields.get(sort_field).copied().or_else(|| {
-                        sort_field
-                            .strip_prefix("$.")
-                            .and_then(|f| d.numeric_fields.get(f).copied())
-                    })
-                })
+                .and_then(|d| d.get_numeric(sort_field))
                 .unwrap_or(f64::NEG_INFINITY);
             if *asc {
                 val_a
@@ -2812,11 +2851,7 @@ pub fn execute_search(
                     sort_val = Some(d);
                 }
             } else if let Some((sort_field, _)) = &opts.sortby {
-                sort_val = doc.numeric_fields.get(sort_field).copied().or_else(|| {
-                    sort_field
-                        .strip_prefix("$.")
-                        .and_then(|f| doc.numeric_fields.get(f).copied())
-                });
+                sort_val = doc.get_numeric(sort_field);
             }
             if !opts.nocontent {
                 if let Some(ret_fields) = &opts.return_fields {
@@ -2830,7 +2865,11 @@ pub fn execute_search(
                         }
                     }
                 } else {
-                    fields = doc.fields.clone();
+                    fields = doc
+                        .fields
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
                 }
                 if let (Some(d), Some(kf)) = (dist, &knn_field) {
                     let wanted = opts

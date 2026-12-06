@@ -1300,7 +1300,10 @@ impl ShardDb {
             for meta in prev.id_to_meta.into_values() {
                 if !idx.key_to_id.contains_key(&meta.key) {
                     let key_str = String::from_utf8_lossy(&meta.key).to_string();
-                    let mut vmap = meta.vector_fields;
+                    let mut vmap: std::collections::HashMap<String, Vec<f32>> = meta
+                        .vector_fields
+                        .map(|b| b.into_iter().collect())
+                        .unwrap_or_default();
                     for (field_name, vi) in &prev.vector_indices {
                         if !vmap.contains_key(field_name)
                             && let Some(v) = vi.get_vector(&meta.key)
@@ -1309,7 +1312,9 @@ impl ShardDb {
                         }
                     }
                     let vecs = if vmap.is_empty() { None } else { Some(vmap) };
-                    idx.add_document(&key_str, meta.fields, vecs);
+                    let fields: std::collections::HashMap<String, String> =
+                        meta.fields.into_iter().collect();
+                    idx.add_document(&key_str, fields, vecs);
                 }
             }
         }
@@ -1369,31 +1374,36 @@ impl ShardDb {
         self.select_db(saved_db);
     }
 
-    /// Re-indexes the full content of HASH `key` into matching local search indexes and returns
-    /// the raw field/value pairs so the caller can feed the global registry too.
-    pub fn reindex_hash_local(&mut self, key: &[u8]) -> Vec<(Bytes, Bytes)> {
-        let raw = self.table.hgetall(key).unwrap_or_default();
+    /// Re-indexes the full content of HASH `key` into matching local search indexes.
+    pub fn reindex_hash_local(&mut self, key: &[u8]) {
+        if self.search_indices.is_empty() {
+            return;
+        }
         let key_str = String::from_utf8_lossy(key);
+        let any_matching = self.search_indices.values().any(|idx| {
+            idx.schema.as_ref().is_some_and(|schema| {
+                schema.on_type.eq_ignore_ascii_case("HASH")
+                    && (schema.prefixes.is_empty()
+                        || schema.prefixes.iter().any(|p| key_str.starts_with(p)))
+            })
+        });
+        if !any_matching {
+            return;
+        }
+        let raw = self.table.hgetall(key).unwrap_or_default();
         if raw.is_empty() {
             self.delete_document_local(&key_str);
-            return raw;
+            return;
         }
         for idx in self.search_indices.values_mut() {
-            if let Some(schema) = &idx.schema {
-                if schema.on_type.to_uppercase() != "HASH" {
-                    continue;
-                }
-                let matched = if schema.prefixes.is_empty() {
-                    true
-                } else {
-                    schema.prefixes.iter().any(|p| key_str.starts_with(p))
-                };
-                if matched {
-                    idx.add_hash_document(&key_str, &raw);
-                }
+            if let Some(schema) = &idx.schema
+                && schema.on_type.eq_ignore_ascii_case("HASH")
+                && (schema.prefixes.is_empty()
+                    || schema.prefixes.iter().any(|p| key_str.starts_with(p)))
+            {
+                idx.add_hash_document(&key_str, &raw);
             }
         }
-        raw
     }
 
     pub fn delete_document_local(&mut self, key: &str) {
