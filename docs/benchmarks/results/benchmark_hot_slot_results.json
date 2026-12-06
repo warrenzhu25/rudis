@@ -1,0 +1,101 @@
+{
+  "timestamp": "2026-12-06T18:23:26.255587+00:00",
+  "server_cpus": "8-15",
+  "client_cpus": "0-7",
+  "hot_tag": "hot",
+  "hot_slot": 6093,
+  "nbr_tag": "nbr6",
+  "nbr_slot": 13869,
+  "servers": {
+    "rudis": {
+      "hot_get": {
+        "ops_sec": 2143868.28,
+        "avg_ms": 0.23587,
+        "p50_ms": 0.215,
+        "p99_ms": 0.439,
+        "p999_ms": 1.599
+      },
+      "hot_mix": {
+        "ops_sec": 2131662.1,
+        "avg_ms": 0.23721,
+        "p50_ms": 0.231,
+        "p99_ms": 0.447,
+        "p999_ms": 1.607
+      },
+      "noisy_neighbor": {
+        "flood_ops_sec": 2129347.67,
+        "neighbor_ops_sec": 42701.84,
+        "neighbor_p50_ms": 0.095,
+        "neighbor_p99_ms": 0.183,
+        "neighbor_p999_ms": 0.759
+      },
+      "hot_lua": {
+        "ops_sec": 65032.97,
+        "avg_ms": 3.93197,
+        "p50_ms": 1.039,
+        "p99_ms": 8.703,
+        "p999_ms": 19.455
+      }
+    },
+    "valkey": {
+      "hot_get": {
+        "ops_sec": 1111241.68,
+        "avg_ms": 0.45759,
+        "p50_ms": 0.463,
+        "p99_ms": 0.807,
+        "p999_ms": 2.367
+      },
+      "hot_mix": {
+        "ops_sec": 1006452.46,
+        "avg_ms": 0.50519,
+        "p50_ms": 0.503,
+        "p99_ms": 0.887,
+        "p999_ms": 3.311
+      },
+      "noisy_neighbor": {
+        "flood_ops_sec": 953081.94,
+        "neighbor_ops_sec": 7378.51,
+        "neighbor_p50_ms": 0.543,
+        "neighbor_p99_ms": 0.911,
+        "neighbor_p999_ms": 2.847
+      },
+      "hot_lua": {
+        "ops_sec": 246681.66,
+        "avg_ms": 1.03522,
+        "p50_ms": 1.031,
+        "p99_ms": 1.743,
+        "p999_ms": 4.415
+      }
+    },
+    "dragonfly": {
+      "hot_get": {
+        "ops_sec": 1315804.1,
+        "avg_ms": 0.38585,
+        "p50_ms": 0.247,
+        "p99_ms": 2.431,
+        "p999_ms": 4.959
+      },
+      "hot_mix": {
+        "ops_sec": 1074384.3,
+        "avg_ms": 0.47286,
+        "p50_ms": 0.327,
+        "p99_ms": 2.191,
+        "p999_ms": 4.927
+      },
+      "noisy_neighbor": {
+        "flood_ops_sec": 1009084.67,
+        "neighbor_ops_sec": 3983.11,
+        "neighbor_p50_ms": 0.855,
+        "neighbor_p99_ms": 3.567,
+        "neighbor_p999_ms": 5.727
+      },
+      "hot_lua": {
+        "ops_sec": 164579.07,
+        "avg_ms": 1.55299,
+        "p50_ms": 1.383,
+        "p99_ms": 2.607,
+        "p999_ms": 3.967
+      }
+    }
+  }
+}

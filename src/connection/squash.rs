@@ -402,7 +402,9 @@ pub(crate) async fn execute_commands_squashed_inner(
         if let Some((mut target, key_hash)) = target_shard_and_hash_of_cmd(&cmd, router.num_shards)
             && !reshaped
         {
-            if !router.slot_owners.borrow().is_empty()
+            if (router.cluster_enabled
+                || !router.slot_owners.borrow().is_empty()
+                || crate::cluster::has_active_cluster(router.base_port))
                 && let Some(k) = cmd_primary_key(&cmd)
             {
                 target = router.target_shard(k);

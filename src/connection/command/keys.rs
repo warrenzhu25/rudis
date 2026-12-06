@@ -62,7 +62,7 @@ pub(super) async fn exec_increx(cmd: Command, router: &Router, out: &mut Vec<u8>
     else {
         unreachable!()
     };
-    let target = target_shard(key, router.num_shards);
+    let target = router.target_shard(key);
     if target == router.shard_id {
         let mut db = router.local_db.borrow_mut();
         match db.increx(

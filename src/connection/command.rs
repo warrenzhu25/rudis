@@ -418,7 +418,7 @@ pub(super) async fn execute_command_inner(
 
     match cmd {
         Command::Get(key) => {
-            let target = target_shard(&key, router.num_shards);
+            let target = router.target_shard(&key);
             let val = if target == router.shard_id {
                 router.get_local_checked(&key).await
             } else {
@@ -446,7 +446,7 @@ pub(super) async fn execute_command_inner(
             keepttl,
             past_expired,
         } => {
-            let target = target_shard(&key, router.num_shards);
+            let target = router.target_shard(&key);
             if target == router.shard_id {
                 if condition == crate::resp::SetCondition::None
                     && !get
