@@ -14,6 +14,23 @@ fn collect_sorted_shards(keys: &[Bytes], router: &Router) -> smallvec::SmallVec<
     shards
 }
 
+/// Picks the coordinator shard for a script touching `shards` (non-empty, sorted).
+/// Always chooses a shard inside `shards` (so the coordinator holds its own VLL lock
+/// during synchronous Lua execution, guaranteeing deadlock freedom):
+/// - If the client's own shard is in `shards`, run locally (zero `RunScript` hop).
+/// - Otherwise distribute uniformly across all involved shards.
+#[inline]
+fn pick_script_coordinator(shards: &[usize], local_shard: usize) -> Option<usize> {
+    if shards.is_empty() {
+        return None;
+    }
+    if shards.contains(&local_shard) {
+        return Some(local_shard);
+    }
+    let idx = (shards[0] + shards[shards.len() - 1]) % shards.len();
+    Some(shards[idx])
+}
+
 pub(super) async fn exec_eval(
     cmd: Command,
     router: &Router,
@@ -41,12 +58,7 @@ pub(super) async fn exec_eval(
         out.extend_from_slice(SCRIPT_CROSS_SHARD_ERR);
         return false;
     }
-    let target_opt = if shards.len() > 1 {
-        Some(0usize)
-    } else {
-        shards.first().copied()
-    };
-    if let Some(target) = target_opt
+    if let Some(target) = pick_script_coordinator(&shards, router.shard_id)
         && target != router.shard_id
     {
         let res = router
@@ -66,7 +78,7 @@ pub(super) async fn exec_eval(
     }
     let _xshard_guard = if shards.len() > 1 {
         let g = router.lock_shards_for_script(&shards).await;
-        crate::scripting::set_cross_shard_remotes(router.clone(), g.remotes.clone());
+        crate::scripting::set_cross_shard_remotes(router.clone(), g.remote_shards());
         Some(g)
     } else {
         None
@@ -135,12 +147,7 @@ pub(super) async fn exec_evalsha(
         out.extend_from_slice(SCRIPT_CROSS_SHARD_ERR);
         return false;
     }
-    let target_opt = if shards.len() > 1 {
-        Some(0usize)
-    } else {
-        shards.first().copied()
-    };
-    if let Some(target) = target_opt
+    if let Some(target) = pick_script_coordinator(&shards, router.shard_id)
         && target != router.shard_id
     {
         let res = router
@@ -162,7 +169,7 @@ pub(super) async fn exec_evalsha(
     if let Some(script) = crate::scripting::get_script(&sha_str) {
         let _xshard_guard = if shards.len() > 1 {
             let g = router.lock_shards_for_script(&shards).await;
-            crate::scripting::set_cross_shard_remotes(router.clone(), g.remotes.clone());
+            crate::scripting::set_cross_shard_remotes(router.clone(), g.remote_shards());
             Some(g)
         } else {
             None
@@ -269,12 +276,7 @@ pub(super) async fn exec_fcall(
         out.extend_from_slice(SCRIPT_CROSS_SHARD_ERR);
         return false;
     }
-    let target_opt = if shards.len() > 1 {
-        Some(0usize)
-    } else {
-        shards.first().copied()
-    };
-    if let Some(target) = target_opt
+    if let Some(target) = pick_script_coordinator(&shards, router.shard_id)
         && target != router.shard_id
     {
         let res = router
@@ -294,7 +296,7 @@ pub(super) async fn exec_fcall(
     }
     let _xshard_guard = if shards.len() > 1 {
         let g = router.lock_shards_for_script(&shards).await;
-        crate::scripting::set_cross_shard_remotes(router.clone(), g.remotes.clone());
+        crate::scripting::set_cross_shard_remotes(router.clone(), g.remote_shards());
         Some(g)
     } else {
         None

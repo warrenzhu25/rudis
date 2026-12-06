@@ -8,65 +8,154 @@ use std::sync::atomic;
 use std::time::Duration;
 
 use crate::resp::Command;
-use crate::shard::{ScriptRemoteOp, ShardDb, ShardMessage};
+use crate::shard::{ShardDb, ShardMessage};
 
-// Thread-local per-shard bitmask gate on Shard 0 (the sole coordinator for cross-shard Lua).
-// Disjoint shard sets (e.g. {1,3} and {2,5}) acquire locks and overlap their remote
-// ScriptLock handshakes in parallel, while overlapping shard sets queue in FIFO order.
-// All waiters live on Shard 0's own Monoio thread — zero cross-thread flume contention
-// and mathematically deadlock-free (only Shard 0 ever sends `ShardMessage::ScriptLock`).
-thread_local! {
-    static XSHARD_LOCKED_MASK: Cell<u64> = const { Cell::new(0) };
-    static XSHARD_SCRIPT_WAITERS: RefCell<std::collections::VecDeque<(u64, flume::Sender<()>)>> =
-        const { RefCell::new(std::collections::VecDeque::new()) };
+/// Non-blocking per-shard VLL transaction lock for atomic cross-shard Lua scripts.
+///
+/// Uncontended acquire/release are single atomic ops (~5 ns, zero mailbox wakeups,
+/// zero heap allocation). Contended acquires queue FIFO in `waiters` and yield to
+/// Monoio's event loop, with cancel-safe direct ownership handoff on release.
+pub struct ShardTxLock {
+    held: std::sync::atomic::AtomicBool,
+    has_waiters: std::sync::atomic::AtomicBool,
+    waiters: parking_lot::Mutex<std::collections::VecDeque<flume::Sender<()>>>,
 }
 
-#[inline]
-fn shards_bitmask(shards: &[usize]) -> u64 {
-    let mut mask = 0u64;
-    for &s in shards {
-        if s < 64 {
-            mask |= 1u64 << s;
-        } else {
-            // Fallback for >64 shards: serialize via all-bits mask.
-            return u64::MAX;
+impl Default for ShardTxLock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShardTxLock {
+    pub fn new() -> Self {
+        Self {
+            held: std::sync::atomic::AtomicBool::new(false),
+            has_waiters: std::sync::atomic::AtomicBool::new(false),
+            waiters: parking_lot::Mutex::new(std::collections::VecDeque::new()),
         }
     }
-    mask
+
+    #[inline]
+    pub fn try_acquire(&self) -> bool {
+        !self.held.swap(true, Ordering::AcqRel)
+    }
+
+    pub async fn acquire(&self) {
+        if self.try_acquire() {
+            return;
+        }
+        // Dekker handoff: set `has_waiters = true` (SeqCst) before re-checking `held`
+        // under the waiter mutex so `release()` can never miss us.
+        let rx = {
+            let mut q = self.waiters.lock();
+            self.has_waiters.store(true, Ordering::SeqCst);
+            if self.try_acquire() {
+                self.has_waiters.store(!q.is_empty(), Ordering::Release);
+                return;
+            }
+            let (tx, rx) = flume::bounded(1);
+            q.push_back(tx);
+            rx
+        };
+        struct CancelGuard<'a> {
+            lock: &'a ShardTxLock,
+            rx: &'a flume::Receiver<()>,
+            acquired: bool,
+        }
+        impl Drop for CancelGuard<'_> {
+            fn drop(&mut self) {
+                if !self.acquired && self.rx.try_recv().is_ok() {
+                    self.lock.release();
+                }
+            }
+        }
+        let mut guard = CancelGuard {
+            lock: self,
+            rx: &rx,
+            acquired: false,
+        };
+        let _ = rx.recv_async().await;
+        guard.acquired = true;
+    }
+
+    #[inline]
+    pub fn release(&self) {
+        if !self.has_waiters.load(Ordering::Acquire) {
+            self.held.store(false, Ordering::SeqCst);
+            if !self.has_waiters.load(Ordering::SeqCst) {
+                return;
+            }
+            // A waiter raced with our fast-path release; re-acquire if still free
+            // so we can hand off cleanly (if someone else already took it, they will).
+            if !self.try_acquire() {
+                return;
+            }
+        }
+        let mut q = self.waiters.lock();
+        while let Some(tx) = q.pop_front() {
+            if tx.send(()).is_ok() {
+                // Direct ownership handoff: `held` stays `true`.
+                self.has_waiters.store(!q.is_empty(), Ordering::Release);
+                return;
+            }
+        }
+        self.has_waiters.store(false, Ordering::Release);
+        self.held.store(false, Ordering::Release);
+    }
 }
 
-/// RAII guard holding exclusive script locks on remote shards for an atomic
-/// cross-shard Lua execution (`EVAL`/`EVALSHA`/`FCALL` in standalone mode).
-/// Dropping the guard unlocks every remote shard and wakes any queued Shard-0 waiters
-/// whose shard masks no longer conflict.
+pub type ShardTxLocks = Arc<Vec<crate::mailbox::CachePadded<ShardTxLock>>>;
+
+fn get_shard_tx_locks(base_port: u16, num_shards: usize) -> ShardTxLocks {
+    static REGISTRY: std::sync::OnceLock<
+        parking_lot::Mutex<hashbrown::HashMap<u16, ShardTxLocks>>,
+    > = std::sync::OnceLock::new();
+    let map = REGISTRY.get_or_init(|| parking_lot::Mutex::new(hashbrown::HashMap::new()));
+    let mut guard = map.lock();
+    let needed = num_shards.max(1);
+    let entry = guard.entry(base_port).or_insert_with(|| {
+        Arc::new(
+            (0..needed)
+                .map(|_| crate::mailbox::CachePadded(ShardTxLock::new()))
+                .collect(),
+        )
+    });
+    if entry.len() < needed {
+        *entry = Arc::new(
+            (0..needed)
+                .map(|_| crate::mailbox::CachePadded(ShardTxLock::new()))
+                .collect(),
+        );
+    }
+    entry.clone()
+}
+
+/// RAII guard holding non-blocking VLL locks on `s_0..s_m` (acquired strictly in
+/// ascending order) for an atomic cross-shard Lua execution in standalone mode.
 pub struct CrossShardScriptGuard {
-    mask: u64,
-    pub remotes: std::collections::HashMap<usize, flume::Sender<ScriptRemoteOp>>,
+    locked_shards: SmallVec<[usize; 4]>,
+    remote_shards: SmallVec<[usize; 4]>,
+    tx_locks: ShardTxLocks,
+}
+
+impl CrossShardScriptGuard {
+    #[inline]
+    pub fn remote_shards(&self) -> &[usize] {
+        &self.remote_shards
+    }
 }
 
 impl Drop for CrossShardScriptGuard {
     fn drop(&mut self) {
         crate::scripting::clear_cross_shard_remotes();
-        for tx in self.remotes.values() {
-            let _ = tx.send(ScriptRemoteOp::Release);
-        }
-        self.remotes.clear();
-        let mut locked = XSHARD_LOCKED_MASK.get() & !self.mask;
-        // Wake all queued waiters (in FIFO order) whose shard mask is now disjoint.
-        XSHARD_SCRIPT_WAITERS.with(|w| {
-            let mut q = w.borrow_mut();
-            let mut remaining = std::collections::VecDeque::with_capacity(q.len());
-            while let Some((wmask, tx)) = q.pop_front() {
-                if (locked & wmask) == 0 {
-                    locked |= wmask;
-                    let _ = tx.send(());
-                } else {
-                    remaining.push_back((wmask, tx));
-                }
+        for &s in self.locked_shards.iter().rev() {
+            if let Some(lock) = self.tx_locks.get(s) {
+                lock.release();
             }
-            *q = remaining;
-        });
-        XSHARD_LOCKED_MASK.set(locked);
+        }
+        self.locked_shards.clear();
+        self.remote_shards.clear();
     }
 }
 
@@ -301,6 +390,7 @@ pub struct Router {
     pub pubsub: Rc<RefCell<crate::pubsub::PubSubHub>>,
     pub tx_lock: Rc<RefCell<Option<u64>>>,
     pub tx_waiters: Rc<RefCell<std::collections::VecDeque<(u64, flume::Sender<()>)>>>,
+    pub tx_locks: ShardTxLocks,
     pub is_saving: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub db_dir: std::path::PathBuf,
     pub is_auto_tiering: Rc<Cell<bool>>,
@@ -721,6 +811,7 @@ impl Router {
             pubsub,
             tx_lock: Rc::new(RefCell::new(None)),
             tx_waiters: Rc::new(RefCell::new(std::collections::VecDeque::new())),
+            tx_locks: get_shard_tx_locks(port, num_shards),
             is_saving: crate::snapshot::is_saving(port),
             db_dir,
             is_auto_tiering: Rc::new(Cell::new(false)),
@@ -756,6 +847,7 @@ impl Router {
     pub fn set_base_port(&mut self, base_port: u16) {
         self.base_port = base_port;
         self.is_saving = crate::snapshot::is_saving(base_port);
+        self.tx_locks = get_shard_tx_locks(base_port, self.num_shards);
         // One node, one memory budget: in cluster mode every shard listens
         // on its own port, but maxmemory, its policy inputs and the shards'
         // published usage are the node's. Keyed by the shard port, shard 1+
@@ -3718,59 +3810,128 @@ impl Router {
             .unwrap_or_else(|_| errors::SHARD_ROUTING_REPLY.to_vec())
     }
 
-    /// Acquires exclusive locks on every remote shard in `remote_shards` (sorted ascending)
-    /// for an atomic cross-shard Lua script running on coordinator Shard 0.
-    pub async fn lock_shards_for_script(&self, remote_shards: &[usize]) -> CrossShardScriptGuard {
-        let mask = shards_bitmask(remote_shards);
-        let locked = XSHARD_LOCKED_MASK.get();
-        let wait_rx = if (locked & mask) != 0 {
-            let (tx, rx) = flume::bounded(1);
-            XSHARD_SCRIPT_WAITERS.with(|w| w.borrow_mut().push_back((mask, tx)));
-            Some(rx)
-        } else {
-            XSHARD_LOCKED_MASK.set(locked | mask);
-            None
+    /// Acquires non-blocking VLL locks on all shards in `sorted_shards`.
+    ///
+    /// Fast path avoids 2PL lock convoys by never holding one shard lock while awaiting
+    /// another: if the second shard is busy, we release tentatively held locks, await the
+    /// contended shard, and immediately try-acquire the rest. After 4 retries we fall back
+    /// to strict ascending order (`s_0 < s_1 < ... < s_m`) for guaranteed starvation freedom.
+    pub async fn lock_shards_for_script(&self, sorted_shards: &[usize]) -> CrossShardScriptGuard {
+        let mut guard = CrossShardScriptGuard {
+            locked_shards: SmallVec::with_capacity(sorted_shards.len()),
+            remote_shards: SmallVec::with_capacity(sorted_shards.len()),
+            tx_locks: self.tx_locks.clone(),
         };
-        if let Some(rx) = wait_rx {
-            let _ = rx.recv_async().await;
+        // Fast path for the common 2-shard case (e.g. atomic cross-shard transfer).
+        if sorted_shards.len() == 2 {
+            let (s0, s1) = (sorted_shards[0], sorted_shards[1]);
+            if s0 != s1
+                && let (Some(l0), Some(l1)) = (guard.tx_locks.get(s0), guard.tx_locks.get(s1))
+            {
+                let mut wait_first = None;
+                for _ in 0..4 {
+                    if let Some(w) = wait_first.take() {
+                        if w == s0 {
+                            l0.acquire().await;
+                            if l1.try_acquire() {
+                                guard.locked_shards.push(s0);
+                                guard.locked_shards.push(s1);
+                                if s0 != self.shard_id {
+                                    guard.remote_shards.push(s0);
+                                }
+                                if s1 != self.shard_id {
+                                    guard.remote_shards.push(s1);
+                                }
+                                return guard;
+                            }
+                            l0.release();
+                            wait_first = Some(s1);
+                        } else {
+                            l1.acquire().await;
+                            if l0.try_acquire() {
+                                guard.locked_shards.push(s0);
+                                guard.locked_shards.push(s1);
+                                if s0 != self.shard_id {
+                                    guard.remote_shards.push(s0);
+                                }
+                                if s1 != self.shard_id {
+                                    guard.remote_shards.push(s1);
+                                }
+                                return guard;
+                            }
+                            l1.release();
+                            wait_first = Some(s0);
+                        }
+                    } else if l0.try_acquire() {
+                        if l1.try_acquire() {
+                            guard.locked_shards.push(s0);
+                            guard.locked_shards.push(s1);
+                            if s0 != self.shard_id {
+                                guard.remote_shards.push(s0);
+                            }
+                            if s1 != self.shard_id {
+                                guard.remote_shards.push(s1);
+                            }
+                            return guard;
+                        }
+                        l0.release();
+                        wait_first = Some(s1);
+                    } else {
+                        wait_first = Some(s0);
+                    }
+                }
+            }
         }
-        let mut remotes = std::collections::HashMap::with_capacity(remote_shards.len());
-        let mut acks = Vec::with_capacity(remote_shards.len());
-        for &target in remote_shards {
-            if target == self.shard_id || remotes.contains_key(&target) {
+        // Fallback (and >2 shards): strict ascending ordered acquire — deadlock & starvation free.
+        for &target in sorted_shards {
+            if guard.locked_shards.contains(&target) {
                 continue;
             }
-            let (cmd_tx, cmd_rx) = flume::bounded(4);
-            let (ack_tx, ack_rx) = flume::bounded(1);
-            if self.senders[target]
-                .send(ShardMessage::ScriptLock { cmd_rx, ack_tx })
-                .is_ok()
-            {
-                remotes.insert(target, cmd_tx);
-                acks.push((target, ack_rx));
+            if let Some(lock) = guard.tx_locks.get(target) {
+                lock.acquire().await;
+                guard.locked_shards.push(target);
+                if target != self.shard_id {
+                    guard.remote_shards.push(target);
+                }
             }
         }
-        for (target, ack_rx) in acks {
-            let mut got = false;
-            for _ in 0..64 {
-                match ack_rx.try_recv() {
-                    Ok(()) => {
-                        got = true;
-                        break;
+        guard
+    }
+
+    /// Sends a single `ScriptExec` command to a locked remote shard and spin-waits for the reply.
+    #[inline]
+    pub fn exec_script_on_locked_remote(&self, target: usize, cmd: Command, out: &mut Vec<u8>) {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        let msg = ShardMessage::ScriptExec {
+            db: crate::connection::CURRENT_DB.get(),
+            cmd: Box::new(cmd),
+            is_resp3: crate::connection::CURRENT_CLIENT_RESP3.get(),
+            auth_user: crate::connection::CURRENT_AUTH_USER.with(|u| u.borrow().clone()),
+            reply_tx,
+        };
+        if self.senders[target].send(msg).is_ok() {
+            for _ in 0..8192 {
+                match reply_rx.try_recv() {
+                    Ok(reply) => {
+                        out.extend_from_slice(&reply);
+                        return;
                     }
                     Err(flume::TryRecvError::Disconnected) => {
-                        remotes.remove(&target);
-                        got = true;
-                        break;
+                        crate::connection::write_resp_err(
+                            out,
+                            "ERR cross-shard script remote shard unavailable",
+                        );
+                        return;
                     }
                     Err(flume::TryRecvError::Empty) => std::hint::spin_loop(),
                 }
             }
-            if !got && ack_rx.recv_async().await.is_err() {
-                remotes.remove(&target);
+            if let Ok(reply) = reply_rx.recv() {
+                out.extend_from_slice(&reply);
+                return;
             }
         }
-        CrossShardScriptGuard { mask, remotes }
+        crate::connection::write_resp_err(out, "ERR cross-shard script remote shard unavailable");
     }
 
     pub async fn execute_remote(&self, target: usize, cmd: Command) -> Vec<u8> {

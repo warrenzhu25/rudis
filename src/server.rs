@@ -2290,74 +2290,38 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                             let _ = responder.send(res);
                         });
                     }
-                    ShardMessage::ScriptLock { cmd_rx, ack_tx } => {
-                        // Signal that this shard is now exclusively locked for the
-                        // cross-shard Lua coordinator, then synchronously serve remote
-                        // `redis.call` commands until `Release` (or channel drop).
-                        let _ = ack_tx.send(());
+                    ShardMessage::ScriptExec {
+                        db,
+                        cmd,
+                        is_resp3,
+                        auth_user,
+                        reply_tx,
+                    } => {
                         let saved_db = crate::connection::CURRENT_DB.get();
                         let saved_resp3 = crate::connection::CURRENT_CLIENT_RESP3.get();
                         let saved_user = crate::connection::CURRENT_AUTH_USER
                             .with(|u| u.borrow().clone());
-                        loop {
-                            // Briefly spin before parking on a kernel futex so back-to-back
-                            // `redis.call` RPCs from Shard 0 complete in ~300 ns instead of
-                            // paying a 15 us futex wake on every hop.
-                            let mut next_op = None;
-                            for _ in 0..512 {
-                                match cmd_rx.try_recv() {
-                                    Ok(op) => {
-                                        next_op = Some(Ok(op));
-                                        break;
-                                    }
-                                    Err(flume::TryRecvError::Disconnected) => {
-                                        next_op = Some(Err(()));
-                                        break;
-                                    }
-                                    Err(flume::TryRecvError::Empty) => std::hint::spin_loop(),
-                                }
-                            }
-                            let op = match next_op {
-                                Some(Ok(op)) => op,
-                                Some(Err(())) => break,
-                                None => match cmd_rx.recv() {
-                                    Ok(op) => op,
-                                    Err(_) => break,
-                                },
-                            };
-                            match op {
-                                crate::shard::ScriptRemoteOp::Exec {
-                                    db,
-                                    cmd,
-                                    is_resp3,
-                                    auth_user,
-                                    reply_tx,
-                                } => {
-                                    crate::connection::CURRENT_DB.set(db);
-                                    crate::connection::CURRENT_CLIENT_RESP3.set(is_resp3);
-                                    crate::connection::CURRENT_AUTH_USER
-                                        .with(|u| *u.borrow_mut() = auth_user);
-                                    let mut out = Vec::new();
-                                    {
-                                        let mut db_mut = cross_shard_db.borrow_mut();
-                                        db_mut.select_db(db);
-                                        crate::connection::execute_local_command(
-                                            &cmd,
-                                            &mut db_mut,
-                                            &mut out,
-                                            cross_shard_aof.as_deref(),
-                                        );
-                                    }
-                                    let _ = reply_tx.send(out);
-                                }
-                                crate::shard::ScriptRemoteOp::Release => break,
-                            }
+                        crate::connection::CURRENT_DB.set(db);
+                        crate::connection::CURRENT_CLIENT_RESP3.set(is_resp3);
+                        crate::connection::CURRENT_AUTH_USER
+                            .with(|u| *u.borrow_mut() = auth_user);
+                        let mut out = Vec::new();
+                        {
+                            let mut db_mut = cross_shard_db.borrow_mut();
+                            db_mut.select_db(db);
+                            crate::connection::execute_local_command(
+                                &cmd,
+                                &mut db_mut,
+                                &mut out,
+                                cross_shard_aof.as_deref(),
+                            );
                         }
                         crate::connection::CURRENT_DB.set(saved_db);
                         cross_shard_db.borrow_mut().select_db(saved_db);
                         crate::connection::CURRENT_CLIENT_RESP3.set(saved_resp3);
                         crate::connection::CURRENT_AUTH_USER
                             .with(|u| *u.borrow_mut() = saved_user);
+                        let _ = reply_tx.send(out);
                     }
                     ShardMessage::RemoveClientPubSub { client_id } => {
                         cross_shard_pubsub

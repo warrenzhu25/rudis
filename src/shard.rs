@@ -459,18 +459,6 @@ pub enum MovePush {
     },
 }
 
-/// Command dispatched to a remote shard locked by an atomic cross-shard Lua script.
-pub enum ScriptRemoteOp {
-    Exec {
-        db: usize,
-        cmd: Box<crate::resp::Command>,
-        is_resp3: bool,
-        auth_user: String,
-        reply_tx: flume::Sender<Vec<u8>>,
-    },
-    Release,
-}
-
 pub enum ShardMessage {
     /// Transfer an accepted connection to a less loaded shard.
     ///
@@ -745,14 +733,14 @@ pub enum ShardMessage {
         client_id: u64,
         responder: flume::Sender<Vec<u8>>,
     },
-    /// Locks this shard exclusively for an atomic cross-shard Lua script
-    /// (`EVAL`/`EVALSHA`/`FCALL` in standalone multi-thread mode). The shard
-    /// sends `ack_tx` and then synchronously serves [`ScriptRemoteOp`] commands
-    /// from `cmd_rx` until `ScriptRemoteOp::Release` (or sender drop), guaranteeing
-    /// strict serializability across all participating shards.
-    ScriptLock {
-        cmd_rx: flume::Receiver<ScriptRemoteOp>,
-        ack_tx: flume::Sender<()>,
+    /// Executes one `redis.call` / `redis.pcall` command on this locked shard for an active
+    /// atomic cross-shard Lua script and sends the raw RESP reply on `reply_tx`.
+    ScriptExec {
+        db: usize,
+        cmd: Box<crate::resp::Command>,
+        is_resp3: bool,
+        auth_user: String,
+        reply_tx: flume::Sender<Vec<u8>>,
     },
     RemoveClientPubSub {
         client_id: u64,
