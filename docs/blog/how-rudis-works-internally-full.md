@@ -3018,26 +3018,54 @@ The profile surfaced two clean CPU wins and two structural memory wins:
    `self.schema.clone()` and moving vectors directly into `vector_indices` (resolving via
    `VectorFieldIndex::get_vector` when needed) shaved another ~15 MB off the 20K-doc footprint.
 
-### Final RediSearch / HNSW Scoreboard (Baseline → Cycle 5 vs. Dragonfly)
+### Cycle 6: Software Prefetching, Fast Pre-Filtering & Compact `DocMeta`/`HnswNode` (`6ec3b2b`)
+
+One last gap caught our eye after Cycle 5: `Text Pre-Filter KNN-10` still sat at 13,154 QPS (3%
+behind Dragonfly's 13,563 QPS), and `DocMeta` / `HnswNode` still carried significant empty inline
+padding. A targeted audit of `knn_search` (`src/search.rs`) and `HnswIndex` (`src/vector.rs`)
+uncovered four clean wins:
+
+1. **Fast distance in ad-hoc KNN pre-filtering:** When a text or tag filter narrows candidates to
+   ≤ 10% of the shard (`KNN_ADHOC_BF_RATIO = 0.1`), `knn_search` runs an exact brute-force scan over
+   the matching documents — which was still calling `min_doc_vector_distance` → slow 3-dot-product
+   `cosine_distance_avx2` plus full `sort_by`. Adding `VectorFieldIndex::distance_to_key_fast`
+   (single-dot-product AVX2 FMA using the HNSW node's precomputed `inv_norm`) and
+   `select_nth_unstable_by` top-K selection cut pre-filtered KNN latency dramatically.
+2. **Dense `node_id` bitset pre-filtering & `_mm_prefetch`:** For larger filtered sets (> 10%
+   selectivity), in-graph HNSW traversal previously evaluated a closure that did two `HashMap`
+   lookups per visited node (`key_to_id` + `filter.contains_key`). Adding
+   `HnswIndex::search_filtered_by_bitset` turned every visited-node check into a 1-cycle bit test,
+   while issuing x86_64 `_mm_prefetch` hints for the next neighbor's vector inside `search_layer`
+   and `search_layer_filtered` hid L2/L3 cache-miss latency on random graph hops.
+3. **Shrinking `DocMeta` and `HnswNode`:** `DocMeta` embedded five `std::collections::HashMap`
+   fields inline (~304 B/doc even when `numeric_fields`, `vector_fields`, and `multi_vector_fields`
+   were empty), and `HnswNode` embedded `Option<QuantizedVector>`, `Option<Vec<u64>>`, and
+   `Option<PQVector>` inline (~104 B/node even for unquantized `FLOAT32` indices). Boxing those
+   optional fields, switching `DocMeta::fields` to `hashbrown::HashMap` with `u32` `doc_len`, and
+   skipping `hgetall` in `reindex_hash_local` when no HASH index matches the key prefix trimmed
+   another ~306 B/doc and packed more metadata into L2/L3 cache.
+
+### Final RediSearch / HNSW Scoreboard (Baseline → Cycle 6 vs. Dragonfly)
 
 Every figure below comes directly from the committed benchmark artifact
 ([`docs/benchmarks/search_hnsw.md`](../benchmarks/search_hnsw.md), 20K × 128D clustered vectors, 8
 physical cores):
 
-| Search / HNSW Workload (20K × 128D, 8 Cores) | Rudis Baseline | Rudis Cycle 4 | **Rudis Cycle 5 (Final)** | Total Gain | Dragonfly v1.39 |
+| Search / HNSW Workload (20K × 128D, 8 Cores) | Rudis Baseline | Rudis Cycle 4 | **Rudis Cycle 6 (Final)** | Total Gain | Dragonfly v1.39 |
 |---|---:|---:|---:|---:|---:|
-| **Pure HNSW KNN-10** | 2,779 QPS (10.57 ms) | 19,742 QPS | **21,688 QPS (p50 1.16 ms)** | **7.80×** | 15,606 QPS (1.88 ms) |
-| **Full-Text BM25** | 2,083 QPS (13.86 ms) | 21,769 QPS | **20,100 QPS (p50 1.35 ms)** | **9.65×** | 16,185 QPS (1.85 ms) |
-| **TAG Pre-Filter KNN-10 (10% sel.)** | 1,217 QPS (23.60 ms) | 11,585 QPS | **10,583 QPS (p50 2.48 ms)** | **8.70×** | 4,733 QPS (6.40 ms) |
-| **Text Pre-Filter KNN-10** | 1,378 QPS (21.19 ms) | 15,647 QPS | **13,154 QPS (p50 1.99 ms)** | **9.55×** | 13,563 QPS (2.20 ms) |
-| **Recall@10 (100 queries)** | 99.1% | 99.3% | **99.1%** | — | 72.2% |
-| **Ingestion (20K HNSW+TEXT+TAG)** | 1,062 docs/s (18.83 s) | 20,831 docs/s (0.96 s) | **23,229 docs/s (0.86 s)** | **21.87×** | 32,406 docs/s (0.62 s) |
-| **Memory Footprint (PSS)** | 12,124 B/doc (251.4 MB) | 4,791 B/doc (111.4 MB) | **4,037 B/doc (96.8 MB)** | **−66.7%** | 2,996 B/doc (110.7 MB) |
+| **Full-Text BM25** | 2,083 QPS (13.86 ms) | 21,769 QPS | **24,116 QPS (p50 1.11 ms)** | **11.58×** | 17,046 QPS (1.81 ms) |
+| **Pure HNSW KNN-10** | 2,779 QPS (10.57 ms) | 19,742 QPS | **20,304 QPS (p50 1.27 ms)** | **7.31×** | 17,942 QPS (1.70 ms) |
+| **Text Pre-Filter KNN-10** | 1,378 QPS (21.19 ms) | 15,647 QPS | **16,353 QPS (p50 1.53 ms)** | **11.87×** | 14,384 QPS (2.10 ms) |
+| **TAG Pre-Filter KNN-10 (10% sel.)** | 1,217 QPS (23.60 ms) | 11,585 QPS | **10,462 QPS (p50 2.67 ms)** | **8.60×** | 5,456 QPS (5.63 ms) |
+| **Recall@10 (100 queries)** | 99.1% | 99.3% | **99.2%** | — | 73.5% |
+| **Ingestion (20K HNSW+TEXT+TAG)** | 1,062 docs/s (18.83 s) | 20,831 docs/s (0.96 s) | **23,577 docs/s (0.85 s)** | **22.20×** | 36,115 docs/s (0.55 s) |
+| **Memory Footprint (PSS)** | 12,124 B/doc (251.4 MB) | 4,791 B/doc (111.4 MB) | **3,731 B/doc (90.7 MB)** | **−69.2%** | 2,627 B/doc (103.7 MB) |
 
-Look at the bottom line: Rudis now uses **96.8 MB total PSS** — **12.6% less total RAM than
-Dragonfly's 110.7 MB** — ingests **21.87× faster** than baseline (**23,229 docs/s**, `0.86 s`), and
-serves **Pure HNSW KNN-10 at 21,688 QPS** (**+39.0% faster than Dragonfly**, p50 **1.16 ms**) while
-delivering **99.1% vs. 72.2% Recall@10**.
+Look at the bottom line: Rudis now leads Dragonfly v1.39 across **all four query workloads**
+(**+41.5%** on Full-Text BM25, **+13.2%** on Pure HNSW KNN-10 at **99.2% vs. 73.5% Recall@10**,
+**+13.7%** on Text+KNN, and **1.92×** on TAG+KNN), ingests **22.20× faster** than baseline
+(**23,577 docs/s**, `0.85 s`), and uses **90.7 MB total PSS** — **13.0 MB less total RAM than
+Dragonfly's 103.7 MB**.
 
 ---
 
