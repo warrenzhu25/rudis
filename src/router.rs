@@ -10,26 +10,20 @@ use std::time::Duration;
 use crate::resp::Command;
 use crate::shard::{ScriptRemoteOp, ShardDb, ShardMessage};
 
-static CROSS_SHARD_SCRIPT_TOKENS: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<u16, (flume::Sender<()>, flume::Receiver<()>)>>,
-> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
-
-fn cross_shard_script_token(base_port: u16) -> (flume::Sender<()>, flume::Receiver<()>) {
-    let mut map = CROSS_SHARD_SCRIPT_TOKENS.lock();
-    map.entry(base_port)
-        .or_insert_with(|| {
-            let (tx, rx) = flume::bounded(1);
-            let _ = tx.send(());
-            (tx, rx)
-        })
-        .clone()
+// Thread-local FIFO gate on Shard 0 (the sole coordinator for cross-shard Lua scripts).
+// Because every cross-shard script routes to Shard 0, all waiters live on Shard 0's own
+// Monoio thread — zero cross-thread flume multi-waiter contention and zero possibility of
+// lock-order cycles (Shard 0 is the only shard that ever sends `ShardMessage::ScriptLock`).
+thread_local! {
+    static XSHARD_SCRIPT_HELD: Cell<bool> = const { Cell::new(false) };
+    static XSHARD_SCRIPT_WAITERS: RefCell<std::collections::VecDeque<flume::Sender<()>>> =
+        const { RefCell::new(std::collections::VecDeque::new()) };
 }
 
 /// RAII guard holding exclusive script locks on remote shards for an atomic
 /// cross-shard Lua execution (`EVAL`/`EVALSHA`/`FCALL` in standalone mode).
-/// Dropping the guard unlocks every remote shard and returns the per-port token.
+/// Dropping the guard unlocks every remote shard and wakes the next local waiter on Shard 0.
 pub struct CrossShardScriptGuard {
-    token_tx: flume::Sender<()>,
     pub remotes: std::collections::HashMap<usize, flume::Sender<ScriptRemoteOp>>,
 }
 
@@ -40,7 +34,12 @@ impl Drop for CrossShardScriptGuard {
             let _ = tx.send(ScriptRemoteOp::Release);
         }
         self.remotes.clear();
-        let _ = self.token_tx.send(());
+        let next = XSHARD_SCRIPT_WAITERS.with(|w| w.borrow_mut().pop_front());
+        if let Some(tx) = next {
+            let _ = tx.send(());
+        } else {
+            XSHARD_SCRIPT_HELD.set(false);
+        }
     }
 }
 
@@ -3693,13 +3692,21 @@ impl Router {
     }
 
     /// Acquires exclusive locks on every remote shard in `remote_shards` (sorted ascending)
-    /// for an atomic cross-shard Lua script. A per-port 1-slot async token serializes
-    /// concurrent cross-shard scripts so lock-order cycles are mathematically impossible,
-    /// while single-shard scripts and non-participating shards run without any overhead.
+    /// for an atomic cross-shard Lua script running on coordinator Shard 0.
     pub async fn lock_shards_for_script(&self, remote_shards: &[usize]) -> CrossShardScriptGuard {
-        let (token_tx, token_rx) = cross_shard_script_token(self.base_port);
-        let _ = token_rx.recv_async().await;
+        let wait_rx = if XSHARD_SCRIPT_HELD.get() {
+            let (tx, rx) = flume::bounded(1);
+            XSHARD_SCRIPT_WAITERS.with(|w| w.borrow_mut().push_back(tx));
+            Some(rx)
+        } else {
+            XSHARD_SCRIPT_HELD.set(true);
+            None
+        };
+        if let Some(rx) = wait_rx {
+            let _ = rx.recv_async().await;
+        }
         let mut remotes = std::collections::HashMap::with_capacity(remote_shards.len());
+        let mut acks = Vec::with_capacity(remote_shards.len());
         for &target in remote_shards {
             if target == self.shard_id || remotes.contains_key(&target) {
                 continue;
@@ -3709,12 +3716,17 @@ impl Router {
             if self.senders[target]
                 .send(ShardMessage::ScriptLock { cmd_rx, ack_tx })
                 .is_ok()
-                && ack_rx.recv_async().await.is_ok()
             {
                 remotes.insert(target, cmd_tx);
+                acks.push((target, ack_rx));
             }
         }
-        CrossShardScriptGuard { token_tx, remotes }
+        for (target, ack_rx) in acks {
+            if ack_rx.recv_async().await.is_err() {
+                remotes.remove(&target);
+            }
+        }
+        CrossShardScriptGuard { remotes }
     }
 
     pub async fn execute_remote(&self, target: usize, cmd: Command) -> Vec<u8> {

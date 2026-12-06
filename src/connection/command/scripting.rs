@@ -41,7 +41,12 @@ pub(super) async fn exec_eval(
         out.extend_from_slice(SCRIPT_CROSS_SHARD_ERR);
         return false;
     }
-    if let Some(&target) = shards.first()
+    let target_opt = if shards.len() > 1 {
+        Some(0usize)
+    } else {
+        shards.first().copied()
+    };
+    if let Some(target) = target_opt
         && target != router.shard_id
     {
         let res = router
@@ -60,7 +65,7 @@ pub(super) async fn exec_eval(
         return false;
     }
     let _xshard_guard = if shards.len() > 1 {
-        let g = router.lock_shards_for_script(&shards[1..]).await;
+        let g = router.lock_shards_for_script(&shards).await;
         crate::scripting::set_cross_shard_remotes(router.clone(), g.remotes.clone());
         Some(g)
     } else {
@@ -130,7 +135,12 @@ pub(super) async fn exec_evalsha(
         out.extend_from_slice(SCRIPT_CROSS_SHARD_ERR);
         return false;
     }
-    if let Some(&target) = shards.first()
+    let target_opt = if shards.len() > 1 {
+        Some(0usize)
+    } else {
+        shards.first().copied()
+    };
+    if let Some(target) = target_opt
         && target != router.shard_id
     {
         let res = router
@@ -151,7 +161,7 @@ pub(super) async fn exec_evalsha(
     let sha_str = String::from_utf8_lossy(&sha);
     if let Some(script) = crate::scripting::get_script(&sha_str) {
         let _xshard_guard = if shards.len() > 1 {
-            let g = router.lock_shards_for_script(&shards[1..]).await;
+            let g = router.lock_shards_for_script(&shards).await;
             crate::scripting::set_cross_shard_remotes(router.clone(), g.remotes.clone());
             Some(g)
         } else {
@@ -259,7 +269,12 @@ pub(super) async fn exec_fcall(
         out.extend_from_slice(SCRIPT_CROSS_SHARD_ERR);
         return false;
     }
-    if let Some(&target) = shards.first()
+    let target_opt = if shards.len() > 1 {
+        Some(0usize)
+    } else {
+        shards.first().copied()
+    };
+    if let Some(target) = target_opt
         && target != router.shard_id
     {
         let res = router
@@ -278,7 +293,7 @@ pub(super) async fn exec_fcall(
         return false;
     }
     let _xshard_guard = if shards.len() > 1 {
-        let g = router.lock_shards_for_script(&shards[1..]).await;
+        let g = router.lock_shards_for_script(&shards).await;
         crate::scripting::set_cross_shard_remotes(router.clone(), g.remotes.clone());
         Some(g)
     } else {

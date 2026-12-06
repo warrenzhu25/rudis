@@ -399,11 +399,22 @@ def benchmark_engine(name, launch_cmd_fn, work_dir, is_rudis=False, is_valkey=Fa
             if fcall_supported
             else {"unsupported": True}
         )
-        out["lua"] = {"eval": r_eval, "evalsha": r_evalsha, "fcall": r_fcall}
+        xshard_script = "redis.call('DECR', KEYS[1]) return redis.call('INCR', KEYS[2])"
+        xshard_sha = c.cmd("SCRIPT", "LOAD", xshard_script)
+        r_evalsha_xshard = run_memtier_cmd(
+            PORT, f"EVALSHA {xshard_sha} 2 __key__ xdst:__key__", pipeline=8, key_prefix="xsrc:"
+        )
+        out["lua"] = {
+            "eval": r_eval,
+            "evalsha": r_evalsha,
+            "fcall": r_fcall,
+            "evalsha_xshard": r_evalsha_xshard,
+        }
         fc_s = "N/A" if not fcall_supported else f"{r_fcall.get('ops_sec', 0):,.0f}"
         print(
             f"    [1] Lua (P8):       EVAL {r_eval.get('ops_sec',0):>9,.0f}/s | "
-            f"EVALSHA {r_evalsha.get('ops_sec',0):>9,.0f}/s | FCALL {fc_s:>9}/s"
+            f"EVALSHA {r_evalsha.get('ops_sec',0):>9,.0f}/s | FCALL {fc_s:>9}/s | "
+            f"XSHARD-2K {r_evalsha_xshard.get('ops_sec',0):>9,.0f}/s"
         )
 
         # ---- 2. Streams ----
