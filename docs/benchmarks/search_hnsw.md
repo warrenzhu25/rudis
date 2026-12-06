@@ -19,17 +19,17 @@
 
 | Workload | Rudis 0.1.0 (Baseline) | **Rudis 0.1.0 (Optimized)** | Total Speedup | Dragonfly v1.39 |
 | :--- | ---: | ---: | ---: | ---: |
-| **Pure HNSW KNN-10** | 2,779 QPS (p50 10.57 ms) | **21,688 QPS (p50 1.16 ms)** | **7.80× (+680%)** | 15,606 QPS (p50 1.88 ms) |
-| **Full-Text BM25** | 2,083 QPS (p50 13.86 ms) | **20,100 QPS (p50 1.35 ms)** | **9.65× (+865%)** | 16,185 QPS (p50 1.85 ms) |
-| **TAG Pre-Filter KNN-10 (10% sel.)** | 1,217 QPS (p50 23.60 ms) | **10,583 QPS (p50 2.48 ms)** | **8.70× (+770%)** | 4,733 QPS (p50 6.40 ms) |
-| **Text Pre-Filter KNN-10** | 1,378 QPS (p50 21.19 ms) | **13,154 QPS (p50 1.99 ms)** | **9.55× (+855%)** | 13,563 QPS (p50 2.20 ms) |
-| **Recall@10 (100 queries)** | 99.1% | **99.1%** | — | 72.2% |
-| **Ingestion (20K HNSW+TEXT+TAG)** | 1,062 docs/s (18.83 s) | **23,229 docs/s (0.86 s)** | **21.87× (+2,087%)** | 32,406 docs/s (0.62 s) |
-| **Memory Footprint** | 12,124 B/doc (251.4 MB) | **4,037 B/doc (96.8 MB PSS)** | **−66.7% RAM** | 2,996 B/doc (110.7 MB PSS) |
+| **Full-Text BM25** | 2,083 QPS (p50 13.86 ms) | **24,116 QPS (p50 1.11 ms)** | **11.58× (+1,058%)** | 17,046 QPS (p50 1.81 ms) |
+| **Pure HNSW KNN-10** | 2,779 QPS (p50 10.57 ms) | **20,304 QPS (p50 1.27 ms)** | **7.31× (+631%)** | 17,942 QPS (p50 1.70 ms) |
+| **Text Pre-Filter KNN-10** | 1,378 QPS (p50 21.19 ms) | **16,353 QPS (p50 1.53 ms)** | **11.87× (+1,087%)** | 14,384 QPS (p50 2.10 ms) |
+| **TAG Pre-Filter KNN-10 (10% sel.)** | 1,217 QPS (p50 23.60 ms) | **10,462 QPS (p50 2.67 ms)** | **8.60× (+760%)** | 5,456 QPS (p50 5.63 ms) |
+| **Recall@10 (100 queries)** | 99.1% | **99.2%** | — | 73.5% |
+| **Ingestion (20K HNSW+TEXT+TAG)** | 1,062 docs/s (18.83 s) | **23,577 docs/s (0.85 s)** | **22.20× (+2,120%)** | 36,115 docs/s (0.55 s) |
+| **Memory Footprint** | 12,124 B/doc (251.4 MB) | **3,731 B/doc (90.7 MB PSS)** | **−69.2% RAM** | 2,627 B/doc (103.7 MB PSS) |
 
 ---
 
-## 3. Profiling & Optimization Summary (5 Waves)
+## 3. Profiling & Optimization Summary (6 Waves)
 
 ### Wave 1A — Search Engine Algorithmic Fixes (`src/search.rs`, `155710b`)
 - **Bottlenecks:** `knn_search` performed an O(N) full-table scan over all 20,000 `DocMeta` entries on every query to compute `has_multi_chunks`; `TagFilter` had no inverted index (O(N) scan); `bm25_score` re-hashed the term and recomputed `ln()` on every posting; `add_hash_document` converted 512 B binary vectors into ~1.5 KB UTF-8 lossy strings and duplicated every single-chunk vector into `multi_vector_fields`.
@@ -61,6 +61,15 @@
   - **Total PSS dropped below Dragonfly:** **96.8 MB** (4,037 B/doc, **−66.7%** vs. baseline) vs. Dragonfly's **110.7 MB** (**−12.6% lower total RAM**).
   - **Ingestion:** `20,831 → 23,229 docs/s` (**0.86 s**, **21.87×** vs. baseline).
   - **Pure HNSW KNN-10:** `19,742 → 21,688 QPS` (**p50 1.16 ms**, **+39.0% faster than Dragonfly's 15,606 QPS**, **7.80×** vs. baseline, at **99.1% vs. 72.2% Recall@10**).
+
+### Wave 6 — HNSW Prefetch, Fast Pre-Filter & Compact `DocMeta`/`HnswNode` (`6ec3b2b`)
+- **Bottlenecks:** Ad-hoc KNN pre-filtering (`Text+KNN` / `TAG+KNN` when candidate set ≤ 10%) called `min_doc_vector_distance` → slow 3-dot-product `cosine_distance_avx2` and full `sort_by`; `search_filtered` upper-layer descent bypassed `dist_to_node_fast`; random neighbor hops stalled on L2/L3 cache misses; in-graph pre-filtering ran two `HashMap` lookups per visited node; and `DocMeta` / `HnswNode` embedded empty optional `HashMap` / quantization fields inline (~304 B/doc + ~104 B/node).
+- **Fixes:** Added x86_64 `_mm_prefetch` for the next neighbor's vector in HNSW search loops, `VectorFieldIndex::distance_to_key_fast` + `select_nth_unstable_by` in ad-hoc KNN pre-filtering, `HnswIndex::search_filtered_by_bitset` (O(1) `node_id` bit-test), boxed rare optional fields in `DocMeta` and `HnswNode`, and skipped `hgetall` in `reindex_hash_local` when no HASH index matches the key prefix.
+- **Outcome:**
+  - **Total PSS:** `96.8 → 90.7 MB` (**3,731 B/doc**, **−69.2%** vs. baseline; **13.0 MB less RAM than Dragonfly's 103.7 MB**).
+  - **Full-Text BM25:** `20,100 → 24,116 QPS` (**p50 1.11 ms**, **+41.5% faster than Dragonfly**, **11.58×** vs. baseline).
+  - **Text Pre-Filter KNN-10:** `13,154 → 16,353 QPS` (**+24.3%**, **p50 1.53 ms**, **+13.7% faster than Dragonfly**, **11.87×** vs. baseline).
+  - **Pure HNSW KNN-10:** **20,304 QPS** (**+13.2% vs. Dragonfly** at **99.2% vs. 73.5% Recall@10**); **TAG+KNN:** **10,462 QPS** (**1.92× Dragonfly**); **Ingestion:** **23,577 docs/s** (**0.85 s**, **22.20×** vs. baseline).
 
 ---
 

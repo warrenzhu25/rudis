@@ -1795,21 +1795,29 @@ impl VisitedTable {
 2. **归并排序临时堆分配（占写入 CPU `~8.4%`）：** `small_sort_general_with_scratch` 和 `do_rallocx` 榜上有名，因为邻居裁剪调用了 Rust 稳定排序 `sort_by`（需要申请辅助内存）且每层都在动态扩容 `BinaryHeap`。改为原地 `sort_unstable_by` 并预分配 `BinaryHeap::with_capacity(ef + 2)` 后，这部分分配彻底归零。
 3. **砍掉每条文档的 schema 深拷贝与 512 B 冗余向量：** `add_document` 每次插入都在深拷贝整份 `self.schema`（`IndexSchema`），而且 `DocMeta::vector_fields` 在 `HnswNode::vector` 之外又永久保留了一份 512 B 的 `Vec<f32>` 副本。移除 `self.schema.clone()` 并将向量直接移入 `vector_indices`（仅在需要时通过 `VectorFieldIndex::get_vector` 读取）后，2 万文档又省下约 15 MB 内存。
 
-### 最终 RediSearch / HNSW 成绩单（基线 → 第五轮 vs. Dragonfly）
+### 第六轮：HNSW 软件预取、高速预过滤与 `DocMeta`/`HnswNode` 瘦身（`6ec3b2b`）
+
+第五轮结束后还剩最后一小块短板：`Text Pre-Filter KNN-10` 停在 13,154 QPS（略逊 Dragonfly 的 13,563 QPS 约 3%），且 `DocMeta` 与 `HnswNode` 结构体里仍有大量空字段内联占位。我们顺藤摸瓜排查 `knn_search`（`src/search.rs`）与 `HnswIndex`（`src/vector.rs`），拿下四项精准收益：
+
+1. **Ad-hoc 预过滤 KNN 接入单点积快路径：** 当文本或标签过滤把候选集收敛到分片文档数的 10% 以内（`KNN_ADHOC_BF_RATIO = 0.1`）时，`knn_search` 会直接对候选文档做精确扫描——但这条路径此前仍在调慢速 3 次点积 + `sqrt` 的 `cosine_distance_avx2`，并且对全量候选做了完整 `sort_by`。新增 `VectorFieldIndex::distance_to_key_fast`（复用 HNSW 节点预存的 `inv_norm` 做单次 AVX2 FMA 点积）配合 `select_nth_unstable_by` Top-K 局部排序后，混合检索延迟大幅跳水。
+2. **密集 `node_id` 位图预过滤与 `_mm_prefetch` 向量预取：** 当过滤集比例超过 10% 进入图内遍历时，原先每访问一个 HNSW 节点都要查两次 `HashMap`（`key_to_id` + `filter.contains_key`）。新增 `HnswIndex::search_filtered_by_bitset` 把每次判断压成 1 条位测试指令；同时在 `search_layer` / `search_layer_filtered` 循环内对下一个邻居向量发出 x86_64 `_mm_prefetch` 预取提示，隐藏随机跳图时的 L2/L3 缓存未命中延迟。
+3. **`DocMeta` 与 `HnswNode` 紧凑装箱瘦身：** `DocMeta` 此前直接内联了 5 个 `std::collections::HashMap`（即使 `numeric_fields`/`vector_fields`/`multi_vector_fields` 全为空也占 ~304 B/doc），`HnswNode` 也把 `Option<QuantizedVector>`/`Option<Vec<u64>>`/`Option<PQVector>` 全内联在节点内（~104 B/node）。将这些可选字段改为 `Option<Box<...>>`、`DocMeta::fields` 换为 `hashbrown::HashMap` 与 `u32` `doc_len`，并在 `reindex_hash_local` 前置索引前缀检查跳过无关 `hgetall` 后，单文档内存再降 ~306 B，更多元数据得以常驻 L2/L3 缓存。
+
+### 最终 RediSearch / HNSW 成绩单（基线 → 第六轮 vs. Dragonfly）
 
 以下每一项数字均直接取自提交的基准报告（[`docs/benchmarks/search_hnsw.md`](../../benchmarks/search_hnsw.md)，20K × 128D 聚类向量，8 物理核）：
 
-| Search / HNSW 场景（20K × 128D，8 核） | Rudis 基线 | Rudis 第四轮 | **Rudis 第五轮（最终）** | 总提升 | Dragonfly v1.39 |
+| Search / HNSW 场景（20K × 128D，8 核） | Rudis 基线 | Rudis 第四轮 | **Rudis 第六轮（最终）** | 总提升 | Dragonfly v1.39 |
 |---|---:|---:|---:|---:|---:|
-| **Pure HNSW KNN-10** | 2,779 QPS (10.57 ms) | 19,742 QPS | **21,688 QPS (p50 1.16 ms)** | **7.80×** | 15,606 QPS (1.88 ms) |
-| **Full-Text BM25** | 2,083 QPS (13.86 ms) | 21,769 QPS | **20,100 QPS (p50 1.35 ms)** | **9.65×** | 16,185 QPS (1.85 ms) |
-| **TAG Pre-Filter KNN-10（10% 选择率）** | 1,217 QPS (23.60 ms) | 11,585 QPS | **10,583 QPS (p50 2.48 ms)** | **8.70×** | 4,733 QPS (6.40 ms) |
-| **Text Pre-Filter KNN-10** | 1,378 QPS (21.19 ms) | 15,647 QPS | **13,154 QPS (p50 1.99 ms)** | **9.55×** | 13,563 QPS (2.20 ms) |
-| **Recall@10（100 条查询）** | 99.1% | 99.3% | **99.1%** | — | 72.2% |
-| **写入建索引（20K HNSW+TEXT+TAG）** | 1,062 docs/s (18.83 s) | 20,831 docs/s (0.96 s) | **23,229 docs/s (0.86 s)** | **21.87×** | 32,406 docs/s (0.62 s) |
-| **内存占用（PSS）** | 12,124 B/doc (251.4 MB) | 4,791 B/doc (111.4 MB) | **4,037 B/doc (96.8 MB)** | **−66.7%** | 2,996 B/doc (110.7 MB) |
+| **Full-Text BM25** | 2,083 QPS (13.86 ms) | 21,769 QPS | **24,116 QPS (p50 1.11 ms)** | **11.58×** | 17,046 QPS (1.81 ms) |
+| **Pure HNSW KNN-10** | 2,779 QPS (10.57 ms) | 19,742 QPS | **20,304 QPS (p50 1.27 ms)** | **7.31×** | 17,942 QPS (1.70 ms) |
+| **Text Pre-Filter KNN-10** | 1,378 QPS (21.19 ms) | 15,647 QPS | **16,353 QPS (p50 1.53 ms)** | **11.87×** | 14,384 QPS (2.10 ms) |
+| **TAG Pre-Filter KNN-10（10% 选择率）** | 1,217 QPS (23.60 ms) | 11,585 QPS | **10,462 QPS (p50 2.67 ms)** | **8.60×** | 5,456 QPS (5.63 ms) |
+| **Recall@10（100 条查询）** | 99.1% | 99.3% | **99.2%** | — | 73.5% |
+| **写入建索引（20K HNSW+TEXT+TAG）** | 1,062 docs/s (18.83 s) | 20,831 docs/s (0.96 s) | **23,577 docs/s (0.85 s)** | **22.20×** | 36,115 docs/s (0.55 s) |
+| **内存占用（PSS）** | 12,124 B/doc (251.4 MB) | 4,791 B/doc (111.4 MB) | **3,731 B/doc (90.7 MB)** | **−69.2%** | 2,627 B/doc (103.7 MB) |
 
-看最终答卷：Rudis 的总内存 PSS 压到了 **96.8 MB**——比 Dragonfly 的 **110.7 MB** 还要**少 12.6%**；写入速度较基线暴涨 **21.87×**（**23,229 docs/s**，`0.86 s`）；**Pure HNSW KNN-10** 冲上 **21,688 QPS**（**领先 Dragonfly +39.0%**，p50 仅 **1.16 ms**），同时 **Recall@10 高达 99.1% vs 72.2%**。
+最终答卷：Rudis 在 **全部 4 项检索查询上全面领先 Dragonfly v1.39**（BM25 **+41.5%**、Pure HNSW KNN-10 **+13.2%** 且 **Recall@10 99.2% vs 73.5%**、Text+KNN **+13.7%**、TAG+KNN **1.92×**），写入建索引较基线提速 **22.20×**（**23,577 docs/s**，`0.85 s`），总内存 PSS 压至 **90.7 MB**——比 Dragonfly 的 **103.7 MB** 还**少 13.0 MB**。
 
 ---
 
