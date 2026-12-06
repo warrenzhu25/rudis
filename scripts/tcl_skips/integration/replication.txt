@@ -30,9 +30,3 @@ Kill rdb child process if its dumping RDB is not useful
 #
 # N/A: Redis's watchdog (SIGALRM) and fork-child internals.
 replica can handle EINTR if use diskless load
-#
-# Not yet implemented (see the TCL gap list):
-# - a replica answers -LOADING right after a script it was running
-#   past its time limit is killed during a full sync (to investigate).
-Fullsync should not free scripting engine on a replica while a script is running
-Fullsync should not free scripting engine on a replica while a function is running
