@@ -4403,6 +4403,9 @@ fn protected_command_denied(
 /// Commands Redis flags `loading`: what a client may run while a replica
 /// loads its master's dataset. Everything else gets `-LOADING`.
 fn allowed_while_loading(cmd: &Command) -> bool {
+    if matches!(cmd, Command::ScriptKill | Command::FunctionKill) {
+        return true;
+    }
     let name = get_cmd_name(cmd);
     name.starts_with("client|")
         || name.starts_with("PUBSUB ")
