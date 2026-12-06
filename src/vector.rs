@@ -629,6 +629,8 @@ pub struct QuantizedVector {
     pub scale: f32,
     pub sum_q: f32,
     pub sum_q_sq: f32,
+    /// Precomputed `1.0 / ||dequantized||_2` (or `0.0` if zero) for fast Cosine distance.
+    pub inv_norm: f32,
     pub data: Vec<u8>,
 }
 
@@ -658,11 +660,21 @@ impl QuantizedVector {
             sum_q_sq += q_f * q_f;
             data.push(q);
         }
+        let dim = data.len() as f32;
+        let norm_sq =
+            (dim * min_val * min_val + 2.0 * min_val * scale * sum_q + scale * scale * sum_q_sq)
+                .max(0.0);
+        let inv_norm = if norm_sq > 0.0 {
+            1.0 / norm_sq.sqrt()
+        } else {
+            0.0
+        };
         Self {
             min_val,
             scale,
             sum_q,
             sum_q_sq,
+            inv_norm,
             data,
         }
     }
@@ -673,6 +685,33 @@ impl QuantizedVector {
             .iter()
             .map(|&q| self.min_val + (q as f32) * self.scale)
             .collect()
+    }
+
+    /// Fast asymmetric distance computation using precomputed query `q_inv_norm` and `q_sum`
+    /// (avoids recomputing `sum_query`, `dot(query, query)`, and `sqrt` on every edge).
+    #[inline]
+    pub fn compute_distance_fast(
+        &self,
+        query: &[f32],
+        q_inv_norm: f32,
+        q_sum: f32,
+        metric: VectorMetric,
+    ) -> f32 {
+        match metric {
+            VectorMetric::IP => {
+                let dot = self.min_val * q_sum + self.scale * self.dot_u8(query);
+                -dot
+            }
+            VectorMetric::L2 => self.l2_sq(query).sqrt(),
+            VectorMetric::Cosine => {
+                if q_inv_norm == 0.0 || self.inv_norm == 0.0 {
+                    1.0
+                } else {
+                    let dot = self.min_val * q_sum + self.scale * self.dot_u8(query);
+                    (1.0 - (dot * q_inv_norm * self.inv_norm).clamp(-1.0, 1.0)).max(0.0)
+                }
+            }
+        }
     }
 
     /// Fast asymmetric distance computation between full-precision query vector and SQ8 vector.
@@ -1236,6 +1275,9 @@ pub struct HnswIndex {
     pub quant: VQuant,
     /// Per-element JSON attributes (`VSETATTR` / `VADD ... SETATTR`), used by `VSIM ... FILTER`.
     pub attributes: HashMap<Bytes, String>,
+    /// Pre-parsed JSON attributes kept in sync with `attributes` so `VSIM ... FILTER` never
+    /// runs `serde_json::from_str` per visited HNSW node.
+    pub parsed_attributes: hashbrown::HashMap<Bytes, serde_json::Value>,
     /// Row-major `dim x input_dim` random projection matrix created by `VADD ... REDUCE`.
     pub projection: Option<Vec<f32>>,
     /// Dimension of vectors supplied by clients before projection (0 when no projection).
@@ -1274,6 +1316,7 @@ impl HnswIndex {
             pq_trained: false,
             quant: VQuant::NoQuant,
             attributes: HashMap::new(),
+            parsed_attributes: hashbrown::HashMap::new(),
             projection: None,
             input_dim: 0,
             uid: NEXT_VSET_UID.fetch_add(1, atomic::Ordering::Relaxed),
@@ -1327,7 +1370,40 @@ impl HnswIndex {
         if let Some(q) = &node.quantized {
             return std::borrow::Cow::Owned(q.dequantize());
         }
+        if let Some(bits) = &node.binary {
+            let v: Vec<f32> = (0..self.dim)
+                .map(|i| {
+                    if (bits[i / 64] >> (i % 64)) & 1 == 1 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                })
+                .collect();
+            return std::borrow::Cow::Owned(v);
+        }
         std::borrow::Cow::Owned(vec![0.0; self.dim])
+    }
+
+    /// Sets or clears an element's JSON attribute and keeps `parsed_attributes` in sync.
+    pub fn set_attribute(&mut self, element: Bytes, attr: String) {
+        if attr.trim().is_empty() {
+            self.attributes.remove(&element);
+            self.parsed_attributes.remove(&element);
+        } else {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&attr) {
+                self.parsed_attributes.insert(element.clone(), val);
+            } else {
+                self.parsed_attributes.remove(&element);
+            }
+            self.attributes.insert(element, attr);
+        }
+    }
+
+    /// Removes an element's JSON attribute from both raw and pre-parsed maps.
+    pub fn remove_attribute(&mut self, element: &Bytes) {
+        self.attributes.remove(element);
+        self.parsed_attributes.remove(element);
     }
 
     /// Spills a node's full-precision `f32` vector to the per-index `.vtier` file and drops its
@@ -1574,6 +1650,18 @@ impl HnswIndex {
 
     #[inline]
     fn dist_to_node_fast(&self, query: &[f32], q_inv_norm: f32, node: &HnswNode) -> f32 {
+        self.dist_to_node_prepared(query, q_inv_norm, None, None, node)
+    }
+
+    #[inline]
+    fn dist_to_node_prepared(
+        &self,
+        query: &[f32],
+        q_inv_norm: f32,
+        q_sum: Option<f32>,
+        q_bin: Option<&[u64]>,
+        node: &HnswNode,
+    ) -> f32 {
         if node.pq.is_none() && node.binary.is_none() && node.quantized.is_none() && !node.is_tiered
         {
             return match self.metric {
@@ -1588,6 +1676,16 @@ impl HnswIndex {
                 VectorMetric::L2 => l2_distance_sq(query, &node.vector),
                 VectorMetric::IP => -dot_product(query, &node.vector),
             };
+        }
+        if let Some(bin) = node.binary.as_deref()
+            && let Some(qb) = q_bin
+        {
+            return binary_hamming_cosine_distance(qb, bin, self.dim);
+        }
+        if let Some(quant) = node.quantized.as_deref()
+            && let Some(qs) = q_sum
+        {
+            return quant.compute_distance_fast(query, q_inv_norm, qs, self.metric);
         }
         self.dist_to_node(query, node)
     }
@@ -1619,6 +1717,10 @@ impl HnswIndex {
             return candidates.iter().map(|c| c.id).collect();
         }
         let mut selected: Vec<usize> = Vec::with_capacity(m_max);
+        // For quantized (Q8) nodes whose FP32 vector was dropped, cache the dequantized
+        // `(vec, inv_norm, sum)` once per selected neighbor instead of dequantizing on every
+        // candidate comparison (up to 64x fewer allocations during Q8 ingestion).
+        let mut selected_dequant: Vec<Option<(Vec<f32>, f32, f32)>> = Vec::with_capacity(m_max);
         let mut pruned: Vec<usize> = Vec::new();
         for cand in candidates {
             if selected.len() >= m_max {
@@ -1627,26 +1729,58 @@ impl HnswIndex {
             let Some(Some(cand_node)) = self.nodes.get(cand.id) else {
                 continue;
             };
-            let is_diverse = selected.iter().all(|&sel_id| {
+            let is_diverse = selected.iter().enumerate().all(|(idx_s, &sel_id)| {
                 self.nodes
                     .get(sel_id)
                     .and_then(|o| o.as_ref())
                     .is_none_or(|sel_node| {
-                        let dist_to_sel = if !sel_node.is_tiered
+                        let dist_to_sel = if let (Some(sb), Some(cb)) =
+                            (sel_node.binary.as_deref(), cand_node.binary.as_deref())
+                        {
+                            binary_hamming_cosine_distance(sb, cb, self.dim)
+                        } else if !sel_node.is_tiered
                             && sel_node.pq.is_none()
                             && sel_node.binary.is_none()
                             && sel_node.quantized.is_none()
                         {
                             self.dist_to_node_fast(&sel_node.vector, sel_node.inv_norm, cand_node)
+                        } else if let Some((sv, s_inv, s_sum)) =
+                            selected_dequant.get(idx_s).and_then(|o| o.as_ref())
+                        {
+                            self.dist_to_node_prepared(sv, *s_inv, Some(*s_sum), None, cand_node)
                         } else {
                             let sv = self.node_vector_cow(sel_node);
-                            self.dist_to_node(&sv, cand_node)
+                            let s_sum: f32 = sv.iter().copied().sum();
+                            self.dist_to_node_prepared(
+                                &sv,
+                                sel_node.inv_norm,
+                                Some(s_sum),
+                                sel_node.binary.as_deref().map(Vec::as_slice),
+                                cand_node,
+                            )
                         };
                         cand.distance <= dist_to_sel
                     })
             });
             if is_diverse {
+                let cached = if cand_node.binary.is_none()
+                    && (cand_node.quantized.is_some()
+                        || cand_node.is_tiered
+                        || cand_node.pq.is_some())
+                {
+                    let sv = self.node_vector_cow(cand_node).into_owned();
+                    let s_sum: f32 = sv.iter().copied().sum();
+                    let s_inv = if cand_node.inv_norm > 0.0 {
+                        cand_node.inv_norm
+                    } else {
+                        vec_inv_norm(&sv)
+                    };
+                    Some((sv, s_inv, s_sum))
+                } else {
+                    None
+                };
                 selected.push(cand.id);
+                selected_dequant.push(cached);
             } else {
                 pruned.push(cand.id);
             }
@@ -1754,10 +1888,18 @@ impl HnswIndex {
         } else {
             0.0
         };
+        let drop_fp32 = !tiered
+            && !quantize_pq
+            && (self.quant == VQuant::Q8 || self.quant == VQuant::Bin)
+            && (quantized.is_some() || binary.is_some());
         let node = HnswNode {
             id: new_id,
             key: key.clone(),
-            vector: vector.clone(),
+            vector: if drop_fp32 {
+                Vec::new()
+            } else {
+                vector.clone()
+            },
             inv_norm,
             quantized,
             binary,
@@ -1782,9 +1924,24 @@ impl HnswIndex {
             return Ok(());
         }
 
+        let q_sum: Option<f32> = if use_q8 {
+            Some(vector.iter().copied().sum())
+        } else {
+            None
+        };
+        let q_bin: Option<Vec<u64>> = if self.quant == VQuant::Bin {
+            Some(quantize_binary(&vector))
+        } else {
+            None
+        };
         let mut curr_obj = self.entry_point.unwrap();
-        let mut curr_dist =
-            self.dist_to_node_fast(&vector, inv_norm, self.nodes[curr_obj].as_ref().unwrap());
+        let mut curr_dist = self.dist_to_node_prepared(
+            &vector,
+            inv_norm,
+            q_sum,
+            q_bin.as_deref(),
+            self.nodes[curr_obj].as_ref().unwrap(),
+        );
 
         // 1. Greedy search from top down to target_level + 1
         for lc in (target_level + 1..=self.max_layer).rev() {
@@ -1796,7 +1953,13 @@ impl HnswIndex {
                 {
                     for &neighbor in &curr_node.neighbors[lc] {
                         if let Some(n) = &self.nodes[neighbor] {
-                            let d = self.dist_to_node_fast(&vector, inv_norm, n);
+                            let d = self.dist_to_node_prepared(
+                                &vector,
+                                inv_norm,
+                                q_sum,
+                                q_bin.as_deref(),
+                                n,
+                            );
                             if d < curr_dist {
                                 curr_dist = d;
                                 curr_obj = neighbor;
@@ -1877,13 +2040,37 @@ impl HnswIndex {
                         });
                     }
                 }
+            } else if let Some(node_bin) = node.binary.as_deref() {
+                for &id in &node.neighbors[layer] {
+                    if let Some(Some(n)) = self.nodes.get(id) {
+                        let d = if let Some(nb) = n.binary.as_deref() {
+                            binary_hamming_cosine_distance(node_bin, nb, self.dim)
+                        } else {
+                            let node_vec = self.node_vector_cow(node);
+                            self.dist_to_node(&node_vec, n)
+                        };
+                        candidates.push(Candidate { id, distance: d });
+                    }
+                }
             } else {
                 let node_vec = self.node_vector_cow(node);
+                let node_inv_norm = if node.inv_norm > 0.0 {
+                    node.inv_norm
+                } else {
+                    vec_inv_norm(&node_vec)
+                };
+                let node_sum: f32 = node_vec.iter().copied().sum();
                 for &id in &node.neighbors[layer] {
                     if let Some(Some(n)) = self.nodes.get(id) {
                         candidates.push(Candidate {
                             id,
-                            distance: self.dist_to_node(&node_vec, n),
+                            distance: self.dist_to_node_prepared(
+                                &node_vec,
+                                node_inv_norm,
+                                Some(node_sum),
+                                None,
+                                n,
+                            ),
                         });
                     }
                 }
@@ -1912,12 +2099,31 @@ impl HnswIndex {
         } else {
             0.0
         };
+        let q_sum: Option<f32> = if self.quant == VQuant::Q8
+            || self.nodes[entry_point]
+                .as_ref()
+                .is_some_and(|n| n.quantized.is_some())
+        {
+            Some(query.iter().copied().sum())
+        } else {
+            None
+        };
+        let q_bin: Option<Vec<u64>> = if self.quant == VQuant::Bin {
+            Some(quantize_binary(query))
+        } else {
+            None
+        };
         let cap = ef.min(self.nodes.len()).saturating_add(2);
         let mut candidates = BinaryHeap::with_capacity(cap);
         let mut w = BinaryHeap::with_capacity(cap); // max-heap of closest elements found
 
-        let initial_dist =
-            self.dist_to_node_fast(query, q_inv_norm, self.nodes[entry_point].as_ref().unwrap());
+        let initial_dist = self.dist_to_node_prepared(
+            query,
+            q_inv_norm,
+            q_sum,
+            q_bin.as_deref(),
+            self.nodes[entry_point].as_ref().unwrap(),
+        );
 
         HNSW_VISITED.with(|cell| {
             let mut visited = cell.borrow_mut();
@@ -1953,7 +2159,13 @@ impl HnswIndex {
                         if visited.insert(nbr_id)
                             && let Some(nbr_node) = &self.nodes[nbr_id]
                         {
-                            let d = self.dist_to_node_fast(query, q_inv_norm, nbr_node);
+                            let d = self.dist_to_node_prepared(
+                                query,
+                                q_inv_norm,
+                                q_sum,
+                                q_bin.as_deref(),
+                                nbr_node,
+                            );
                             let furthest_dist = w.peek().map(|f| f.distance).unwrap_or(f32::MAX);
 
                             if d < furthest_dist || w.len() < ef {
@@ -2004,12 +2216,27 @@ impl HnswIndex {
         } else {
             0.0
         };
+        let q_sum: Option<f32> = if self.quant == VQuant::Q8
+            || self.nodes[entry_point]
+                .as_ref()
+                .is_some_and(|n| n.quantized.is_some())
+        {
+            Some(query.iter().copied().sum())
+        } else {
+            None
+        };
+        let q_bin: Option<Vec<u64>> = if self.quant == VQuant::Bin {
+            Some(quantize_binary(query))
+        } else {
+            None
+        };
         let cap = ef.min(self.nodes.len()).saturating_add(2);
         let mut candidates = BinaryHeap::with_capacity(cap);
         let mut w: BinaryHeap<FurthestCandidate> = BinaryHeap::with_capacity(cap);
 
         let entry = self.nodes[entry_point].as_ref().unwrap();
-        let initial_dist = self.dist_to_node_fast(query, q_inv_norm, entry);
+        let initial_dist =
+            self.dist_to_node_prepared(query, q_inv_norm, q_sum, q_bin.as_deref(), entry);
 
         HNSW_VISITED.with(|cell| {
             let mut visited = cell.borrow_mut();
@@ -2046,7 +2273,13 @@ impl HnswIndex {
                         if visited.insert(nbr_id)
                             && let Some(nbr_node) = &self.nodes[nbr_id]
                         {
-                            let d = self.dist_to_node_fast(query, q_inv_norm, nbr_node);
+                            let d = self.dist_to_node_prepared(
+                                query,
+                                q_inv_norm,
+                                q_sum,
+                                q_bin.as_deref(),
+                                nbr_node,
+                            );
                             let furthest_dist = w.peek().map(|f| f.distance).unwrap_or(f32::MAX);
                             if w.len() < ef || d < furthest_dist {
                                 candidates.push(Candidate {
@@ -2124,7 +2357,18 @@ impl HnswIndex {
         let mut w: BinaryHeap<FurthestCandidate> = BinaryHeap::with_capacity(cap);
 
         let entry = self.nodes[entry_point].as_ref().unwrap();
-        let initial_dist = self.dist_to_node_fast(query, q_inv_norm, entry);
+        let q_sum: Option<f32> = if self.quant == VQuant::Q8 || entry.quantized.is_some() {
+            Some(query.iter().copied().sum())
+        } else {
+            None
+        };
+        let q_bin: Option<Vec<u64>> = if self.quant == VQuant::Bin {
+            Some(quantize_binary(query))
+        } else {
+            None
+        };
+        let initial_dist =
+            self.dist_to_node_prepared(query, q_inv_norm, q_sum, q_bin.as_deref(), entry);
 
         HNSW_VISITED.with(|cell| {
             let mut visited = cell.borrow_mut();
@@ -2161,7 +2405,13 @@ impl HnswIndex {
                         if visited.insert(nbr_id)
                             && let Some(nbr_node) = &self.nodes[nbr_id]
                         {
-                            let d = self.dist_to_node_fast(query, q_inv_norm, nbr_node);
+                            let d = self.dist_to_node_prepared(
+                                query,
+                                q_inv_norm,
+                                q_sum,
+                                q_bin.as_deref(),
+                                nbr_node,
+                            );
                             let furthest_dist = w.peek().map(|f| f.distance).unwrap_or(f32::MAX);
                             if w.len() < ef || d < furthest_dist {
                                 candidates.push(Candidate {
@@ -2953,6 +3203,77 @@ pub fn validate_vset_filter(expr: &str) -> Result<(), String> {
         return Err("unexpected trailing tokens in filter expression".to_string());
     }
     Ok(())
+}
+
+/// Pre-compiled Redis 8 `VSIM ... FILTER` predicate for zero-alloc per-node evaluation.
+pub enum PreparedVsetFilter<'a> {
+    EqStr { field: &'a str, expected: &'a str },
+    NeStr { field: &'a str, expected: &'a str },
+    Generic(&'a str),
+}
+
+impl<'a> PreparedVsetFilter<'a> {
+    pub fn parse(expr: &'a str) -> Self {
+        let trimmed = expr.trim();
+        if let Some(rest) = trimmed.strip_prefix('.') {
+            for (op, is_eq) in [("==", true), ("!=", false)] {
+                if let Some((lhs, rhs)) = rest.split_once(op) {
+                    let field = lhs.trim();
+                    let r = rhs.trim();
+                    if !field.is_empty()
+                        && field
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && r.len() >= 2
+                        && ((r.starts_with('"') && r.ends_with('"'))
+                            || (r.starts_with('\'') && r.ends_with('\'')))
+                    {
+                        let inner = &r[1..r.len() - 1];
+                        if !inner.contains('\\') {
+                            return if is_eq {
+                                Self::EqStr {
+                                    field,
+                                    expected: inner,
+                                }
+                            } else {
+                                Self::NeStr {
+                                    field,
+                                    expected: inner,
+                                }
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        Self::Generic(expr)
+    }
+
+    #[inline]
+    pub fn matches_value(&self, val: Option<&serde_json::Value>) -> bool {
+        let Some(v) = val else {
+            return false;
+        };
+        match self {
+            Self::EqStr { field, expected } => {
+                v.get(*field).and_then(|fv| fv.as_str()) == Some(*expected)
+            }
+            Self::NeStr { field, expected } => {
+                v.get(*field).and_then(|fv| fv.as_str()) != Some(*expected)
+            }
+            Self::Generic(expr) => {
+                let mut parser = FilterParser::new(expr, Some(v));
+                parser
+                    .parse_or()
+                    .ok()
+                    .filter(|_| {
+                        parser.skip_ws();
+                        parser.pos == parser.src.len()
+                    })
+                    .is_some_and(|r| r.is_truthy())
+            }
+        }
+    }
 }
 
 /// Evaluates a Redis 8 `VSIM ... FILTER` expression against an element's optional JSON attributes.
