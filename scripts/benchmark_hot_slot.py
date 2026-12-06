@@ -228,7 +228,14 @@ def run_noisy_neighbor(port: int, hot_tag: str, nbr_tag: str) -> dict:
     }
 
 
-def benchmark_server(name: str, launch_cmd: list[str], init_cluster: bool, hot_tag: str, nbr_tag: str) -> dict:
+def benchmark_server(
+    name: str,
+    launch_cmd: list[str],
+    init_cluster: bool,
+    hot_tag: str,
+    nbr_tag: str,
+    post_init_cmds: list[tuple] | None = None,
+) -> dict:
     work_dir = tempfile.mkdtemp(prefix=f"hot_slot_{name}_")
     proc = subprocess.Popen(
         launch_cmd,
@@ -250,6 +257,8 @@ def benchmark_server(name: str, launch_cmd: list[str], init_cluster: bool, hot_t
                 time.sleep(0.1)
             else:
                 raise RuntimeError(f"[{name}] cluster did not become ok in 10s")
+        for c in (post_init_cmds or []):
+            send_cmd(PORT, *c)
         # Sanity check: SET + GET on hot slot key must succeed and match!
         send_cmd(PORT, "SET", f"{{{hot_tag}}}:sanity", "ok")
         got = send_cmd(PORT, "GET", f"{{{hot_tag}}}:sanity")
@@ -260,7 +269,7 @@ def benchmark_server(name: str, launch_cmd: list[str], init_cluster: bool, hot_t
         preload_keys(PORT, f"{{{hot_tag}}}:", 100000)
         preload_keys(PORT, f"{{{nbr_tag}}}:", 10000)
 
-        # 1. Pure Hot-Slot GET (P16)
+        # 1. Pure Hot-Slot GET (P16, 8 client threads)
         r_get = run_memtier(
             PORT,
             [
@@ -269,10 +278,10 @@ def benchmark_server(name: str, launch_cmd: list[str], init_cluster: bool, hot_t
                 "--key-minimum=1", "--key-maximum=100000",
                 "--key-pattern=R:R",
             ],
-            threads=4, clients=8, pipeline=16, test_time=TEST_TIME,
+            threads=8, clients=8, pipeline=16, test_time=TEST_TIME,
         )
 
-        # 2. Hot-Slot Mixed 1:10 SET:GET (P16)
+        # 2. Hot-Slot Mixed 1:10 SET:GET (P16, 8 client threads)
         r_mix = run_memtier(
             PORT,
             [
@@ -281,39 +290,57 @@ def benchmark_server(name: str, launch_cmd: list[str], init_cluster: bool, hot_t
                 "--key-minimum=1", "--key-maximum=100000",
                 "--key-pattern=R:R",
             ],
-            threads=4, clients=8, pipeline=16, test_time=TEST_TIME,
+            threads=8, clients=8, pipeline=16, test_time=TEST_TIME,
         )
 
         # 3. Noisy Neighbor (Heavy hot-slot flood + P1 probe on same-shard normal slot)
         r_nbr = run_noisy_neighbor(PORT, hot_tag, nbr_tag)
 
-        # 4. Hot-Slot 2-key atomic Lua (P8)
-        script = 'local a = redis.call("DECR", KEYS[1]); local b = redis.call("INCR", KEYS[2]); return a + b'
-        sha = send_cmd(PORT, "SCRIPT", "LOAD", script)
-        if isinstance(sha, bytes):
-            sha = sha.decode()
-        r_lua = run_memtier(
+        # 4. Hot-Slot 1-key Lua (P8)
+        script1 = 'return redis.call("INCR", KEYS[1])'
+        sha1 = send_cmd(PORT, "SCRIPT", "LOAD", script1)
+        if isinstance(sha1, bytes):
+            sha1 = sha1.decode()
+        r_lua1 = run_memtier(
+            PORT,
+            [
+                f"--key-prefix={{{hot_tag}}}:k:",
+                "--key-minimum=1", "--key-maximum=50000",
+                f"--command=EVALSHA {sha1} 1 __key__",
+                "--command-key-pattern=R",
+            ],
+            threads=4, clients=8, pipeline=8, test_time=TEST_TIME,
+        )
+
+        # 5. Hot-Slot 2-key atomic Lua (P8)
+        script2 = 'local a = redis.call("DECR", KEYS[1]); local b = redis.call("INCR", KEYS[2]); return a + b'
+        sha2 = send_cmd(PORT, "SCRIPT", "LOAD", script2)
+        if isinstance(sha2, bytes):
+            sha2 = sha2.decode()
+        r_lua2 = run_memtier(
             PORT,
             [
                 f"--key-prefix={{{hot_tag}}}:src:",
                 "--key-minimum=1", "--key-maximum=50000",
-                f"--command=EVALSHA {sha} 2 __key__ {{{hot_tag}}}:dst:__key__",
+                f"--command=EVALSHA {sha2} 2 __key__ {{{hot_tag}}}:dst:__key__",
                 "--command-key-pattern=R",
             ],
             threads=4, clients=8, pipeline=8, test_time=TEST_TIME,
         )
 
         print(
-            f"  [{name:10s}] HOT-GET {r_get['ops_sec']:>10,.0f}/s (p99 {r_get['p99_ms']:5.2f}ms) | "
+            f"  [{name:15s}] HOT-GET {r_get['ops_sec']:>10,.0f}/s (p99 {r_get['p99_ms']:5.2f}ms) | "
             f"HOT-MIX {r_mix['ops_sec']:>10,.0f}/s | "
-            f"NBR-p99 {r_nbr['neighbor_p99_ms']:5.2f}ms (flood {r_nbr['flood_ops_sec']:>9,.0f}/s) | "
-            f"HOT-LUA {r_lua['ops_sec']:>9,.0f}/s"
+            f"NBR-p99 {r_nbr['neighbor_p99_ms']:5.2f}ms | "
+            f"LUA-1K {r_lua1['ops_sec']:>9,.0f}/s | "
+            f"LUA-2K {r_lua2['ops_sec']:>9,.0f}/s"
         )
         return {
             "hot_get": r_get,
             "hot_mix": r_mix,
             "noisy_neighbor": r_nbr,
-            "hot_lua": r_lua,
+            "hot_lua_1k": r_lua1,
+            "hot_lua_2k": r_lua2,
         }
     finally:
         proc.terminate()
@@ -349,9 +376,16 @@ def main():
 
     servers = [
         (
-            "rudis",
+            "rudis-baseline",
             ["taskset", "-c", SERVER_CPUS, RUDIS_BIN, "--port", str(PORT), "--threads", "8", "--save", ""],
             True,
+            [("CONFIG", "SET", "hot-slot-rebalance", "no")],
+        ),
+        (
+            "rudis-autosub",
+            ["taskset", "-c", SERVER_CPUS, RUDIS_BIN, "--port", str(PORT), "--threads", "8", "--save", ""],
+            True,
+            [("CONFIG", "SET", "hot-slot-rebalance", "yes")],
         ),
         (
             "valkey",
@@ -363,6 +397,7 @@ def main():
                 "--save", "", "--appendonly", "no", "--loglevel", "warning",
             ],
             True,
+            None,
         ),
         (
             "dragonfly",
@@ -373,14 +408,15 @@ def main():
                 "--alsologtostderr=false",
             ],
             False,
+            None,
         ),
     ]
 
-    for name, cmd, init_cluster in servers:
+    for name, cmd, init_cluster, post_init in servers:
         if not os.path.exists(cmd[3]):
             print(f"  [SKIP] {name}: binary not found at {cmd[3]}")
             continue
-        results["servers"][name] = benchmark_server(name, cmd, init_cluster, hot_tag, nbr_tag)
+        results["servers"][name] = benchmark_server(name, cmd, init_cluster, hot_tag, nbr_tag, post_init)
 
     os.makedirs(os.path.dirname(OUT_JSON), exist_ok=True)
     with open(OUT_JSON, "w") as f:

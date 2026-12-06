@@ -14,6 +14,34 @@ fn collect_sorted_shards(keys: &[Bytes], router: &Router) -> smallvec::SmallVec<
     shards
 }
 
+#[inline]
+fn keys_in_same_cluster_slot(keys: &[Bytes]) -> bool {
+    let mut slot = None;
+    for k in keys {
+        let s = crate::router::key_slot(k);
+        match slot {
+            None => slot = Some(s),
+            Some(prev) if prev != s => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+#[inline]
+fn reject_cross_shard_script(keys: &[Bytes], shards: &[usize], router: &Router) -> bool {
+    if router.cluster_enabled
+        || !router.slot_owners.borrow().is_empty()
+        || crate::cluster::has_active_cluster(router.base_port)
+    {
+        // In Cluster mode, keys in DIFFERENT slots must always return CROSSSLOT
+        // (even if they happen to land on the same core), while keys in the SAME
+        // sub-sharded hot slot execute atomically across cores via VLL.
+        return !keys_in_same_cluster_slot(keys);
+    }
+    shards.len() > 1 && cross_shard_strict()
+}
+
 /// Picks the coordinator shard for a script touching `shards` (non-empty, sorted).
 /// Always chooses a shard inside `shards` (so the coordinator holds its own VLL lock
 /// during synchronous Lua execution, guaranteeing deadlock freedom):
@@ -54,7 +82,7 @@ pub(super) async fn exec_eval(
     };
     CURRENT_AUTH_USER.with(|u| *u.borrow_mut() = effective_user.clone());
     let shards = collect_sorted_shards(&keys, router);
-    if shards.len() > 1 && (router.cluster_enabled || cross_shard_strict()) {
+    if reject_cross_shard_script(&keys, &shards, router) {
         out.extend_from_slice(SCRIPT_CROSS_SHARD_ERR);
         return false;
     }
@@ -143,7 +171,7 @@ pub(super) async fn exec_evalsha(
     };
     CURRENT_AUTH_USER.with(|u| *u.borrow_mut() = effective_user.clone());
     let shards = collect_sorted_shards(&keys, router);
-    if shards.len() > 1 && (router.cluster_enabled || cross_shard_strict()) {
+    if reject_cross_shard_script(&keys, &shards, router) {
         out.extend_from_slice(SCRIPT_CROSS_SHARD_ERR);
         return false;
     }
@@ -272,7 +300,7 @@ pub(super) async fn exec_fcall(
     };
     CURRENT_AUTH_USER.with(|u| *u.borrow_mut() = effective_user.clone());
     let shards = collect_sorted_shards(&keys, router);
-    if shards.len() > 1 && (router.cluster_enabled || cross_shard_strict()) {
+    if reject_cross_shard_script(&keys, &shards, router) {
         out.extend_from_slice(SCRIPT_CROSS_SHARD_ERR);
         return false;
     }

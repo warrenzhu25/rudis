@@ -2589,6 +2589,43 @@ pub(super) async fn execute_command_inner(
         }
         Command::Debug(ref args) => {
             if let Some(sub) = args.first() {
+                if sub.eq_ignore_ascii_case(b"rebalance-slot") {
+                    if args.len() != 3 {
+                        out.extend_from_slice(
+                            b"-ERR syntax: DEBUG REBALANCE-SLOT <slot> <shard_id|SUBSHARD>\r\n",
+                        );
+                        return false;
+                    }
+                    let slot = match std::str::from_utf8(&args[1])
+                        .ok()
+                        .and_then(|s| s.parse::<u16>().ok())
+                    {
+                        Some(s) if (s as usize) < crate::router::NUM_SLOTS => s,
+                        _ => {
+                            out.extend_from_slice(b"-ERR invalid slot\r\n");
+                            return false;
+                        }
+                    };
+                    let dst = if args[2].eq_ignore_ascii_case(b"subshard") {
+                        crate::router::SUBSHARDED_SLOT
+                    } else {
+                        match std::str::from_utf8(&args[2])
+                            .ok()
+                            .and_then(|s| s.parse::<usize>().ok())
+                        {
+                            Some(sid) => sid,
+                            None => {
+                                out.extend_from_slice(b"-ERR invalid target shard\r\n");
+                                return false;
+                            }
+                        }
+                    };
+                    match router.rebalance_slot_intra_node(slot, dst).await {
+                        Ok(moved) => write_resp_integer(out, moved as i64),
+                        Err(e) => write_resp_err(out, e),
+                    }
+                    return false;
+                }
                 if sub.eq_ignore_ascii_case(b"object") {
                     if let Some(key) = args.get(1) {
                         let shard_id = router.target_shard(key);

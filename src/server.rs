@@ -754,6 +754,10 @@ pub fn run_shard_worker(
                 // Rates for INFO instantaneous_*; extra calls are no-ops.
                 crate::server_stats::sample();
                 crate::connection::migrate_cache_prune();
+                crate::router::flush_hot_slot_stats(&mem_router);
+                if shard_id == 0 {
+                    crate::router::hot_slot_rebalance_tick(&mem_router);
+                }
             }
         });
 
@@ -2322,6 +2326,14 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         crate::connection::CURRENT_AUTH_USER
                             .with(|u| *u.borrow_mut() = saved_user);
                         let _ = reply_tx.send(out);
+                    }
+                    ShardMessage::DrainSlotKeys { slot, responder } => {
+                        let entries = cross_shard_db.borrow_mut().drain_slot_keys(slot);
+                        let _ = responder.send(entries);
+                    }
+                    ShardMessage::ImportSlotKeys { entries, responder } => {
+                        cross_shard_db.borrow_mut().import_slot_keys(entries);
+                        let _ = responder.send(());
                     }
                     ShardMessage::RemoveClientPubSub { client_id } => {
                         cross_shard_pubsub

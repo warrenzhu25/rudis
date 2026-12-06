@@ -2175,7 +2175,20 @@ async fn lock_cross_shard_if_needed(
     router: &crate::router::Router,
     keys: &[Bytes],
 ) -> Option<crate::router::CrossShardScriptGuard> {
-    if router.cluster_enabled || crate::connection::cross_shard_strict() || keys.len() < 2 {
+    if keys.len() < 2 {
+        return None;
+    }
+    let cluster_mode =
+        router.cluster_enabled || crate::cluster::has_active_cluster(router.base_port);
+    if cluster_mode {
+        let first_slot = crate::router::key_slot(&keys[0]);
+        if keys
+            .iter()
+            .any(|k| crate::router::key_slot(k) != first_slot)
+        {
+            return None;
+        }
+    } else if crate::connection::cross_shard_strict() {
         return None;
     }
     let mut shards: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();

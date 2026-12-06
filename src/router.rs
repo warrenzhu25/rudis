@@ -10,6 +10,277 @@ use std::time::Duration;
 use crate::resp::Command;
 use crate::shard::{ShardDb, ShardMessage};
 
+/// Sentinel value in `Router::slot_owners` marking a hot Cluster slot that has
+/// been sub-sharded across all local cores via full-key hashing (`target_shard(key, num_shards)`).
+pub const SUBSHARDED_SLOT: usize = usize::MAX;
+
+static HOT_SLOT_REBALANCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[inline]
+pub fn hot_slot_rebalance_enabled() -> bool {
+    HOT_SLOT_REBALANCE.load(Ordering::Relaxed)
+}
+
+pub fn set_hot_slot_rebalance(enabled: bool) {
+    HOT_SLOT_REBALANCE.store(enabled, Ordering::Relaxed);
+}
+
+thread_local! {
+    /// Per-shard zero-contention slot op counter (16,384 slots, flushed every 1s).
+    static TLS_SLOT_OPS: RefCell<Box<[u64; NUM_SLOTS]>> = RefCell::new(Box::new([0u64; NUM_SLOTS]));
+    static TLS_OWNER_OPS: RefCell<[u64; 64]> = const { RefCell::new([0u64; 64]) };
+    static TLS_SLOT_OPS_DIRTY: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline(always)]
+fn note_slot_op(slot: u16, owner: usize) {
+    if !HOT_SLOT_REBALANCE.load(Ordering::Relaxed) {
+        return;
+    }
+    TLS_SLOT_OPS.with(|c| {
+        c.borrow_mut()[slot as usize] += 1;
+    });
+    if owner < 64 {
+        TLS_OWNER_OPS.with(|c| {
+            c.borrow_mut()[owner] += 1;
+        });
+    }
+    TLS_SLOT_OPS_DIRTY.set(true);
+}
+
+struct HotSlotSnapshot {
+    owner_ops: [u64; 64],
+    top_slots: Vec<(u16, u64)>,
+}
+
+struct HotSlotAggregator {
+    per_shard: parking_lot::Mutex<Vec<HotSlotSnapshot>>,
+    rebalancing: std::sync::atomic::AtomicBool,
+    cooldown: parking_lot::Mutex<hashbrown::HashMap<u16, std::time::Instant>>,
+}
+
+fn get_hot_slot_aggregator(base_port: u16, num_shards: usize) -> Arc<HotSlotAggregator> {
+    static REG: std::sync::OnceLock<
+        parking_lot::Mutex<hashbrown::HashMap<u16, Arc<HotSlotAggregator>>>,
+    > = std::sync::OnceLock::new();
+    let map = REG.get_or_init(|| parking_lot::Mutex::new(hashbrown::HashMap::new()));
+    let mut g = map.lock();
+    g.entry(base_port)
+        .or_insert_with(|| {
+            Arc::new(HotSlotAggregator {
+                per_shard: parking_lot::Mutex::new(
+                    (0..num_shards.max(1))
+                        .map(|_| HotSlotSnapshot {
+                            owner_ops: [0u64; 64],
+                            top_slots: Vec::new(),
+                        })
+                        .collect(),
+                ),
+                rebalancing: std::sync::atomic::AtomicBool::new(false),
+                cooldown: parking_lot::Mutex::new(hashbrown::HashMap::new()),
+            })
+        })
+        .clone()
+}
+
+/// Flushes this shard's local slot op counters into the node-wide aggregator (called ~1/sec).
+pub fn flush_hot_slot_stats(router: &Router) {
+    if router.num_shards <= 1 || !TLS_SLOT_OPS_DIRTY.replace(false) {
+        return;
+    }
+    let owner_ops = TLS_OWNER_OPS.with(|c| {
+        let mut arr = c.borrow_mut();
+        let copy = *arr;
+        *arr = [0u64; 64];
+        copy
+    });
+    let mut top_slots: Vec<(u16, u64)> = Vec::with_capacity(8);
+    TLS_SLOT_OPS.with(|c| {
+        let mut arr = c.borrow_mut();
+        for (s, cnt) in arr.iter_mut().enumerate() {
+            let v = *cnt;
+            if v == 0 {
+                continue;
+            }
+            *cnt = 0;
+            if v >= 500 {
+                if top_slots.len() < 8 {
+                    top_slots.push((s as u16, v));
+                } else if let Some((min_idx, &(_, min_v))) =
+                    top_slots.iter().enumerate().min_by_key(|&(_, &(_, x))| x)
+                    && v > min_v
+                {
+                    top_slots[min_idx] = (s as u16, v);
+                }
+            }
+        }
+    });
+    let agg = get_hot_slot_aggregator(router.base_port, router.num_shards);
+    let mut ps = agg.per_shard.lock();
+    if router.shard_id < ps.len() {
+        ps[router.shard_id] = HotSlotSnapshot {
+            owner_ops,
+            top_slots,
+        };
+    }
+}
+
+/// Runs on Shard 0 once per second when Cluster mode is active.
+/// - Tier 1 (Hot-Slot Sub-Sharding): if a single concrete slot exceeds 30,000 ops/sec
+///   and >= 50% of its owning shard's load, sub-shards it across all local cores.
+/// - Tier 2 (Intra-Node Rebalancer): if `max_shard >= 1.5 * avg` (>= 10,000 ops/sec),
+///   moves a hot/neighbor concrete slot from `max_shard` to `min_shard`.
+pub fn hot_slot_rebalance_tick(router: &Rc<Router>) {
+    if router.shard_id != 0
+        || router.num_shards <= 1
+        || !hot_slot_rebalance_enabled()
+        || !(router.cluster_enabled
+            || !router.slot_owners.borrow().is_empty()
+            || crate::cluster::has_active_cluster(router.base_port))
+        || router.is_saving.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let agg = get_hot_slot_aggregator(router.base_port, router.num_shards);
+    if agg
+        .rebalancing
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let n = router.num_shards.min(64);
+    let mut total_owner_ops = [0u64; 64];
+    let mut slot_totals: hashbrown::HashMap<u16, u64> = hashbrown::HashMap::new();
+    {
+        let mut ps = agg.per_shard.lock();
+        for snap in ps.iter_mut() {
+            for (i, dst) in total_owner_ops.iter_mut().take(n).enumerate() {
+                *dst += snap.owner_ops[i];
+                snap.owner_ops[i] = 0;
+            }
+            for &(s, v) in &snap.top_slots {
+                *slot_totals.entry(s).or_insert(0) += v;
+            }
+            snap.top_slots.clear();
+        }
+    }
+    if slot_totals.is_empty() {
+        agg.rebalancing.store(false, Ordering::Release);
+        return;
+    }
+    let now = std::time::Instant::now();
+    let cooldown = agg.cooldown.lock();
+    let is_cooling = |s: u16| {
+        cooldown
+            .get(&s)
+            .is_some_and(|t| now.duration_since(*t).as_secs() < 5)
+    };
+
+    // Tier 1: Hot-Slot Sub-Sharding (single concrete slot saturating a core;
+    // cron runs every 100ms, so 5,000 ops/tick == 50,000 ops/sec).
+    let mut subshard_candidate: Option<(u16, u64)> = None;
+    for (&slot, &ops) in &slot_totals {
+        if ops < 5_000 || is_cooling(slot) {
+            continue;
+        }
+        let owner = router.target_shard_for_slot(slot);
+        if owner == SUBSHARDED_SLOT || owner >= n {
+            continue;
+        }
+        let shard_ops = total_owner_ops[owner].max(ops);
+        if ops * 2 >= shard_ops && subshard_candidate.is_none_or(|(_, best)| ops > best) {
+            subshard_candidate = Some((slot, ops));
+        }
+    }
+    if let Some((slot, ops)) = subshard_candidate {
+        drop(cooldown);
+        agg.cooldown.lock().insert(slot, now);
+        let r = router.clone();
+        let agg_c = agg.clone();
+        monoio::spawn(async move {
+            match r.rebalance_slot_intra_node(slot, SUBSHARDED_SLOT).await {
+                Ok(moved) => {
+                    crate::log_notice!(
+                        "[HotSlot] Auto-subsharded hot slot {} (~{} ops/s, {} keys) across {} cores",
+                        slot,
+                        ops * 10,
+                        moved,
+                        r.num_shards
+                    );
+                }
+                Err(e) => {
+                    crate::log_warning!("[HotSlot] Auto-subshard slot {} failed: {}", slot, e);
+                }
+            }
+            agg_c.rebalancing.store(false, Ordering::Release);
+        });
+        return;
+    }
+
+    // Tier 2: Intra-Node Noisy-Neighbor Rebalancer (move slot from busiest to least-loaded core)
+    let sum_ops: u64 = total_owner_ops[..n].iter().sum();
+    let avg_ops = sum_ops / (n as u64);
+    let (max_shard, max_ops) = total_owner_ops[..n]
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, &v)| v)
+        .map(|(i, &v)| (i, v))
+        .unwrap_or((0, 0));
+    let (min_shard, _min_ops) = total_owner_ops[..n]
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &v)| v)
+        .map(|(i, &v)| (i, v))
+        .unwrap_or((0, 0));
+
+    if max_shard != min_shard && max_ops >= 1_000 && max_ops * 2 >= avg_ops.saturating_mul(3) {
+        let mut on_max: Vec<(u16, u64)> = slot_totals
+            .iter()
+            .filter_map(|(&s, &v)| {
+                if !is_cooling(s) && router.target_shard_for_slot(s) == max_shard {
+                    Some((s, v))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        on_max.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+        if let Some(&(victim_slot, v_ops)) = on_max.first() {
+            drop(cooldown);
+            agg.cooldown.lock().insert(victim_slot, now);
+            let r = router.clone();
+            let agg_c = agg.clone();
+            monoio::spawn(async move {
+                match r.rebalance_slot_intra_node(victim_slot, min_shard).await {
+                    Ok(moved) => {
+                        crate::log_notice!(
+                            "[HotSlot] Rebalanced slot {} ({} ops/s, {} keys) shard {} -> {}",
+                            victim_slot,
+                            v_ops,
+                            moved,
+                            max_shard,
+                            min_shard
+                        );
+                    }
+                    Err(e) => {
+                        crate::log_warning!(
+                            "[HotSlot] Rebalance slot {} failed: {}",
+                            victim_slot,
+                            e
+                        );
+                    }
+                }
+                agg_c.rebalancing.store(false, Ordering::Release);
+            });
+            return;
+        }
+    }
+
+    drop(cooldown);
+    agg.rebalancing.store(false, Ordering::Release);
+}
+
 /// Non-blocking per-shard VLL transaction lock for atomic cross-shard Lua scripts.
 ///
 /// Uncontended acquire/release are single atomic ops (~5 ns, zero mailbox wakeups,
@@ -267,6 +538,14 @@ pub fn shard_of_hash(hash: u64, num_shards: usize) -> usize {
 /// In Redis Cluster mode, uses CRC16 slot mapping.
 /// In standalone mode, uses high-performance 64-bit hashing for optimal key distribution across cores.
 #[inline(always)]
+pub fn subshard_for_key(key: &[u8], num_shards: usize) -> usize {
+    if num_shards <= 1 {
+        0
+    } else {
+        shard_of_hash(crate::table::hash_key(key), num_shards)
+    }
+}
+
 pub fn target_shard(key: &[u8], num_shards: usize) -> usize {
     if num_shards <= 1 {
         0
@@ -912,7 +1191,13 @@ impl Router {
             || crate::cluster::has_active_cluster(self.base_port)
         {
             let slot = key_slot(key);
-            self.target_shard_for_slot(slot)
+            let owner = self.target_shard_for_slot(slot);
+            note_slot_op(slot, owner);
+            if owner == SUBSHARDED_SLOT {
+                subshard_for_key(key, self.num_shards)
+            } else {
+                owner
+            }
         } else {
             target_shard(key, self.num_shards)
         }
@@ -925,10 +1210,14 @@ impl Router {
             || crate::cluster::has_active_cluster(self.base_port)
         {
             let slot = key_slot(key);
-            (
-                self.target_shard_for_slot(slot),
-                crate::table::hash_key(key),
-            )
+            let owner = self.target_shard_for_slot(slot);
+            note_slot_op(slot, owner);
+            let key_hash = crate::table::hash_key(key);
+            if owner == SUBSHARDED_SLOT {
+                (shard_of_hash(key_hash, self.num_shards), key_hash)
+            } else {
+                (owner, key_hash)
+            }
         } else {
             // One hash for both: `target_shard` would hash the key again.
             target_shard_and_hash(key, self.num_shards)
@@ -1020,6 +1309,116 @@ impl Router {
                 let _ = sender.send(ShardMessage::SetSlotOwner { slot, owner });
             }
         }
+    }
+
+    /// Atomically moves all keys in `slot` inside this node to `dst_owner` (either a
+    /// concrete shard `0..num_shards` for intra-node rebalancing, or `SUBSHARDED_SLOT`
+    /// to fan a hot slot out across all local cores via full-key hashing).
+    /// Returns the number of keys moved.
+    pub async fn rebalance_slot_intra_node(
+        &self,
+        slot: u16,
+        dst_owner: usize,
+    ) -> Result<usize, String> {
+        if slot as usize >= NUM_SLOTS {
+            return Err("ERR invalid slot".to_string());
+        }
+        if dst_owner != SUBSHARDED_SLOT && dst_owner >= self.num_shards {
+            return Err(format!(
+                "ERR invalid target shard {} (num_shards={})",
+                dst_owner, self.num_shards
+            ));
+        }
+        let cur_owner = self.target_shard_for_slot(slot);
+        if cur_owner == dst_owner {
+            return Ok(0);
+        }
+        // Acquire non-blocking VLL locks in strict ascending shard order.
+        let lock_shards: SmallVec<[usize; 8]> =
+            if cur_owner == SUBSHARDED_SLOT || dst_owner == SUBSHARDED_SLOT {
+                (0..self.num_shards).collect()
+            } else {
+                let mut v = SmallVec::new();
+                v.push(cur_owner.min(dst_owner));
+                v.push(cur_owner.max(dst_owner));
+                v
+            };
+        let _guard = self.lock_shards_for_script(&lock_shards).await;
+
+        // Re-check under lock in case another rebalance already switched this slot.
+        let cur_owner = self.target_shard_for_slot(slot);
+        if cur_owner == dst_owner {
+            return Ok(0);
+        }
+
+        // 1. Drain all entries for `slot` from every source shard currently holding it.
+        let src_shards: SmallVec<[usize; 8]> = if cur_owner == SUBSHARDED_SLOT {
+            (0..self.num_shards).collect()
+        } else {
+            smallvec::smallvec![cur_owner]
+        };
+        let mut all_entries: Vec<(usize, Bytes, Vec<u8>, u64)> = Vec::new();
+        for &src in &src_shards {
+            if src == self.shard_id {
+                let drained = self.local_db.borrow_mut().drain_slot_keys(slot);
+                all_entries.extend(drained);
+            } else {
+                let (tx, rx) = flume::bounded(1);
+                if self.senders[src]
+                    .send(ShardMessage::DrainSlotKeys {
+                        slot,
+                        responder: tx,
+                    })
+                    .is_ok()
+                    && let Ok(drained) = rx.recv_async().await
+                {
+                    all_entries.extend(drained);
+                }
+            }
+        }
+        let moved = all_entries.len();
+
+        // 2. Partition entries by their new shard owner and import them.
+        if moved > 0 {
+            let mut per_dst: Vec<Vec<(usize, Bytes, Vec<u8>, u64)>> =
+                (0..self.num_shards).map(|_| Vec::new()).collect();
+            for entry in all_entries {
+                let target = if dst_owner == SUBSHARDED_SLOT {
+                    subshard_for_key(&entry.1, self.num_shards)
+                } else {
+                    dst_owner
+                };
+                per_dst[target].push(entry);
+            }
+            let mut acks = Vec::new();
+            for (dst, entries) in per_dst.into_iter().enumerate() {
+                if entries.is_empty() {
+                    continue;
+                }
+                if dst == self.shard_id {
+                    self.local_db.borrow_mut().import_slot_keys(entries);
+                } else {
+                    let (tx, rx) = flume::bounded(1);
+                    if self.senders[dst]
+                        .send(ShardMessage::ImportSlotKeys {
+                            entries,
+                            responder: tx,
+                        })
+                        .is_ok()
+                    {
+                        acks.push(rx);
+                    }
+                }
+            }
+            for rx in acks {
+                let _ = rx.recv_async().await;
+            }
+        }
+
+        // 3. Atomically switch `slot_owners[slot]` across all shards before releasing locks.
+        self.set_slot_owner(slot, dst_owner);
+        self.sync_slot_tables().await;
+        Ok(moved)
     }
 
     /// Waits until every other shard has applied the slot updates this shard

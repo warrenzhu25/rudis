@@ -742,6 +742,17 @@ pub enum ShardMessage {
         auth_user: String,
         reply_tx: flume::Sender<Vec<u8>>,
     },
+    /// Extracts and removes all keys belonging to `slot` on this shard for an atomic
+    /// intra-node slot rebalance or hot-slot sub-sharding cutover.
+    DrainSlotKeys {
+        slot: u16,
+        responder: flume::Sender<Vec<(usize, Bytes, Vec<u8>, u64)>>,
+    },
+    /// Restores entries moved from another shard during an atomic intra-node slot rebalance.
+    ImportSlotKeys {
+        entries: Vec<(usize, Bytes, Vec<u8>, u64)>,
+        responder: flume::Sender<()>,
+    },
     RemoveClientPubSub {
         client_id: u64,
     },
@@ -3001,6 +3012,42 @@ impl ShardDb {
     #[inline]
     pub fn get_keys_in_slot(&mut self, slot: u16, count: usize) -> Vec<Bytes> {
         self.table.get_keys_in_slot(slot, count)
+    }
+
+    /// Extracts and deletes all keys belonging to `slot` across all DBs on this shard
+    /// as `(db_id, key, rdb_dump_payload, pttl_ms)` tuples for intra-node slot rebalancing.
+    pub fn drain_slot_keys(&mut self, slot: u16) -> Vec<(usize, Bytes, Vec<u8>, u64)> {
+        let prev_db = self.current_db;
+        let db_count = self.tables.len().max(1);
+        let mut out = Vec::new();
+        for db_id in 0..db_count {
+            self.select_db(db_id);
+            let keys = self.table.get_keys_in_slot(slot, usize::MAX);
+            for k in keys {
+                let pttl = self.ttl(&k, true);
+                if pttl == -2 {
+                    continue;
+                }
+                let ttl_ms = if pttl > 0 { pttl as u64 } else { 0 };
+                if let Some(payload) = self.dump(&k) {
+                    let _ = self.del(&k);
+                    out.push((db_id, k, payload, ttl_ms));
+                }
+            }
+        }
+        self.select_db(prev_db);
+        out
+    }
+
+    /// Restores `(db_id, key, rdb_dump_payload, pttl_ms)` entries moved from another shard
+    /// during an intra-node slot rebalance or hot-slot sub-sharding cutover.
+    pub fn import_slot_keys(&mut self, entries: Vec<(usize, Bytes, Vec<u8>, u64)>) {
+        let prev_db = self.current_db;
+        for (db_id, key, payload, ttl_ms) in entries {
+            self.select_db(db_id);
+            let _ = self.restore(key, ttl_ms, &payload, true, false);
+        }
+        self.select_db(prev_db);
     }
 
     /// Deletes up to `count` keys of `slot` without logging them (a slot

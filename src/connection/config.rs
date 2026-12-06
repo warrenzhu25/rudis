@@ -420,6 +420,9 @@ pub fn apply_config_value(
                 .store(parse_config_bool(name, val_str)?, Ordering::Relaxed);
         }
         "cluster-slot-stats-enabled" => crate::slot_stats::set(val_str)?,
+        "hot-slot-rebalance" => {
+            crate::router::set_hot_slot_rebalance(parse_config_bool(name, val_str)?);
+        }
         "cluster-require-full-coverage" => {
             crate::cluster::get_cluster_hub(base_port)
                 .require_full_coverage
@@ -643,6 +646,14 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
     (
         "cluster-slot-stats-enabled",
         get_with!(|_r| crate::slot_stats::config_value()),
+    ),
+    (
+        "hot-slot-rebalance",
+        get_with!(|_r| if crate::router::hot_slot_rebalance_enabled() {
+            "yes".to_string()
+        } else {
+            "no".to_string()
+        }),
     ),
     (
         "cluster-require-full-coverage",
