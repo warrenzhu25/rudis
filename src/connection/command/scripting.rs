@@ -2,6 +2,18 @@
 
 use super::*;
 
+fn collect_sorted_shards(keys: &[Bytes], router: &Router) -> smallvec::SmallVec<[usize; 4]> {
+    let mut shards: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
+    for k in keys {
+        let s = router.target_shard(k);
+        if !shards.contains(&s) {
+            shards.push(s);
+        }
+    }
+    shards.sort_unstable();
+    shards
+}
+
 pub(super) async fn exec_eval(
     cmd: Command,
     router: &Router,
@@ -24,29 +36,36 @@ pub(super) async fn exec_eval(
         auth_user.to_string()
     };
     CURRENT_AUTH_USER.with(|u| *u.borrow_mut() = effective_user.clone());
-    if keys_span_shards(&keys, |k| router.target_shard(k)) {
+    let shards = collect_sorted_shards(&keys, router);
+    if shards.len() > 1 && (router.cluster_enabled || cross_shard_strict()) {
         out.extend_from_slice(SCRIPT_CROSS_SHARD_ERR);
         return false;
     }
-    if let Some(first_key) = keys.first() {
-        let target = router.target_shard(first_key);
-        if target != router.shard_id {
-            let res = router
-                .run_script_remote(
-                    target,
-                    Command::Eval {
-                        script,
-                        keys,
-                        args,
-                        read_only,
-                        auth_user: effective_user,
-                    },
-                )
-                .await;
-            out.extend_from_slice(&res);
-            return false;
-        }
+    if let Some(&target) = shards.first()
+        && target != router.shard_id
+    {
+        let res = router
+            .run_script_remote(
+                target,
+                Command::Eval {
+                    script,
+                    keys,
+                    args,
+                    read_only,
+                    auth_user: effective_user,
+                },
+            )
+            .await;
+        out.extend_from_slice(&res);
+        return false;
     }
+    let _xshard_guard = if shards.len() > 1 {
+        let g = router.lock_shards_for_script(&shards[1..]).await;
+        crate::scripting::set_cross_shard_remotes(router.clone(), g.remotes.clone());
+        Some(g)
+    } else {
+        None
+    };
     let script_str = String::from_utf8_lossy(&script);
     crate::scripting::load_script(&script);
     if keys.is_empty() {
@@ -106,31 +125,38 @@ pub(super) async fn exec_evalsha(
         auth_user.to_string()
     };
     CURRENT_AUTH_USER.with(|u| *u.borrow_mut() = effective_user.clone());
-    if keys_span_shards(&keys, |k| router.target_shard(k)) {
+    let shards = collect_sorted_shards(&keys, router);
+    if shards.len() > 1 && (router.cluster_enabled || cross_shard_strict()) {
         out.extend_from_slice(SCRIPT_CROSS_SHARD_ERR);
         return false;
     }
-    if let Some(first_key) = keys.first() {
-        let target = router.target_shard(first_key);
-        if target != router.shard_id {
-            let res = router
-                .run_script_remote(
-                    target,
-                    Command::Evalsha {
-                        sha,
-                        keys,
-                        args,
-                        read_only,
-                        auth_user: effective_user,
-                    },
-                )
-                .await;
-            out.extend_from_slice(&res);
-            return false;
-        }
+    if let Some(&target) = shards.first()
+        && target != router.shard_id
+    {
+        let res = router
+            .run_script_remote(
+                target,
+                Command::Evalsha {
+                    sha,
+                    keys,
+                    args,
+                    read_only,
+                    auth_user: effective_user,
+                },
+            )
+            .await;
+        out.extend_from_slice(&res);
+        return false;
     }
     let sha_str = String::from_utf8_lossy(&sha);
     if let Some(script) = crate::scripting::get_script(&sha_str) {
+        let _xshard_guard = if shards.len() > 1 {
+            let g = router.lock_shards_for_script(&shards[1..]).await;
+            crate::scripting::set_cross_shard_remotes(router.clone(), g.remotes.clone());
+            Some(g)
+        } else {
+            None
+        };
         if keys.is_empty() {
             crate::scripting::arm_script_redirect();
         }
@@ -228,29 +254,36 @@ pub(super) async fn exec_fcall(
         auth_user.to_string()
     };
     CURRENT_AUTH_USER.with(|u| *u.borrow_mut() = effective_user.clone());
-    if keys_span_shards(&keys, |k| router.target_shard(k)) {
+    let shards = collect_sorted_shards(&keys, router);
+    if shards.len() > 1 && (router.cluster_enabled || cross_shard_strict()) {
         out.extend_from_slice(SCRIPT_CROSS_SHARD_ERR);
         return false;
     }
-    if let Some(first_key) = keys.first() {
-        let target = router.target_shard(first_key);
-        if target != router.shard_id {
-            let res = router
-                .run_script_remote(
-                    target,
-                    Command::Fcall {
-                        function,
-                        keys,
-                        args,
-                        read_only,
-                        auth_user: effective_user,
-                    },
-                )
-                .await;
-            out.extend_from_slice(&res);
-            return false;
-        }
+    if let Some(&target) = shards.first()
+        && target != router.shard_id
+    {
+        let res = router
+            .run_script_remote(
+                target,
+                Command::Fcall {
+                    function,
+                    keys,
+                    args,
+                    read_only,
+                    auth_user: effective_user,
+                },
+            )
+            .await;
+        out.extend_from_slice(&res);
+        return false;
     }
+    let _xshard_guard = if shards.len() > 1 {
+        let g = router.lock_shards_for_script(&shards[1..]).await;
+        crate::scripting::set_cross_shard_remotes(router.clone(), g.remotes.clone());
+        Some(g)
+    } else {
+        None
+    };
     if keys.is_empty() {
         crate::scripting::arm_script_redirect();
     }

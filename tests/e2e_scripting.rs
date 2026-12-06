@@ -237,9 +237,9 @@ fn test_client_setinfo_latency_pubsub_function_e2e() {
 
 #[test]
 fn test_scripts_reject_keys_on_several_shards_e2e() {
-    // A script runs against one shard's database. Declared keys owned by
-    // other shards must be rejected, not silently read/written on the wrong
-    // shard.
+    // In standalone multi-thread mode, declared KEYS spanning several shards
+    // execute atomically via ordered multi-shard locking (EVAL, EVALSHA, FCALL),
+    // and every key lands on its true owning shard.
     let port = 16978;
     let port_s = port.to_string();
     let args = ["--port", &port_s, "--threads", "4", "--no-pin"];
@@ -247,34 +247,86 @@ fn test_scripts_reject_keys_on_several_shards_e2e() {
     let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
 
-    // 16 plain keys always span more than one of 4 shards.
+    // 16 plain keys always span all 4 shards.
     let spread: Vec<String> = (0..16).map(|i| format!("ev:k{}", i)).collect();
-    let mut cmd: Vec<&str> = vec!["EVAL", "redis.call('set', KEYS[1], 'x') return 1", "16"];
+    let mut cmd: Vec<&str> = vec![
+        "EVAL",
+        "for i=1,#KEYS do redis.call('SET', KEYS[i], 'v'..i) end return #KEYS",
+        "16",
+    ];
     cmd.extend(spread.iter().map(|s| s.as_str()));
-    let r = resp_cmd(&mut c, &cmd);
-    assert!(r.starts_with("-CROSSSLOT"), "EVAL across shards: {}", r);
-    assert_eq!(resp_cmd(&mut c, &["GET", "ev:k0"]), "$-1\r\n");
+    assert_eq!(resp_cmd(&mut c, &cmd), ":16\r\n");
+    for (i, k) in spread.iter().enumerate() {
+        let expected = format!("v{}", i + 1);
+        assert_eq!(
+            resp_cmd(&mut c, &["GET", k]),
+            format!("${}\r\n{}\r\n", expected.len(), expected)
+        );
+    }
 
-    let sha = resp_cmd(
+    // EVALSHA across shards + cross-shard MGET/DEL inside Lua.
+    let sha_resp = resp_cmd(
         &mut c,
-        &["SCRIPT", "LOAD", "redis.call('set', KEYS[1], 'x') return 1"],
+        &[
+            "SCRIPT",
+            "LOAD",
+            "local vals = redis.call('MGET', KEYS[1], KEYS[2], KEYS[3]) local d = redis.call('DEL', KEYS[1], KEYS[2]) return vals[1]..':'..vals[2]..':'..d",
+        ],
     );
-    let sha = sha.lines().nth(1).unwrap().to_string();
+    let sha = sha_resp.lines().nth(1).unwrap().to_string();
     let mut cmd: Vec<&str> = vec!["EVALSHA", &sha, "16"];
     cmd.extend(spread.iter().map(|s| s.as_str()));
-    let r = resp_cmd(&mut c, &cmd);
-    assert!(r.starts_with("-CROSSSLOT"), "EVALSHA across shards: {}", r);
+    assert_eq!(resp_cmd(&mut c, &cmd), "$7\r\nv1:v2:2\r\n");
+    assert_eq!(resp_cmd(&mut c, &["GET", "ev:k0"]), "$-1\r\n");
+    assert_eq!(resp_cmd(&mut c, &["GET", "ev:k1"]), "$-1\r\n");
 
-    let lib = "#!lua name=evlib\nredis.register_function('evset', function(keys, args) return redis.call('set', keys[1], 'f') end)";
+    // FCALL across shards.
+    let lib = "#!lua name=evlib\nredis.register_function('evset', function(keys, args) redis.call('SET', keys[1], 'f1') redis.call('SET', keys[2], 'f2') return redis.call('GET', keys[1])..redis.call('GET', keys[2]) end)";
     assert_eq!(
         resp_cmd(&mut c, &["FUNCTION", "LOAD", lib]),
         "$5\r\nevlib\r\n"
     );
     let mut cmd: Vec<&str> = vec!["FCALL", "evset", "16"];
     cmd.extend(spread.iter().map(|s| s.as_str()));
-    let r = resp_cmd(&mut c, &cmd);
-    assert!(r.starts_with("-CROSSSLOT"), "FCALL across shards: {}", r);
-    assert_eq!(resp_cmd(&mut c, &["GET", "ev:k0"]), "$-1\r\n");
+    assert_eq!(resp_cmd(&mut c, &cmd), "$4\r\nf1f2\r\n");
+    assert_eq!(resp_cmd(&mut c, &["GET", "ev:k0"]), "$2\r\nf1\r\n");
+    assert_eq!(resp_cmd(&mut c, &["GET", "ev:k1"]), "$2\r\nf2\r\n");
+
+    // Concurrent reverse-order cross-shard Lua transfers must never deadlock
+    // and must preserve the total sum atomically (zero torn reads).
+    assert_eq!(resp_cmd(&mut c, &["SET", "xshard:a", "500"]), "+OK\r\n");
+    assert_eq!(resp_cmd(&mut c, &["SET", "xshard:b", "500"]), "+OK\r\n");
+    let transfer_lua = "local a = tonumber(redis.call('GET', KEYS[1])) local b = tonumber(redis.call('GET', KEYS[2])) redis.call('SET', KEYS[1], a - 1) redis.call('SET', KEYS[2], b + 1) return a + b";
+    let mut handles = Vec::new();
+    for tid in 0..4 {
+        handles.push(std::thread::spawn(move || {
+            let mut tc = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            tc.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let (k1, k2) = if tid % 2 == 0 {
+                ("xshard:a", "xshard:b")
+            } else {
+                ("xshard:b", "xshard:a")
+            };
+            for _ in 0..40 {
+                let r = resp_cmd(&mut tc, &["EVAL", transfer_lua, "2", k1, k2]);
+                assert_eq!(r, ":1000\r\n", "torn balance observed: {}", r);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let final_sum = resp_cmd(
+        &mut c,
+        &[
+            "EVAL",
+            "return tonumber(redis.call('GET', KEYS[1])) + tonumber(redis.call('GET', KEYS[2]))",
+            "2",
+            "xshard:a",
+            "xshard:b",
+        ],
+    );
+    assert_eq!(final_sum, ":1000\r\n");
 
     // Keys sharing a hash tag live on one shard and keep working, and the
     // writes are visible to plain reads afterwards.
@@ -294,8 +346,9 @@ fn test_scripts_reject_keys_on_several_shards_e2e() {
         assert_eq!(resp_cmd(&mut c, &["GET", &a]), "$1\r\n1\r\n");
         assert_eq!(resp_cmd(&mut c, &["GET", &b]), "$1\r\n2\r\n");
         let r = resp_cmd(&mut c, &["FCALL", "evset", "2", &a, &b]);
-        assert_eq!(r, "+OK\r\n");
-        assert_eq!(resp_cmd(&mut c, &["GET", &a]), "$1\r\nf\r\n");
+        assert_eq!(r, "$4\r\nf1f2\r\n");
+        assert_eq!(resp_cmd(&mut c, &["GET", &a]), "$2\r\nf1\r\n");
+        assert_eq!(resp_cmd(&mut c, &["GET", &b]), "$2\r\nf2\r\n");
     }
     drop(c);
     shutdown_and_wait(port, &mut child);

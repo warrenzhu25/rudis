@@ -322,7 +322,93 @@ impl Drop for ScriptRunGuard {
     }
 }
 
-/// Runs one `redis.call` / `redis.pcall` command on this shard.
+struct CrossShardScriptState {
+    router: crate::router::Router,
+    remotes: std::collections::HashMap<usize, flume::Sender<crate::shard::ScriptRemoteOp>>,
+}
+
+thread_local! {
+    static CROSS_SHARD_REMOTES: RefCell<Option<CrossShardScriptState>> = const { RefCell::new(None) };
+}
+
+/// Installs the locked remote shard channels for an atomic cross-shard Lua script
+/// executing on this shard thread.
+pub fn set_cross_shard_remotes(
+    router: crate::router::Router,
+    remotes: std::collections::HashMap<usize, flume::Sender<crate::shard::ScriptRemoteOp>>,
+) {
+    CROSS_SHARD_REMOTES.with(|c| {
+        *c.borrow_mut() = Some(CrossShardScriptState { router, remotes });
+    });
+}
+
+/// Clears the locked remote shard channels on this shard thread.
+pub fn clear_cross_shard_remotes() {
+    CROSS_SHARD_REMOTES.with(|c| *c.borrow_mut() = None);
+}
+
+/// Returns `true` if `cmd` only touches keys on this shard or on remote shards
+/// currently locked by an active atomic cross-shard Lua script.
+fn cmd_covered_by_cross_shard_locks(cmd: &Command) -> bool {
+    CROSS_SHARD_REMOTES.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(state) = borrow.as_ref() else {
+            return false;
+        };
+        let router = &state.router;
+        let remotes = &state.remotes;
+        let mut distinct_shards: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
+        let mut all_covered = true;
+        crate::connection::for_each_cmd_key(cmd, |k| {
+            let s = router.target_shard(k);
+            if s != router.shard_id && !remotes.contains_key(&s) {
+                all_covered = false;
+            }
+            if !distinct_shards.contains(&s) {
+                distinct_shards.push(s);
+            }
+        });
+        if !all_covered {
+            return false;
+        }
+        // Single-shard commands can always run directly on their locked owning shard.
+        // Multi-key commands spanning locked shards are supported for MGET/MSET/DEL/UNLINK/EXISTS.
+        distinct_shards.len() <= 1
+            || matches!(
+                cmd,
+                Command::Mget(_)
+                    | Command::Mset(_)
+                    | Command::Del(_)
+                    | Command::Unlink(_)
+                    | Command::Exists(_)
+            )
+    })
+}
+
+fn exec_on_locked_remote(
+    tx: &flume::Sender<crate::shard::ScriptRemoteOp>,
+    cmd: Command,
+    out: &mut Vec<u8>,
+) {
+    let (reply_tx, reply_rx) = flume::bounded(1);
+    let op = crate::shard::ScriptRemoteOp::Exec {
+        db: crate::connection::CURRENT_DB.get(),
+        cmd: Box::new(cmd),
+        is_resp3: crate::connection::CURRENT_CLIENT_RESP3.get(),
+        auth_user: crate::connection::CURRENT_AUTH_USER.with(|u| u.borrow().clone()),
+        reply_tx,
+    };
+    if tx.send(op).is_ok()
+        && let Ok(reply) = reply_rx.recv()
+    {
+        out.extend_from_slice(&reply);
+    } else {
+        crate::connection::write_resp_err(out, "ERR cross-shard script remote shard unavailable");
+    }
+}
+
+/// Runs one `redis.call` / `redis.pcall` command on this shard (or routes it to a
+/// locked remote shard when running an atomic cross-shard Lua script).
 #[inline]
 fn script_execute(
     cmd: &Command,
@@ -330,6 +416,154 @@ fn script_execute(
     out: &mut Vec<u8>,
     aof: Option<&RefCell<crate::aof::AofWriter>>,
 ) {
+    let xshard_router = CROSS_SHARD_REMOTES.with(|c| c.borrow().as_ref().map(|s| s.router.clone()));
+    if let Some(router) = xshard_router {
+        let mut target_shard: Option<usize> = None;
+        let mut multi_shard = false;
+        crate::connection::for_each_cmd_key(cmd, |k| {
+            let s = router.target_shard(k);
+            match target_shard {
+                None => target_shard = Some(s),
+                Some(prev) if prev != s => multi_shard = true,
+                _ => {}
+            }
+        });
+        if multi_shard {
+            CROSS_SHARD_REMOTES.with(|cell| {
+                let borrow = cell.borrow();
+                let Some(state) = borrow.as_ref() else {
+                    return;
+                };
+                let remotes = &state.remotes;
+                match cmd {
+                    Command::Mget(keys) => {
+                        crate::connection::write_resp_array_header(out, keys.len());
+                        for k in keys {
+                            let s = router.target_shard(k);
+                            let sub = Command::Get(k.clone());
+                            if s == router.shard_id {
+                                crate::connection::execute_local_command(
+                                    &sub,
+                                    &mut db.borrow_mut(),
+                                    out,
+                                    aof,
+                                );
+                            } else if let Some(tx) = remotes.get(&s) {
+                                exec_on_locked_remote(tx, sub, out);
+                            }
+                        }
+                    }
+                    Command::Mset(pairs) => {
+                        let mut tmp = Vec::new();
+                        for (k, v) in pairs {
+                            let s = router.target_shard(k);
+                            let sub = Command::Set {
+                                key: k.clone(),
+                                value: v.clone(),
+                                expire_in: None,
+                                condition: crate::resp::SetCondition::None,
+                                get: false,
+                                keepttl: false,
+                                past_expired: false,
+                            };
+                            tmp.clear();
+                            if s == router.shard_id {
+                                crate::connection::execute_local_command(
+                                    &sub,
+                                    &mut db.borrow_mut(),
+                                    &mut tmp,
+                                    aof,
+                                );
+                            } else if let Some(tx) = remotes.get(&s) {
+                                exec_on_locked_remote(tx, sub, &mut tmp);
+                            }
+                        }
+                        out.extend_from_slice(b"+OK\r\n");
+                    }
+                    Command::Del(keys) | Command::Unlink(keys) => {
+                        let is_unlink = matches!(cmd, Command::Unlink(_));
+                        let mut total = 0i64;
+                        let mut tmp = Vec::new();
+                        for k in keys {
+                            let s = router.target_shard(k);
+                            let sub = if is_unlink {
+                                Command::Unlink(smallvec::smallvec![k.clone()])
+                            } else {
+                                Command::Del(smallvec::smallvec![k.clone()])
+                            };
+                            tmp.clear();
+                            if s == router.shard_id {
+                                crate::connection::execute_local_command(
+                                    &sub,
+                                    &mut db.borrow_mut(),
+                                    &mut tmp,
+                                    aof,
+                                );
+                            } else if let Some(tx) = remotes.get(&s) {
+                                exec_on_locked_remote(tx, sub, &mut tmp);
+                            }
+                            if let Some(rest) = tmp.strip_prefix(b":")
+                                && let Ok(s_num) = std::str::from_utf8(rest).map(|s| s.trim())
+                                && let Ok(n) = s_num.parse::<i64>()
+                            {
+                                total += n;
+                            }
+                        }
+                        crate::connection::write_resp_integer(out, total);
+                    }
+                    Command::Exists(keys) => {
+                        let mut total = 0i64;
+                        let mut tmp = Vec::new();
+                        for k in keys {
+                            let s = router.target_shard(k);
+                            let sub = Command::Exists(smallvec::smallvec![k.clone()]);
+                            tmp.clear();
+                            if s == router.shard_id {
+                                crate::connection::execute_local_command(
+                                    &sub,
+                                    &mut db.borrow_mut(),
+                                    &mut tmp,
+                                    aof,
+                                );
+                            } else if let Some(tx) = remotes.get(&s) {
+                                exec_on_locked_remote(tx, sub, &mut tmp);
+                            }
+                            if let Some(rest) = tmp.strip_prefix(b":")
+                                && let Ok(s_num) = std::str::from_utf8(rest).map(|s| s.trim())
+                                && let Ok(n) = s_num.parse::<i64>()
+                            {
+                                total += n;
+                            }
+                        }
+                        crate::connection::write_resp_integer(out, total);
+                    }
+                    _ => {
+                        crate::connection::write_resp_err(
+                            out,
+                            crate::connection::SCRIPT_NON_LOCAL_KEY_ERR,
+                        );
+                    }
+                }
+            });
+            return;
+        }
+        if let Some(target) = target_shard
+            && target != router.shard_id
+        {
+            let handled = CROSS_SHARD_REMOTES.with(|cell| {
+                let borrow = cell.borrow();
+                if let Some(tx) = borrow.as_ref().and_then(|s| s.remotes.get(&target)) {
+                    exec_on_locked_remote(tx, cmd.clone(), out);
+                    true
+                } else {
+                    false
+                }
+            });
+            if handled {
+                return;
+            }
+        }
+    }
     match cmd {
         Command::Client(crate::resp::ClientSubcommand::List(ids, ty)) => {
             crate::connection::script_client_list(ids, ty.as_deref(), out);
@@ -1966,6 +2200,33 @@ impl ScriptRun {
 /// Runs a script command another shard sent here (its keys live on this
 /// shard): EVAL, EVALSHA or FCALL as `auth_user`, yielding past
 /// `busy-reply-threshold` like a local script. Returns the reply.
+async fn lock_cross_shard_if_needed(
+    router: &crate::router::Router,
+    keys: &[Bytes],
+) -> Option<crate::router::CrossShardScriptGuard> {
+    if router.cluster_enabled || crate::connection::cross_shard_strict() || keys.len() < 2 {
+        return None;
+    }
+    let mut shards: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
+    for k in keys {
+        let s = router.target_shard(k);
+        if !shards.contains(&s) {
+            shards.push(s);
+        }
+    }
+    if shards.len() <= 1 {
+        return None;
+    }
+    shards.sort_unstable();
+    let remote_shards: smallvec::SmallVec<[usize; 4]> = shards
+        .into_iter()
+        .filter(|&s| s != router.shard_id)
+        .collect();
+    let guard = router.lock_shards_for_script(&remote_shards).await;
+    set_cross_shard_remotes(router.clone(), guard.remotes.clone());
+    Some(guard)
+}
+
 pub async fn run_script_command(
     router: &crate::router::Router,
     cmd: crate::resp::Command,
@@ -1984,6 +2245,7 @@ pub async fn run_script_command(
             crate::connection::CURRENT_AUTH_USER.with(|u| *u.borrow_mut() = auth_user);
             let script_str = String::from_utf8_lossy(&script).into_owned();
             load_script(&script);
+            let _xshard_guard = lock_cross_shard_if_needed(router, &keys).await;
             Some(
                 eval_script_yielding(
                     &script_str,
@@ -2005,17 +2267,20 @@ pub async fn run_script_command(
         } => {
             crate::connection::CURRENT_AUTH_USER.with(|u| *u.borrow_mut() = auth_user);
             match get_script(&String::from_utf8_lossy(&sha)) {
-                Some(script) => Some(
-                    eval_script_yielding(
-                        &script,
-                        &keys,
-                        &args,
-                        &router.local_db,
-                        router.aof(),
-                        read_only,
+                Some(script) => {
+                    let _xshard_guard = lock_cross_shard_if_needed(router, &keys).await;
+                    Some(
+                        eval_script_yielding(
+                            &script,
+                            &keys,
+                            &args,
+                            &router.local_db,
+                            router.aof(),
+                            read_only,
+                        )
+                        .await,
                     )
-                    .await,
-                ),
+                }
                 None => {
                     out.extend_from_slice(b"-NOSCRIPT No matching script. Please use EVAL.\r\n");
                     None
@@ -2030,6 +2295,7 @@ pub async fn run_script_command(
             auth_user,
         } => {
             crate::connection::CURRENT_AUTH_USER.with(|u| *u.borrow_mut() = auth_user);
+            let _xshard_guard = lock_cross_shard_if_needed(router, &keys).await;
             Some(
                 call_function_yielding(
                     &function,
@@ -3408,7 +3674,9 @@ fn register_redis_module(
             SCRIPT_RECORDED_ERROR.set(true);
             return Err(mlua::Error::RuntimeError(SCRIPT_CROSS_SLOT_ERR.to_string()));
         }
-        if crate::connection::script_touches_non_local_key(&cmd) {
+        if crate::connection::script_touches_non_local_key(&cmd)
+            && !cmd_covered_by_cross_shard_locks(&cmd)
+        {
             crate::connection::record_rejected_stat(crate::connection::stat_cmd_name(&cmd));
             crate::connection::record_error_stat("ERR", None);
             SCRIPT_RECORDED_ERROR.set(true);
@@ -3604,7 +3872,9 @@ fn register_redis_module(
             tbl.set("err", SCRIPT_CROSS_SLOT_ERR)?;
             return Ok(Value::Table(tbl));
         }
-        if crate::connection::script_touches_non_local_key(&cmd) {
+        if crate::connection::script_touches_non_local_key(&cmd)
+            && !cmd_covered_by_cross_shard_locks(&cmd)
+        {
             crate::connection::record_rejected_stat(crate::connection::stat_cmd_name(&cmd));
             crate::connection::record_error_stat("ERR", None);
             SCRIPT_RECORDED_ERROR.set(true);
