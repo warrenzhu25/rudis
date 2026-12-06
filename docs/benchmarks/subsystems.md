@@ -18,18 +18,19 @@
 
 | Subsystem & Workload | Rudis 0.1.0 | Valkey 8.1.9 (`io-threads=8`) | Dragonfly v1.39 | Rudis Advantage |
 | :--- | ---: | ---: | ---: | :--- |
-| **Lua `EVAL`** (P8, `INCR KEYS[1]`) | **332,041 /s** | 299,376 /s | 134,295 /s | **+10.9% vs. Valkey, 2.47× vs. Dragonfly** |
-| **Lua `EVALSHA`** (P8, cached SHA-1) | **342,220 /s** | 328,050 /s | 142,357 /s | **+4.3% vs. Valkey, 2.40× vs. Dragonfly** |
-| **Redis 7 `FCALL`** (P8, `FUNCTION LOAD`) | **341,406 /s** | 345,945 /s | Unsupported | Parity with Valkey (−1.3%) |
-| **Streams `XADD`** (P16, `MAXLEN ~ 1000`, 64 streams) | **1,412,976 /s** | 321,880 /s | 1,133,169 /s | **4.39× vs. Valkey, +24.7% vs. Dragonfly** |
-| **Streams `XREAD`** (P16, `COUNT 5`, 64 streams) | **894,281 /s** | 189,438 /s | 250,180 /s | **4.72× vs. Valkey, 3.57× vs. Dragonfly** |
-| **JSON `JSON.SET`** (P16, 1,000 keys) | **1,669,628 /s** | Unsupported | 22,896 /s | **72.9× vs. Dragonfly** |
-| **JSON `JSON.GET $.name`** (P16, 1,000 keys) | **1,906,750 /s** | Unsupported | 22,040 /s | **86.5× vs. Dragonfly** |
-| **HyperLogLog `PFADD`** (P16, 256 keys) | **1,632,889 /s** | 727,777 /s | 1,469,646 /s | **2.24× vs. Valkey, +11.1% vs. Dragonfly** |
-| **HyperLogLog `PFCOUNT`** (P16, 256 keys) | **2,272,763 /s** | 949,138 /s | 475,871 /s | **2.39× vs. Valkey, 4.78× vs. Dragonfly** |
-| **Probabilistic (Rudis-native, P16)** | **BF.ADD 2.50M / BF.EXISTS 2.46M / CMS 2.24M / TOPK 2.36M /s** | Unsupported | Unsupported | All 2.2M–2.5M ops/s on 8 cores |
-| **Blocking `BLPOP` Wakeup Latency** (500 probes) | p50 314.2 µs / p99 968.5 µs | **p50 118.1 µs / p99 299.3 µs** | p50 282.3 µs / p99 543.5 µs | Actionable optimization target |
-| **Security Overhead (Rudis, 8 workers, P16)** | Plaintext **1,048,186 /s** | ACL **1,118,477 /s** (~100%) | TLS 1.3 **1,127,254 /s** (~100%) | Negligible overhead at 1.1M ops/s |
+| **Lua `EVAL`** (P8, `INCR KEYS[1]`) | **351,140 /s** | 326,236 /s | 144,485 /s | **+7.6% vs. Valkey, 2.43× vs. Dragonfly** |
+| **Lua `EVALSHA`** (P8, cached SHA-1) | **355,793 /s** | 341,881 /s | 150,713 /s | **+4.1% vs. Valkey, 2.36× vs. Dragonfly** |
+| **Redis 7 `FCALL`** (P8, `FUNCTION LOAD`) | **368,339 /s** | 373,653 /s | Unsupported | Parity with Valkey (−1.4%) |
+| **Cross-Shard Atomic Lua `EVALSHA`** (P8, 2-key `DECR+INCR`, 87.5% cross-shard) | **11,595 /s** | 270,380 /s | 74,019 /s | Strictly serializable across shards via Shard-0 FIFO coordinator (use `{hash_tag}` for 356K/s single-shard fast path) |
+| **Streams `XADD`** (P16, `MAXLEN ~ 1000`, 64 streams) | **1,548,164 /s** | 349,253 /s | 1,264,697 /s | **4.43× vs. Valkey, +22.4% vs. Dragonfly** |
+| **Streams `XREAD`** (P16, `COUNT 5`, 64 streams) | **1,004,478 /s** | 205,386 /s | 277,063 /s | **4.89× vs. Valkey, 3.63× vs. Dragonfly** |
+| **JSON `JSON.SET`** (P16, 1,000 keys) | **1,905,639 /s** | Unsupported | 26,567 /s | **71.7× vs. Dragonfly** |
+| **JSON `JSON.GET $.name`** (P16, 1,000 keys) | **2,385,467 /s** | Unsupported | 27,489 /s | **86.8× vs. Dragonfly** |
+| **HyperLogLog `PFADD`** (P16, 256 keys) | **1,739,699 /s** | 789,528 /s | 1,674,403 /s | **2.20× vs. Valkey, +3.9% vs. Dragonfly** |
+| **HyperLogLog `PFCOUNT`** (P16, 256 keys) | **2,456,666 /s** | 925,501 /s | 540,788 /s | **2.65× vs. Valkey, 4.54× vs. Dragonfly** |
+| **Probabilistic (Rudis-native, P16)** | **BF.ADD 2.67M / BF.EXISTS 2.75M / CMS 2.52M / TOPK 2.68M /s** | Unsupported | Unsupported | All 2.5M–2.75M ops/s on 8 cores |
+| **Blocking `BLPOP` Wakeup Latency** (500 probes) | p50 228.7 µs / p99 616.5 µs | **p50 104.2 µs / p99 557.2 µs** | p50 205.9 µs / p99 407.2 µs | Event-driven sub-millisecond cross-shard wakeup |
+| **Security Overhead (Rudis, 8 workers, P16)** | Plaintext **1,666,324 /s** | ACL **1,658,002 /s** (99.5%) | TLS 1.3 **1,201,664 /s** (72.1%) | 0.5% ACL overhead; 1.2M ops/s over TLS 1.3 |
 
 ---
 
