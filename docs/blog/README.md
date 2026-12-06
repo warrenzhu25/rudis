@@ -50,3 +50,9 @@ and real commits from the repository.
    14.2× cold replay, Lua, Streams, JSON, Probabilistic, ACL/TLS 1.3), plus three `perf`-driven
    optimization cycles: Pub/Sub +248% (9.27M deliv/s), HNSW KNN 4.1–5.4× (99.1% Recall@10),
    Full-Text BM25 8.86× (18.5K QPS, beating Dragonfly), and Lua sandbox hardening.
+9. **[Part 9: Taming Skew — Hot Slots, Single Hot Keys, Cross-Shard Lua, and Mixed `MGET`/`MSET`](09-taming-skew-hot-slots-hot-keys-and-cross-shard-atomicity.md)**
+   Solving real-world skew and cross-shard concurrency bottlenecks on 8 cores: lock-free no-convoy
+   VLL cross-shard Lua (**89K/s**, +7.00×, beating Dragonfly), 2-tier auto hot-slot sub-sharding &
+   rebalancing (**371K/s** `HOT-LUA-1K` +4.82×, **−40.5%** noisy-neighbor p99), per-shard coherent
+   hot-key shadow cache (**4.17M/s**, p99 0.455 ms, 4.58× Dragonfly), and 1,024-stripe key seqlocks
+   for mixed 80/20 `MGET`/`MSET` (**377K/s**, +7.40×, 1.56× Dragonfly).

@@ -28,3 +28,5 @@ Rudis 在 [`docs/internal/`](../../internal/) 下有 21 篇源码级规格文档
    `src/` 逐模块速查、6 步端到端新增 Redis 命令清单（解析 → ACL → 路由 → AOF/复制 → RESP3 → 测试）、5 条工程红线与本地测试命令，帮助新贡献者快速提交第一个 PR。
 8. **[第 8 篇：用 Linux `perf` 全量体检与压榨每一个子系统](08-profiling-and-optimizing-subsystems.md)**
    全子系统正面实测（RDB 对比 8 进程 Valkey、AOF 14.2× 冷启动回放、Lua/Streams/JSON/概率结构/TLS 1.3），以及三轮 `perf` 实战优化：Pub/Sub +248%（9.27M deliv/s）、HNSW KNN 4.1–5.4×（99.1% Recall@10）、全文 BM25 8.86×（18.5K QPS 反超 Dragonfly）与 Lua 沙箱加固。
+9. **[第 9 篇：驯服数据倾斜 — Hot Slot、Single Hot Key、跨核原子 Lua 与混合 `MGET`/`MSET`](09-taming-skew-hot-slots-hot-keys-and-cross-shard-atomicity.md)**
+   全面攻克真实生产中的倾斜与跨核并发短板：无护航 VLL 跨分片原子 Lua（**89K/s**，+7.00× 反超 Dragonfly）、两层自动 Hot-Slot 多核打散与核间均衡（`HOT-LUA-1K` **371K/s** +4.82×、同核邻居 p99 **−40.5%**）、Per-Shard 强一致单热 Key 阴影缓存（**4.17M/s**，p99 0.455 ms，4.58× Dragonfly）以及 1,024 键级条纹 Seqlock 优化 80/20 混合 `MGET`/`MSET`（**377K/s**，+7.40×，1.56× Dragonfly）。

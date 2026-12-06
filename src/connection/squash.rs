@@ -292,42 +292,18 @@ pub(crate) async fn execute_commands_squashed_inner(
         }
     }
 
-    // Cross-shard MSET / MGET are atomic (see `router::XShardWriteGuard`).
-    // A batch with a cross-shard MSET is marked as one cross-shard write
-    // while it runs (or runs command by command while an MGET reads under
-    // the shards' locks). A batch of nothing but MGETs is folded as usual,
-    // its reads checked against cross-shard writes once all replied and
-    // read again one by one if one overlapped; mixed with anything else,
-    // rereading an MGET could reorder it after the batch's later commands,
-    // so such a batch runs command by command.
-    let mut mget_check: Option<(u64, Vec<Command>)> = None;
-    let mut _batch_write: Option<crate::router::XShardWriteGuard> = None;
+    // Cross-shard MSET / MGET are atomic via key-striped epoch seqlocks
+    // (`router::XShardKeyWriteGuard` / `router::XShardKeyReadSnap`), so even
+    // mixed MGET + MSET pipelines stay squashed and run lock-free across all
+    // cores whenever their key stripes are disjoint.
+    let mut mixed_mget_active = false;
     if can_squash && router.num_shards > 1 {
-        let (mut cross_mget, mut cross_mset, mut only_mgets) = (false, false, true);
         for cmd in commands.iter() {
-            match cmd {
-                Command::Mget(keys) => {
-                    cross_mget |= keys_span_shards(keys, |k| router.target_shard(k));
-                }
-                Command::Mset(pairs) => {
-                    only_mgets = false;
-                    let first = pairs.first().map(|(k, _)| router.target_shard(k));
-                    cross_mset |= pairs
-                        .iter()
-                        .any(|(k, _)| Some(router.target_shard(k)) != first);
-                }
-                _ => only_mgets = false,
-            }
-        }
-        if cross_mget && !only_mgets {
-            can_squash = false;
-        } else if cross_mset {
-            _batch_write = crate::router::XShardWriteGuard::lock_free();
-            can_squash = _batch_write.is_some();
-        } else if cross_mget {
-            match crate::router::xshard_read_begin() {
-                Some(epoch) => mget_check = Some((epoch, commands.clone())),
-                None => can_squash = false,
+            if let Command::Mget(keys) = cmd
+                && keys_span_shards(keys, |k| router.target_shard(k))
+            {
+                mixed_mget_active = true;
+                break;
             }
         }
     }
@@ -367,7 +343,13 @@ pub(crate) async fn execute_commands_squashed_inner(
     // MGETs and multi-key DEL/EXISTS are folded into the per-shard batches: (pipeline idx, first slot, keys).
     let mut folded_mgets: Vec<(usize, usize, usize)> = Vec::new();
     let mut folded_int_sums: Vec<(usize, usize, usize)> = Vec::new();
-    let mut inflight_msets: Vec<(usize, crate::router::MsetInFlight)> = Vec::new();
+    let mut inflight_msets: Vec<(
+        usize,
+        crate::router::MsetInFlight,
+        Option<crate::router::XShardKeyWriteGuard>,
+    )> = Vec::new();
+    let mut pending_mget_snaps: Vec<(usize, Vec<bytes::Bytes>, crate::router::XShardKeyReadSnap)> =
+        Vec::new();
     let mut local_cold_gets: smallvec::SmallVec<[(usize, bytes::Bytes); 8]> =
         smallvec::SmallVec::new();
     let mut pending_promotes: smallvec::SmallVec<[(usize, bytes::Bytes, u64, u64); 2]> =
@@ -396,6 +378,18 @@ pub(crate) async fn execute_commands_squashed_inner(
     // by one for SLOWLOG (and LATENCY's "command" event) the same way.
     let slow_threshold = batch_slow_threshold();
     for (idx, cmd) in commands.drain(..).enumerate() {
+        if !inflight_msets.is_empty() && !matches!(cmd, Command::Mset(_)) {
+            local_db.drain_dropped_tier();
+            drop(local_db);
+            stat_run.flush();
+            for (m_idx, inflight, _guard) in inflight_msets.drain(..) {
+                router.finish_mset(inflight).await;
+                responses[m_idx] = crate::shard::CompactResp::OK;
+            }
+            stat_run.restart();
+            local_db = router.local_db.borrow_mut();
+            local_db.select_db(CURRENT_DB.get());
+        }
         if cmd.is_write_command() && !dirty_counted_on_change(&cmd) {
             crate::snapshot::note_write();
         }
@@ -1149,14 +1143,60 @@ pub(crate) async fn execute_commands_squashed_inner(
             }
         } else if let Command::Mget(keys) = cmd {
             stat_run.note("MGET");
-            // Fold into the per-shard batches as one GET per key, each with its
-            // own slot after the pipeline's slots; the array is assembled once
-            // every batch has replied. Per-shard FIFO keeps earlier writes of
-            // this pipeline visible, so no flush is needed first.
             if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
                 for key in &keys {
                     record_client_read(router.port, client_id, key.as_ref());
                 }
+            }
+            let is_cross_mget =
+                mixed_mget_active && keys_span_shards(&keys, |k| router.target_shard(k));
+            let snap_opt = if is_cross_mget {
+                match crate::router::XShardKeyReadSnap::begin(&keys) {
+                    Some(snap) => Some(snap),
+                    None => {
+                        // Contended stripe: flush earlier batches, verify earlier
+                        // MGETs, then execute this MGET atomically on its own.
+                        local_db.drain_dropped_tier();
+                        drop(local_db);
+                        stat_run.flush();
+                        if !remote_targets.is_empty() {
+                            let targets = std::mem::take(&mut remote_targets);
+                            for s in targets.iter() {
+                                flushed_targets.insert(s);
+                            }
+                            flush_remote_batches_for(
+                                router,
+                                responders,
+                                remote_batches,
+                                targets,
+                                items_pool,
+                                responses,
+                                is_resp3,
+                            )
+                            .await;
+                        }
+                        for (m_idx, m_keys, m_snap) in pending_mget_snaps.drain(..) {
+                            if !m_snap.is_consistent() {
+                                let mut tmp = Vec::new();
+                                router.write_mget_resp_atomic(m_keys, &mut tmp).await;
+                                responses[m_idx] = CompactResp::from_vec(tmp);
+                                folded_mgets.retain(|&(fi, _, _)| fi != m_idx);
+                            }
+                        }
+                        let mut tmp = Vec::new();
+                        router.write_mget_resp_atomic(keys, &mut tmp).await;
+                        responses[idx] = CompactResp::from_vec(tmp);
+                        stat_run.restart();
+                        local_db = router.local_db.borrow_mut();
+                        local_db.select_db(CURRENT_DB.get());
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(snap) = snap_opt {
+                pending_mget_snaps.push((idx, keys.clone(), snap));
             }
             let start = responses.len();
             for key in keys {
@@ -1329,7 +1369,24 @@ pub(crate) async fn execute_commands_squashed_inner(
                     is_resp3,
                 )
                 .await;
+                for (m_idx, m_keys, m_snap) in pending_mget_snaps.drain(..) {
+                    if !m_snap.is_consistent() {
+                        let mut tmp = Vec::new();
+                        router.write_mget_resp_atomic(m_keys, &mut tmp).await;
+                        responses[m_idx] = CompactResp::from_vec(tmp);
+                        folded_mgets.retain(|&(fi, _, _)| fi != m_idx);
+                    }
+                }
                 stat_run.restart();
+            } else if !pending_mget_snaps.is_empty() {
+                for (m_idx, m_keys, m_snap) in pending_mget_snaps.drain(..) {
+                    if !m_snap.is_consistent() {
+                        let mut tmp = Vec::new();
+                        router.write_mget_resp_atomic(m_keys, &mut tmp).await;
+                        responses[m_idx] = CompactResp::from_vec(tmp);
+                        folded_mgets.retain(|&(fi, _, _)| fi != m_idx);
+                    }
+                }
             }
             stat_run.note("MSET");
             if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
@@ -1337,9 +1394,29 @@ pub(crate) async fn execute_commands_squashed_inner(
                     notify_key_invalidation(router.port, key.as_ref(), client_id);
                 }
             }
-            match router.begin_mset(pairs) {
-                Some(inflight) => inflight_msets.push((idx, inflight)),
-                None => responses[idx] = crate::shard::CompactResp::OK,
+            let is_cross_mset = router.num_shards > 1
+                && pairs
+                    .first()
+                    .map(|(k, _)| router.target_shard(k))
+                    .is_some_and(|first| {
+                        pairs.iter().any(|(k, _)| router.target_shard(k) != first)
+                    });
+            if is_cross_mset {
+                if let Some(guard) = crate::router::XShardKeyWriteGuard::lock_free_for_pairs(&pairs)
+                {
+                    match router.begin_mset(pairs) {
+                        Some(inflight) => inflight_msets.push((idx, inflight, Some(guard))),
+                        None => responses[idx] = crate::shard::CompactResp::OK,
+                    }
+                } else {
+                    router.mset_atomic(pairs).await;
+                    responses[idx] = crate::shard::CompactResp::OK;
+                }
+            } else {
+                match router.begin_mset(pairs) {
+                    Some(inflight) => inflight_msets.push((idx, inflight, None)),
+                    None => responses[idx] = crate::shard::CompactResp::OK,
+                }
             }
             local_db = router.local_db.borrow_mut();
             local_db.select_db(CURRENT_DB.get());
@@ -1482,32 +1559,28 @@ pub(crate) async fn execute_commands_squashed_inner(
     let batch_len = n;
     if inflight_msets.len() == batch_len {
         out.reserve(batch_len * 5);
-        for (_idx, inflight) in inflight_msets.drain(..) {
+        for (_idx, inflight, _guard) in inflight_msets.drain(..) {
             router.finish_mset(inflight).await;
             out.extend_from_slice(b"+OK\r\n");
         }
         return should_close;
     }
     if !inflight_msets.is_empty() {
-        for (idx, inflight) in inflight_msets.drain(..) {
+        for (idx, inflight, _guard) in inflight_msets.drain(..) {
             router.finish_mset(inflight).await;
             responses[idx] = crate::shard::CompactResp::OK;
         }
     }
 
-    if let Some((epoch, mgets)) = mget_check
-        && !crate::router::xshard_read_is_consistent(epoch)
-    {
-        // A cross-shard write overlapped the folded MGETs: read them again,
-        // in order, each checked on its own.
-        folded_mgets.clear();
-        responses.truncate(n);
-        for cmd in mgets {
-            if let Command::Mget(keys) = cmd {
-                router.write_mget_resp_atomic(keys, out).await;
+    if !pending_mget_snaps.is_empty() {
+        for (m_idx, m_keys, m_snap) in pending_mget_snaps.drain(..) {
+            if !m_snap.is_consistent() {
+                let mut tmp = Vec::new();
+                router.write_mget_resp_atomic(m_keys, &mut tmp).await;
+                responses[m_idx] = CompactResp::from_vec(tmp);
+                folded_mgets.retain(|&(fi, _, _)| fi != m_idx);
             }
         }
-        return should_close;
     }
 
     // 5. Append responses in exact FIFO pipeline order with pre-reserved

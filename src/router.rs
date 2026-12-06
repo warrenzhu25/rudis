@@ -887,6 +887,117 @@ static XSHARD_LOCKFREE_WRITERS: std::sync::atomic::AtomicU64 = std::sync::atomic
 static XSHARD_LOCKED_READERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static XSHARD_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Key-striped epoch seqlock array for lock-free cross-shard MGET/MSET atomicity.
+/// Each 64-bit stripe stores:
+///   - High 16 bits: active cross-shard MSET writers touching this stripe (`WRITER_BIT`)
+///   - Low 48 bits : monotonic write epoch
+///
+/// With 1,024 stripes (8 KiB, L1/L2 resident), disjoint cross-shard MGETs and MSETs
+/// run 100% lock-free in parallel across all cores without global epoch contention.
+const KEY_STRIPE_COUNT: usize = 1024;
+const KEY_STRIPE_MASK: usize = KEY_STRIPE_COUNT - 1;
+const KEY_STRIPE_WRITER_BIT: u64 = 1u64 << 48;
+static KEY_STRIPES: [std::sync::atomic::AtomicU64; KEY_STRIPE_COUNT] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; KEY_STRIPE_COUNT];
+
+#[inline(always)]
+fn key_stripe_idx(key: &[u8]) -> usize {
+    (crate::table::hash_key(key) as usize) & KEY_STRIPE_MASK
+}
+
+/// Lock-free cross-shard write guard scoped to the exact key stripes of an `MSET`.
+/// Does NOT bump the global `XSHARD_EPOCH`, so disjoint `MGET`s never false-conflict.
+pub struct XShardKeyWriteGuard {
+    stripes: SmallVec<[u16; 16]>,
+}
+
+impl XShardKeyWriteGuard {
+    pub fn lock_free_for_pairs(pairs: &[(Bytes, Bytes)]) -> Option<Self> {
+        XSHARD_LOCKFREE_WRITERS.fetch_add(1, Ordering::SeqCst);
+        if XSHARD_LOCKED_READERS.load(Ordering::SeqCst) > 0 {
+            XSHARD_LOCKFREE_WRITERS.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        let mut stripes: SmallVec<[u16; 16]> = SmallVec::with_capacity(pairs.len());
+        for (k, _) in pairs {
+            stripes.push(key_stripe_idx(k) as u16);
+        }
+        stripes.sort_unstable();
+        stripes.dedup();
+        for (idx, &s) in stripes.iter().enumerate() {
+            let prev =
+                KEY_STRIPES[s as usize].fetch_add(KEY_STRIPE_WRITER_BIT + 1, Ordering::SeqCst);
+            if (prev >> 48) != 0 {
+                // Another cross-shard MSET is concurrently writing this exact stripe:
+                // roll back and fall back to VLL locks so overlapping MSETs stay ordered.
+                for &rs in &stripes[..=idx] {
+                    KEY_STRIPES[rs as usize].fetch_sub(KEY_STRIPE_WRITER_BIT, Ordering::Release);
+                }
+                XSHARD_LOCKFREE_WRITERS.fetch_sub(1, Ordering::SeqCst);
+                return None;
+            }
+        }
+        Some(Self { stripes })
+    }
+}
+
+impl Drop for XShardKeyWriteGuard {
+    fn drop(&mut self) {
+        for &s in &self.stripes {
+            KEY_STRIPES[s as usize].fetch_sub(KEY_STRIPE_WRITER_BIT, Ordering::Release);
+        }
+        XSHARD_LOCKFREE_WRITERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Key-striped consistency snapshot for a lock-free cross-shard `MGET`.
+pub struct XShardKeyReadSnap {
+    global_epoch: u64,
+    stripes: SmallVec<[(u16, u64); 16]>,
+}
+
+impl XShardKeyReadSnap {
+    pub fn begin(keys: &[Bytes]) -> Option<Self> {
+        let global_epoch = XSHARD_EPOCH.load(Ordering::SeqCst);
+        if XSHARD_WRITERS.load(Ordering::SeqCst) != 0 {
+            return None;
+        }
+        let mut idxs: SmallVec<[u16; 16]> = SmallVec::with_capacity(keys.len());
+        for k in keys {
+            idxs.push(key_stripe_idx(k) as u16);
+        }
+        idxs.sort_unstable();
+        idxs.dedup();
+        let mut stripes: SmallVec<[(u16, u64); 16]> = SmallVec::with_capacity(idxs.len());
+        for s in idxs {
+            let v = KEY_STRIPES[s as usize].load(Ordering::Acquire);
+            if (v >> 48) != 0 {
+                return None;
+            }
+            stripes.push((s, v));
+        }
+        Some(Self {
+            global_epoch,
+            stripes,
+        })
+    }
+
+    #[inline]
+    pub fn is_consistent(&self) -> bool {
+        if XSHARD_WRITERS.load(Ordering::SeqCst) != 0
+            || XSHARD_EPOCH.load(Ordering::SeqCst) != self.global_epoch
+        {
+            return false;
+        }
+        for &(s, before) in &self.stripes {
+            if KEY_STRIPES[s as usize].load(Ordering::Acquire) != before {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// How many lock-free attempts a cross-shard MGET makes before it reads
 /// under the shards' VLL locks.
 const XSHARD_READ_ATTEMPTS: usize = 3;
@@ -3105,15 +3216,19 @@ impl Router {
         retry_keys.extend(keys.iter().cloned());
         let start = out.len();
         let mut keys = Some(keys);
-        for _ in 0..XSHARD_READ_ATTEMPTS {
-            let Some(epoch) = xshard_read_begin() else {
+        for attempt_idx in 0..XSHARD_READ_ATTEMPTS {
+            let Some(snap) = XShardKeyReadSnap::begin(&retry_keys) else {
+                if attempt_idx + 1 < XSHARD_READ_ATTEMPTS {
+                    crate::mailbox::yield_now().await;
+                    continue;
+                }
                 break;
             };
             let attempt = keys.take().unwrap_or_else(|| retry_keys.clone());
             if let Some(inflight) = self.begin_mget_resp(attempt, out).await {
                 self.finish_mget_resp(inflight, out).await;
             }
-            if xshard_read_is_consistent(epoch) {
+            if snap.is_consistent() {
                 self.mget_keys_pool.borrow_mut().push(retry_keys);
                 return;
             }
@@ -3283,7 +3398,7 @@ impl Router {
             }
             return;
         }
-        if let Some(_write) = XShardWriteGuard::lock_free() {
+        if let Some(_write) = XShardKeyWriteGuard::lock_free_for_pairs(&pairs) {
             if let Some(inflight) = self.begin_mset(pairs) {
                 self.finish_mset(inflight).await;
             }
