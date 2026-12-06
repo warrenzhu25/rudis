@@ -1,0 +1,67 @@
+{
+  "single_key": [
+    {
+      "mode": "NOQUANT (FP32)",
+      "ingest_s": 1.846,
+      "ingest_docs_s": 5417.2,
+      "pss_mb": 48.2,
+      "bytes_per_vec": 3028.7,
+      "recall_at_10_pct": 100.0,
+      "vsim_knn10": {
+        "qps": 13545.1,
+        "p50_ms": 0.955,
+        "p99_ms": 6.172
+      },
+      "vsim_filtered_10pct": {
+        "qps": 600.2,
+        "p50_ms": 21.898,
+        "p99_ms": 41.475
+      }
+    },
+    {
+      "mode": "Q8 (SQ8 Default)",
+      "ingest_s": 2.561,
+      "ingest_docs_s": 3904.1,
+      "pss_mb": 47.0,
+      "bytes_per_vec": 2736.4,
+      "recall_at_10_pct": 94.5,
+      "vsim_knn10": {
+        "qps": 13062.4,
+        "p50_ms": 0.983,
+        "p99_ms": 6.524
+      },
+      "vsim_filtered_10pct": {
+        "qps": 711.0,
+        "p50_ms": 17.666,
+        "p99_ms": 40.845
+      }
+    },
+    {
+      "mode": "BIN (1-bit)",
+      "ingest_s": 1.373,
+      "ingest_docs_s": 7281.2,
+      "pss_mb": 43.2,
+      "bytes_per_vec": 2574.1,
+      "recall_at_10_pct": 11.0,
+      "vsim_knn10": {
+        "qps": 14183.3,
+        "p50_ms": 0.921,
+        "p99_ms": 4.836
+      },
+      "vsim_filtered_10pct": {
+        "qps": 960.8,
+        "p50_ms": 12.76,
+        "p99_ms": 32.484
+      }
+    }
+  ],
+  "sharded_8key_q8": {
+    "total_vectors": 20000,
+    "ingest_s": 1.392,
+    "ingest_docs_s": 14370.3,
+    "vsim_qps": 14234.1,
+    "p50_ms": 1.786,
+    "p99_ms": 8.949,
+    "pss_mb": 53.7
+  }
+}

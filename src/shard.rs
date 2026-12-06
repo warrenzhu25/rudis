@@ -4652,11 +4652,7 @@ impl ShardDb {
         )
         .map_err(|e| e.to_string())?;
         if let Some(attr) = setattr {
-            if attr.trim().is_empty() {
-                idx.attributes.remove(&element);
-            } else {
-                idx.attributes.insert(element, attr);
-            }
+            idx.set_attribute(element, attr);
         }
         Ok(!existed)
     }
@@ -4724,13 +4720,13 @@ impl ShardDb {
                 idx.project(v)
             }
         };
-        let attrs_ref = &idx.attributes;
+        let parsed_attrs_ref = &idx.parsed_attributes;
+        let prepared_filter = filter.map(crate::vector::PreparedVsetFilter::parse);
         let filter_closure = |elem: &Bytes| -> bool {
-            let Some(expr) = filter else {
+            let Some(ref pf) = prepared_filter else {
                 return true;
             };
-            crate::vector::eval_vset_filter(expr, attrs_ref.get(elem).map(|s| s.as_str()))
-                .unwrap_or(false)
+            pf.matches_value(parsed_attrs_ref.get(elem))
         };
         let filter_opt: Option<&dyn Fn(&Bytes) -> bool> = if filter.is_some() {
             Some(&filter_closure)
@@ -4741,7 +4737,7 @@ impl ShardDb {
         let raw_hits = if truth {
             idx.search_exact(&query_vec, count, filter_opt)
         } else if filter.is_some() {
-            let eff_ef = filter_ef.or(ef).or(Some(count.saturating_mul(10).max(64)));
+            let eff_ef = filter_ef.or(Some(count.saturating_mul(2).max(16)));
             let mut hits = idx.search_filtered(&query_vec, count, eff_ef, rerank, filter_opt);
             if hits.len() < count {
                 hits = idx.search_exact(&query_vec, count, filter_opt);
@@ -4771,7 +4767,7 @@ impl ShardDb {
     pub fn vdel(&mut self, index_name: &str, key: &Bytes) -> bool {
         let mut empty = false;
         let removed = if let Some(idx) = self.vector_indexes.get_mut(index_name) {
-            idx.attributes.remove(key);
+            idx.remove_attribute(key);
             let r = idx.remove(key);
             empty = idx.is_empty();
             r
@@ -4805,11 +4801,7 @@ impl ShardDb {
         if !idx.key_to_id.contains_key(element) {
             return Ok(false);
         }
-        if attr.trim().is_empty() {
-            idx.attributes.remove(element);
-        } else {
-            idx.attributes.insert(element.clone(), attr);
-        }
+        idx.set_attribute(element.clone(), attr);
         Ok(true)
     }
 
