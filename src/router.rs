@@ -281,15 +281,17 @@ pub fn hot_slot_rebalance_tick(router: &Rc<Router>) {
     agg.rebalancing.store(false, Ordering::Release);
 }
 
-/// Non-blocking per-shard VLL transaction lock for atomic cross-shard Lua scripts.
+/// Non-blocking per-shard VLL transaction lock for atomic cross-shard Lua scripts,
+/// `MULTI/EXEC` transactions, and intra-node slot rebalancing.
 ///
 /// Uncontended acquire/release are single atomic ops (~5 ns, zero mailbox wakeups,
 /// zero heap allocation). Contended acquires queue FIFO in `waiters` and yield to
 /// Monoio's event loop, with cancel-safe direct ownership handoff on release.
 pub struct ShardTxLock {
-    held: std::sync::atomic::AtomicBool,
+    /// `0` = free, non-zero = held by `owner_id` (`u64::MAX` for unnamed script/rebalance locks).
+    owner: std::sync::atomic::AtomicU64,
     has_waiters: std::sync::atomic::AtomicBool,
-    waiters: parking_lot::Mutex<std::collections::VecDeque<flume::Sender<()>>>,
+    waiters: parking_lot::Mutex<std::collections::VecDeque<(u64, flume::Sender<()>)>>,
 }
 
 impl Default for ShardTxLock {
@@ -301,7 +303,7 @@ impl Default for ShardTxLock {
 impl ShardTxLock {
     pub fn new() -> Self {
         Self {
-            held: std::sync::atomic::AtomicBool::new(false),
+            owner: std::sync::atomic::AtomicU64::new(0),
             has_waiters: std::sync::atomic::AtomicBool::new(false),
             waiters: parking_lot::Mutex::new(std::collections::VecDeque::new()),
         }
@@ -309,41 +311,56 @@ impl ShardTxLock {
 
     #[inline]
     pub fn try_acquire(&self) -> bool {
-        !self.held.swap(true, Ordering::AcqRel)
+        self.try_acquire_with_id(u64::MAX)
+    }
+
+    #[inline]
+    pub fn try_acquire_with_id(&self, owner_id: u64) -> bool {
+        let id = if owner_id == 0 { u64::MAX } else { owner_id };
+        self.owner
+            .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     pub async fn acquire(&self) {
-        if self.try_acquire() {
+        self.acquire_with_id(u64::MAX).await;
+    }
+
+    pub async fn acquire_with_id(&self, owner_id: u64) {
+        let id = if owner_id == 0 { u64::MAX } else { owner_id };
+        if self.try_acquire_with_id(id) {
             return;
         }
-        // Dekker handoff: set `has_waiters = true` (SeqCst) before re-checking `held`
+        // Dekker handoff: set `has_waiters = true` (SeqCst) before re-checking `owner`
         // under the waiter mutex so `release()` can never miss us.
         let rx = {
             let mut q = self.waiters.lock();
             self.has_waiters.store(true, Ordering::SeqCst);
-            if self.try_acquire() {
+            if self.try_acquire_with_id(id) {
                 self.has_waiters.store(!q.is_empty(), Ordering::Release);
                 return;
             }
             let (tx, rx) = flume::bounded(1);
-            q.push_back(tx);
+            q.push_back((id, tx));
             rx
         };
         struct CancelGuard<'a> {
             lock: &'a ShardTxLock,
             rx: &'a flume::Receiver<()>,
+            id: u64,
             acquired: bool,
         }
         impl Drop for CancelGuard<'_> {
             fn drop(&mut self) {
                 if !self.acquired && self.rx.try_recv().is_ok() {
-                    self.lock.release();
+                    self.lock.release_with_id(self.id);
                 }
             }
         }
         let mut guard = CancelGuard {
             lock: self,
             rx: &rx,
+            id,
             acquired: false,
         };
         let _ = rx.recv_async().await;
@@ -352,27 +369,46 @@ impl ShardTxLock {
 
     #[inline]
     pub fn release(&self) {
+        self.release_with_id(u64::MAX);
+    }
+
+    #[inline]
+    pub fn release_with_id(&self, owner_id: u64) {
+        let id = if owner_id == 0 { u64::MAX } else { owner_id };
+        if self.owner.load(Ordering::Acquire) != id {
+            return;
+        }
         if !self.has_waiters.load(Ordering::Acquire) {
-            self.held.store(false, Ordering::SeqCst);
+            if self
+                .owner
+                .compare_exchange(id, 0, Ordering::SeqCst, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
             if !self.has_waiters.load(Ordering::SeqCst) {
                 return;
             }
             // A waiter raced with our fast-path release; re-acquire if still free
             // so we can hand off cleanly (if someone else already took it, they will).
-            if !self.try_acquire() {
+            if !self.try_acquire_with_id(id) {
                 return;
             }
         }
         let mut q = self.waiters.lock();
-        while let Some(tx) = q.pop_front() {
+        if self.owner.load(Ordering::Acquire) != id {
+            return;
+        }
+        while let Some((next_id, tx)) = q.pop_front() {
+            self.owner.store(next_id, Ordering::Release);
             if tx.send(()).is_ok() {
-                // Direct ownership handoff: `held` stays `true`.
+                // Direct ownership handoff: `owner` now holds `next_id`.
                 self.has_waiters.store(!q.is_empty(), Ordering::Release);
                 return;
             }
         }
         self.has_waiters.store(false, Ordering::Release);
-        self.held.store(false, Ordering::Release);
+        self.owner.store(0, Ordering::Release);
     }
 }
 
@@ -909,9 +945,28 @@ fn key_stripe_idx(key: &[u8]) -> usize {
 /// Does NOT bump the global `XSHARD_EPOCH`, so disjoint `MGET`s never false-conflict.
 pub struct XShardKeyWriteGuard {
     stripes: SmallVec<[u16; 16]>,
+    lock_free: bool,
 }
 
 impl XShardKeyWriteGuard {
+    /// Marks the exact key stripes of a VLL-locked transaction (`MULTI/EXEC`) as active
+    /// without bumping the global `XSHARD_EPOCH`, eliminating cross-core cache-line bouncing.
+    pub fn locked_for_keys<'a>(keys: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        let mut stripes: SmallVec<[u16; 16]> = SmallVec::new();
+        for k in keys {
+            stripes.push(key_stripe_idx(k) as u16);
+        }
+        stripes.sort_unstable();
+        stripes.dedup();
+        for &s in &stripes {
+            KEY_STRIPES[s as usize].fetch_add(KEY_STRIPE_WRITER_BIT + 1, Ordering::SeqCst);
+        }
+        Self {
+            stripes,
+            lock_free: false,
+        }
+    }
+
     pub fn lock_free_for_pairs(pairs: &[(Bytes, Bytes)]) -> Option<Self> {
         XSHARD_LOCKFREE_WRITERS.fetch_add(1, Ordering::SeqCst);
         if XSHARD_LOCKED_READERS.load(Ordering::SeqCst) > 0 {
@@ -937,7 +992,10 @@ impl XShardKeyWriteGuard {
                 return None;
             }
         }
-        Some(Self { stripes })
+        Some(Self {
+            stripes,
+            lock_free: true,
+        })
     }
 }
 
@@ -946,7 +1004,9 @@ impl Drop for XShardKeyWriteGuard {
         for &s in &self.stripes {
             KEY_STRIPES[s as usize].fetch_sub(KEY_STRIPE_WRITER_BIT, Ordering::Release);
         }
-        XSHARD_LOCKFREE_WRITERS.fetch_sub(1, Ordering::SeqCst);
+        if self.lock_free {
+            XSHARD_LOCKFREE_WRITERS.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -5915,33 +5975,47 @@ impl Router {
     }
 
     pub async fn acquire_tx_locks(&self, shard_ids: &[usize], tx_id: u64) {
-        for &sid in shard_ids {
-            if sid == self.shard_id {
-                let pending = {
-                    let mut lock = self.tx_lock.borrow_mut();
-                    if lock.is_none() {
-                        *lock = Some(tx_id);
-                        None
+        // Fast path for 2-shard transactions: no-convoy try-lock avoids holding s0
+        // while awaiting a busy s1 (falls back to strict ascending order after 4 tries).
+        if shard_ids.len() == 2 {
+            let (s0, s1) = (shard_ids[0], shard_ids[1]);
+            if s0 != s1
+                && let (Some(l0), Some(l1)) = (self.tx_locks.get(s0), self.tx_locks.get(s1))
+            {
+                let mut wait_first = None;
+                for _ in 0..4 {
+                    if let Some(w) = wait_first.take() {
+                        if w == s0 {
+                            l0.acquire_with_id(tx_id).await;
+                            if l1.try_acquire_with_id(tx_id) {
+                                return;
+                            }
+                            l0.release_with_id(tx_id);
+                            wait_first = Some(s1);
+                        } else {
+                            l1.acquire_with_id(tx_id).await;
+                            if l0.try_acquire_with_id(tx_id) {
+                                return;
+                            }
+                            l1.release_with_id(tx_id);
+                            wait_first = Some(s0);
+                        }
+                    } else if l0.try_acquire_with_id(tx_id) {
+                        if l1.try_acquire_with_id(tx_id) {
+                            return;
+                        }
+                        l0.release_with_id(tx_id);
+                        wait_first = Some(s1);
                     } else {
-                        let (tx, rx) = self.acquire_notify_channel();
-                        self.tx_waiters.borrow_mut().push_back((tx_id, tx.clone()));
-                        Some((tx, rx))
+                        wait_first = Some(s0);
                     }
-                };
-                if let Some((tx, rx)) = pending {
-                    let _ = rx.recv_async().await;
-                    self.release_notify_channel(tx, rx);
                 }
-            } else {
-                let (tx, rx) = self.acquire_notify_channel();
-                let msg = ShardMessage::AcquireTxLock {
-                    tx_id,
-                    responder: tx.clone(),
-                };
-                if self.senders[sid].send(msg).is_ok() {
-                    let _ = rx.recv_async().await;
-                }
-                self.release_notify_channel(tx, rx);
+            }
+        }
+        // Strict ascending order fallback (and >2 shards): deadlock & starvation free.
+        for &sid in shard_ids {
+            if let Some(lock) = self.tx_locks.get(sid) {
+                lock.acquire_with_id(tx_id).await;
             }
         }
     }
@@ -5978,13 +6052,8 @@ impl Router {
     /// hold is a no-op.
     pub fn release_tx_locks_now(&self, shard_ids: &[usize], tx_id: u64) {
         for &sid in shard_ids.iter().rev() {
-            if sid == self.shard_id {
-                let mut lock = self.tx_lock.borrow_mut();
-                if *lock == Some(tx_id) {
-                    *lock = grant_next_tx_lock(&mut self.tx_waiters.borrow_mut());
-                }
-            } else {
-                let _ = self.senders[sid].send(ShardMessage::ReleaseTxLock { tx_id });
+            if let Some(lock) = self.tx_locks.get(sid) {
+                lock.release_with_id(tx_id);
             }
         }
     }

@@ -10,7 +10,7 @@ Rudis 在 [`docs/internal/`](../../internal/) 下有 21 篇源码级规格文档
 
 ## 系列目录
 
-- **单页完整合集（8 篇合一）：[Rudis 内部原理（完整合集版）](how-rudis-works-internally-full.md)**
+- **单页完整合集（9 篇合一）：[Rudis 内部原理（完整合集版）](how-rudis-works-internally-full.md)**
 - **发布长文（Show HN 配套）：[像欠债一样测试一个 Redis 兼容数据库](testing-a-database.md)**
 1. **[第 1 篇：Thread-per-Core、`io_uring` 与跨 Shard Mesh](01-thread-per-core-and-io-uring.md)**
    如何无全局锁跑满多核、pipeline squashing 与无锁跨 shard `MGET`/`MSET`、16 核实测对比 Dragonfly v2.1 & Valkey 9.2，以及为什么最初给跨 shard `MSET` 加锁把吞吐打崩了 98%。

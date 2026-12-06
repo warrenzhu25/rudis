@@ -335,13 +335,16 @@ pub(crate) async fn execute_tx_step_inner(
                     }
                     let _write_running = wait_if_tx_paused(router.port, client_id, tx_queue).await;
                     unwatch_keys(router.port, client_id);
-                    let mut shards = hashbrown::HashSet::new();
+                    let mut sorted_shards: smallvec::SmallVec<[usize; 4]> =
+                        smallvec::SmallVec::new();
                     for cmd in tx_queue.iter() {
-                        for k in cmd_keys(cmd) {
-                            shards.insert(router.target_shard(k));
-                        }
+                        for_each_cmd_key(cmd, |k| {
+                            let s = router.target_shard(k);
+                            if !sorted_shards.contains(&s) {
+                                sorted_shards.push(s);
+                            }
+                        });
                     }
-                    let mut sorted_shards: Vec<usize> = shards.into_iter().collect();
                     sorted_shards.sort_unstable();
 
                     let use_vll = sorted_shards.len() > 1;
@@ -355,16 +358,30 @@ pub(crate) async fn execute_tx_step_inner(
                         xwrite: None,
                         hub: None,
                     };
+                    let mut _key_xwrite: Option<crate::router::XShardKeyWriteGuard> = None;
                     if use_vll {
                         let id = next_tx_id();
-                        cleanup.locks = Some((sorted_shards.clone(), id));
+                        cleanup.locks = Some((sorted_shards.to_vec(), id));
                         router.acquire_tx_locks(&sorted_shards, id).await;
-                        cleanup.xwrite = Some(crate::router::XShardWriteGuard::locked());
+                        let mut all_keys: smallvec::SmallVec<[&[u8]; 8]> =
+                            smallvec::SmallVec::new();
+                        for cmd in tx_queue.iter() {
+                            for_each_cmd_key(cmd, |k| all_keys.push(k));
+                        }
+                        if all_keys.is_empty() {
+                            cleanup.xwrite = Some(crate::router::XShardWriteGuard::locked());
+                        } else {
+                            _key_xwrite = Some(
+                                crate::router::XShardKeyWriteGuard::locked_for_keys(all_keys),
+                            );
+                        }
                     }
 
-                    let hub_arc = crate::block::get_block_hub_for_port(router.port);
-                    hub_arc.lock().pause();
-                    cleanup.hub = Some(hub_arc);
+                    if crate::block::has_blocked_waiters(router.port) {
+                        let hub_arc = crate::block::get_block_hub_for_port(router.port);
+                        hub_arc.lock().pause();
+                        cleanup.hub = Some(hub_arc);
+                    }
 
                     // Writes go to replicas as one MULTI ... EXEC block; a
                     // single one goes alone, as Redis sends it.
@@ -381,21 +398,103 @@ pub(crate) async fn execute_tx_step_inner(
                     enter_tx(client_id);
                     DEFER_BCAST_FLUSH.set(true);
                     EXECUTING_CLIENT_ID.set(client_id);
-                    for q_cmd in queued {
-                        let quit = execute_command(
-                            q_cmd,
-                            router,
-                            client_id,
-                            client_registry,
-                            out_buf,
-                            asking,
-                            authenticated,
-                            auth_user,
-                        )
-                        .await;
-                        if quit {
-                            should_quit = true;
-                            break;
+
+                    // Parallel cross-shard EXEC fast path: when all queued commands are simple
+                    // single-shard ops (e.g. DECR k1; INCR k2; GET; SET) under VLL locks, fire
+                    // all remote shard batches concurrently in ONE round-trip instead of serially.
+                    let can_parallel = use_vll
+                        && count >= 2
+                        && tx_block.is_none()
+                        && router.aof().is_none()
+                        && !has_monitor_clients()
+                        && !crate::slot_stats::accounting(router.cluster_enabled)
+                        && !crate::hotkeys::active()
+                        && !HAS_TRACKING_CLIENTS.load(Ordering::Relaxed)
+                        && !HAS_WATCHED_KEYS.load(Ordering::Relaxed)
+                        && router.shard_memory_budget().is_none()
+                        && NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
+                        && auth_user == "default"
+                        && queued.iter().all(|c| {
+                            matches!(
+                                c,
+                                Command::Get(_)
+                                    | Command::IncrBy(..)
+                                    | Command::Set {
+                                        condition: crate::resp::SetCondition::None,
+                                        get: false,
+                                        keepttl: false,
+                                        past_expired: false,
+                                        ..
+                                    }
+                            )
+                        });
+
+                    if can_parallel {
+                        let is_resp3 = CURRENT_CLIENT_RESP3.get();
+                        let mut scratch = take_conn_scratch(router.num_shards);
+                        scratch.squashed_responses.clear();
+                        scratch
+                            .squashed_responses
+                            .resize(count, CompactResp::empty());
+                        let mut targets = crate::shardset::ShardSet::new();
+                        let mut local_cmds: smallvec::SmallVec<[(usize, Command); 4]> =
+                            smallvec::SmallVec::new();
+                        for (idx, q_cmd) in queued.into_iter().enumerate() {
+                            if let Some(k) = cmd_primary_key(&q_cmd) {
+                                let (target, key_hash) = router.target_shard_and_hash(k);
+                                if target == router.shard_id {
+                                    local_cmds.push((idx, q_cmd));
+                                } else {
+                                    scratch.remote_batches[target].push((idx, key_hash, q_cmd));
+                                    targets.insert(target);
+                                }
+                            }
+                        }
+                        // Execute local commands first, then fire all remote shards in parallel!
+                        let cur_db = CURRENT_DB.get();
+                        if !local_cmds.is_empty() {
+                            let mut db = router.local_db.borrow_mut();
+                            db.select_db(cur_db);
+                            let mut tmp = Vec::with_capacity(32);
+                            for (idx, q_cmd) in local_cmds {
+                                tmp.clear();
+                                execute_local_command(&q_cmd, &mut db, &mut tmp, None);
+                                scratch.squashed_responses[idx] = CompactResp::from_slice(&tmp);
+                            }
+                        }
+                        if !targets.is_empty() {
+                            flush_remote_batches_for(
+                                router,
+                                &scratch.responders,
+                                &mut scratch.remote_batches,
+                                targets,
+                                &mut scratch.items_pool,
+                                &mut scratch.squashed_responses,
+                                is_resp3,
+                            )
+                            .await;
+                        }
+                        for r in &scratch.squashed_responses {
+                            r.write_to(out_buf);
+                        }
+                        recycle_conn_scratch(scratch);
+                    } else {
+                        for q_cmd in queued {
+                            let quit = execute_command(
+                                q_cmd,
+                                router,
+                                client_id,
+                                client_registry,
+                                out_buf,
+                                asking,
+                                authenticated,
+                                auth_user,
+                            )
+                            .await;
+                            if quit {
+                                should_quit = true;
+                                break;
+                            }
                         }
                     }
                     if let Some(block) = tx_block {

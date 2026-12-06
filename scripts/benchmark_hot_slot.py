@@ -328,12 +328,51 @@ def benchmark_server(
             threads=4, clients=8, pipeline=8, test_time=TEST_TIME,
         )
 
+        # 6. Single Hot-Key 100% GET & 95:5 GET:SET (P16, 8 client threads)
+        send_cmd(PORT, "SET", "hotkey:1", "x" * 64)
+        r_hk_get = run_memtier(
+            PORT,
+            [
+                "--ratio=0:1", "--data-size=64",
+                "--key-prefix=hotkey:", "--key-minimum=1", "--key-maximum=1",
+                "--key-pattern=R:R",
+            ],
+            threads=8, clients=8, pipeline=16, test_time=TEST_TIME,
+        )
+        r_hk_mix = run_memtier(
+            PORT,
+            [
+                "--ratio=1:19", "--data-size=64",
+                "--key-prefix=hotkey:", "--key-minimum=1", "--key-maximum=1",
+                "--key-pattern=R:R",
+            ],
+            threads=8, clients=8, pipeline=16, test_time=TEST_TIME,
+        )
+
+        # 7. Mixed 80% MGET / 20% MSET (10-key scattered, P8, standalone only when not in strict cluster)
+        r_mget8020 = None
+        if not init_cluster:
+            preload_keys(PORT, "mk:", 50000)
+            mget_cmd = "MGET " + " ".join("__key__" for _ in range(10))
+            mset_cmd = "MSET " + " ".join("__key__ __data__" for _ in range(10))
+            r_mget8020 = run_memtier(
+                PORT,
+                [
+                    "--data-size=100", "--key-prefix=mk:",
+                    "--key-minimum=1", "--key-maximum=50000",
+                    f"--command={mget_cmd}", "--command-key-pattern=R", "--command-ratio=4",
+                    f"--command={mset_cmd}", "--command-key-pattern=R", "--command-ratio=1",
+                ],
+                threads=4, clients=8, pipeline=8, test_time=TEST_TIME,
+            )
+
         print(
             f"  [{name:15s}] HOT-GET {r_get['ops_sec']:>10,.0f}/s (p99 {r_get['p99_ms']:5.2f}ms) | "
             f"HOT-MIX {r_mix['ops_sec']:>10,.0f}/s | "
             f"NBR-p99 {r_nbr['neighbor_p99_ms']:5.2f}ms | "
             f"LUA-1K {r_lua1['ops_sec']:>9,.0f}/s | "
-            f"LUA-2K {r_lua2['ops_sec']:>9,.0f}/s"
+            f"LUA-2K {r_lua2['ops_sec']:>9,.0f}/s | "
+            f"1KEY-GET {r_hk_get['ops_sec']:>10,.0f}/s (p99 {r_hk_get['p99_ms']:4.2f}ms)"
         )
         return {
             "hot_get": r_get,
@@ -341,6 +380,9 @@ def benchmark_server(
             "noisy_neighbor": r_nbr,
             "hot_lua_1k": r_lua1,
             "hot_lua_2k": r_lua2,
+            "single_hotkey_get": r_hk_get,
+            "single_hotkey_mix": r_hk_mix,
+            "mixed_mget_mset_80_20": r_mget8020,
         }
     finally:
         proc.terminate()

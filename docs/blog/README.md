@@ -8,14 +8,14 @@ read end-to-end if you just want to understand **how Rudis actually works**, **h
 Valkey and Dragonfly**, **what the real benchmark numbers look like**, and **what bugs and
 bottlenecks we hit along the way**.
 
-This 8-part series tells the full engineering story in plain English, grounded in measured numbers
+This 9-part series tells the full engineering story in plain English, grounded in measured numbers
 and real commits from the repository.
 
 ---
 
 ## Series Index
 
-- **Read as one single page (all 8 parts merged): [How Rudis Works Internally (Complete Edition)](how-rudis-works-internally-full.md)**
+- **Read as one single page (all 9 parts merged): [How Rudis Works Internally (Complete Edition)](how-rudis-works-internally-full.md)**
 - **Launch Essay (Show HN): [Testing a Redis-Compatible Database Like It Owes You Money](testing-a-database.md)**
 1. **[Part 1: Thread-per-Core, `io_uring`, and the Cross-Shard Mesh](01-thread-per-core-and-io-uring.md)**
    How Rudis partitions keys across cores without global locks, how pipeline squashing and

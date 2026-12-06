@@ -1000,6 +1000,10 @@ pub async fn wait_for_blocked_result<T>(
         None
     };
 
+    if let Ok(res) = rx.try_recv() {
+        return (Some(res), false);
+    }
+
     loop {
         let check_dur = match deadline {
             Some(dl) => {
