@@ -1061,13 +1061,44 @@ thread_local! {
 }
 
 #[inline]
-fn vec_inv_norm(v: &[f32]) -> f32 {
+pub fn vec_inv_norm(v: &[f32]) -> f32 {
     let norm_sq = dot_product(v, v);
     if norm_sq > 0.0 {
         1.0 / norm_sq.sqrt()
     } else {
         0.0
     }
+}
+
+/// Issues a non-faulting read prefetch for the first cache lines of a vector slice.
+#[inline(always)]
+fn prefetch_vector(v: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if !v.is_empty() {
+        let ptr = v.as_ptr() as *const i8;
+        let bytes = std::mem::size_of_val(v);
+        // SAFETY: `_mm_prefetch` is an architectural hint that never faults on any address.
+        unsafe {
+            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ptr);
+            if bytes > 64 {
+                core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                    ptr.add(64),
+                );
+            }
+            if bytes > 128 {
+                core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                    ptr.add(128),
+                );
+            }
+            if bytes > 192 {
+                core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                    ptr.add(192),
+                );
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = v;
 }
 
 #[derive(Debug, Clone)]
@@ -1077,9 +1108,9 @@ pub struct HnswNode {
     pub vector: Vec<f32>,
     /// Precomputed `1.0 / ||vector||_2` (or `0.0` for zero vectors) for 3x faster Cosine distance.
     pub inv_norm: f32,
-    pub quantized: Option<QuantizedVector>,
-    pub binary: Option<Vec<u64>>,
-    pub pq: Option<PQVector>,
+    pub quantized: Option<Box<QuantizedVector>>,
+    pub binary: Option<Box<Vec<u64>>>,
+    pub pq: Option<Box<PQVector>>,
     pub is_tiered: bool,
     pub tier_offset: Option<u64>,
     /// Neighbors at each layer [0..layer]
@@ -1361,7 +1392,7 @@ impl HnswIndex {
                 let v = self.node_vector_cow(node).into_owned();
                 let encoded = trained.encode(&v);
                 if let Some(node_mut) = self.nodes[node_id].as_mut() {
-                    node_mut.pq = Some(encoded);
+                    node_mut.pq = Some(Box::new(encoded));
                 }
             }
         }
@@ -1516,6 +1547,25 @@ impl HnswIndex {
         })
     }
 
+    #[inline]
+    pub fn node_id_of(&self, key: &Bytes) -> Option<usize> {
+        self.key_to_id.get(key).copied()
+    }
+
+    #[inline]
+    pub fn node_capacity(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Computes distance from `query` (with precomputed `q_inv_norm`) to the node stored under
+    /// `key` using the fast single-dot-product path when available.
+    #[inline]
+    pub fn distance_to_key_fast(&self, key: &Bytes, query: &[f32], q_inv_norm: f32) -> Option<f32> {
+        let id = *self.key_to_id.get(key)?;
+        let node = self.nodes.get(id)?.as_ref()?;
+        Some(self.dist_to_node_fast(query, q_inv_norm, node))
+    }
+
     pub fn get_vector_cow(&self, key: &Bytes) -> Option<std::borrow::Cow<'_, [f32]>> {
         let id = *self.key_to_id.get(key)?;
         let node = self.nodes.get(id)?.as_ref()?;
@@ -1649,12 +1699,12 @@ impl HnswIndex {
 
         let use_q8 = quantize_sq8 || self.quant == VQuant::Q8 || (tiered && !quantize_pq);
         let quantized = if use_q8 {
-            Some(QuantizedVector::quantize(&vector))
+            Some(Box::new(QuantizedVector::quantize(&vector)))
         } else {
             None
         };
         let binary = if self.quant == VQuant::Bin {
-            Some(quantize_binary(&vector))
+            Some(Box::new(quantize_binary(&vector)))
         } else {
             None
         };
@@ -1685,14 +1735,16 @@ impl HnswIndex {
                         let v = self.node_vector_cow(n).into_owned();
                         let encoded = trained.encode(&v);
                         if let Some(n_mut) = self.nodes[nid].as_mut() {
-                            n_mut.pq = Some(encoded);
+                            n_mut.pq = Some(Box::new(encoded));
                         }
                     }
                 }
                 self.pq_quantizer = Some(trained);
                 self.pq_trained = true;
             }
-            self.pq_quantizer.as_ref().map(|q| q.encode(&vector))
+            self.pq_quantizer
+                .as_ref()
+                .map(|q| Box::new(q.encode(&vector)))
         } else {
             None
         };
@@ -1891,7 +1943,13 @@ impl HnswIndex {
                 if let Some(node) = &self.nodes[curr.id]
                     && layer < node.neighbors.len()
                 {
-                    for &nbr_id in &node.neighbors[layer] {
+                    let nbrs = &node.neighbors[layer];
+                    for (pos, &nbr_id) in nbrs.iter().enumerate() {
+                        if let Some(&next_id) = nbrs.get(pos + 1)
+                            && let Some(Some(next_node)) = self.nodes.get(next_id)
+                        {
+                            prefetch_vector(&next_node.vector);
+                        }
                         if visited.insert(nbr_id)
                             && let Some(nbr_node) = &self.nodes[nbr_id]
                         {
@@ -1978,7 +2036,13 @@ impl HnswIndex {
                 if let Some(node) = &self.nodes[curr.id]
                     && !node.neighbors.is_empty()
                 {
-                    for &nbr_id in &node.neighbors[0] {
+                    let nbrs = &node.neighbors[0];
+                    for (pos, &nbr_id) in nbrs.iter().enumerate() {
+                        if let Some(&next_id) = nbrs.get(pos + 1)
+                            && let Some(Some(next_node)) = self.nodes.get(next_id)
+                        {
+                            prefetch_vector(&next_node.vector);
+                        }
                         if visited.insert(nbr_id)
                             && let Some(nbr_node) = &self.nodes[nbr_id]
                         {
@@ -2041,6 +2105,154 @@ impl HnswIndex {
         self.search_filtered(query, k, ef_runtime, rerank, None)
     }
 
+    /// Layer-0 beam search using a dense bitset indexed by `node_id` (`bits[id >> 6] & (1 << (id & 63))`).
+    fn search_layer_filtered_bitset(
+        &self,
+        query: &[f32],
+        q_inv_norm: f32,
+        entry_point: usize,
+        ef: usize,
+        allowed_bits: &[u64],
+    ) -> Vec<Candidate> {
+        #[inline(always)]
+        fn bit_allowed(bits: &[u64], id: usize) -> bool {
+            bits.get(id >> 6)
+                .is_some_and(|&w| ((w >> (id & 63)) & 1) != 0)
+        }
+        let cap = ef.min(self.nodes.len()).saturating_add(2);
+        let mut candidates = BinaryHeap::with_capacity(cap);
+        let mut w: BinaryHeap<FurthestCandidate> = BinaryHeap::with_capacity(cap);
+
+        let entry = self.nodes[entry_point].as_ref().unwrap();
+        let initial_dist = self.dist_to_node_fast(query, q_inv_norm, entry);
+
+        HNSW_VISITED.with(|cell| {
+            let mut visited = cell.borrow_mut();
+            visited.reset(self.nodes.len());
+            visited.insert(entry_point);
+            candidates.push(Candidate {
+                id: entry_point,
+                distance: initial_dist,
+            });
+            if bit_allowed(allowed_bits, entry_point) {
+                w.push(FurthestCandidate {
+                    id: entry_point,
+                    distance: initial_dist,
+                });
+            }
+
+            while let Some(curr) = candidates.pop() {
+                if w.len() >= ef
+                    && let Some(furthest) = w.peek()
+                    && curr.distance > furthest.distance
+                {
+                    break;
+                }
+                if let Some(node) = &self.nodes[curr.id]
+                    && !node.neighbors.is_empty()
+                {
+                    let nbrs = &node.neighbors[0];
+                    for (pos, &nbr_id) in nbrs.iter().enumerate() {
+                        if let Some(&next_id) = nbrs.get(pos + 1)
+                            && let Some(Some(next_node)) = self.nodes.get(next_id)
+                        {
+                            prefetch_vector(&next_node.vector);
+                        }
+                        if visited.insert(nbr_id)
+                            && let Some(nbr_node) = &self.nodes[nbr_id]
+                        {
+                            let d = self.dist_to_node_fast(query, q_inv_norm, nbr_node);
+                            let furthest_dist = w.peek().map(|f| f.distance).unwrap_or(f32::MAX);
+                            if w.len() < ef || d < furthest_dist {
+                                candidates.push(Candidate {
+                                    id: nbr_id,
+                                    distance: d,
+                                });
+                                if bit_allowed(allowed_bits, nbr_id) {
+                                    w.push(FurthestCandidate {
+                                        id: nbr_id,
+                                        distance: d,
+                                    });
+                                    if w.len() > ef {
+                                        w.pop();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut results: Vec<Candidate> = w
+            .into_iter()
+            .map(|f| Candidate {
+                id: f.id,
+                distance: f.distance,
+            })
+            .collect();
+        results.sort_unstable_by(|a, b| {
+            a.distance
+                .partial_cmp(&b.distance)
+                .unwrap_or(Ordering::Equal)
+        });
+        results
+    }
+
+    /// Top-k search restricted to node IDs set in `allowed_bits` (O(1) bit-test per visited node).
+    pub fn search_filtered_by_bitset(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef_runtime: Option<usize>,
+        allowed_bits: &[u64],
+    ) -> Vec<(Bytes, f32)> {
+        if self.entry_point.is_none() || self.is_empty() || k == 0 {
+            return Vec::new();
+        }
+        let base_ef = ef_runtime.unwrap_or(self.ef_search).max(1);
+        let q_inv_norm = if self.metric == VectorMetric::Cosine {
+            vec_inv_norm(query)
+        } else {
+            0.0
+        };
+        let mut curr_obj = self.entry_point.unwrap();
+        let mut curr_dist =
+            self.dist_to_node_fast(query, q_inv_norm, self.nodes[curr_obj].as_ref().unwrap());
+        for lc in (1..=self.max_layer).rev() {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                if let Some(curr_node) = &self.nodes[curr_obj]
+                    && lc < curr_node.neighbors.len()
+                {
+                    for &nbr in &curr_node.neighbors[lc] {
+                        if let Some(n) = &self.nodes[nbr] {
+                            let d = self.dist_to_node_fast(query, q_inv_norm, n);
+                            if d < curr_dist {
+                                curr_dist = d;
+                                curr_obj = nbr;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let search_ef = base_ef.max(k);
+        let candidates =
+            self.search_layer_filtered_bitset(query, q_inv_norm, curr_obj, search_ef, allowed_bits);
+        candidates
+            .into_iter()
+            .take(k)
+            .filter_map(|c| {
+                self.nodes[c.id]
+                    .as_ref()
+                    .map(|n| (n.key.clone(), c.distance))
+            })
+            .collect()
+    }
+
     /// Top-k search restricted to keys accepted by `filter` (in-graph pre-filtering).
     pub fn search_filtered(
         &self,
@@ -2054,9 +2266,15 @@ impl HnswIndex {
             return Vec::new();
         }
         let base_ef = ef_runtime.unwrap_or(self.ef_search).max(1);
+        let q_inv_norm = if self.metric == VectorMetric::Cosine {
+            vec_inv_norm(query)
+        } else {
+            0.0
+        };
 
         let mut curr_obj = self.entry_point.unwrap();
-        let mut curr_dist = self.dist_to_node(query, self.nodes[curr_obj].as_ref().unwrap());
+        let mut curr_dist =
+            self.dist_to_node_fast(query, q_inv_norm, self.nodes[curr_obj].as_ref().unwrap());
 
         // 1. Greedy search down to layer 1
         for lc in (1..=self.max_layer).rev() {
@@ -2068,7 +2286,7 @@ impl HnswIndex {
                 {
                     for &nbr in &curr_node.neighbors[lc] {
                         if let Some(n) = &self.nodes[nbr] {
-                            let d = self.dist_to_node(query, n);
+                            let d = self.dist_to_node_fast(query, q_inv_norm, n);
                             if d < curr_dist {
                                 curr_dist = d;
                                 curr_obj = nbr;
@@ -2280,7 +2498,8 @@ impl HnswIndex {
             VQuant::Q8 => {
                 let q = node
                     .quantized
-                    .clone()
+                    .as_deref()
+                    .cloned()
                     .unwrap_or_else(|| QuantizedVector::quantize(&full_v));
                 let range = (q.scale * 255.0).abs();
                 Some(("q8", q.data, norm, Some(range)))
@@ -2288,7 +2507,8 @@ impl HnswIndex {
             VQuant::Bin => {
                 let words = node
                     .binary
-                    .clone()
+                    .as_deref()
+                    .cloned()
                     .unwrap_or_else(|| quantize_binary(&full_v));
                 let byte_len = self.dim.div_ceil(8);
                 let mut raw = Vec::with_capacity(byte_len);
@@ -2957,6 +3177,19 @@ impl VectorFieldIndex {
         match self {
             Self::Flat(f) => f.get_vector(key),
             Self::Hnsw(h) => h.get_vector(key),
+        }
+    }
+
+    /// Computes distance from `query` (with precomputed `q_inv_norm`) to the vector stored under
+    /// `key`, using the HNSW node's precomputed `inv_norm` when available.
+    #[inline]
+    pub fn distance_to_key_fast(&self, key: &Bytes, query: &[f32], q_inv_norm: f32) -> Option<f32> {
+        match self {
+            Self::Flat(f) => f
+                .get_vector(key)
+                .filter(|v| v.len() == query.len())
+                .map(|v| compute_distance(query, v, f.metric)),
+            Self::Hnsw(h) => h.distance_to_key_fast(key, query, q_inv_norm),
         }
     }
 
