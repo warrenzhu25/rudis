@@ -777,6 +777,7 @@ For deep technical walkthroughs, internal architecture specifications, and bench
 * [**Subsystem Design Specifications**](docs/design/README.md): design rationale ("why") across all 20 subsystems.
 * [**Subsystem Implementation References**](docs/internal/README.md): concrete data structures, algorithms, and source references.
 * [**Comprehensive Performance Guide**](docs/benchmarks/comprehensive_performance_guide.md) and [**Multicore Benchmark Report**](docs/benchmark_multicore_results.md): reproducible benchmark data and methodology.
+* [**Subsystem Benchmarks**](docs/benchmarks/subsystems.md) (Lua/Cross-Shard VLL Lua 89K/s, Streams, JSON, HLL, Probabilistic, TLS/ACL), [**Hot-Slot & Single Hot-Key Skew Benchmarks**](docs/benchmarks/hot_slot.md) (2-tier auto sub-sharding + coherent shadow cache up to 4.17M/s), [**3M+3R Cluster & Live ASM Benchmarks**](docs/benchmarks/cluster_asm.md), and [**Redis 8 Vector Sets Benchmarks**](docs/benchmarks/vector_sets.md).
 * [**Engineering Invariants for Contributors**](agent.md): mandatory architectural rules for anyone changing this codebase.
 
 ---

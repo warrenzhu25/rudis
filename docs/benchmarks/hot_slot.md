@@ -39,7 +39,18 @@ When `hot-slot-rebalance` is enabled (default `yes`), Rudis monitors per-slot tr
 
 ---
 
-## 4. Reproducing
+## 4. Single Hot-Key Read Amplification (`hot-key-cache`)
+
+When a **single string key** (`hotkey:1`, 64 B, P=16, 8 client threads) receives extreme read skew, Rudis's **Per-Shard Coherent Shadow Cache** (`src/hot_cache.rs`, enabled by default via `CONFIG SET hot-key-cache yes`) caches the pre-encoded RESP bulk string in a 64-slot thread-local L1 table validated by a per-bucket `AtomicU64` epoch — zero locks and zero atomic RMWs on reads, with synchronous in-place update or invalidation on `SET`/`DEL`/`INCR`/`EXPIRE`/`FLUSH` (100% linearizable; TTL keys skipped to prevent stale reads).
+
+| Workload (1 Single Hot Key `hotkey:1`, P16, 8 Cores) | Rudis Baseline (`cache=no`) | **Rudis Shadow Cache (`cache=yes`)** | Valkey 8.1.9 (`io-threads=8`) | Dragonfly v1.39 | Rudis Advantage |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **Single Hot-Key `100% GET`** | 3,286,130 /s (p99 1.74 ms) | **4,172,454 /s (p99 0.455 ms)** | 1,062,795 /s (p99 1.59 ms) | 910,540 /s (p99 5.02 ms) | **+27.0% QPS & −73.9% p99 vs. baseline; 3.93× Valkey, 4.58× Dragonfly (11× lower p99)** |
+| **Single Hot-Key `95:5 GET:SET`** | 3,338,720 /s (p99 1.71 ms) | **4,005,690 /s (p99 0.551 ms)** | 1,039,955 /s (p99 1.63 ms) | 902,546 /s (p99 5.12 ms) | **+20.0% QPS & −67.8% p99 vs. baseline; 3.85× Valkey, 4.44× Dragonfly (9.3× lower p99)** |
+
+---
+
+## 5. Reproducing
 
 ```bash
 cargo build --release

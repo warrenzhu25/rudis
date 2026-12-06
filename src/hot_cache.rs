@@ -1,0 +1,429 @@
+//! Per-shard coherent shadow cache for single hot-key read amplification.
+//!
+//! When a single string key receives heavy remote `GET` traffic across multiple cores,
+//! non-owner shards cache its pre-encoded RESP bulk reply in a 64-slot thread-local L1
+//! table validated by a per-bucket `AtomicU64` generation counter (zero locks and zero
+//! atomic RMWs on the read fast path).
+//!
+//! Coherence / linearizability:
+//! - Every mutation (SET, DEL, EXPIRE, INCR, RENAME, FLUSH, eviction, etc.) on the
+//!   key's owner shard bumps the bucket's generation (`Release`) before returning to the
+//!   client. Any subsequent `GET` on any core observes the new generation (`Acquire`)
+//!   and never serves stale data.
+//! - When no hot keys are cached (`HOT_KEY_CACHE_ANY == false`), both lookup and
+//!   invalidation compile down to a single relaxed `AtomicBool` load (~0.3 ns).
+
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use bytes::Bytes;
+use parking_lot::RwLock;
+
+use crate::mailbox::CachePadded;
+
+const NUM_BUCKETS: usize = 64;
+const BUCKET_MASK: usize = NUM_BUCKETS - 1;
+/// Max value size eligible for shadow caching (4 KiB).
+const MAX_CACHED_VALUE_LEN: usize = 4096;
+/// Sample 1 in every 64 remote GETs to detect hot keys with negligible overhead.
+const SAMPLE_MASK: u32 = 63;
+/// Promote after 16 sampled hits (~1,024 remote GETs on a shard).
+const PROMOTE_THRESHOLD: u32 = 16;
+
+static HOT_KEY_CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Fast global gate: false until at least one hot key is promoted.
+static HOT_KEY_CACHE_ANY: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+pub fn enabled() -> bool {
+    HOT_KEY_CACHE_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn set_enabled(on: bool) {
+    HOT_KEY_CACHE_ENABLED.store(on, Ordering::Relaxed);
+    if !on {
+        invalidate_all();
+    }
+}
+
+#[derive(Clone)]
+struct HotEntry {
+    port: u16,
+    db: usize,
+    key_hash: u64,
+    key: Bytes,
+    /// Pre-encoded RESP bulk string (`$<len>\r\n<val>\r\n`).
+    resp: Bytes,
+    /// Absolute unix epoch milliseconds when this entry expires (0 = no TTL).
+    expire_at_ms: u64,
+}
+
+struct HotBucket {
+    epoch: AtomicU64,
+    occupied: AtomicBool,
+    promoting: AtomicBool,
+    entry: RwLock<Option<HotEntry>>,
+}
+
+impl HotBucket {
+    const fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            occupied: AtomicBool::new(false),
+            promoting: AtomicBool::new(false),
+            entry: RwLock::new(None),
+        }
+    }
+}
+
+static BUCKETS: [CachePadded<HotBucket>; NUM_BUCKETS] =
+    [const { CachePadded(HotBucket::new()) }; NUM_BUCKETS];
+
+#[derive(Clone, Default)]
+struct TlsSlot {
+    port: u16,
+    epoch: u64,
+    db: usize,
+    key_hash: u64,
+    key: Bytes,
+    resp: Bytes,
+    expire_at_ms: u64,
+}
+
+struct SampleSlot {
+    key_hash: u64,
+    hits: u32,
+}
+
+thread_local! {
+    static TLS_CACHE: RefCell<Box<[TlsSlot; NUM_BUCKETS]>> =
+        RefCell::new(Box::new(std::array::from_fn(|_| TlsSlot::default())));
+    static TLS_SAMPLE_CNT: Cell<u32> = const { Cell::new(0) };
+    static TLS_SAMPLES: RefCell<[SampleSlot; NUM_BUCKETS]> =
+        RefCell::new(std::array::from_fn(|_| SampleSlot { key_hash: 0, hits: 0 }));
+}
+
+#[inline(always)]
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[inline]
+fn encode_bulk(val: &[u8]) -> Bytes {
+    let mut buf = Vec::with_capacity(val.len() + 16);
+    crate::connection::write_resp_bulk(&mut buf, val);
+    Bytes::from(buf)
+}
+
+/// Fast lock-free lookup of a pre-encoded RESP bulk reply for `key`.
+/// Returns `Some(resp)` if `key` is hot-cached and coherent, `None` otherwise.
+#[inline(always)]
+pub fn lookup_resp(port: u16, db: usize, key: &[u8], key_hash: u64) -> Option<Bytes> {
+    if !HOT_KEY_CACHE_ANY.load(Ordering::Relaxed) || !HOT_KEY_CACHE_ENABLED.load(Ordering::Relaxed)
+    {
+        return None;
+    }
+    let idx = (key_hash as usize) & BUCKET_MASK;
+    let bucket = &BUCKETS[idx];
+    if !bucket.occupied.load(Ordering::Acquire) {
+        return None;
+    }
+    let cur_epoch = bucket.epoch.load(Ordering::Acquire);
+    // 1. Pure thread-local L1 hit (zero locks, zero atomic RMWs).
+    let tls_hit = TLS_CACHE.with(|c| {
+        let slot = &c.borrow()[idx];
+        if slot.epoch == cur_epoch
+            && slot.key_hash == key_hash
+            && slot.db == db
+            && slot.port == port
+            && slot.key.as_ref() == key
+            && (slot.expire_at_ms == 0 || now_unix_ms() < slot.expire_at_ms)
+        {
+            Some(slot.resp.clone())
+        } else {
+            None
+        }
+    });
+    if tls_hit.is_some() {
+        return tls_hit;
+    }
+    // 2. TLS miss while bucket is occupied: refresh TLS from shared bucket.
+    let guard = bucket.entry.read();
+    let entry = guard.as_ref()?;
+    if entry.key_hash != key_hash
+        || entry.db != db
+        || entry.port != port
+        || entry.key.as_ref() != key
+    {
+        return None;
+    }
+    if entry.expire_at_ms != 0 && now_unix_ms() >= entry.expire_at_ms {
+        return None;
+    }
+    let epoch_after = bucket.epoch.load(Ordering::Acquire);
+    let resp = entry.resp.clone();
+    let key_clone = entry.key.clone();
+    let exp = entry.expire_at_ms;
+    drop(guard);
+    if epoch_after == cur_epoch {
+        TLS_CACHE.with(|c| {
+            let mut arr = c.borrow_mut();
+            arr[idx] = TlsSlot {
+                port,
+                epoch: cur_epoch,
+                db,
+                key_hash,
+                key: key_clone,
+                resp: resp.clone(),
+                expire_at_ms: exp,
+            };
+        });
+    }
+    Some(resp)
+}
+
+/// Samples a remote `GET` on a non-owner shard. Returns `true` when `key_hash`
+/// crosses the hot-key promotion threshold and should be promoted into the cache.
+#[inline(always)]
+pub fn sample_remote_get(key_hash: u64) -> bool {
+    if !HOT_KEY_CACHE_ENABLED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let c = TLS_SAMPLE_CNT.get().wrapping_add(1);
+    TLS_SAMPLE_CNT.set(c);
+    if (c & SAMPLE_MASK) != 0 {
+        return false;
+    }
+    let idx = (key_hash as usize) & BUCKET_MASK;
+    TLS_SAMPLES.with(|s| {
+        let mut arr = s.borrow_mut();
+        let slot = &mut arr[idx];
+        if slot.key_hash == key_hash {
+            slot.hits = slot.hits.saturating_add(1);
+            if slot.hits >= PROMOTE_THRESHOLD {
+                slot.hits = 0;
+                return true;
+            }
+        } else {
+            slot.key_hash = key_hash;
+            slot.hits = 1;
+        }
+        false
+    })
+}
+
+/// Captures a bucket's current generation before dispatching a sampled remote `GET`.
+/// Any concurrent mutation bumps `gen`, preventing stale promotion in [`finish_promote`].
+#[inline]
+pub fn begin_promote(key_hash: u64) -> u64 {
+    let idx = (key_hash as usize) & BUCKET_MASK;
+    let bucket = &BUCKETS[idx];
+    bucket.promoting.store(true, Ordering::Release);
+    HOT_KEY_CACHE_ANY.store(true, Ordering::Release);
+    bucket.epoch.load(Ordering::Acquire)
+}
+
+/// Completes a linearizable promotion if no write invalidated the bucket since [`begin_promote`].
+pub fn finish_promote(
+    port: u16,
+    db: usize,
+    key: Bytes,
+    key_hash: u64,
+    resp: &crate::shard::CompactResp,
+    before_epoch: u64,
+) {
+    let idx = (key_hash as usize) & BUCKET_MASK;
+    let bucket = &BUCKETS[idx];
+    if !HOT_KEY_CACHE_ENABLED.load(Ordering::Relaxed)
+        || bucket.epoch.load(Ordering::Acquire) != before_epoch
+    {
+        bucket.promoting.store(false, Ordering::Release);
+        return;
+    }
+    let encoded = match resp {
+        crate::shard::CompactResp::Bulk(val) => {
+            if val.len() > MAX_CACHED_VALUE_LEN {
+                bucket.promoting.store(false, Ordering::Release);
+                return;
+            }
+            encode_bulk(val)
+        }
+        crate::shard::CompactResp::Small { len, data } => {
+            let slice = &data[..*len as usize];
+            if !slice.starts_with(b"$") || slice.starts_with(b"$-1") {
+                bucket.promoting.store(false, Ordering::Release);
+                return;
+            }
+            Bytes::copy_from_slice(slice)
+        }
+        crate::shard::CompactResp::Big(vec) => {
+            if vec.len() > MAX_CACHED_VALUE_LEN + 32
+                || !vec.starts_with(b"$")
+                || vec.starts_with(b"$-1")
+            {
+                bucket.promoting.store(false, Ordering::Release);
+                return;
+            }
+            Bytes::copy_from_slice(vec)
+        }
+        crate::shard::CompactResp::RawBytes(b) => {
+            if b.len() > MAX_CACHED_VALUE_LEN + 32 || !b.starts_with(b"$") || b.starts_with(b"$-1")
+            {
+                bucket.promoting.store(false, Ordering::Release);
+                return;
+            }
+            b.clone()
+        }
+        crate::shard::CompactResp::Array1Bulk(_) => {
+            bucket.promoting.store(false, Ordering::Release);
+            return;
+        }
+    };
+    let mut guard = bucket.entry.write();
+    if bucket.epoch.load(Ordering::Acquire) != before_epoch {
+        bucket.promoting.store(false, Ordering::Release);
+        return;
+    }
+    *guard = Some(HotEntry {
+        port,
+        db,
+        key_hash,
+        key: key.clone(),
+        resp: encoded.clone(),
+        expire_at_ms: 0,
+    });
+    let new_epoch = bucket.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    bucket.occupied.store(true, Ordering::Release);
+    bucket.promoting.store(false, Ordering::Release);
+    HOT_KEY_CACHE_ANY.store(true, Ordering::Release);
+    drop(guard);
+    TLS_CACHE.with(|c| {
+        c.borrow_mut()[idx] = TlsSlot {
+            port,
+            epoch: new_epoch,
+            db,
+            key_hash,
+            key,
+            resp: encoded,
+            expire_at_ms: 0,
+        };
+    });
+}
+
+/// Updates a cached hot key's value in-place on `SET` (if it is already promoted),
+/// or bumps `epoch` if a promotion is in flight.
+#[inline(always)]
+pub fn update_or_invalidate_set(key: &[u8], key_hash: u64, value: &[u8]) {
+    if !HOT_KEY_CACHE_ANY.load(Ordering::Relaxed) {
+        return;
+    }
+    let idx = (key_hash as usize) & BUCKET_MASK;
+    let bucket = &BUCKETS[idx];
+    if !bucket.occupied.load(Ordering::Acquire) && !bucket.promoting.load(Ordering::Acquire) {
+        return;
+    }
+    if value.len() <= MAX_CACHED_VALUE_LEN {
+        let mut guard = bucket.entry.write();
+        bucket.epoch.fetch_add(1, Ordering::Release);
+        if let Some(ref mut e) = *guard
+            && e.key_hash == key_hash
+            && e.key.as_ref() == key
+        {
+            e.resp = encode_bulk(value);
+            e.expire_at_ms = 0;
+        }
+        return;
+    }
+    invalidate_hash(key_hash);
+}
+
+/// Invalidates any shadow-cached entry matching `key_hash`.
+/// Fast path when no hot keys are cached is a single relaxed `AtomicBool` load.
+#[inline(always)]
+pub fn invalidate_hash(key_hash: u64) {
+    if !HOT_KEY_CACHE_ANY.load(Ordering::Relaxed) {
+        return;
+    }
+    let idx = (key_hash as usize) & BUCKET_MASK;
+    let bucket = &BUCKETS[idx];
+    if !bucket.occupied.load(Ordering::Acquire) && !bucket.promoting.load(Ordering::Acquire) {
+        return;
+    }
+    let mut guard = bucket.entry.write();
+    bucket.epoch.fetch_add(1, Ordering::Release);
+    if let Some(ref e) = *guard
+        && e.key_hash == key_hash
+    {
+        *guard = None;
+        bucket.occupied.store(false, Ordering::Release);
+    }
+}
+
+/// Invalidates all shadow-cached entries (e.g. on `FLUSHDB`, `FLUSHALL`, `SWAPDB`, RDB load).
+pub fn invalidate_all() {
+    if !HOT_KEY_CACHE_ANY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    for bucket in &BUCKETS {
+        if bucket.occupied.swap(false, Ordering::AcqRel)
+            || bucket.promoting.swap(false, Ordering::AcqRel)
+        {
+            let mut guard = bucket.entry.write();
+            *guard = None;
+            bucket.epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shard::CompactResp;
+
+    #[test]
+    fn hot_cache_promote_update_invalidate_and_stale_guard() {
+        let port = 61999;
+        let key = Bytes::from_static(b"hot_unit_key_1");
+        let h = crate::table::hash_key(&key);
+        invalidate_hash(h);
+        assert!(lookup_resp(port, 0, &key, h).is_none());
+
+        // 1. Normal promotion and hit
+        let ep = begin_promote(h);
+        finish_promote(
+            port,
+            0,
+            key.clone(),
+            h,
+            &CompactResp::Bulk(Bytes::from_static(b"v1")),
+            ep,
+        );
+        assert_eq!(
+            lookup_resp(port, 0, &key, h),
+            Some(Bytes::from_static(b"$2\r\nv1\r\n"))
+        );
+
+        // 2. In-place SET update stays coherent
+        update_or_invalidate_set(&key, h, b"v22");
+        assert_eq!(
+            lookup_resp(port, 0, &key, h),
+            Some(Bytes::from_static(b"$3\r\nv22\r\n"))
+        );
+
+        // 3. Stale promotion (concurrent write bumped epoch) must NOT overwrite
+        let stale_ep = begin_promote(h);
+        invalidate_hash(h);
+        assert!(lookup_resp(port, 0, &key, h).is_none());
+        finish_promote(
+            port,
+            0,
+            key.clone(),
+            h,
+            &CompactResp::Bulk(Bytes::from_static(b"stale")),
+            stale_ep,
+        );
+        assert!(lookup_resp(port, 0, &key, h).is_none());
+    }
+}

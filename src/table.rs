@@ -3017,6 +3017,7 @@ impl RudisFlatTable {
         self.seg_heap_bytes -= freed;
         self.adjust_data(seg_id, 0, entry_cost(&entry));
         self.items -= 1;
+        crate::hot_cache::invalidate_hash(hash_key(&entry.key));
         if let Some(counts) = self.slot_counts.as_mut() {
             let slot = crate::router::key_slot(&entry.key) as usize;
             counts[slot] = counts[slot].saturating_sub(1);
@@ -3032,6 +3033,7 @@ impl RudisFlatTable {
         self.seg_heap_bytes -= freed;
         self.adjust_data(seg_id, 0, entry_cost(&entry));
         self.items -= 1;
+        crate::hot_cache::invalidate_hash(hash_key(&entry.key));
         if let Some(counts) = self.slot_counts.as_mut() {
             let slot = crate::router::key_slot(&entry.key) as usize;
             counts[slot] = counts[slot].saturating_sub(1);
@@ -3231,6 +3233,7 @@ impl RudisFlatTable {
         self.items = 0;
         self.slot_counts = None;
         self.recompute_seg_heap_bytes();
+        crate::hot_cache::invalidate_all();
     }
 
     pub fn defrag(&mut self) -> usize {
@@ -4374,6 +4377,7 @@ impl RudisTable {
 
     pub fn is_key_expired(&mut self, key: &[u8]) -> bool {
         let h = hash_key(key);
+        crate::hot_cache::invalidate_hash(h);
         if let Some(idx) = self.table.find(key, h) {
             self.check_expired_slot(idx)
         } else {
@@ -4383,6 +4387,7 @@ impl RudisTable {
 
     pub fn get_entry(&mut self, key: &[u8]) -> Option<(RudisValue, Option<Duration>)> {
         let h = hash_key(key);
+        crate::hot_cache::invalidate_hash(h);
         if let Some(idx) = self.table.find(key, h) {
             if self.check_expired_slot(idx) {
                 return None;
@@ -4542,6 +4547,11 @@ impl RudisTable {
         expire_in: Option<Duration>,
         keepttl: bool,
     ) -> Option<(TieredPointer, bool)> {
+        if expire_in.is_none() && !keepttl {
+            crate::hot_cache::update_or_invalidate_set(&key, h, &value);
+        } else {
+            crate::hot_cache::invalidate_hash(h);
+        }
         let (existing, candidate_idx) = self.table.find_or_prepare_insert(&key, h);
         if let Some(idx) = existing
             && let Some(entry) = self.table.get_slot_mut(idx)
@@ -4739,6 +4749,7 @@ impl RudisTable {
         opts: crate::resp::ExpireOptions,
     ) -> bool {
         let h = hash_key(key);
+        crate::hot_cache::invalidate_hash(h);
         if let Some(idx) = self.table.find(key, h) {
             if self.check_expired_slot(idx) {
                 return false;
@@ -4790,6 +4801,7 @@ impl RudisTable {
 
     pub fn persist(&mut self, key: &[u8]) -> bool {
         let h = hash_key(key);
+        crate::hot_cache::invalidate_hash(h);
         if let Some(idx) = self.table.find(key, h) {
             if self.check_expired_slot(idx) {
                 return false;
@@ -4809,6 +4821,7 @@ impl RudisTable {
 
     pub fn ttl(&mut self, key: &[u8], in_millis: bool) -> i64 {
         let h = hash_key(key);
+        crate::hot_cache::invalidate_hash(h);
         if let Some(idx) = self.table.find(key, h) {
             if self.check_expired_slot(idx) {
                 return -2;
@@ -4841,6 +4854,7 @@ impl RudisTable {
 
     pub fn expiretime(&mut self, key: &[u8], in_millis: bool) -> i64 {
         let h = hash_key(key);
+        crate::hot_cache::invalidate_hash(h);
         if let Some(idx) = self.table.find(key, h) {
             if self.check_expired_slot(idx) {
                 return -2;
@@ -5131,6 +5145,7 @@ impl RudisTable {
 
     pub fn type_of(&mut self, key: &[u8]) -> &'static str {
         let h = hash_key(key);
+        crate::hot_cache::invalidate_hash(h);
         if let Some(idx) = self.table.find(key, h) {
             if self.check_expired_slot(idx) {
                 return "none";
@@ -5649,6 +5664,7 @@ impl RudisTable {
 
     pub fn object_encoding(&mut self, key: &[u8]) -> Option<&'static str> {
         let h = hash_key(key);
+        crate::hot_cache::invalidate_hash(h);
         if let Some(idx) = self.table.find(key, h) {
             if self.check_expired_slot(idx) {
                 return None;

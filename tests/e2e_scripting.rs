@@ -1865,3 +1865,137 @@ fn test_lua_sandbox_blocks_unsafe_globals_and_bytecode_e2e() {
     drop(c);
     shutdown_and_wait(port, &mut srv.0);
 }
+
+#[test]
+fn test_hot_slot_rebalance_subshard_and_hot_key_cache_e2e() {
+    let port = 20332u16;
+    let port_s = port.to_string();
+    let mut srv = KillRudisOnDrop(spawn_rudis_listening(
+        &[
+            "--port",
+            &port_s,
+            "--threads",
+            "4",
+            "--no-pin",
+            "--save",
+            "",
+            "--enable-debug-command",
+            "local",
+        ],
+        port,
+    ));
+    let mut c = connect_busy(port, 5);
+
+    assert_eq!(
+        resp_cmd(&mut c, &["CLUSTER", "ADDSLOTSRANGE", "0", "16383"]),
+        "+OK\r\n"
+    );
+    assert_eq!(
+        resp_cmd(&mut c, &["CONFIG", "SET", "hot-slot-rebalance", "no"]),
+        "+OK\r\n"
+    );
+
+    // Seed 40 keys in `{hot}` (slot 6093) with 60s TTL.
+    for i in 0..40 {
+        let k = format!("{{hot}}:k{i}");
+        let v = format!("val_{i}");
+        assert_eq!(resp_cmd(&mut c, &["SET", &k, &v, "PX", "60000"]), "+OK\r\n");
+    }
+
+    // 1. Tier 2 intra-node rebalance to shard 3: all 40 keys & TTLs preserved.
+    let cur_owner = 6093usize / (16384 / 4);
+    let dst_shard = (cur_owner + 1) % 4;
+    let moved = resp_cmd(
+        &mut c,
+        &["DEBUG", "REBALANCE-SLOT", "6093", &dst_shard.to_string()],
+    );
+    assert_eq!(moved, ":40\r\n");
+    for i in 0..40 {
+        let k = format!("{{hot}}:k{i}");
+        let v = format!("val_{i}");
+        assert_eq!(
+            resp_cmd(&mut c, &["GET", &k]),
+            format!("${}\r\n{}\r\n", v.len(), v)
+        );
+        let pttl_resp = resp_cmd(&mut c, &["PTTL", &k]);
+        let pttl: i64 = pttl_resp.trim().trim_start_matches(':').parse().unwrap();
+        assert!(pttl > 10_000 && pttl <= 60_000, "bad pttl {pttl}");
+    }
+
+    // 2. Tier 1 Hot-Slot Sub-Sharding across all 4 cores.
+    assert_eq!(
+        resp_cmd(&mut c, &["DEBUG", "REBALANCE-SLOT", "6093", "SUBSHARD"]),
+        ":40\r\n"
+    );
+    for i in 0..40 {
+        let k = format!("{{hot}}:k{i}");
+        let v = format!("val_{i}");
+        assert_eq!(
+            resp_cmd(&mut c, &["GET", &k]),
+            format!("${}\r\n{}\r\n", v.len(), v)
+        );
+    }
+
+    // Same-slot 2-key atomic Lua across sub-sharded cores must succeed.
+    let lua_ok = resp_cmd(
+        &mut c,
+        &[
+            "EVAL",
+            "return {redis.call('GET', KEYS[1]), redis.call('GET', KEYS[2])}",
+            "2",
+            "{hot}:k1",
+            "{hot}:k2",
+        ],
+    );
+    assert_eq!(lua_ok, "*2\r\n$5\r\nval_1\r\n$5\r\nval_2\r\n");
+
+    // Different-slot 2-key Lua must still return CROSSSLOT.
+    let xslot = resp_cmd(&mut c, &["EVAL", "return 1", "2", "{hot}:k1", "{other}:k2"]);
+    assert!(
+        xslot.contains("CROSSSLOT"),
+        "expected CROSSSLOT, got {xslot:?}"
+    );
+
+    // 3. Collapse back from SUBSHARD -> shard 0 losslessly.
+    assert_eq!(
+        resp_cmd(&mut c, &["DEBUG", "REBALANCE-SLOT", "6093", "0"]),
+        ":40\r\n"
+    );
+    for i in 0..40 {
+        let k = format!("{{hot}}:k{i}");
+        let v = format!("val_{i}");
+        assert_eq!(
+            resp_cmd(&mut c, &["GET", &k]),
+            format!("${}\r\n{}\r\n", v.len(), v)
+        );
+    }
+
+    // 4. Hot-Key Coherent Shadow Cache coherence check across SET / INCR / DEL.
+    assert_eq!(resp_cmd(&mut c, &["SET", "{hot}:cached", "100"]), "+OK\r\n");
+    // Hammer GET from multiple connections to trigger shadow-cache promotion.
+    let mut conns: Vec<_> = (0..8).map(|_| connect_busy(port, 5)).collect();
+    for _ in 0..200 {
+        for conn in &mut conns {
+            assert_eq!(resp_cmd(conn, &["GET", "{hot}:cached"]), "$3\r\n100\r\n");
+        }
+    }
+    // Mutate via SET -> every connection must observe the fresh value immediately.
+    assert_eq!(resp_cmd(&mut c, &["SET", "{hot}:cached", "200"]), "+OK\r\n");
+    for conn in &mut conns {
+        assert_eq!(resp_cmd(conn, &["GET", "{hot}:cached"]), "$3\r\n200\r\n");
+    }
+    // Mutate via INCR -> must invalidate shadow cache.
+    assert_eq!(resp_cmd(&mut c, &["INCR", "{hot}:cached"]), ":201\r\n");
+    for conn in &mut conns {
+        assert_eq!(resp_cmd(conn, &["GET", "{hot}:cached"]), "$3\r\n201\r\n");
+    }
+    // Mutate via DEL -> must return nil everywhere.
+    assert_eq!(resp_cmd(&mut c, &["DEL", "{hot}:cached"]), ":1\r\n");
+    for conn in &mut conns {
+        assert_eq!(resp_cmd(conn, &["GET", "{hot}:cached"]), "$-1\r\n");
+    }
+
+    drop(conns);
+    drop(c);
+    shutdown_and_wait(port, &mut srv.0);
+}

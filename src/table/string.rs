@@ -14,12 +14,15 @@ impl RudisTable {
         if let Some((idx, entry)) = self.table.find_entry(key, h) {
             if self.num_expires > 0
                 && let Some(expire_at) = entry.expire_at()
-                && !crate::connection::access_expired_allowed()
-                && crate::clock::now() >= expire_at
             {
-                self.expire_slot(idx);
-                crate::server_stats::note_key_lookup(false);
-                return Ok(None);
+                if !crate::connection::access_expired_allowed() && crate::clock::now() >= expire_at
+                {
+                    self.expire_slot(idx);
+                    crate::server_stats::note_key_lookup(false);
+                    return Ok(None);
+                }
+                // Never shadow-cache a key with a TTL (avoids serving past lazy expiry).
+                crate::hot_cache::invalidate_hash(h);
             }
             crate::server_stats::note_key_lookup(true);
             let entry = if entry.val.string_needs_share() {
@@ -71,12 +74,15 @@ impl RudisTable {
         if let Some((idx, entry)) = self.table.find_entry(key, h) {
             if self.num_expires > 0
                 && let Some(expire_at) = entry.expire_at()
-                && !crate::connection::access_expired_allowed()
-                && crate::clock::now() >= expire_at
             {
-                self.expire_slot(idx);
-                crate::server_stats::note_key_lookup(false);
-                return Ok(None);
+                if !crate::connection::access_expired_allowed() && crate::clock::now() >= expire_at
+                {
+                    self.expire_slot(idx);
+                    crate::server_stats::note_key_lookup(false);
+                    return Ok(None);
+                }
+                // Never shadow-cache a key with a TTL (avoids serving past lazy expiry).
+                crate::hot_cache::invalidate_hash(h);
             }
             crate::server_stats::note_key_lookup(true);
             let entry = if entry.val.string_needs_share() {
@@ -210,6 +216,7 @@ impl RudisTable {
         _key_bytes: Option<&Bytes>, // unused: keys are copied into a CompactKey
         delta: i64,
     ) -> Result<i64, &'static str> {
+        crate::hot_cache::invalidate_hash(h);
         if let Some((idx, entry)) = self.table.find_entry_mut(key, h) {
             if self.num_expires > 0
                 && let Some(expire_at) = entry.expire_at()
@@ -354,6 +361,7 @@ impl RudisTable {
 
     pub fn append(&mut self, key: Bytes, val_to_append: &[u8]) -> Result<usize, &'static str> {
         let h = hash_key(&key);
+        crate::hot_cache::invalidate_hash(h);
         if let Some(idx) = self.table.find(&key, h) {
             if self.check_expired_slot(idx) {
                 let new_val = Bytes::copy_from_slice(val_to_append);
@@ -467,6 +475,7 @@ impl RudisTable {
         const TOO_BIG: &str = "ERR string exceeds maximum allowed size (512MB)";
         let too_big = offset.saturating_add(value.len()) > 536870912;
         let h = hash_key(&key);
+        crate::hot_cache::invalidate_hash(h);
         let (existing, _) = self.table.find_or_prepare_insert(&key, h);
         if let Some(idx) = existing
             && !self.check_expired_slot(idx)
@@ -518,6 +527,7 @@ impl RudisTable {
 
     pub fn incrbyfloat(&mut self, key: Bytes, delta: f64) -> Result<f64, &'static str> {
         let h = hash_key(&key);
+        crate::hot_cache::invalidate_hash(h);
         let (existing, _) = self.table.find_or_prepare_insert(&key, h);
         if let Some(idx) = existing
             && !self.check_expired_slot(idx)
@@ -573,6 +583,7 @@ impl RudisTable {
         let now_instant = crate::clock::now();
 
         let h = hash_key(&key);
+        crate::hot_cache::invalidate_hash(h);
         let (existing, _) = self.table.find_or_prepare_insert(&key, h);
 
         let (key_exists, prior_expire_at, existing_slot) = if let Some(idx) = existing {

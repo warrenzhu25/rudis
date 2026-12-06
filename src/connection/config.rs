@@ -423,6 +423,9 @@ pub fn apply_config_value(
         "hot-slot-rebalance" => {
             crate::router::set_hot_slot_rebalance(parse_config_bool(name, val_str)?);
         }
+        "hot-key-cache" => {
+            crate::hot_cache::set_enabled(parse_config_bool(name, val_str)?);
+        }
         "cluster-require-full-coverage" => {
             crate::cluster::get_cluster_hub(base_port)
                 .require_full_coverage
@@ -650,6 +653,14 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
     (
         "hot-slot-rebalance",
         get_with!(|_r| if crate::router::hot_slot_rebalance_enabled() {
+            "yes".to_string()
+        } else {
+            "no".to_string()
+        }),
+    ),
+    (
+        "hot-key-cache",
+        get_with!(|_r| if crate::hot_cache::enabled() {
             "yes".to_string()
         } else {
             "no".to_string()

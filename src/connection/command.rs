@@ -418,7 +418,19 @@ pub(super) async fn execute_command_inner(
 
     match cmd {
         Command::Get(key) => {
-            let target = router.target_shard(&key);
+            let (target, key_hash) = router.target_shard_and_hash(&key);
+            if target != router.shard_id
+                && let Some(cached) = crate::hot_cache::lookup_resp(
+                    router.base_port,
+                    CURRENT_DB.get(),
+                    key.as_ref(),
+                    key_hash,
+                )
+            {
+                record_client_read(router.port, client_id, key.as_ref());
+                out.extend_from_slice(&cached);
+                return false;
+            }
             let val = if target == router.shard_id {
                 router.get_local_checked(&key).await
             } else {

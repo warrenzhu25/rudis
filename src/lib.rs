@@ -30,6 +30,7 @@ pub mod digest;
 pub mod errors;
 pub mod geo;
 pub mod hll;
+pub mod hot_cache;
 pub mod hotkeys;
 pub mod json;
 pub mod log;

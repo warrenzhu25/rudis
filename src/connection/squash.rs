@@ -370,6 +370,9 @@ pub(crate) async fn execute_commands_squashed_inner(
     let mut inflight_msets: Vec<(usize, crate::router::MsetInFlight)> = Vec::new();
     let mut local_cold_gets: smallvec::SmallVec<[(usize, bytes::Bytes); 8]> =
         smallvec::SmallVec::new();
+    let mut pending_promotes: smallvec::SmallVec<[(usize, bytes::Bytes, u64, u64); 2]> =
+        smallvec::SmallVec::new();
+    let mut has_remote_write = false;
 
     // Shards with queued remote commands in the current flush window, and
     // union of all shards flushed during this pipeline (for slowlog harvest).
@@ -1071,6 +1074,23 @@ pub(crate) async fn execute_commands_squashed_inner(
                     }
                 }
             } else {
+                if !has_remote_write && let Command::Get(ref key) = cmd {
+                    if let Some(cached) = crate::hot_cache::lookup_resp(
+                        router.base_port,
+                        CURRENT_DB.get(),
+                        key.as_ref(),
+                        key_hash,
+                    ) {
+                        responses[idx] = CompactResp::RawBytes(cached);
+                        continue;
+                    }
+                    if crate::hot_cache::sample_remote_get(key_hash) {
+                        let epoch = crate::hot_cache::begin_promote(key_hash);
+                        pending_promotes.push((idx, key.clone(), key_hash, epoch));
+                    }
+                } else if cmd.is_write_command() {
+                    has_remote_write = true;
+                }
                 remote_batches[target].push((idx, key_hash, cmd));
                 remote_targets.insert(target);
             }
@@ -1423,6 +1443,22 @@ pub(crate) async fn execute_commands_squashed_inner(
                 if slot < n {
                     log_batched_slow(&cmd, micros, client_id, client_registry);
                 }
+            }
+        }
+    }
+
+    if !pending_promotes.is_empty() {
+        let cur_db = CURRENT_DB.get();
+        for (slot_idx, key, key_hash, before_gen) in pending_promotes.drain(..) {
+            if let Some(resp) = responses.get(slot_idx) {
+                crate::hot_cache::finish_promote(
+                    router.base_port,
+                    cur_db,
+                    key,
+                    key_hash,
+                    resp,
+                    before_gen,
+                );
             }
         }
     }
