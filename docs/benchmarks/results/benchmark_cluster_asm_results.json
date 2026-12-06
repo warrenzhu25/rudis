@@ -1,0 +1,44 @@
+{
+  "cluster": "3M+3R (6 nodes x 1 thread on dedicated cores [8-19])",
+  "dataset_keys": 100000,
+  "value_bytes": 1024,
+  "preload_s": 0.488,
+  "migrated_slots": "0-2999 (3,000 slots)",
+  "migrated_keys": 18297,
+  "steady_state_memtier_p16": {
+    "ops_sec": 1061573.9,
+    "p50_ms": 0.919,
+    "p99_ms": 2.287,
+    "p999_ms": 5.471
+  },
+  "steady_state_p1": {
+    "duration_s": 5.018,
+    "ops_sec": 14808.4,
+    "total_ops": 74315,
+    "errors": 0,
+    "moved_redirects": 0,
+    "p50_ms": 0.691,
+    "p99_ms": 2.552,
+    "p999_ms": 5.625,
+    "max_ms": 15.361
+  },
+  "live_asm": {
+    "state": "completed",
+    "duration_s": 0.345,
+    "keys_per_sec": 52998.7,
+    "mb_per_sec": 51.76,
+    "throughput_retention_pct": 79.5,
+    "client_load": {
+      "duration_s": 1.351,
+      "ops_sec": 11774.1,
+      "total_ops": 15905,
+      "errors": 0,
+      "moved_redirects": 1098,
+      "p50_ms": 0.743,
+      "p99_ms": 4.836,
+      "p999_ms": 23.75,
+      "max_ms": 29.919
+    },
+    "missing_keys_after_cutover": 0
+  }
+}
