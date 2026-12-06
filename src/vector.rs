@@ -2879,10 +2879,13 @@ impl FilterVal {
     }
 }
 
+const MAX_FILTER_DEPTH: usize = 64;
+
 struct FilterParser<'a> {
     src: &'a [u8],
     pos: usize,
     root: Option<&'a serde_json::Value>,
+    depth: usize,
 }
 
 impl<'a> FilterParser<'a> {
@@ -2891,7 +2894,17 @@ impl<'a> FilterParser<'a> {
             src: expr.as_bytes(),
             pos: 0,
             root,
+            depth: 0,
         }
+    }
+
+    #[inline]
+    fn enter_depth(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_FILTER_DEPTH {
+            return Err("filter expression nesting depth limit exceeded".to_string());
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     fn skip_ws(&mut self) {
@@ -2931,12 +2944,17 @@ impl<'a> FilterParser<'a> {
     }
 
     fn parse_or(&mut self) -> Result<FilterVal, String> {
-        let mut left = self.parse_and()?;
-        while self.eat_op(b"||") || self.eat_kw("or") {
-            let right = self.parse_and()?;
-            left = FilterVal::Bool(left.is_truthy() || right.is_truthy());
-        }
-        Ok(left)
+        self.enter_depth()?;
+        let res = (|| {
+            let mut left = self.parse_and()?;
+            while self.eat_op(b"||") || self.eat_kw("or") {
+                let right = self.parse_and()?;
+                left = FilterVal::Bool(left.is_truthy() || right.is_truthy());
+            }
+            Ok(left)
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_and(&mut self) -> Result<FilterVal, String> {
@@ -2956,7 +2974,10 @@ impl<'a> FilterParser<'a> {
             if self.src.get(self.pos) == Some(&b'!') {
                 self.pos += 1;
             }
-            let v = self.parse_not()?;
+            self.enter_depth()?;
+            let res = self.parse_not();
+            self.depth -= 1;
+            let v = res?;
             return Ok(FilterVal::Bool(!v.is_truthy()));
         }
         self.parse_cmp()
@@ -3068,14 +3089,20 @@ impl<'a> FilterParser<'a> {
 
     fn parse_unary(&mut self) -> Result<FilterVal, String> {
         if self.eat_op(b"-") {
-            let v = self.parse_unary()?;
+            self.enter_depth()?;
+            let res = self.parse_unary();
+            self.depth -= 1;
+            let v = res?;
             return Ok(v
                 .as_f64()
                 .map(|n| FilterVal::Num(-n))
                 .unwrap_or(FilterVal::Null));
         }
         if self.eat_op(b"+") {
-            let v = self.parse_unary()?;
+            self.enter_depth()?;
+            let res = self.parse_unary();
+            self.depth -= 1;
+            let v = res?;
             return Ok(v.as_f64().map(FilterVal::Num).unwrap_or(FilterVal::Null));
         }
         self.parse_primary()
@@ -4135,5 +4162,21 @@ mod tests {
             2
         );
         assert_eq!(h.search_ext(&[1.0, 0.0], usize::MAX, None, false).len(), 2);
+    }
+
+    #[test]
+    fn test_vset_filter_deep_nesting_does_not_overflow_stack() {
+        let json = Some(r#"{"a":1}"#);
+        let deep_parens = format!("{}1{}", "(".repeat(10_000), ")".repeat(10_000));
+        assert!(eval_vset_filter(&deep_parens, json).is_err());
+
+        let deep_not = format!("{}true", "!".repeat(10_000));
+        assert!(eval_vset_filter(&deep_not, json).is_err());
+
+        let deep_minus = format!("{}1", "-".repeat(10_000));
+        assert!(eval_vset_filter(&deep_minus, json).is_err());
+
+        let deep_brackets = format!("{}1{}", "[".repeat(10_000), "]".repeat(10_000));
+        assert!(eval_vset_filter(&deep_brackets, json).is_err());
     }
 }

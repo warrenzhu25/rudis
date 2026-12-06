@@ -1898,7 +1898,17 @@ fn parse_vector_range_clause(field: &str, inside_brackets: &str, trailer: &str) 
     }
 }
 
+const MAX_QUERY_DEPTH: usize = 64;
+const MAX_EXPR_DEPTH: usize = 64;
+
 pub fn parse_query(q: &str) -> QueryAst {
+    parse_query_depth(q, 0)
+}
+
+fn parse_query_depth(q: &str, depth: usize) -> QueryAst {
+    if depth >= MAX_QUERY_DEPTH {
+        return QueryAst::MatchAll;
+    }
     let q = strip_outer_parens(q);
     if q == "*" || q.is_empty() {
         return QueryAst::MatchAll;
@@ -1910,7 +1920,7 @@ pub fn parse_query(q: &str) -> QueryAst {
         let base_ast = if base == "*" || base.is_empty() {
             QueryAst::MatchAll
         } else {
-            parse_query(base)
+            parse_query_depth(base, depth + 1)
         };
 
         if let Some((args_part, trailer)) = knn_part.split_once(']') {
@@ -1926,7 +1936,7 @@ pub fn parse_query(q: &str) -> QueryAst {
     while i < words.len() {
         let w = words[i];
         if w.starts_with('-') && w.len() > 1 {
-            let inner = parse_query(&w[1..]);
+            let inner = parse_query_depth(&w[1..], depth + 1);
             terms.push(QueryAst::Not(Box::new(inner)));
         } else if w.starts_with('@') && w.contains(':') {
             let (field, rest) = w[1..].split_once(':').unwrap();
@@ -2005,7 +2015,7 @@ pub fn parse_query(q: &str) -> QueryAst {
                     tags,
                 });
             } else {
-                let inner = parse_query(rest);
+                let inner = parse_query_depth(rest, depth + 1);
                 terms.push(QueryAst::FieldScope {
                     field: field.to_string(),
                     inner: Box::new(inner),
@@ -2021,7 +2031,7 @@ pub fn parse_query(q: &str) -> QueryAst {
                 } else {
                     QueryAst::And(std::mem::take(&mut terms))
                 };
-                let right = parse_query(&words[i + 1..].join(" "));
+                let right = parse_query_depth(&words[i + 1..].join(" "), depth + 1);
                 return QueryAst::Or(vec![left, right]);
             }
         } else if w.ends_with('*') && w.len() > 1 {
@@ -3092,7 +3102,7 @@ pub fn set_row_field(row: &mut Vec<(String, String)>, name: String, val: String)
 pub fn evaluate_expr(expr: &str, row: &[(String, String)]) -> Result<f64, String> {
     let tokens = tokenize_expr(expr);
     let mut pos = 0;
-    let res = parse_expr_addition(&tokens, &mut pos, row)?;
+    let res = parse_expr_addition(&tokens, &mut pos, row, 0)?;
     Ok(res)
 }
 
@@ -3187,18 +3197,22 @@ fn parse_expr_addition(
     tokens: &[ExprToken],
     pos: &mut usize,
     row: &[(String, String)],
+    depth: usize,
 ) -> Result<f64, String> {
-    let mut left = parse_expr_multiplication(tokens, pos, row)?;
+    if depth >= MAX_EXPR_DEPTH {
+        return Err("Expression nesting depth limit exceeded".to_string());
+    }
+    let mut left = parse_expr_multiplication(tokens, pos, row, depth + 1)?;
     while *pos < tokens.len() {
         match tokens[*pos] {
             ExprToken::Plus => {
                 *pos += 1;
-                let right = parse_expr_multiplication(tokens, pos, row)?;
+                let right = parse_expr_multiplication(tokens, pos, row, depth + 1)?;
                 left += right;
             }
             ExprToken::Minus => {
                 *pos += 1;
-                let right = parse_expr_multiplication(tokens, pos, row)?;
+                let right = parse_expr_multiplication(tokens, pos, row, depth + 1)?;
                 left -= right;
             }
             _ => break,
@@ -3211,18 +3225,22 @@ fn parse_expr_multiplication(
     tokens: &[ExprToken],
     pos: &mut usize,
     row: &[(String, String)],
+    depth: usize,
 ) -> Result<f64, String> {
-    let mut left = parse_expr_primary(tokens, pos, row)?;
+    if depth >= MAX_EXPR_DEPTH {
+        return Err("Expression nesting depth limit exceeded".to_string());
+    }
+    let mut left = parse_expr_primary(tokens, pos, row, depth + 1)?;
     while *pos < tokens.len() {
         match tokens[*pos] {
             ExprToken::Star => {
                 *pos += 1;
-                let right = parse_expr_primary(tokens, pos, row)?;
+                let right = parse_expr_primary(tokens, pos, row, depth + 1)?;
                 left *= right;
             }
             ExprToken::Slash => {
                 *pos += 1;
-                let right = parse_expr_primary(tokens, pos, row)?;
+                let right = parse_expr_primary(tokens, pos, row, depth + 1)?;
                 if right != 0.0 {
                     left /= right;
                 } else {
@@ -3239,7 +3257,11 @@ fn parse_expr_primary(
     tokens: &[ExprToken],
     pos: &mut usize,
     row: &[(String, String)],
+    depth: usize,
 ) -> Result<f64, String> {
+    if depth >= MAX_EXPR_DEPTH {
+        return Err("Expression nesting depth limit exceeded".to_string());
+    }
     if *pos >= tokens.len() {
         return Err("Unexpected end of expression".to_string());
     }
@@ -3258,12 +3280,12 @@ fn parse_expr_primary(
         }
         ExprToken::Minus => {
             *pos += 1;
-            let val = parse_expr_primary(tokens, pos, row)?;
+            let val = parse_expr_primary(tokens, pos, row, depth + 1)?;
             Ok(-val)
         }
         ExprToken::LParen => {
             *pos += 1;
-            let val = parse_expr_addition(tokens, pos, row)?;
+            let val = parse_expr_addition(tokens, pos, row, depth + 1)?;
             if *pos < tokens.len() && tokens[*pos] == ExprToken::RParen {
                 *pos += 1;
             }
@@ -4599,5 +4621,23 @@ mod tests {
         assert!(tree.range(f64::NAN, 0.0).is_empty());
         assert!(tree.range(0.0, f64::NAN).is_empty());
         assert_eq!(tree.range(f64::NEG_INFINITY, f64::INFINITY), vec![1]);
+    }
+
+    #[test]
+    fn test_search_parsers_reject_deep_nesting_without_stack_overflow() {
+        let deep_dashes = format!("{}rust", "-".repeat(10_000));
+        let _ = parse_query(&deep_dashes);
+
+        let deep_or = "a | ".repeat(5_000) + "b";
+        let _ = parse_query(&deep_or);
+
+        let deep_field = "@f:".repeat(5_000) + "val";
+        let _ = parse_query(&deep_field);
+
+        let deep_expr_parens = format!("{}1{}", "(".repeat(10_000), ")".repeat(10_000));
+        assert!(evaluate_expr(&deep_expr_parens, &[]).is_err());
+
+        let deep_expr_minus = format!("{}1", "-".repeat(10_000));
+        assert!(evaluate_expr(&deep_expr_minus, &[]).is_err());
     }
 }
