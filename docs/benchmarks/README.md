@@ -30,6 +30,8 @@ provenance note before quoting a figure from it.
 | **[`subsystems.md`](subsystems.md)** | Full subsystem coverage (8 cores): Lua (`EVAL`/`EVALSHA`/`FCALL`), Streams (`XADD`/`XREAD`), JSON, Probabilistic (`PFADD`/`PFCOUNT`/`BF`/`CMS`/`TOPK`), `BLPOP`, and ACL/TLS 1.3 overhead. | Beats Valkey & Dragonfly on Lua (332K–342K/s), Streams (4.4–4.7× Valkey), JSON (1.67–1.91M/s), and HLL (2.2–4.8×); `BF`/`CMS`/`TOPK` 2.2–2.5M/s; ~0% ACL/TLS 1.3 overhead. |
 | **[`aof_persistence.md`](aof_persistence.md)** | AOF `everysec`, active `BGREWRITEAOF`, and cold AOF replay (500K × 1 KB, 8 cores, real NVMe): Rudis vs. Valkey 8.1.9. | **2.21×** steady AOF throughput (520K vs. 235K/s), **2.92×** active rewrite throughput (84.4% retention), **2.7×** smaller PSS spike (+39.9 vs. +108 MB), and **14.2×** faster cold AOF replay (0.54 s vs. 7.63 s). |
 | **[`search_hnsw.md`](search_hnsw.md)** | End-to-end RediSearch & HNSW benchmark (20K × 128D clustered vectors, 8 cores): Rudis vs. Dragonfly v1.39. | After 6 `perf`-driven waves + lock-free per-shard indexing: leads Dragonfly on **all 4 query workloads** and **total RAM** — **24,116 QPS** BM25 (+41.5%), **20,304 QPS** KNN-10 (+13.2%, **99.2% vs. 73.5% Recall@10**), **16,353 QPS** `Text+KNN` (+13.7%), **10,462 QPS** `TAG+KNN` (1.92×); ingestion **23,577 docs/s** (22.2× vs. baseline) and **90.7 MB PSS** (13.0 MB less RAM than Dragonfly's 103.7 MB). |
+| **[`vector_sets.md`](vector_sets.md)** | Redis 8 native Vector Set (`VADD` / `VSIM`) across `NOQUANT`, `Q8`, `BIN`, `FILTER`, and 8-key sharded scaling (8 cores). | After quantization & filter optimizations: **14,370 vec/s** 8-key `Q8` ingest (**3.03×**, −15.6% PSS), **7,281 vec/s** `BIN` ingest (**5.85×**), **13,062–14,183 QPS** `VSIM` (<1 ms p50; **94.5%** `Q8` / **100.0%** `NOQUANT` Recall@10), and **2.32×–2.73×** faster `FILTER`. |
+| **[`cluster_asm.md`](cluster_asm.md)** | Real 6-node **3M+3R** Cluster throughput & live **Atomic Slot Migration** (`CLUSTER MIGRATION IMPORT`) under continuous load. | **1,061,574 ops/sec** steady-state 3M+3R cluster throughput (P16, 1 KB, p99 2.29 ms); migrates **3,000 slots / 18,297 keys** live in **0.345 s** (53K keys/s, 51.8 MB/s) with **79.5%** retention, **0.743 ms p50**, **29.92 ms max** cutover pause, and **0 errors / 0 lost keys**. |
 
 ### Reading order
 
@@ -59,6 +61,8 @@ individual report when the two disagree.
 | `subsystems.md` (`benchmark_subsystems_results.json`) | |
 | `aof_persistence.md` (`benchmark_aof_results.json`) | |
 | `search_hnsw.md` (`benchmark_search_hnsw_results.json`) | |
+| `vector_sets.md` (`benchmark_vset_results.json`) | |
+| `cluster_asm.md` (`benchmark_cluster_asm_results.json`) | |
 | | `baseline.md`, `write_batching.md`, `squashed_scaling.md`, `pipeline_squashing.md` (console output transcribed directly into the report; no JSON artifact) |
 | | `production_benchmark_validation.md` (raw `memtier_benchmark` console output is reproduced verbatim in the report itself, but no separate result file exists) |
 | | `scaling_and_profiling_report.md` (`scripts/profile_and_benchmark.py` writes this Markdown file directly; there is no intermediate JSON to diff against) |
