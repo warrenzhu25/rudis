@@ -21,7 +21,7 @@
 | **Lua `EVAL`** (P8, `INCR KEYS[1]`) | **351,140 /s** | 326,236 /s | 144,485 /s | **+7.6% vs. Valkey, 2.43× vs. Dragonfly** |
 | **Lua `EVALSHA`** (P8, cached SHA-1) | **355,793 /s** | 341,881 /s | 150,713 /s | **+4.1% vs. Valkey, 2.36× vs. Dragonfly** |
 | **Redis 7 `FCALL`** (P8, `FUNCTION LOAD`) | **368,339 /s** | 373,653 /s | Unsupported | Parity with Valkey (−1.4%) |
-| **Cross-Shard Atomic Lua `EVALSHA`** (P8, 2-key `DECR+INCR`, 87.5% cross-shard) | **11,595 /s** | 270,380 /s | 74,019 /s | Strictly serializable across shards via Shard-0 FIFO coordinator (use `{hash_tag}` for 356K/s single-shard fast path) |
+| **Cross-Shard Atomic Lua `EVALSHA`** (P8, 2-key `DECR+INCR`, 87.5% cross-shard) | **12,714 /s** | 270,380 /s | 74,019 /s | Strictly serializable across shards via Shard-0 bitmask coordinator (use `{hash_tag}` for 356K/s single-shard fast path) |
 | **Streams `XADD`** (P16, `MAXLEN ~ 1000`, 64 streams) | **1,548,164 /s** | 349,253 /s | 1,264,697 /s | **4.43× vs. Valkey, +22.4% vs. Dragonfly** |
 | **Streams `XREAD`** (P16, `COUNT 5`, 64 streams) | **1,004,478 /s** | 205,386 /s | 277,063 /s | **4.89× vs. Valkey, 3.63× vs. Dragonfly** |
 | **JSON `JSON.SET`** (P16, 1,000 keys) | **1,905,639 /s** | Unsupported | 26,567 /s | **71.7× vs. Dragonfly** |

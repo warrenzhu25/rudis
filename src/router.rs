@@ -10,20 +10,37 @@ use std::time::Duration;
 use crate::resp::Command;
 use crate::shard::{ScriptRemoteOp, ShardDb, ShardMessage};
 
-// Thread-local FIFO gate on Shard 0 (the sole coordinator for cross-shard Lua scripts).
-// Because every cross-shard script routes to Shard 0, all waiters live on Shard 0's own
-// Monoio thread — zero cross-thread flume multi-waiter contention and zero possibility of
-// lock-order cycles (Shard 0 is the only shard that ever sends `ShardMessage::ScriptLock`).
+// Thread-local per-shard bitmask gate on Shard 0 (the sole coordinator for cross-shard Lua).
+// Disjoint shard sets (e.g. {1,3} and {2,5}) acquire locks and overlap their remote
+// ScriptLock handshakes in parallel, while overlapping shard sets queue in FIFO order.
+// All waiters live on Shard 0's own Monoio thread — zero cross-thread flume contention
+// and mathematically deadlock-free (only Shard 0 ever sends `ShardMessage::ScriptLock`).
 thread_local! {
-    static XSHARD_SCRIPT_HELD: Cell<bool> = const { Cell::new(false) };
-    static XSHARD_SCRIPT_WAITERS: RefCell<std::collections::VecDeque<flume::Sender<()>>> =
+    static XSHARD_LOCKED_MASK: Cell<u64> = const { Cell::new(0) };
+    static XSHARD_SCRIPT_WAITERS: RefCell<std::collections::VecDeque<(u64, flume::Sender<()>)>> =
         const { RefCell::new(std::collections::VecDeque::new()) };
+}
+
+#[inline]
+fn shards_bitmask(shards: &[usize]) -> u64 {
+    let mut mask = 0u64;
+    for &s in shards {
+        if s < 64 {
+            mask |= 1u64 << s;
+        } else {
+            // Fallback for >64 shards: serialize via all-bits mask.
+            return u64::MAX;
+        }
+    }
+    mask
 }
 
 /// RAII guard holding exclusive script locks on remote shards for an atomic
 /// cross-shard Lua execution (`EVAL`/`EVALSHA`/`FCALL` in standalone mode).
-/// Dropping the guard unlocks every remote shard and wakes the next local waiter on Shard 0.
+/// Dropping the guard unlocks every remote shard and wakes any queued Shard-0 waiters
+/// whose shard masks no longer conflict.
 pub struct CrossShardScriptGuard {
+    mask: u64,
     pub remotes: std::collections::HashMap<usize, flume::Sender<ScriptRemoteOp>>,
 }
 
@@ -34,12 +51,22 @@ impl Drop for CrossShardScriptGuard {
             let _ = tx.send(ScriptRemoteOp::Release);
         }
         self.remotes.clear();
-        let next = XSHARD_SCRIPT_WAITERS.with(|w| w.borrow_mut().pop_front());
-        if let Some(tx) = next {
-            let _ = tx.send(());
-        } else {
-            XSHARD_SCRIPT_HELD.set(false);
-        }
+        let mut locked = XSHARD_LOCKED_MASK.get() & !self.mask;
+        // Wake all queued waiters (in FIFO order) whose shard mask is now disjoint.
+        XSHARD_SCRIPT_WAITERS.with(|w| {
+            let mut q = w.borrow_mut();
+            let mut remaining = std::collections::VecDeque::with_capacity(q.len());
+            while let Some((wmask, tx)) = q.pop_front() {
+                if (locked & wmask) == 0 {
+                    locked |= wmask;
+                    let _ = tx.send(());
+                } else {
+                    remaining.push_back((wmask, tx));
+                }
+            }
+            *q = remaining;
+        });
+        XSHARD_LOCKED_MASK.set(locked);
     }
 }
 
@@ -3694,12 +3721,14 @@ impl Router {
     /// Acquires exclusive locks on every remote shard in `remote_shards` (sorted ascending)
     /// for an atomic cross-shard Lua script running on coordinator Shard 0.
     pub async fn lock_shards_for_script(&self, remote_shards: &[usize]) -> CrossShardScriptGuard {
-        let wait_rx = if XSHARD_SCRIPT_HELD.get() {
+        let mask = shards_bitmask(remote_shards);
+        let locked = XSHARD_LOCKED_MASK.get();
+        let wait_rx = if (locked & mask) != 0 {
             let (tx, rx) = flume::bounded(1);
-            XSHARD_SCRIPT_WAITERS.with(|w| w.borrow_mut().push_back(tx));
+            XSHARD_SCRIPT_WAITERS.with(|w| w.borrow_mut().push_back((mask, tx)));
             Some(rx)
         } else {
-            XSHARD_SCRIPT_HELD.set(true);
+            XSHARD_LOCKED_MASK.set(locked | mask);
             None
         };
         if let Some(rx) = wait_rx {
@@ -3722,11 +3751,26 @@ impl Router {
             }
         }
         for (target, ack_rx) in acks {
-            if ack_rx.recv_async().await.is_err() {
+            let mut got = false;
+            for _ in 0..64 {
+                match ack_rx.try_recv() {
+                    Ok(()) => {
+                        got = true;
+                        break;
+                    }
+                    Err(flume::TryRecvError::Disconnected) => {
+                        remotes.remove(&target);
+                        got = true;
+                        break;
+                    }
+                    Err(flume::TryRecvError::Empty) => std::hint::spin_loop(),
+                }
+            }
+            if !got && ack_rx.recv_async().await.is_err() {
                 remotes.remove(&target);
             }
         }
-        CrossShardScriptGuard { remotes }
+        CrossShardScriptGuard { mask, remotes }
     }
 
     pub async fn execute_remote(&self, target: usize, cmd: Command) -> Vec<u8> {

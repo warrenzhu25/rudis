@@ -398,13 +398,29 @@ fn exec_on_locked_remote(
         auth_user: crate::connection::CURRENT_AUTH_USER.with(|u| u.borrow().clone()),
         reply_tx,
     };
-    if tx.send(op).is_ok()
-        && let Ok(reply) = reply_rx.recv()
-    {
-        out.extend_from_slice(&reply);
-    } else {
-        crate::connection::write_resp_err(out, "ERR cross-shard script remote shard unavailable");
+    if tx.send(op).is_ok() {
+        for _ in 0..512 {
+            match reply_rx.try_recv() {
+                Ok(reply) => {
+                    out.extend_from_slice(&reply);
+                    return;
+                }
+                Err(flume::TryRecvError::Disconnected) => {
+                    crate::connection::write_resp_err(
+                        out,
+                        "ERR cross-shard script remote shard unavailable",
+                    );
+                    return;
+                }
+                Err(flume::TryRecvError::Empty) => std::hint::spin_loop(),
+            }
+        }
+        if let Ok(reply) = reply_rx.recv() {
+            out.extend_from_slice(&reply);
+            return;
+        }
     }
+    crate::connection::write_resp_err(out, "ERR cross-shard script remote shard unavailable");
 }
 
 /// Runs one `redis.call` / `redis.pcall` command on this shard (or routes it to a

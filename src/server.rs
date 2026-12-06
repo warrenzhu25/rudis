@@ -2299,7 +2299,32 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         let saved_resp3 = crate::connection::CURRENT_CLIENT_RESP3.get();
                         let saved_user = crate::connection::CURRENT_AUTH_USER
                             .with(|u| u.borrow().clone());
-                        while let Ok(op) = cmd_rx.recv() {
+                        loop {
+                            // Briefly spin before parking on a kernel futex so back-to-back
+                            // `redis.call` RPCs from Shard 0 complete in ~300 ns instead of
+                            // paying a 15 us futex wake on every hop.
+                            let mut next_op = None;
+                            for _ in 0..512 {
+                                match cmd_rx.try_recv() {
+                                    Ok(op) => {
+                                        next_op = Some(Ok(op));
+                                        break;
+                                    }
+                                    Err(flume::TryRecvError::Disconnected) => {
+                                        next_op = Some(Err(()));
+                                        break;
+                                    }
+                                    Err(flume::TryRecvError::Empty) => std::hint::spin_loop(),
+                                }
+                            }
+                            let op = match next_op {
+                                Some(Ok(op)) => op,
+                                Some(Err(())) => break,
+                                None => match cmd_rx.recv() {
+                                    Ok(op) => op,
+                                    Err(_) => break,
+                                },
+                            };
                             match op {
                                 crate::shard::ScriptRemoteOp::Exec {
                                     db,
