@@ -8,7 +8,41 @@ use std::sync::atomic;
 use std::time::Duration;
 
 use crate::resp::Command;
-use crate::shard::{ShardDb, ShardMessage};
+use crate::shard::{ScriptRemoteOp, ShardDb, ShardMessage};
+
+static CROSS_SHARD_SCRIPT_TOKENS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<u16, (flume::Sender<()>, flume::Receiver<()>)>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+fn cross_shard_script_token(base_port: u16) -> (flume::Sender<()>, flume::Receiver<()>) {
+    let mut map = CROSS_SHARD_SCRIPT_TOKENS.lock();
+    map.entry(base_port)
+        .or_insert_with(|| {
+            let (tx, rx) = flume::bounded(1);
+            let _ = tx.send(());
+            (tx, rx)
+        })
+        .clone()
+}
+
+/// RAII guard holding exclusive script locks on remote shards for an atomic
+/// cross-shard Lua execution (`EVAL`/`EVALSHA`/`FCALL` in standalone mode).
+/// Dropping the guard unlocks every remote shard and returns the per-port token.
+pub struct CrossShardScriptGuard {
+    token_tx: flume::Sender<()>,
+    pub remotes: std::collections::HashMap<usize, flume::Sender<ScriptRemoteOp>>,
+}
+
+impl Drop for CrossShardScriptGuard {
+    fn drop(&mut self) {
+        crate::scripting::clear_cross_shard_remotes();
+        for tx in self.remotes.values() {
+            let _ = tx.send(ScriptRemoteOp::Release);
+        }
+        self.remotes.clear();
+        let _ = self.token_tx.send(());
+    }
+}
 
 /// Extracts the hash tag from a key if present (e.g. "{user:1}:profile" -> "user:1").
 #[inline]
@@ -3656,6 +3690,31 @@ impl Router {
         rx.recv_async()
             .await
             .unwrap_or_else(|_| errors::SHARD_ROUTING_REPLY.to_vec())
+    }
+
+    /// Acquires exclusive locks on every remote shard in `remote_shards` (sorted ascending)
+    /// for an atomic cross-shard Lua script. A per-port 1-slot async token serializes
+    /// concurrent cross-shard scripts so lock-order cycles are mathematically impossible,
+    /// while single-shard scripts and non-participating shards run without any overhead.
+    pub async fn lock_shards_for_script(&self, remote_shards: &[usize]) -> CrossShardScriptGuard {
+        let (token_tx, token_rx) = cross_shard_script_token(self.base_port);
+        let _ = token_rx.recv_async().await;
+        let mut remotes = std::collections::HashMap::with_capacity(remote_shards.len());
+        for &target in remote_shards {
+            if target == self.shard_id || remotes.contains_key(&target) {
+                continue;
+            }
+            let (cmd_tx, cmd_rx) = flume::bounded(4);
+            let (ack_tx, ack_rx) = flume::bounded(1);
+            if self.senders[target]
+                .send(ShardMessage::ScriptLock { cmd_rx, ack_tx })
+                .is_ok()
+                && ack_rx.recv_async().await.is_ok()
+            {
+                remotes.insert(target, cmd_tx);
+            }
+        }
+        CrossShardScriptGuard { token_tx, remotes }
     }
 
     pub async fn execute_remote(&self, target: usize, cmd: Command) -> Vec<u8> {

@@ -2280,6 +2280,8 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                     ShardMessage::RunScript { db, cmd, is_resp3, client_id, responder } => {
                         let r = cross_shard_router.clone();
                         monoio::spawn(async move {
+                            crate::connection::CURRENT_ROUTER
+                                .with(|cur| *cur.borrow_mut() = Some(r.clone()));
                             crate::connection::CURRENT_DB.set(db);
                             r.local_db.borrow_mut().select_db(db);
                             crate::connection::CURRENT_CLIENT_RESP3.set(is_resp3);
@@ -2287,6 +2289,50 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                             let res = crate::scripting::run_script_command(&r, *cmd).await;
                             let _ = responder.send(res);
                         });
+                    }
+                    ShardMessage::ScriptLock { cmd_rx, ack_tx } => {
+                        // Signal that this shard is now exclusively locked for the
+                        // cross-shard Lua coordinator, then synchronously serve remote
+                        // `redis.call` commands until `Release` (or channel drop).
+                        let _ = ack_tx.send(());
+                        let saved_db = crate::connection::CURRENT_DB.get();
+                        let saved_resp3 = crate::connection::CURRENT_CLIENT_RESP3.get();
+                        let saved_user = crate::connection::CURRENT_AUTH_USER
+                            .with(|u| u.borrow().clone());
+                        while let Ok(op) = cmd_rx.recv() {
+                            match op {
+                                crate::shard::ScriptRemoteOp::Exec {
+                                    db,
+                                    cmd,
+                                    is_resp3,
+                                    auth_user,
+                                    reply_tx,
+                                } => {
+                                    crate::connection::CURRENT_DB.set(db);
+                                    crate::connection::CURRENT_CLIENT_RESP3.set(is_resp3);
+                                    crate::connection::CURRENT_AUTH_USER
+                                        .with(|u| *u.borrow_mut() = auth_user);
+                                    let mut out = Vec::new();
+                                    {
+                                        let mut db_mut = cross_shard_db.borrow_mut();
+                                        db_mut.select_db(db);
+                                        crate::connection::execute_local_command(
+                                            &cmd,
+                                            &mut db_mut,
+                                            &mut out,
+                                            cross_shard_aof.as_deref(),
+                                        );
+                                    }
+                                    let _ = reply_tx.send(out);
+                                }
+                                crate::shard::ScriptRemoteOp::Release => break,
+                            }
+                        }
+                        crate::connection::CURRENT_DB.set(saved_db);
+                        cross_shard_db.borrow_mut().select_db(saved_db);
+                        crate::connection::CURRENT_CLIENT_RESP3.set(saved_resp3);
+                        crate::connection::CURRENT_AUTH_USER
+                            .with(|u| *u.borrow_mut() = saved_user);
                     }
                     ShardMessage::RemoveClientPubSub { client_id } => {
                         cross_shard_pubsub
