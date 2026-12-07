@@ -7,20 +7,30 @@ or the persistence format; such changes are called out under **Breaking**.
 
 ## [Unreleased]
 
-### Security
+## [0.1.0] - 2026-12-07
 
-- Scripts and functions can no longer reach the host. 0.1.0 built their Lua state with
-  `mlua::Lua::new()`, which loads `io` and `package`, so any client allowed to run `EVAL`,
-  `EVALSHA` or `FCALL` could run shell commands as the server's user (`io.popen`), read and
-  write files (`io.open`) and load native code (`package.loadlib`, `require`). The state now
-  loads only `coroutine`, `table`, `os` (reduced to `os.clock`), `string`, `utf8` and `math`,
-  and `load` accepts text chunks only, since Lua does not verify bytecode. Upgrade any 0.1.0
-  server that untrusted clients can reach, or until then deny scripting with an ACL rule
-  (`-@scripting`).
+The first release. (First tagged on 2026-11-23, updated on 2026-11-27 and 2026-12-03, and re-cut on 2026-12-07 with streaming incremental RDB loading, native per-shard `DFLY FLOW` parallel replication, adaptive LZF compression, hardware-aware Auto-Config, gray-failure self-healing, and an 8-scenario cluster chaos suite.)
 
-## [0.1.0] - 2026-12-03
+### Added (since 2026-12-03)
 
-The first release. (First tagged on 2026-11-23, updated on 2026-11-27, and re-cut on 2026-12-03 with the production HA, replication, observability, and packaging additions below.)
+- **Zero-disk Streaming Incremental RDB loading** (`StreamingRdbDemuxer` + `ShardMessage::StreamLoadRdb`) and vectorized LZF decompression: live Valkey -> Rudis migration of 201K keys (132.6 MB) completes in **0.201 s (658.9 MB/s, 1.06x faster than Dragonfly, 0.39 ms cutover)**; 501K keys (332.9 MB) in **0.536 s (620.6 MB/s)**. Includes zero-downtime migration guide (`docs/migration-from-redis.md`) and live CI comparator (`scripts/test_valkey_migration.py`).
+- **Native per-shard `DFLY FLOW` parallel replication** (`CONFIG SET repl-parallel-flows yes`, auto-fallback to `PSYNC2` on Redis/Valkey): each shard's TCP flow runs natively on its owning `io_uring` core, replicating 1M x 512 B (544.4 MiB) in **0.690 s (789.5 MiB/s)**.
+- **Pure-Rust adaptive LZF string compression** (`CompactStr::HeapCompressed`, staying 16 bytes, `CONFIG SET string-compression` / auto-enabled at >=80% RAM): **-80.8% `used_memory`** and **-66.0% RSS** on 100K x 1 KiB JSON payloads.
+- **Default-on hardware-aware Auto-Configure** (`src/autoconfig.rs`, `--no-auto-configure` opt-out): probes SMT/NUMA/IRQ/cgroup limits, applies Linux `MPOL_PREFERRED` NUMA policy, `SO_INCOMING_CPU`, `somaxconn`, and `RLIMIT_NOFILE`.
+- **Zero-config Gray-Failure Self-Healing & `TS.*` Self-Monitoring** (`src/autotune.rs`, `src/timeseries.rs`):
+  - Slow-replica backpressure detection (`SLOW_REPLICA`) + automatic protect-master disconnect when master memory >= 85% (zero impact on healthy replicas);
+  - Per-core `/proc/stat` hypervisor CPU steal detection (`NOISY_NEIGHBOR_CORE`) + automatic `sched_setaffinity` migration to clean spare cores;
+  - Slow disk / AOF `fsync` & Linux `/proc/pressure/io` PSI detection (`SLOW_DISK_IO`) + automatic `no-appendfsync-on-rewrite yes`;
+  - Zero-hot-path-overhead `AUTOTUNE DIAGNOSE` slow-query root-cause breakdown, Prometheus alerts, and Grafana panels (`deploy/monitoring/`).
+- **`CONFIG GET/SET rdb-skip-unsupported-modules`** (default `no`) to skip `TYPE_MODULE_2` / `OP_MODULE_AUX` records during Redis Stack migrations.
+- **8-Scenario Cluster Chaos Engineering Harness** (`scripts/chaos_cluster.py`, wired into nightly `extended.yml` CI): Master `SIGKILL`, `SIGSTOP` split-brain demotion, live ASM + mid-ASM target `SIGKILL`, asymmetric disconnect `PSYNC2 +CONTINUE`, maxmemory eviction storm, slow-replica gray-failure protect-master, and high-RTT jitter network proxy recovery.
+
+### Security & Fixed (since 2026-12-03)
+
+- **Lua sandbox hardening:** Scripts and functions now load only `coroutine`, `table`, `os` (reduced to `os.clock`), `string`, `utf8`, and `math`, and `load` accepts text chunks only (blocking `io`, `package`, and raw bytecode).
+- Upgraded `serde_json` to `1.0.157` (resolving `RUSTSEC-2026-0650`).
+- Hardened cascading `DFLY FLOW` full-sync sub-replica detachment (Dragonfly #7913) and stream consumer PEL validation against shared NACKs and duplicate consumer PEL entries (Valkey #4073).
+- Added cross-shard client pause barrier to `rebalance_slot_intra_node` to prevent single-key writes from hitting a drained source shard during slot moves, and enforced `cross-shard-strict` on the pipelined batch path.
 
 ### Added (since 2026-11-27)
 

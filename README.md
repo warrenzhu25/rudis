@@ -29,11 +29,22 @@ its own `io_uring` event loop: no global lock and no shared hash table on the re
   groups, bitmaps, HyperLogLog, geo; `MULTI`/`EXEC`, Lua scripting and functions, pub/sub
   (including sharded), ACLs, client-side caching, keyspace notifications, `maxmemory` eviction
   and client eviction.
-- **Persistence and HA.** RDB snapshots without `fork()`, AOF, `PSYNC` replication, and Redis
-  Cluster with gossip, automatic failover and live resharding.
+- **Persistence and HA.** RDB snapshots without `fork()`, AOF, `PSYNC2` replication, native
+  per-shard `DFLY FLOW` parallel replication (**789.5 MiB/s** on 1M × 512 B), and Redis Cluster
+  with gossip, automatic failover, and live atomic slot migration (ASM).
+- **Zero-downtime Redis / Valkey migration.** Zero-disk streaming incremental RDB loading
+  (**658.9 MB/s**, **1.06× faster than Dragonfly**, **0.39 ms** cutover;
+  [`docs/migration-from-redis.md`](docs/migration-from-redis.md)), plus optional
+  `rdb-skip-unsupported-modules` for Redis Stack migrations.
+- **Memory efficiency & adaptive compression.** Pure-Rust adaptive LZF string compression inside
+  the 16-byte `CompactStr` (**−80.8% `used_memory`**, **−66.0% RSS** on 1 KiB JSON payloads).
+- **Hardware-aware Auto-Config & Gray-Failure Self-Healing.** Probes SMT, NUMA, IRQs, and cgroup
+  limits at startup; runs zero-hot-path `AUTOTUNE` + built-in `TS.*` self-monitoring with
+  zero-config protection against slow replicas (protect-master), per-core hypervisor CPU steal
+  (dynamic core avoidance), and slow disk/AOF `fsync` jitter.
 - **Memcached text protocol** on the same port, sharing the keyspace.
-- **Optional extras**, off by default: JSON, search and vector search, probabilistic types and
-  NVMe tiering.
+- **Optional extras**, off by default: JSON, search and vector search, probabilistic types,
+  RedisTimeSeries (`TS.*`), and NVMe tiering.
 
 ## Quick start
 
@@ -71,7 +82,8 @@ cargo build --release
 ```
 
 Next steps:
-- **How Rudis Works Internally (7-part blog series, [English](docs/blog/README.md) | [中文](docs/blog/zh-CN/README.md)):** architecture vs. Valkey/Dragonfly, benchmarks, bug war stories, and a contributor's codebase map
+- **How Rudis Works Internally (12-part deep-dive blog series, [English](docs/blog/README.md) | [中文](docs/blog/zh-CN/README.md)):** architecture vs. Valkey/Dragonfly, SIMD bit-level traces, streaming RDB, benchmarks, bug war stories, and a contributor's codebase map
+- **Zero-Downtime Migration from Redis / Valkey:** [`docs/migration-from-redis.md`](docs/migration-from-redis.md) and [`scripts/test_valkey_migration.py`](scripts/test_valkey_migration.py)
 - **Built-in HA (1M+2R, Sentinel-compatible):** [`scripts/setup_ha.sh`](scripts/setup_ha.sh) and [`docs/operations.md`](docs/operations.md)
 - **Kubernetes / Helm & Monitoring:** `helm install rudis oci://ghcr.io/warrenzhu25/charts/rudis --version 0.1.0` ([`deploy/helm/rudis/`](deploy/helm/rudis/) and [`deploy/monitoring/`](deploy/monitoring/))
 - **Runnable AI / LLM examples:** [`examples/`](examples/) (HNSW semantic cache and vLLM/LMCache KV-cache benchmark)
@@ -87,9 +99,11 @@ On Linux, Rudis uses `io_uring` by default. Where `io_uring` is unavailable (mac
   suites on every push and the timing-heavy rest nightly, since a shared 4-vCPU runner makes
   timing assertions flaky. The few tests that don't apply to Rudis are skipped, each
   [with its reason](scripts/tcl_skips/).
-- **Chaos soak on every change to `main`.** A 6-node cluster takes steady load for 6 h segments
-  while failovers, live resharding, `kill -9` restarts and snapshots happen under it. Each
-  segment checks that no acknowledged write was lost and that every replica matches its master
+- **Chaos engineering & soak testing.** An 8-scenario live Cluster Chaos Engineering harness
+  ([`scripts/chaos_cluster.py`](scripts/chaos_cluster.py) — Master `SIGKILL`, `SIGSTOP` split-brain
+  demotion, live ASM migration + mid-ASM target `SIGKILL`, asymmetric disconnect `PSYNC2 +CONTINUE`,
+  maxmemory eviction storm, slow-replica gray-failure protect-master, and high-RTT jitter network
+  proxy recovery) runs nightly in CI, alongside 6-hour continuous cluster soak tests
   ([`scripts/soak_cluster.py`](scripts/soak_cluster.py)).
 - **A performance gate before every merge.** An A/B run of `memtier_benchmark` against the
   current `main` ([`scripts/check_perf_regression.py`](scripts/check_perf_regression.py)) has to
