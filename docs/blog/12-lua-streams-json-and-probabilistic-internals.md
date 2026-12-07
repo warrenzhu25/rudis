@@ -107,4 +107,4 @@ Internal Replication (Rudis <-> Rudis via DFLY FLOW, `CONFIG SET repl-parallel-f
   +8% while saving **−80.8% `used_memory` / −64.4% RSS** on JSON workloads.
 - **Real measured outcome**:
   - **Valkey → Rudis live migration (`201K` keys / `132.6 MB`, 8T release)**: dropped from **`0.331 s` (400.6 MB/s)** → **`0.201 s` (658.9 MB/s, 1.06× faster than Dragonfly)** with **`0.39 ms` cutover (75× faster)** and verified reverse-replication rollback!
-  - **Rudis → Rudis full sync (`200K × 512 B` / `112.5 MiB`, 8T→8T release)**: streaming incremental `PSYNC2` jumped from `0.257 s` (436.5 MiB/s) → **`0.159 s` (707.3 MiB/s, +62%)**, and shard-to-shard direct-load `DFLY FLOW` jumped from `0.400 s` (280.7 MiB/s) → **`0.301 s` (374.2 MiB/s, +33%)**.
+  - **Rudis → Rudis full sync (`1M × 512 B` / `544.4 MiB`, 8T→8T release)**: streaming incremental `PSYNC2` dropped from `1.25 s` (436 MiB/s) → **`0.850 s` (640.7 MiB/s)**, and true 8-core native `DFLY FLOW` (each TCP flow running directly on its owning shard's `io_uring` reactor) reached **`0.690 s` (789.5 MiB/s, 1.81× faster than buffered `PSYNC2`, +23.2% over streaming `PSYNC2`)**.

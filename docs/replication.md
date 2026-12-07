@@ -49,10 +49,10 @@ On the replica side, `RdbSpool` buffers the incoming RDB either into a temp file
 
 Measured 8-thread master → 8-thread replica full-sync wall-clock times (loopback, release build):
 
-| Dataset | Master `used_memory` | `repl-diskless-load=disabled` (file spool) | `repl-diskless-load=on-empty-db` (`memfd` in-memory) |
+| Dataset | Master `used_memory` | Streaming `PSYNC2` (1 TCP) | Native 8-Core `DFLY FLOW` (8 TCP) |
 |---|---:|---:|---:|
-| 1M × 512 B | 545 MiB | 1.25 s (~436 MiB/s) | 1.25 s (~437 MiB/s, 0 disk I/O) |
-| 2M × 64 B | 230 MiB | 0.52 s (~440 MiB/s) | 0.54 s (~423 MiB/s, 0 disk I/O) |
+| 1M × 512 B | 544.4 MiB | 0.850 s (640.7 MiB/s) | **0.690 s (789.5 MiB/s, +23%)** |
+| 200K × 512 B | 113.0 MiB | 0.167 s (676.2 MiB/s) | **0.178 s (633.6 MiB/s)** |
 
 ### 2.2.1 Dual-channel full sync (`dual-channel-replication-enabled`)
 

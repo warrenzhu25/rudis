@@ -73,4 +73,4 @@ Rudis 直接把它们**原生编译进 Rust 核心引擎**：
 - **向量化 LZF 解压**：把逐字节 `Vec::push` 替换为 100% safe Rust 的 `memset`（`back == 1`）+ 单次 `memcpy`（`back >= len`）+ 指数倍增拷贝后，RDB 加载 CPU 降幅超 **3×**，自适应 LZF `GET` 读延迟开销仅 +8%（同时 JSON 场景省 **−80.8% `used_memory` / −64.4% RSS**）。
 - **端到端实测**：
   - **Valkey → Rudis 零停机迁移（201K keys / 132.6 MB，8 线程 release）**：从 **`0.331 s`（400.6 MB/s）** 提速至 **`0.201 s`（658.9 MB/s，1.06× 反超 Dragonfly）**，切主 **`0.39 ms`（快 75×）** 且通过反向复制回滚验证；
-  - **Rudis → Rudis 全量同步（200K × 512 B / 112.5 MiB，8T→8T release）**：流式增量 `PSYNC2` 从 `0.257 s`（436.5 MiB/s）跃升至 **`0.159 s`（707.3 MiB/s，+62%）**，Shard-to-Shard 原地直载 `DFLY FLOW` 从 `0.400 s`（280.7 MiB/s）提速至 **`0.301 s`（374.2 MiB/s，+33%）**。
+  - **Rudis → Rudis 全量同步（`1M × 512 B` / `544.4 MiB`，8T→8T release）**：流式增量 `PSYNC2` 从原本 `1.25 s`（436 MiB/s）提速至 **`0.850 s`（640.7 MiB/s）**，而 8 核原生 `DFLY FLOW`（每条 TCP 流直接跑在对应 shard 自己的 `io_uring` 线程）冲至 **`0.690 s`（789.5 MiB/s，比原版快 1.81×，比流式 `PSYNC2` 再快 +23.2%）**。

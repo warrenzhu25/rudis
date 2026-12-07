@@ -839,6 +839,9 @@ pub enum ShardMessage {
     AsyncLoadRdb(Box<AsyncLoad>),
     /// A replica's incremental streaming RDB load (see [`StreamLoad`]).
     StreamLoadRdb(Box<StreamLoad>),
+    /// Runs one shard's dedicated `DFLY FLOW` TCP connection, RDB load, and
+    /// steady-state write stream directly on this shard's `io_uring` thread.
+    RunDflyFlow(Box<DflyFlowJob>),
     /// Loads a migrated extended structure (see `asm::load_ext`).
     AsmLoadExt {
         records: Vec<u8>,
@@ -1105,6 +1108,23 @@ pub async fn run_stream_load(
     let swap_res = db.borrow_mut().adopt_loaded_dataset(target, shard_id, aof);
     crate::allocator::flush_thread_cache();
     let _ = done.send(swap_res);
+}
+
+/// Parameters for running a dedicated per-shard `DFLY FLOW` connection directly
+/// on the owning shard's `io_uring` thread (zero shard-0 receive bottleneck).
+pub struct DflyFlowJob {
+    pub addr: std::net::SocketAddr,
+    pub master_replid: String,
+    pub sync_id: String,
+    pub auth_cmd: Option<Vec<u8>>,
+    pub aof_dir: Option<std::path::PathBuf>,
+    pub hub: std::sync::Arc<crate::replication::ReplicationHub>,
+    pub cancel_rx: flume::Receiver<()>,
+    pub stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub loaded: flume::Sender<Result<(usize, u64), String>>,
+    pub commit: flume::Receiver<bool>,
+    pub swapped: flume::Sender<Result<(), String>>,
+    pub dropped: flume::Sender<()>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

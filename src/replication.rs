@@ -5652,6 +5652,224 @@ async fn read_exact_bytes_from_stream(
     Some(buf.split_to(n).to_vec())
 }
 
+/// Runs one shard's dedicated `DFLY FLOW` TCP connection directly on shard
+/// `shard_id`'s own `io_uring` reactor: TCP connect, RDB chunk receive,
+/// local staging load, atomic swap, and zero-hop local steady-state streaming.
+pub async fn run_shard_dfly_flow(
+    db: &std::rc::Rc<std::cell::RefCell<crate::shard::ShardDb>>,
+    aof_slot: &crate::aof::AofSlot,
+    shard_id: usize,
+    job: crate::shard::DflyFlowJob,
+) {
+    use monoio::io::{AsyncReadRent, AsyncWriteRentExt};
+    use monoio::net::TcpStream;
+
+    let crate::shard::DflyFlowJob {
+        addr,
+        master_replid,
+        sync_id,
+        auth_cmd,
+        aof_dir,
+        hub,
+        cancel_rx,
+        stop_flag,
+        loaded,
+        commit,
+        swapped,
+        dropped,
+    } = job;
+
+    let Ok(mut s) = TcpStream::connect(&addr).await else {
+        let _ = loaded.send(Err(format!("flow {shard_id}: connect failed")));
+        return;
+    };
+    let mut buf = bytes::BytesMut::with_capacity(256 * 1024);
+    let mut read_buf = vec![0u8; 256 * 1024];
+
+    if let Some(auth) = auth_cmd {
+        if s.write_all(auth).await.0.is_err() {
+            let _ = loaded.send(Err(format!("flow {shard_id}: auth write failed")));
+            return;
+        }
+        let Some(line) =
+            read_crlf_line_from_stream(&mut s, &mut buf, &mut read_buf, &cancel_rx).await
+        else {
+            let _ = loaded.send(Err(format!("flow {shard_id}: auth read failed")));
+            return;
+        };
+        if !line.starts_with(b"+OK") {
+            let _ = loaded.send(Err(format!("flow {shard_id}: auth rejected")));
+            return;
+        }
+    }
+
+    let sid_s = shard_id.to_string();
+    let flow_cmd = resp_array(&[
+        b"DFLY",
+        b"FLOW",
+        master_replid.as_bytes(),
+        sync_id.as_bytes(),
+        sid_s.as_bytes(),
+    ]);
+    if s.write_all(flow_cmd).await.0.is_err() {
+        let _ = loaded.send(Err(format!("flow {shard_id}: DFLY FLOW write failed")));
+        return;
+    }
+    let Some(ok_line) =
+        read_crlf_line_from_stream(&mut s, &mut buf, &mut read_buf, &cancel_rx).await
+    else {
+        let _ = loaded.send(Err(format!("flow {shard_id}: missing +OK FLOW")));
+        return;
+    };
+    if !ok_line.starts_with(b"+OK FLOW") {
+        let _ = loaded.send(Err(format!(
+            "flow {shard_id}: unexpected reply {}",
+            String::from_utf8_lossy(&ok_line).trim_end()
+        )));
+        return;
+    }
+    let Some(len_line) =
+        read_crlf_line_from_stream(&mut s, &mut buf, &mut read_buf, &cancel_rx).await
+    else {
+        let _ = loaded.send(Err(format!("flow {shard_id}: missing bulk len")));
+        return;
+    };
+    let Some(chunk_len) = String::from_utf8_lossy(&len_line)
+        .trim_end()
+        .strip_prefix('$')
+        .and_then(|v| v.parse::<usize>().ok())
+    else {
+        let _ = loaded.send(Err(format!("flow {shard_id}: invalid bulk len")));
+        return;
+    };
+    let Some(chunk) =
+        read_exact_bytes_from_stream(&mut s, &mut buf, &mut read_buf, chunk_len, &cancel_rx).await
+    else {
+        let _ = loaded.send(Err(format!("flow {shard_id}: truncated RDB chunk")));
+        return;
+    };
+    if read_exact_bytes_from_stream(&mut s, &mut buf, &mut read_buf, 2, &cancel_rx)
+        .await
+        .is_none()
+    {
+        let _ = loaded.send(Err(format!("flow {shard_id}: missing chunk CRLF")));
+        return;
+    }
+
+    let mut target = db.borrow().new_load_target(shard_id);
+    let load_res = if chunk.is_empty() {
+        Ok(0usize)
+    } else {
+        crate::redis_rdb::load_chunk(&chunk, &mut target).map_err(|e| e.to_string())
+    };
+    let nbytes = chunk.len();
+    drop(chunk);
+
+    match load_res {
+        Ok(keys) => {
+            target.rebuild_search_indices();
+            crate::allocator::flush_thread_cache();
+            let _ = loaded.send(Ok((nbytes, keys as u64)));
+        }
+        Err(e) => {
+            drop(target);
+            let _ = loaded.send(Err(e));
+            return;
+        }
+    }
+
+    if !commit.recv_async().await.unwrap_or(false) {
+        drop(target);
+        let _ = swapped.send(Ok(()));
+        return;
+    }
+    if crate::scripting::script_suspended() {
+        crate::scripting::wait_script_done().await;
+    }
+    let writer = aof_slot.get();
+    let aof = aof_dir.as_deref().zip(writer.as_ref());
+    let swap_res = db.borrow_mut().adopt_loaded_dataset(target, shard_id, aof);
+    crate::allocator::flush_thread_cache();
+    let swap_ok = swap_res.is_ok();
+    let _ = swapped.send(swap_res);
+    if !swap_ok {
+        return;
+    }
+
+    // Steady-state parallel streaming directly on this shard's own CPU core!
+    let mut db_idx: usize = 0;
+    let mut flow_offset: u64 = 0;
+    let mut last_ack_offset: u64 = 0;
+    let mut dummy_out = Vec::with_capacity(64);
+    loop {
+        if stop_flag.load(Ordering::Relaxed) || is_sync_cancelled(&cancel_rx) {
+            break;
+        }
+        let mut had_cmds = false;
+        while !buf.is_empty() {
+            if buf[0] == b'\n' || buf[0] == b'\r' {
+                let _ = buf.split_to(1);
+                continue;
+            }
+            let before = buf.len();
+            match crate::resp::parse_command_trusted(&mut buf) {
+                Ok(Some(cmd)) => {
+                    let consumed = before - buf.len();
+                    flow_offset += consumed as u64;
+                    had_cmds = true;
+                    match cmd {
+                        crate::resp::Command::Ping(_) | crate::resp::Command::Replconf(_) => {}
+                        crate::resp::Command::Select(d) => {
+                            db_idx = d as usize;
+                        }
+                        other => {
+                            crate::connection::CURRENT_DB.set(db_idx);
+                            let mut sdb = db.borrow_mut();
+                            sdb.select_db(db_idx);
+                            let aof_ref = aof_slot.get();
+                            dummy_out.clear();
+                            crate::connection::apply_replicated_command(
+                                &other,
+                                &mut sdb,
+                                &mut dummy_out,
+                                aof_ref.as_deref(),
+                            );
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    let _ = dropped.try_send(());
+                    return;
+                }
+            }
+        }
+        if had_cmds {
+            hub.last_master_io_secs
+                .store(unix_secs(), Ordering::Relaxed);
+            if flow_offset > last_ack_offset {
+                last_ack_offset = flow_offset;
+                let off_s = flow_offset.to_string();
+                let ack = resp_array(&[b"REPLCONF", b"ACK", off_s.as_bytes()]);
+                let _ = s.write_all(ack).await;
+            }
+        }
+
+        let rbuf = std::mem::take(&mut read_buf);
+        let (res, rbuf) = s.read(rbuf).await;
+        read_buf = rbuf;
+        match res {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&read_buf[..n]);
+                hub.last_master_io_secs
+                    .store(unix_secs(), Ordering::Relaxed);
+            }
+        }
+    }
+    let _ = dropped.try_send(());
+}
+
 /// Runs Rudis-to-Rudis parallel per-shard `DFLY FLOW` full sync + steady-state
 /// streaming across `master_shards` concurrent TCP sockets.
 /// Returns `true` if terminated due to `cancel_rx` (e.g. `REPLICAOF NO ONE`).
@@ -5687,6 +5905,140 @@ async fn run_parallel_dfly_flows(
         return false;
     };
     let auth_cmd = master_auth_command(hub.port);
+
+    // Fast path: when master and replica have the same shard count, dispatch
+    // each `DFLY FLOW` directly onto its own shard's `io_uring` reactor!
+    // Zero shard-0 receive bottleneck, zero cross-core copies, true N-core parallelism.
+    if master_shards == router.num_shards {
+        let aof_dir = router.aof().as_ref().map(|_| router.db_dir.clone());
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (drop_tx, drop_rx) = flume::bounded::<()>(master_shards + 1);
+        let mut jobs = Vec::with_capacity(master_shards);
+
+        for sid in 0..master_shards {
+            let (loaded_tx, loaded_rx) = flume::bounded(1);
+            let (commit_tx, commit_rx) = flume::bounded(1);
+            let (swapped_tx, swapped_rx) = flume::bounded(1);
+            let job = crate::shard::DflyFlowJob {
+                addr,
+                master_replid: master_replid.clone(),
+                sync_id: sync_id.clone(),
+                auth_cmd: auth_cmd.clone(),
+                aof_dir: aof_dir.clone(),
+                hub: hub.clone(),
+                cancel_rx: cancel_rx.clone(),
+                stop_flag: stop_flag.clone(),
+                loaded: loaded_tx,
+                commit: commit_rx,
+                swapped: swapped_tx,
+                dropped: drop_tx.clone(),
+            };
+            if sid == router.shard_id {
+                let db = router.local_db.clone();
+                let slot = router.aof_slot.clone();
+                monoio::spawn(async move {
+                    run_shard_dfly_flow(&db, &slot, sid, job).await;
+                });
+            } else if router.senders[sid]
+                .send(crate::shard::ShardMessage::RunDflyFlow(Box::new(job)))
+                .is_err()
+            {
+                stop_flag.store(true, Ordering::Relaxed);
+                return is_sync_cancelled(&cancel_rx);
+            }
+            jobs.push((loaded_rx, commit_tx, swapped_rx));
+        }
+
+        let mut total_bytes = 0usize;
+        let mut total_keys = 0u64;
+        let mut load_err: Option<String> = None;
+        for (loaded_rx, _, _) in &jobs {
+            match loaded_rx.recv_async().await {
+                Ok(Ok((b, k))) => {
+                    total_bytes += b;
+                    total_keys += k;
+                }
+                Ok(Err(e)) => {
+                    if load_err.is_none() {
+                        load_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if load_err.is_none() {
+                        load_err = Some("shard flow dropped during load".to_string());
+                    }
+                }
+            }
+        }
+
+        let ok = load_err.is_none();
+        for (_, commit_tx, _) in &jobs {
+            let _ = commit_tx.send(ok);
+        }
+        let mut swap_err: Option<String> = None;
+        for (_, _, swapped_rx) in &jobs {
+            match swapped_rx.recv_async().await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if swap_err.is_none() {
+                        swap_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if swap_err.is_none() {
+                        swap_err = Some("shard flow dropped during commit".to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(e) = load_err.or(swap_err) {
+            crate::log_warning!("DFLY FLOW parallel sync failed: {}", e);
+            stop_flag.store(true, Ordering::Relaxed);
+            return is_sync_cancelled(&cancel_rx);
+        }
+
+        crate::server::set_rdb_last_load_keys_loaded(router.base_port, total_keys);
+        hub.last_master_io_secs
+            .store(unix_secs(), Ordering::Relaxed);
+        if let ReplicationRole::Slave {
+            ref mut link_status,
+            ref mut sync_in_progress,
+            ..
+        } = *hub.role.write()
+        {
+            *link_status = "up".to_string();
+            *sync_in_progress = false;
+        }
+        crate::log_notice!(
+            "DFLY FLOW parallel sync complete ({} native shard streams, {} bytes, {} keys)",
+            master_shards,
+            total_bytes,
+            total_keys
+        );
+
+        let mut was_cancelled = false;
+        loop {
+            if is_sync_cancelled(&cancel_rx) {
+                was_cancelled = true;
+                break;
+            }
+            if drop_rx.try_recv().is_ok() {
+                break;
+            }
+            monoio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        stop_flag.store(true, Ordering::Relaxed);
+        if !was_cancelled
+            && let ReplicationRole::Slave {
+                ref mut link_status,
+                ..
+            } = *hub.role.write()
+        {
+            *link_status = "down".to_string();
+        }
+        return was_cancelled;
+    }
 
     let Ok(stream_session) = router.begin_stream_rdb_load() else {
         return false;
