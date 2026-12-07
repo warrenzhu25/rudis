@@ -14,7 +14,8 @@ use crate::shard::{ShardDb, ShardMessage};
 /// been sub-sharded across all local cores via full-key hashing (`target_shard(key, num_shards)`).
 pub const SUBSHARDED_SLOT: usize = usize::MAX;
 
-static HOT_SLOT_REBALANCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static HOT_SLOT_REBALANCE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[inline]
 pub fn hot_slot_rebalance_enabled() -> bool {
@@ -1636,6 +1637,10 @@ impl Router {
         if cur_owner == dst_owner {
             return Ok(0);
         }
+        // Never race with an active CLIENT PAUSE or CLUSTER FAILOVER pause.
+        if crate::connection::is_client_paused().is_some() {
+            return Ok(0);
+        }
         // Acquire non-blocking VLL locks in strict ascending shard order.
         let lock_shards: SmallVec<[usize; 8]> =
             if cur_owner == SUBSHARDED_SLOT || dst_owner == SUBSHARDED_SLOT {
@@ -1653,6 +1658,20 @@ impl Router {
         if cur_owner == dst_owner {
             return Ok(0);
         }
+
+        // Briefly pause client commands across all shards while draining keys,
+        // importing them into the destination shard, and syncing `slot_owners`.
+        // Without this barrier, a single-key command on `src` shard between
+        // `DrainSlotKeys` and `SetSlotOwner` would execute against an empty table.
+        struct RebalancePauseGuard;
+        impl Drop for RebalancePauseGuard {
+            fn drop(&mut self) {
+                let _ = crate::connection::unpause_clients();
+            }
+        }
+        crate::connection::set_client_pause(5_000, false);
+        let _pause_guard = RebalancePauseGuard;
+        self.sync_slot_tables().await;
 
         // 1. Drain all entries for `slot` from every source shard currently holding it.
         let src_shards: SmallVec<[usize; 8]> = if cur_owner == SUBSHARDED_SLOT {
