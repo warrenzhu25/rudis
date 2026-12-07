@@ -204,7 +204,7 @@ pub fn record_self_metrics(ts_ms: u64, sample: &crate::autotune::MetricSample) {
     };
 
     let mut st = store().write();
-    let entries: [(&str, &str, f64); 10] = [
+    let entries: [(&str, &str, f64); 12] = [
         (
             "rudis:metrics:ops_per_sec",
             "ops_per_sec",
@@ -254,6 +254,16 @@ pub fn record_self_metrics(ts_ms: u64, sample: &crate::autotune::MetricSample) {
             "rudis:metrics:rejected_connections_delta",
             "rejected_connections_delta",
             sample.rejected_connections_delta as f64,
+        ),
+        (
+            "rudis:metrics:repl_max_ack_lag_s",
+            "repl_max_ack_lag_s",
+            sample.repl_max_ack_lag_secs as f64,
+        ),
+        (
+            "rudis:metrics:repl_max_obuf_pct",
+            "repl_max_obuf_pct",
+            sample.repl_max_obuf_pct as f64,
         ),
     ];
 
@@ -812,6 +822,8 @@ mod tests {
             max_clients: 10_000,
             slowlog_delta: 0,
             rejected_connections_delta: 0,
+            repl_max_ack_lag_secs: 0,
+            repl_max_obuf_pct: 0,
         };
         record_self_metrics(sample.ts_unix * 1000, &sample);
 

@@ -8732,3 +8732,141 @@ fn test_cascading_replication_upstream_switch_e2e() {
         );
     }
 }
+
+/// Issue #12: When master memory pressure >= 85% and one replica stalls
+/// (network buffer backs up), AUTOTUNE automatically disconnects ONLY the
+/// slow replica to protect master while keeping healthy replicas untouched.
+#[test]
+fn test_slow_replica_protect_master_keeps_healthy_replica_e2e() {
+    let m_port = 26691u16;
+    let r_port = 26692u16;
+    let ms = m_port.to_string();
+    let rs = r_port.to_string();
+
+    let _master = ServerGuard(spawn_rudis_listening(
+        &[
+            "--port",
+            &ms,
+            "--threads",
+            "1",
+            "--no-pin",
+            "--save",
+            "",
+            "--maxmemory",
+            "12mb",
+            "--maxmemory-policy",
+            "allkeys-lru",
+        ],
+        m_port,
+    ));
+    let _healthy = ServerGuard(spawn_rudis_listening(
+        &["--port", &rs, "--threads", "1", "--no-pin", "--save", ""],
+        r_port,
+    ));
+
+    let mut m = TcpStream::connect(("127.0.0.1", m_port)).unwrap();
+    m.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut r_healthy = TcpStream::connect(("127.0.0.1", r_port)).unwrap();
+    r_healthy
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // Give a generous soft/hard replica output buffer limit so AUTOTUNE's
+    // memory-aware protect-master rule (70% of 2MB soft limit = 1.4MB) fires
+    // cleanly before the 60s soft timer or 64MB hard limit.
+    assert_eq!(
+        resp_cmd(
+            &mut m,
+            &[
+                "CONFIG",
+                "SET",
+                "client-output-buffer-limit",
+                "replica 64mb 2mb 60"
+            ]
+        ),
+        "+OK\r\n"
+    );
+
+    // Attach healthy replica.
+    assert_eq!(
+        resp_cmd(&mut r_healthy, &["REPLICAOF", "127.0.0.1", &ms]),
+        "+OK\r\n"
+    );
+    wait_for_master_link(&mut r_healthy);
+
+    // Attach a raw TCP slow replica that completes PSYNC handshake and then
+    // stops reading its socket so its replication output buffer fills up.
+    let mut slow_sock = TcpStream::connect(("127.0.0.1", m_port)).unwrap();
+    slow_sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let _ = resp_cmd(&mut slow_sock, &["REPLCONF", "listening-port", "26699"]);
+    let _ = resp_cmd(&mut slow_sock, &["REPLCONF", "capa", "eof"]);
+    // Send PSYNC ? -1 and drain the +FULLRESYNC line + initial RDB bulk so the
+    // master transitions this replica to online state.
+    use std::io::{Read, Write};
+    slow_sock
+        .write_all(b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n")
+        .unwrap();
+    let mut tmp = [0u8; 4096];
+    let _ = slow_sock.read(&mut tmp);
+    slow_sock
+        .write_all(b"*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n0\r\n")
+        .unwrap();
+
+    // Wait for master to see 2 connected replicas.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let info = resp_cmd(&mut m, &["INFO", "replication"]);
+        if info.contains("connected_slaves:2") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected 2 connected_slaves, got: {info}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Now stop reading from `slow_sock` and fill master to >=85% of 12mb
+    // while pushing >4MB into the replication stream.
+    let big_val = "V".repeat(4096);
+    for i in 0..3200 {
+        let _ = resp_cmd(&mut m, &["SET", &format!("pm:{i}"), &big_val]);
+    }
+
+    // Wait for AUTOTUNE protect-master (3s hysteresis) to disconnect ONLY the slow replica.
+    let protect_deadline = std::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let hist = resp_cmd(&mut m, &["AUTOTUNE", "HISTORY", "10"]);
+        let info = resp_cmd(&mut m, &["INFO", "replication"]);
+        if hist.contains("slow-replica-disconnect") && info.contains("connected_slaves:1") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < protect_deadline,
+            "expected protect-master to disconnect only slow replica;\nhistory={hist}\ninfo={info}"
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    // Healthy replica must still be online and receiving live writes!
+    let rinfo = resp_cmd(&mut r_healthy, &["INFO", "replication"]);
+    assert!(
+        rinfo.contains("master_link_status:up"),
+        "healthy replica must stay connected, got: {rinfo}"
+    );
+    assert_eq!(resp_cmd(&mut m, &["SET", "after_protect", "ok"]), "+OK\r\n");
+    let sync_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if resp_cmd(&mut r_healthy, &["GET", "after_protect"]) == "$2\r\nok\r\n" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < sync_deadline,
+            "healthy replica did not receive post-protection write"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    drop(slow_sock);
+}

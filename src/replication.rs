@@ -50,6 +50,26 @@ pub(crate) fn new_replid() -> String {
     format!("{:016x}{:016x}{:08x}", h1, h2, h3)
 }
 
+/// Summary of the single slowest online replica on this master.
+#[derive(Debug, Clone)]
+pub struct SlowReplicaInfo {
+    pub id: u64,
+    pub peer: String,
+    pub ack_lag_secs: u64,
+    pub obuf_bytes: usize,
+    pub obuf_pct: u16,
+}
+
+/// Lightweight 1-second snapshot of online replica health (zero hot-path cost).
+#[derive(Debug, Clone, Default)]
+pub struct ReplicaHealthSnapshot {
+    pub online_replicas: usize,
+    pub max_ack_lag_secs: u64,
+    pub max_obuf_bytes: usize,
+    pub max_obuf_pct: u16,
+    pub worst: Option<SlowReplicaInfo>,
+}
+
 pub struct ConnectedReplica {
     pub id: u64,
     /// Wakes the replica's writer task; the bytes are in `pending`.
@@ -1553,6 +1573,97 @@ impl ReplicationHub {
         for rep in dropped {
             rep.disconnect();
         }
+    }
+
+    /// Drops a single slow/misbehaving replica by ID without affecting any
+    /// other connected replicas. Returns its peer address if it was present.
+    pub fn disconnect_replica(&self, id: u64) -> Option<String> {
+        let rep = {
+            let _backlog = self.backlog.write();
+            let mut reps = self.replicas.write();
+            let removed = reps.remove(&id);
+            if reps.is_empty() {
+                self.has_replicas.store(false, Ordering::Release);
+                self.no_replicas_since.store(unix_secs(), Ordering::Relaxed);
+            }
+            removed
+        };
+        rep.map(|r| {
+            let ip = r
+                .announced_ip
+                .read()
+                .clone()
+                .or_else(|| r.ip.map(|a| a.to_string()))
+                .unwrap_or_else(|| "unknown".to_string());
+            let peer = format!("{}:{}", ip, r.listening_port.load(Ordering::Relaxed));
+            r.disconnect();
+            peer
+        })
+    }
+
+    /// Lightweight 1s health snapshot of connected replicas for AUTOTUNE
+    /// monitoring and master-protection (zero hot-path overhead).
+    pub fn replica_health_snapshot(&self) -> ReplicaHealthSnapshot {
+        let limit = crate::connection::get_client_output_buffer_limit(
+            crate::connection::ClientClass::Replica,
+        );
+        let ref_limit = if limit.soft_limit > 0 {
+            limit.soft_limit
+        } else {
+            limit.hard_limit
+        };
+        let now = unix_secs();
+        let reps = self.replicas.read();
+        let mut snap = ReplicaHealthSnapshot::default();
+        for (&id, rep) in reps.iter() {
+            if !rep.is_online() || rep.is_disconnected() || rep.is_overflowed() {
+                continue;
+            }
+            snap.online_replicas += 1;
+            let obuf_bytes = rep.buffered_bytes();
+            let ack_lag_secs = now.saturating_sub(rep.last_ack_time.load(Ordering::Relaxed));
+            let obuf_pct = if ref_limit > 0 {
+                ((obuf_bytes as u128)
+                    .saturating_mul(100)
+                    .checked_div(ref_limit as u128)
+                    .unwrap_or(0))
+                .min(u16::MAX as u128) as u16
+            } else {
+                0
+            };
+            if ack_lag_secs > snap.max_ack_lag_secs {
+                snap.max_ack_lag_secs = ack_lag_secs;
+            }
+            if obuf_bytes > snap.max_obuf_bytes {
+                snap.max_obuf_bytes = obuf_bytes;
+            }
+            if obuf_pct > snap.max_obuf_pct {
+                snap.max_obuf_pct = obuf_pct;
+            }
+            let replace_worst = match &snap.worst {
+                None => true,
+                Some(cur) => {
+                    (obuf_pct, obuf_bytes, ack_lag_secs)
+                        > (cur.obuf_pct, cur.obuf_bytes, cur.ack_lag_secs)
+                }
+            };
+            if replace_worst {
+                let ip = rep
+                    .announced_ip
+                    .read()
+                    .clone()
+                    .or_else(|| rep.ip.map(|a| a.to_string()))
+                    .unwrap_or_else(|| "unknown".to_string());
+                snap.worst = Some(SlowReplicaInfo {
+                    id,
+                    peer: format!("{}:{}", ip, rep.listening_port.load(Ordering::Relaxed)),
+                    ack_lag_secs,
+                    obuf_bytes,
+                    obuf_pct,
+                });
+            }
+        }
+        snap
     }
 
     /// The (replid, offset) a replica asks its master to continue from, or

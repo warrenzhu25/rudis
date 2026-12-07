@@ -92,6 +92,8 @@ pub struct MetricSample {
     pub max_clients: u64,
     pub slowlog_delta: u64,
     pub rejected_connections_delta: u64,
+    pub repl_max_ack_lag_secs: u64,
+    pub repl_max_obuf_pct: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +179,8 @@ struct AutotuneState {
     slowlog_streak: u32,
     client_util_streak: u32,
     low_hit_streak: u32,
+    slow_replica_streak: u32,
+    slow_replica_protect_streak: u32,
     last_alert_ts: hashbrown::HashMap<String, u64>,
     last_action_ts: hashbrown::HashMap<String, u64>,
 }
@@ -204,6 +208,8 @@ impl AutotuneState {
             slowlog_streak: 0,
             client_util_streak: 0,
             low_hit_streak: 0,
+            slow_replica_streak: 0,
+            slow_replica_protect_streak: 0,
             last_alert_ts: hashbrown::HashMap::new(),
             last_action_ts: hashbrown::HashMap::new(),
         }
@@ -311,6 +317,7 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
     let connected_clients = crate::connection::connected_clients(base_port) as u64;
     let max_clients = crate::connection::get_max_clients() as u64;
     let tier_enabled = tier.tier_enabled(num_shards).0 != 0;
+    let repl_health = crate::replication::get_replication_hub(base_port).replica_health_snapshot();
 
     let mem_pressure_permille = used_memory_bytes
         .saturating_mul(1000)
@@ -354,24 +361,41 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
         max_clients,
         slowlog_delta,
         rejected_connections_delta: rejected_delta,
+        repl_max_ack_lag_secs: repl_health.max_ack_lag_secs,
+        repl_max_obuf_pct: repl_health.max_obuf_pct,
     };
 
-    ingest_and_evaluate(&mut st, sample, mode, base_port, num_shards, tier_enabled);
+    let disconnect_slow_id = ingest_and_evaluate(
+        &mut st,
+        sample,
+        &repl_health,
+        mode,
+        base_port,
+        num_shards,
+        tier_enabled,
+    );
     drop(st);
+
+    if let Some(replica_id) = disconnect_slow_id {
+        let _ = crate::replication::get_replication_hub(base_port).disconnect_replica(replica_id);
+    }
 
     // Feed Rudis self-monitoring metrics into built-in RedisTimeSeries (`TS.*`) keys.
     crate::timeseries::record_self_metrics(ts.saturating_mul(1000), &sample);
 }
 
 /// Pure core evaluation function (also exercised directly by unit tests).
+/// Returns `Some(replica_id)` when master-protection decides to disconnect a
+/// single slow replica to prevent master OOM.
 fn ingest_and_evaluate(
     st: &mut AutotuneState,
     sample: MetricSample,
+    repl_health: &crate::replication::ReplicaHealthSnapshot,
     mode: AutotuneMode,
     base_port: u16,
     num_shards: usize,
     tier_enabled: bool,
-) {
+) -> Option<u64> {
     if st.samples_1s.len() >= MAX_1S_SAMPLES {
         st.samples_1s.pop_front();
     }
@@ -428,6 +452,18 @@ fn ingest_and_evaluate(
             max_clients: sample.max_clients,
             slowlog_delta: sum_slowlog,
             rejected_connections_delta: sum_rejected,
+            repl_max_ack_lag_secs: st
+                .minute_accum
+                .iter()
+                .map(|s| s.repl_max_ack_lag_secs)
+                .max()
+                .unwrap_or(0),
+            repl_max_obuf_pct: st
+                .minute_accum
+                .iter()
+                .map(|s| s.repl_max_obuf_pct)
+                .max()
+                .unwrap_or(0),
         };
         if st.samples_1m.len() >= MAX_1M_SAMPLES {
             st.samples_1m.pop_front();
@@ -552,6 +588,65 @@ fn ingest_and_evaluate(
         }
     } else {
         st.low_hit_streak = 0;
+    }
+
+    // 6b. Slow replica detection (5s hysteresis to avoid burst/idle false positives)
+    //     and automatic protect-master disconnect when master memory >= 85%.
+    let mut disconnect_slow_replica: Option<u64> = None;
+    if let Some(worst) = &repl_health.worst {
+        let is_slow =
+            worst.obuf_pct >= 75 || (worst.ack_lag_secs >= 10 && worst.obuf_bytes >= 1024 * 1024);
+        if is_slow {
+            st.slow_replica_streak += 1;
+            if st.slow_replica_streak >= 5 {
+                st.push_alert(
+                    sample.ts_unix,
+                    AlertSeverity::Warn,
+                    "SLOW_REPLICA",
+                    format!(
+                        "Slow replica {} lagging (obuf={} bytes / {}%, ack_lag={}s)",
+                        worst.peer, worst.obuf_bytes, worst.obuf_pct, worst.ack_lag_secs
+                    ),
+                );
+            }
+        } else {
+            st.slow_replica_streak = 0;
+        }
+
+        let threatens_master = sample.maxmemory_bytes > 0
+            && sample.mem_pressure_permille >= 850
+            && (worst.obuf_pct >= 70
+                || (worst.obuf_bytes >= 16 * 1024 * 1024 && worst.ack_lag_secs >= 5));
+        if threatens_master {
+            st.slow_replica_protect_streak += 1;
+            if st.slow_replica_protect_streak >= 3 {
+                let reason = format!(
+                    "Master memory at {:.1}% and slow replica {} obuf={} bytes ({}%, ack_lag={}s); disconnecting only this replica to protect master",
+                    sample.mem_pressure_permille as f64 / 10.0,
+                    worst.peer,
+                    worst.obuf_bytes,
+                    worst.obuf_pct,
+                    worst.ack_lag_secs
+                );
+                if st.record_action(
+                    sample.ts_unix,
+                    true,
+                    "slow-replica-disconnect",
+                    worst.peer.clone(),
+                    "disconnected".to_string(),
+                    reason.clone(),
+                ) {
+                    crate::log_warning!("AUTOTUNE PROTECT-MASTER: {}", reason);
+                    st.slow_replica_protect_streak = 0;
+                    disconnect_slow_replica = Some(worst.id);
+                }
+            }
+        } else {
+            st.slow_replica_protect_streak = 0;
+        }
+    } else {
+        st.slow_replica_streak = 0;
+        st.slow_replica_protect_streak = 0;
     }
 
     // 7. Closed-loop auto-tuning rules (suggest / auto modes)
@@ -692,6 +787,7 @@ fn ingest_and_evaluate(
             }
         }
     }
+    disconnect_slow_replica
 }
 
 /// Formats autotune state & live metrics in Prometheus exposition format for `/metrics`.
@@ -714,12 +810,20 @@ pub fn prometheus_metrics_snapshot() -> String {
          rudis_autotune_mem_pressure_ratio {:.4}\n\
          # HELP rudis_autotune_ops_per_sec Instantaneous operations per second observed by autotune\n\
          # TYPE rudis_autotune_ops_per_sec gauge\n\
-         rudis_autotune_ops_per_sec {}\n",
+         rudis_autotune_ops_per_sec {}\n\
+         # HELP rudis_autotune_repl_max_ack_lag_secs Maximum replica ACK lag in seconds\n\
+         # TYPE rudis_autotune_repl_max_ack_lag_secs gauge\n\
+         rudis_autotune_repl_max_ack_lag_secs {}\n\
+         # HELP rudis_autotune_repl_max_obuf_pct Maximum replica output buffer saturation percent\n\
+         # TYPE rudis_autotune_repl_max_obuf_pct gauge\n\
+         rudis_autotune_repl_max_obuf_pct {}\n",
         mode_val,
         st.alerts.len(),
         st.actions.len(),
         latest.mem_pressure_permille as f64 / 1000.0,
         latest.ops_per_sec,
+        latest.repl_max_ack_lag_secs,
+        latest.repl_max_obuf_pct,
     )
 }
 
@@ -1345,8 +1449,18 @@ mod tests {
                 max_clients: 10_000,
                 slowlog_delta: 0,
                 rejected_connections_delta: 0,
+                repl_max_ack_lag_secs: 0,
+                repl_max_obuf_pct: 0,
             };
-            ingest_and_evaluate(&mut st, s, AutotuneMode::Observe, 6379, 4, false);
+            ingest_and_evaluate(
+                &mut st,
+                s,
+                &crate::replication::ReplicaHealthSnapshot::default(),
+                AutotuneMode::Observe,
+                6379,
+                4,
+                false,
+            );
         }
         assert_eq!(st.samples_1s.len(), 65);
         assert_eq!(st.samples_1m.len(), 1);
@@ -1389,5 +1503,84 @@ mod tests {
         };
         let (c4, _, _) = classify_slow_command("GET", 2, 16, high_mem);
         assert_eq!(c4, "MEMORY_PRESSURE_EVICTION");
+    }
+
+    #[test]
+    fn test_slow_replica_alert_and_master_protection() {
+        let mut st = AutotuneState::new();
+        let slow_snap = crate::replication::ReplicaHealthSnapshot {
+            online_replicas: 2,
+            max_ack_lag_secs: 12,
+            max_obuf_bytes: 20 * 1024 * 1024,
+            max_obuf_pct: 80,
+            worst: Some(crate::replication::SlowReplicaInfo {
+                id: 42,
+                peer: "10.0.0.5:6379".to_string(),
+                ack_lag_secs: 12,
+                obuf_bytes: 20 * 1024 * 1024,
+                obuf_pct: 80,
+            }),
+        };
+
+        // 1. Healthy master memory (<85%): emits SLOW_REPLICA alert after 5s,
+        //    but does NOT prematurely disconnect the replica.
+        for i in 0..5u64 {
+            let s = MetricSample {
+                ts_unix: 10_000 + i,
+                used_memory_bytes: 500_000_000,
+                maxmemory_bytes: 1_000_000_000,
+                mem_pressure_permille: 500,
+                repl_max_ack_lag_secs: 12,
+                repl_max_obuf_pct: 80,
+                ..Default::default()
+            };
+            let kicked = ingest_and_evaluate(
+                &mut st,
+                s,
+                &slow_snap,
+                AutotuneMode::Observe,
+                6379,
+                4,
+                false,
+            );
+            assert_eq!(
+                kicked, None,
+                "must not disconnect while master memory < 85%"
+            );
+        }
+        assert!(
+            st.alerts.iter().any(|a| a.code == "SLOW_REPLICA"),
+            "expected SLOW_REPLICA alert after 5s"
+        );
+
+        // 2. Master memory >= 85% for 3s + slow replica -> automatically disconnects
+        //    ONLY the worst replica (id 42) to protect master, with zero config needed.
+        let mut kicked_id = None;
+        for i in 0..3u64 {
+            let s = MetricSample {
+                ts_unix: 10_010 + i,
+                used_memory_bytes: 900_000_000,
+                maxmemory_bytes: 1_000_000_000,
+                mem_pressure_permille: 900,
+                repl_max_ack_lag_secs: 12,
+                repl_max_obuf_pct: 80,
+                ..Default::default()
+            };
+            kicked_id = ingest_and_evaluate(
+                &mut st,
+                s,
+                &slow_snap,
+                AutotuneMode::Observe,
+                6379,
+                4,
+                false,
+            );
+        }
+        assert_eq!(kicked_id, Some(42));
+        assert!(
+            st.actions
+                .iter()
+                .any(|a| a.parameter == "slow-replica-disconnect" && a.applied)
+        );
     }
 }
