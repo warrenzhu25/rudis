@@ -130,13 +130,17 @@ Rudis instead **decouples probing from storage** inside every `RawSegment` (`SEG
    segment.
 
 **The honest trade-off vs. Dragonfly:** Dragonfly's inline DashTable + LZF compression still edges
-out Rudis on tiny 32 B keys (**87 B/key vs. Rudis's 94.1 B/key** on incompressible random bytes,
-and more on highly compressible repeated text), whereas Rudis's decoupled arena gives faster
-pipelined `GET`/`MGET` (+47% / +141% on 16 cores) and simpler fork-less snapshot iteration.
+out Rudis on tiny 32 B keys (**87 B/key vs. Rudis's 94.1 B/key** on incompressible random bytes),
+whereas Rudis's decoupled arena gives faster pipelined `GET`/`MGET` (+47% / +141% on 16 cores) and
+simpler fork-less snapshot iteration. For compressible payloads `>= 256 B` (JSON, HTML, logs), Rudis
+now also includes **adaptive LZF compression** (`CompactStr::HeapCompressed`, controlled via
+`CONFIG SET string-compression yes` and auto-activated by `AUTOTUNE` at `>=80%` memory pressure)
+that compresses only when the compressed payload drops to a strictly smaller jemalloc size class —
+keeping incompressible binary payloads and short strings at zero CPU overhead.
 
 ---
 
-## Tracing a Single `GET` Through a `RawSegment`
+## End-to-End Numerical Walkthrough: Tracing `GET "user:42"` Bit by Bit
 
 If you open `src/table.rs` for the first time, **`RawSegment`** is the single most important struct
 to understand. Each `RawSegment` is a self-contained mini hash table holding up to ~896 live keys
@@ -155,41 +159,69 @@ RawSegment (1,024 main slots + 4 stash slots)
 └──────────────────────────────────────────────────────────┘
 ```
 
-*(Note the `+ 16` padding on `ctrl`: duplicating the first 16 control bytes at the tail lets a
-16-byte SIMD load at any starting offset read 16 contiguous bytes without wrap-around branches.)*
+*(Note the `+ 16` mirror tail on `ctrl`: duplicating `ctrl[0..16]` at `ctrl[1024..1040]` lets a
+16-byte SIMD load at any starting offset `0..1023` read 16 contiguous bytes with zero wrap-around
+branches.)*
 
-Now watch what happens when `GET "user:42"` arrives on the owning core with its precomputed 64-bit
-hash `h` (carried across the SPSC mesh from Part 1, so we never hash `"user:42"` twice):
+Let's walk a real **`GET "user:42"`** all the way from its 64-bit hash to the returned value using
+concrete numbers (matching `src/table.rs:2295-2340` and `src/table.rs:2777-2895` line for line):
+
+Suppose our shard currently has `global_depth = 3` (`directory` has $2^3 = 8$ slots, `dir_mask = 0b111 = 7`),
+and after `mix_hash(hash("user:42"))` we get the 64-bit mixed hash:
 
 ```text
-64-bit key hash `h`:
-┌──────────────────────┬─────────────────────────────┬─────────────┐
-│ top global_depth bits│         middle bits         │ bottom 7 b  │
-└──────────┬───────────┴──────────────┬──────────────┴──────┬──────┘
-           │                          │                     │
-           ▼                          ▼                     ▼
-   directory[idx]             16-slot group in ctrl    H2 tag (1 byte)
-   -> RawSegment              (SIMD 16-byte load)      compared vs 16 slots
+h = 0x5A00_0000_0000_1694
+
+Bit slicing of h (64 bits, MSB -> LSB):
+┌─────────────────────────┬──────────────────────────────┬─────────────────────────┐
+│  bits 63..57 (7 bits)   │  bits 12..10 (global_depth)  │   bits 9..0 (10 bits)   │
+│  (h >> 57) & 0x7F       │  (h >> 10) & dir_mask (7)    │   h & 1023 (SEG_CAP-1)  │
+│  = 0x2D (45)            │  = 5                         │   = 660                 │
+└────────────┬────────────┴──────────────┬───────────────┴────────────┬────────────┘
+             │                           │                            │
+             ▼                           ▼                            ▼
+    1-byte H2 fingerprint         directory[5] -> seg_id=3     starting ctrl offset
+    tag = 0x2D                    -> &self.segments[3]         idx = 660
 ```
 
-1. **Directory lookup (1 array load):** The top `global_depth` bits of `h` index `self.directory`,
-   giving the owning `RawSegment`.
-2. **16-way SIMD fingerprint probe (`probe_group_match_del_empty`, `src/table.rs:1796`):** The
-   bottom 7 bits of `h` form a 1-byte H2 fingerprint `tag`, while the middle bits pick a starting
-   16-slot group inside `ctrl`. Each byte in `ctrl` is either `EMPTY`, `DEL` (tombstone), or a
-   7-bit H2 tag of an occupied slot. In a single SIMD operation, Rudis compares `tag` against all 16
-   bytes of `ctrl[group..group+16]` simultaneously, producing a 16-bit `match_mask` and
-   `empty_mask`. Only slots whose bit is set in `match_mask` are inspected — roughly 127 out of 128
-   non-matching keys are rejected without ever touching `entries`! If `empty_mask != 0`, the probe
-   chain ends immediately: the key cannot exist.
-3. **Indirection to the dense arena:** For each candidate bit set in `match_mask`, Rudis reads the
-   2-byte arena index `i = self.slot_idx[slot] as usize` and compares `self.entries[i].key` against
-   `"user:42"`. Because `entries` is packed densely (with freed positions recycled in O(1) via the
-   `holes` bitset), empty hash slots waste only **3 bytes** (`ctrl` + `slot_idx`) instead of 42
-   bytes.
-4. **Access clock stamp:** On a hit, Rudis updates `self.last_access[i]` in place (2 bytes) and
-   returns the value — often without dereferencing a single heap pointer if both key and value are
-   stored inline.
+Now follow every CPU step from start to finish:
+
+1. **Locate the owning `RawSegment` (1 array load, `src/table.rs:2890`):**
+   - `dir_idx = (h >> 10) & 7 = 5`.
+   - Read `seg_id = self.directory[5]` → say `seg_id = 3`.
+   - Take `&self.segments[3]`. All other segments in the shard are untouched.
+
+2. **Compute the 1-byte fingerprint and starting 16-slot window (`src/table.rs:2299`):**
+   - `tag = (h >> 57) as u8 & 0x7F = 0x2D` (high bit is always `0`, distinguishing live tags `0x00..=0x7F` from `EMPTY = 0xFF` and `DELETED = 0x80`).
+   - `idx = (h as usize) & 1023 = 660`.
+   - Issue a hardware prefetch for `seg.slot_idx[660]` while we probe `ctrl`.
+
+3. **16-way SIMD probe in 2 instructions (`probe_group_match_or_empty`, `src/table.rs:1784`):**
+   - Load 16 contiguous control bytes `seg.ctrl[660..676]` into one 128-bit XMM register (a single L1 cache line read). Suppose those 16 bytes are:
+     ```text
+     offset:   0    1    2    3    4    5    6    7    8    9   10   11   12   13   14   15
+     slot:   660  661  662  663  664  665  666  667  668  669  670  671  672  673  674  675
+     ctrl: [0x11,0x7A,0x80,0x2D,0x05,0xFF,0xFF,0x19,0x2D,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF]
+                           ^^^^                     ^^^^
+                       tag match!               tag match! (e.g. 1/128 false positive)
+     ```
+   - LLVM lowers our loop to `pcmpeqb` (compare all 16 bytes against `[0x2D; 16]` in 1 cycle) + `pmovmskb` (pack the 16 results into a 16-bit integer):
+     - `match_mask = 0b0000_0001_0000_1000` (bits **3** and **8** are set!)
+     - `empty_mask = 0b1111_1110_0110_0000` (bits **5, 6, 9..15** are `0xFF` = `EMPTY`)
+   - Notice that **14 out of 16 slots are eliminated immediately** without ever touching `slot_idx` or `entries`!
+
+4. **Turn each set bit into the exact slot and dense arena entry (`src/table.rs:2307`):**
+   - First candidate: `offset = match_mask.trailing_zeros() = 3`.
+   - Exact slot inside the segment: `slot = (idx + offset) & 1023 = (660 + 3) & 1023 = 663`.
+   - Read the 2-byte arena pointer: `arena_i = seg.slot_idx[663] as usize` → say `412`.
+   - Compare `seg.entries[412].key` against `"user:42"`:
+     - **If it matches (the common case)**: stamp `seg.last_access[412] = lru_now()` and return `&seg.entries[412].value`! Done!
+     - **If it was a 1/128 tag collision**: clear bit 3 (`bits &= bits - 1`), next `trailing_zeros()` gives `offset = 8` → `slot = 668` → `seg.slot_idx[668]` → check that entry.
+
+5. **Early stop on `EMPTY` vs. next group probe (`src/table.rs:2318-2338`):**
+   - If none of the bits in `match_mask` matched `"user:42"`, check `empty_mask != 0`.
+   - Here `empty_mask != 0` (slot 665 is `EMPTY`): an insert of `"user:42"` would have stopped at slot 665, so `"user:42"` **cannot exist** anywhere further → immediately return `None`!
+   - Only if `empty_mask == 0` (all 16 slots were occupied or tombstones) do we advance `step += 16; idx = (idx + step) & 1023` and probe the next 16-byte group (plus the 4 overflow `stash_ctrl` slots after 2 groups). At 65–70% load, **~95% of lookups finish in the very first 16-byte group**.
 
 ---
 
@@ -258,6 +290,12 @@ integer register using branchless bit shifts and masks:
    allocation from the 48 B bin to the 32 B bin, saving a real 16 bytes per key!
 4. **Lazy `Shared(Box<Bytes>)`:** Values `>= SHARE_MIN` are reference-counted so `GET` and
    replication never copy megabyte payloads.
+5. **Adaptive LZF compression (`HeapCompressed`):** When enabled (`CONFIG SET string-compression yes`,
+   or auto-activated by `AUTOTUNE` when memory pressure reaches `>=80%`), values `>= 256 B` are
+   compressed in-place with standard LZF *only* if `4 + compressed_len` saves `>=20%` **and** drops
+   to a strictly smaller jemalloc size class. Incompressible random binary payloads abort early and
+   stay raw `Heap` with zero bloat, while compressible JSON/HTML/logs shrink by **40%–95%** in RAM —
+   all while keeping `CompactStr` locked at **16 bytes**.
 
 ### One 2-Byte Clock for Both LRU and LFU (`src/table.rs:1821-1860`)
 

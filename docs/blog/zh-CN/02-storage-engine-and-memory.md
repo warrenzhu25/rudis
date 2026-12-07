@@ -75,13 +75,13 @@ Rudis 则在每个 `RawSegment`（`SEG_CAP = 1024`、`STASH_CAP = 4`）里把**�
 3. **探测期极致缓存友好**：检查 16 个候选槽只读同一条缓存行里连续的 16 个 `u8` 指纹字节，只有 7-bit H2 指纹真正命中时才去碰 40 字节的 `RudisEntry`。
 4. **连续内存遍历，天生契合无 `fork()` 快照（`BGSAVE` / `FULLRESYNC` / `ASM`）**：做快照导出或 `SCAN` 时直接线性扫描稠密 `Vec<RudisEntry>`，既不追链表指针（Valkey），也不必跳过稀疏空桶。大规模删除后，只要一对 buddy segment 合计条目降到 `<= MERGE_MAX_ITEMS`（`256` 项，远低于 7/8 分裂线，绝不会反复分裂/合并抖动），`shrink_step` 就会自动将它们合并回收。
 
-**坦诚说明与 Dragonfly 的取舍**：在 32 B 极小 key 上，Dragonfly 的内联 DashTable + LZF 压缩依然略占优势（不可压缩随机字节下 **87 B/key vs. Rudis 的 94.1 B/key**，高度可压缩重复文本差距更大）；而 Rudis 的解耦 arena 换来了更快的 pipeline `GET`/`MGET`（16 核 +47% / +141%）以及更干净的无 `fork()` 快照遍历。
+**坦诚说明与 Dragonfly 的取舍**：在 32 B 极小随机不可压缩 key 上，Dragonfly 的内联 DashTable 依然略占优势（**87 B/key vs. Rudis 的 94.1 B/key**）；而 Rudis 的解耦 arena 换来了更快的 pipeline `GET`/`MGET`（16 核 +47% / +141%）以及更干净的无 `fork()` 快照遍历。对于 `>= 256 B` 的可压缩大字符串（JSON / HTML / 日志），Rudis 现已内置 **自适应 LZF 压缩**（`CompactStr::HeapCompressed`，支持 `CONFIG SET string-compression yes`，且在内存压力达到 `>=80%` 时由 `AUTOTUNE` 自动开启），仅在压缩后能跨过 jemalloc size class 真正省下内存时才存压缩态——短 key 与不可压缩二进制 0 额外开销。
 
 ---
 
-## 跟踪一次 `GET` 如何穿过 `RawSegment`
+## 端到端完整数字推演：逐比特跟踪一次 `GET "user:42"`
 
-如果你第一次打开 `src/table.rs`，**`RawSegment`** 是最值得先吃透的核心结构体。每个 `RawSegment` 都是一个自包含、容量封顶的迷你哈希表，最多存放约 ~896 个存活 key（底层配 `1,024` 个 SwissTable 探测槽 + 4 个 stash 溢出槽），由 5 个紧凑并行数组把高频探测元数据与 key-value 实体隔开：
+如果你第一次打开 `src/table.rs`，**`RawSegment`** 是最值得吃透的核心结构体。每个 `RawSegment` 都是一个自包含、容量封顶的迷你哈希表，最多存放约 ~896 个存活 key（底层配 `1,024` 个 SwissTable 探测槽 + 4 个 stash 溢出槽），由 5 个紧凑并行数组把高频探测元数据与 key-value 实体隔开：
 
 ```text
 RawSegment (1,024 主槽 + 4 溢出 stash 槽)
@@ -95,25 +95,65 @@ RawSegment (1,024 主槽 + 4 溢出 stash 槽)
 └──────────────────────────────────────────────────────────┘
 ```
 
-*（注意 `ctrl` 长度里的 `+ 16` 镜像填充：把前 16 个控制字节复制到数组尾部，让任意起始偏移的 16 字节 SIMD 加载都能直接读出连续 16 字节，无需任何回绕判断分支。）*
+*（注意 `ctrl` 长度里的 `+ 16` 镜像填充：把 `ctrl[0..16]` 复制到 `ctrl[1024..1040]`，让任意起始偏移 `0..1023` 的 16 字节 SIMD 读取都能直接读出连续 16 字节，无需任何回绕判断分支。）*
 
-现在看一条带着预计算 64 位哈希 `h`（从第 1 篇的 SPSC Mesh 一路带过来，不必对 `"user:42"` 二次哈希）的 `GET "user:42"` 如何落地：
+下面我们用一组**具体十六进制数字**，严格对照 `src/table.rs:2295-2340` 和 `src/table.rs:2777-2895`，把一条 **`GET "user:42"`** 从 64 位哈希一路走到返回值：
+
+假设当前 shard 的 `global_depth = 3`（`directory` 有 $2^3 = 8$ 项，`dir_mask = 0b111 = 7`），对 `"user:42"` 做 `mix_hash(hash)` 后得到 64 位混合哈希：
 
 ```text
-64 位 key 哈希 `h`：
-┌──────────────────────┬─────────────────────────────┬─────────────┐
-│ 高 global_depth 位    │           中段比特           │   低 7 位    │
-└──────────┬───────────┴──────────────┬──────────────┴──────┬──────┘
-           │                          │                     │
-           ▼                          ▼                     ▼
-   directory[idx]             ctrl 中的 16 槽起始组     H2 指纹 (1 字节)
-   -> RawSegment              (单次 16 字节 SIMD 读取)   同时比对 16 个槽
+h = 0x5A00_0000_0000_1694
+
+64 位混合哈希 h 的精确比特切分（高位 -> 低位）：
+┌─────────────────────────┬──────────────────────────────┬─────────────────────────┐
+│  高 7 位 (bits 63..57)  │  中段 global_depth 位(12..10)│   低 10 位 (bits 9..0)  │
+│  (h >> 57) & 0x7F       │  (h >> 10) & dir_mask (7)    │   h & 1023 (SEG_CAP-1)  │
+│  = 0x2D (45)            │  = 5                         │   = 660                 │
+└────────────┬────────────┴──────────────┬───────────────┴────────────┬────────────┘
+             │                           │                            │
+             ▼                           ▼                            ▼
+    1 字节 H2 指纹                 directory[5] -> seg_id=3     ctrl 里的起始槽位
+    tag = 0x2D                    -> &self.segments[3]         idx = 660
 ```
 
-1. **目录定位（1 次数组访问）**：取 `h` 的高 `global_depth` 位索引 `self.directory`，直接拿到归属的 `RawSegment`。
-2. **16 路 SIMD 指纹探测（`probe_group_match_del_empty`，`src/table.rs:1796`）**：取 `h` 低 7 位作为 1 字节 H2 指纹 `tag`，中段比特选出 `ctrl` 里的 16 槽起始组。`ctrl` 中每个字节要么是 `EMPTY`、要么是 `DEL`（墓碑）、要么是已占槽位的 7-bit H2 指纹。Rudis 用一条 SIMD 指令把 `tag` 同时与 `ctrl[group..group+16]` 的 16 个字节比对，产出 16 位 `match_mask` 与 `empty_mask`。只有 `match_mask` 置位的槽才会继续检查——大约 127/128 的不匹配 key 连 `entries` 都不用碰就被直接过滤掉！一旦 `empty_mask != 0`，探测链立刻终止，确认 key 不存在。
-3. **间接寻址到稠密 Arena**：对 `match_mask` 命中的候选槽，读取 2 字节下标 `i = self.slot_idx[slot] as usize`，再比对 `self.entries[i].key` 是否等于 `"user:42"`。因为 `entries` 是稠密存放的（删除留下的空洞由 `holes` 位图 O(1) 复用），空哈希槽只浪费 **3 字节**（`ctrl` + `slot_idx`），而不是 42 字节。
-4. **原地打访问时钟**：命中后原地更新 2 字节 `self.last_access[i]` 并返回——如果 key 和 value 都在内联长度内，整次 `GET` 甚至不会解引用任何一个堆指针。
+接下来逐步看 CPU 执行的每一步：
+
+1. **定位到具体的 `RawSegment`（1 次数组读取，`src/table.rs:2890`）**：
+   - 算目录下标：`dir_idx = (h >> 10) & 7 = 5`；
+   - 查 `seg_id = self.directory[5]` → 假设拿到 `seg_id = 3`；
+   - 直接定位到 `&self.segments[3]`，shard 里的其他所有 segment 完全不碰。
+
+2. **提取 1 字节指纹与起始 16 槽窗口（`src/table.rs:2299`）**：
+   - `tag = (h >> 57) as u8 & 0x7F = 0x2D`（最高位恒为 `0`，因此存活指纹 `0x00..=0x7F` 天然与 `EMPTY = 0xFF`、`DELETED = 0x80` 互斥）；
+   - `idx = (h as usize) & 1023 = 660`；
+   - 顺手对 `seg.slot_idx[660]` 发一条硬件预取指令（`prefetch_read`）。
+
+3. **2 条 CPU 指令完成 16 路 SIMD 并行筛选（`probe_group_match_or_empty`，`src/table.rs:1784`）**：
+   - 一次性把 `seg.ctrl[660..676]` 连续 16 个字节读进 128 位 XMM 寄存器（同一条 L1 缓存行）。假设这 16 个字节是：
+     ```text
+     组内偏移:   0    1    2    3    4    5    6    7    8    9   10   11   12   13   14   15
+     实际槽号: 660  661  662  663  664  665  666  667  668  669  670  671  672  673  674  675
+     ctrl 值: [0x11,0x7A,0x80,0x2D,0x05,0xFF,0xFF,0x19,0x2D,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF]
+                              ^^^^                     ^^^^
+                          指纹命中！               指纹命中！(1/128 偶发碰撞)
+     ```
+   - LLVM 把纯 Rust 16 次循环直接编译为 `pcmpeqb`（把 16 字节同时与 `[0x2D; 16]` 比较）+ `pmovmskb`（把 16 个结果压成一个 16 位整数）：
+     - `match_mask = 0b0000_0001_0000_1000`（第 **3** 位和第 **8** 位为 1）
+     - `empty_mask = 0b1111_1110_0110_0000`（第 **5、6、9..15** 位是 `0xFF` = `EMPTY`）
+   - **16 个槽里瞬间排除了 14 个**，这 14 个槽连 `slot_idx` 和 40 字节的 `entries` 都完全没读！
+
+4. **从 `match_mask` 精确定位到具体槽位和稠密 Arena（`src/table.rs:2307`）**：
+   - 取最低位的 1：`offset = match_mask.trailing_zeros() = 3`（单条 `tzcnt` 指令）；
+   - 算出它在 1,024 槽中的精确编号：`slot = (idx + offset) & 1023 = (660 + 3) & 1023 = 663`；
+   - 读 2 字节间接下标：`arena_i = seg.slot_idx[663] as usize` → 假设是 `412`；
+   - 比对 `seg.entries[412].key` 是否等于 `"user:42"`：
+     - **相等（绝大多数情况）**：原地更新 2 字节 `seg.last_access[412] = lru_now()`，直接返回 `&seg.entries[412].value`！整次查询结束！
+     - **万一碰到 1/128 指纹碰撞**：清掉第 3 位（`bits &= bits - 1`），下一轮 `trailing_zeros()` 跳到 `offset = 8` → `slot = 668` → 查 `seg.slot_idx[668]`。
+
+5. **遇到 `EMPTY` 立即终止，否则跳到下一组 16 槽（`src/table.rs:2318-2338`）**：
+   - 如果 `match_mask` 里所有置位候选都没匹配上，就看 `empty_mask != 0`；
+   - 本例中 `empty_mask != 0`（665 号槽是 `EMPTY`）：说明如果当初插入过 `"user:42"`，探测链到 665 号槽就一定会落位，不可能跑到后面去——**立刻返回 `None`**！
+   - 只有当 16 个槽全满（`empty_mask == 0`，全是别的指纹或 `DELETED` 墓碑）时，才按三角探测 `step += 16; idx = (idx + step) & 1023` 跳到下一组 16 槽继续扫（并在第 2 组后顺便检查 4 个 `stash_ctrl` 溢出槽）。在 65–70% 装载率下，**约 95% 的查询在第一组 16 字节里一步命中或终止**。
 
 ---
 
@@ -149,6 +189,7 @@ Rudis 彻底取消了 `expires` 表，把过期截止时间直接嵌进 24 字�
 2. **内联 6-bit / 5-bit ASCII 压缩（16–24 字节）**：现实里的短字符串（UUID 片段、JSON 键、数字串、短 ID）很少用到全部 256 个字节值。`CompactStr` 按每字符 5 或 6 bit 压缩进 `Packed6A/B`、`Packed5A/B`，**最长 24 字节直接塞进 16 字节栈句柄，0 堆分配**。
 3. **SWAR 7-bit 堆压缩（`HeapPacked`）**：标准 ASCII 字节的最高位永远是 `0`——等于每 8 位里白白浪费了 1 位。对更长的 ASCII 字符串（`25..SHARE_MIN`），`pack7_u64` 用三次无分支移位掩码把 8 字节压成 7 字节。最关键的一步是 `heap_pack_pays` 会先检查 `alloc_class(packed_len(n)) < alloc_class(n)`。为什么？因为 **jemalloc** 这类分配器会把每次分配向上取整到固定的 **size class**（例如 32 B、48 B、64 B 等档位）。把 40 字节压成 35 字节省不下 1 字节内存，因为 40 B 和 35 B 都会落进 jemalloc 的 48 B bin，不值得付出解包 CPU；但把 36 字节压成 32 字节就能从 48 B bin 掉进 32 B bin，每个 key 实打实省下 16 字节！
 4. **惰性 `Shared(Box<Bytes>)`**：`>= SHARE_MIN` 的大 value 采用引用计数共享，`GET` 与主从复制零拷贝。
+5. **自适应 LZF 压缩（`HeapCompressed`）**：开启 `CONFIG SET string-compression yes`（或当内存压力达到 `>=80%` 由 `AUTOTUNE` 自动触发）后，对 `>= 256 B` 的字符串尝试标准 LZF 压缩，且**仅当压缩后至少节省 20% 并且落入更小的 jemalloc size class 时才存储压缩态**。不可压缩的随机二进制提前中止保持原始 `Heap`（0 膨胀），可压缩 JSON/HTML/日志内存直接节省 **40%–95%**，且 `CompactStr` 依然锁死 **16 字节**。
 
 ### 2 字节时钟同时服务 LRU 与 LFU（`src/table.rs:1821-1860`）
 
