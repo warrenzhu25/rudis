@@ -907,6 +907,8 @@ pub enum Command {
     SyncSlots(Vec<Bytes>),
     /// `HOTKEYS <subcommand> ...` (see `crate::hotkeys`).
     Hotkeys(Vec<Bytes>),
+    /// `AUTOTUNE <subcommand> ...` (see `crate::autotune`).
+    Autotune(Vec<Bytes>),
     /// `FAILOVER ABORT`, or `FAILOVER [TO host port [FORCE]] [TIMEOUT ms]`.
     Failover {
         abort: bool,
@@ -3607,6 +3609,10 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         "HOTKEYS" => {
             arity_min(&args, 2, "hotkeys")?;
             Ok(Some(Command::Hotkeys(args[1..].to_vec())))
+        }
+        "AUTOTUNE" => {
+            arity_min(&args, 2, "autotune")?;
+            Ok(Some(Command::Autotune(args[1..].to_vec())))
         }
         "MONITOR" => {
             arity_exact(&args, 1, "monitor")?;

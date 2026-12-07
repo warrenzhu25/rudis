@@ -323,6 +323,7 @@ impl Command {
             Command::Trimslots(_) => &const { S::n("TRIMSLOTS").f(WRITE) },
             Command::SyncSlots(_) => &const { S::n("CLUSTER") },
             Command::Hotkeys(_) => &const { S::n("HOTKEYS") },
+            Command::Autotune(_) => &const { S::n("AUTOTUNE") },
             Command::Replconf(_) => &const { S::n("REPLCONF") },
             Command::Role => &const { S::n("ROLE") },
             Command::Tier(_) => &const { S::n("TIER") },

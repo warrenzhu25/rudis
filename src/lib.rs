@@ -10,6 +10,8 @@ pub mod allocator;
 pub mod aof;
 pub mod aof_manifest;
 pub mod asm;
+pub mod autoconfig;
+pub mod autotune;
 pub mod slot_stats;
 
 pub mod block;

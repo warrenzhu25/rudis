@@ -15921,3 +15921,107 @@ fn test_squashed_tx_pipeline_semantics_and_atomicity_e2e() {
     writer.join().unwrap();
     assert!(reads > 50, "expected >50 reads, got {reads}");
 }
+
+#[test]
+fn test_autotune_commands_and_config_e2e() {
+    let port = 29892;
+    start_test_server(port, 4);
+
+    let mut c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    // 1. CONFIG GET / SET autotune-mode
+    let got = resp_cmd_full(&mut c, &["CONFIG", "GET", "autotune-mode"]);
+    assert!(got.contains("autotune-mode"), "CONFIG GET failed: {got}");
+
+    for mode in ["observe", "suggest", "auto", "off", "observe"] {
+        assert_eq!(
+            resp_cmd_full(&mut c, &["CONFIG", "SET", "autotune-mode", mode]),
+            "+OK\r\n"
+        );
+        let cur = resp_cmd_full(&mut c, &["CONFIG", "GET", "autotune-mode"]);
+        assert!(cur.contains(mode), "expected mode {mode}, got {cur}");
+    }
+    let bad = resp_cmd_full(&mut c, &["CONFIG", "SET", "autotune-mode", "bogus"]);
+    assert!(
+        bad.starts_with("-ERR"),
+        "expected ERR for bogus mode, got {bad}"
+    );
+
+    // 2. Drive a couple of commands and wait >1s so shard 0's 1s autotune tick records a sample.
+    assert_eq!(resp_cmd_full(&mut c, &["SET", "at:k1", "v1"]), "+OK\r\n");
+    assert_eq!(resp_cmd_full(&mut c, &["GET", "at:k1"]), "$2\r\nv1\r\n");
+    thread::sleep(Duration::from_millis(1200));
+
+    // 3. AUTOTUNE STATUS
+    let status = resp_cmd_full(&mut c, &["AUTOTUNE", "STATUS"]);
+    for expected in [
+        "mode",
+        "observe",
+        "shards",
+        "samples_1s",
+        "ops_per_sec",
+        "used_memory_bytes",
+        "maxmemory_bytes",
+        "hot_key_cache",
+        "hot_slot_rebalance",
+    ] {
+        assert!(
+            status.contains(expected),
+            "AUTOTUNE STATUS missing '{expected}': {status}"
+        );
+    }
+
+    // 4. AUTOTUNE METRICS 10
+    let metrics = resp_cmd_full(&mut c, &["AUTOTUNE", "METRICS", "10"]);
+    assert!(
+        metrics.starts_with('*') && !metrics.starts_with("*0\r\n"),
+        "expected >=1 metric sample after 1.2s, got: {metrics}"
+    );
+    assert!(
+        metrics.contains("ops_per_sec"),
+        "missing ops_per_sec: {metrics}"
+    );
+    assert!(
+        metrics.contains("used_memory_bytes"),
+        "missing used_memory_bytes: {metrics}"
+    );
+
+    // 5. AUTOTUNE ALERTS / HISTORY / HELP / unknown
+    let alerts = resp_cmd_full(&mut c, &["AUTOTUNE", "ALERTS", "10"]);
+    assert!(alerts.starts_with('*'), "unexpected ALERTS reply: {alerts}");
+
+    let history = resp_cmd_full(&mut c, &["AUTOTUNE", "HISTORY", "10"]);
+    assert!(
+        history.starts_with('*'),
+        "unexpected HISTORY reply: {history}"
+    );
+
+    let help = resp_cmd_full(&mut c, &["AUTOTUNE", "HELP"]);
+    assert!(help.contains("AUTOTUNE REPORT"), "unexpected HELP: {help}");
+
+    let unknown = resp_cmd_full(&mut c, &["AUTOTUNE", "NOPE"]);
+    assert!(
+        unknown.starts_with("-ERR"),
+        "expected ERR for unknown subcommand, got: {unknown}"
+    );
+
+    // 6. AUTOTUNE REPORT -> valid JSON payload for dashboards & future SLM integration
+    let report_resp = resp_cmd_full(&mut c, &["AUTOTUNE", "REPORT"]);
+    assert!(
+        report_resp.starts_with('$'),
+        "expected bulk string from AUTOTUNE REPORT, got: {report_resp}"
+    );
+    let json_body = report_resp
+        .split_once("\r\n")
+        .map(|(_, rest)| rest.trim_end_matches("\r\n"))
+        .unwrap_or("");
+    let parsed: serde_json::Value =
+        serde_json::from_str(json_body).expect("AUTOTUNE REPORT must be valid JSON");
+    assert_eq!(parsed["mode"], "observe");
+    assert_eq!(parsed["shards"], 4);
+    assert!(parsed["current"].is_object());
+    assert!(parsed["window_60s"].is_object());
+    assert!(parsed["alerts"].is_array());
+    assert!(parsed["actions"].is_array());
+}

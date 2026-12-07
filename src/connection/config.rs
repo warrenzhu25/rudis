@@ -426,6 +426,15 @@ pub fn apply_config_value(
         "hot-key-cache" => {
             crate::hot_cache::set_enabled(parse_config_bool(name, val_str)?);
         }
+        "autotune-mode" => {
+            let mode = crate::autotune::AutotuneMode::parse(val_str).ok_or_else(|| {
+                format!(
+                    "Invalid argument '{}' for CONFIG SET 'autotune-mode' (expected off|observe|suggest|auto)",
+                    val_str
+                )
+            })?;
+            crate::autotune::set_autotune_mode(mode);
+        }
         "cluster-require-full-coverage" => {
             crate::cluster::get_cluster_hub(base_port)
                 .require_full_coverage
@@ -665,6 +674,10 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
         } else {
             "no".to_string()
         }),
+    ),
+    (
+        "autotune-mode",
+        get_with!(|_r| crate::autotune::autotune_mode().as_str().to_string()),
     ),
     (
         "cluster-require-full-coverage",

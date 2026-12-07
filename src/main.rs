@@ -64,6 +64,15 @@ struct Args {
     #[arg(long, default_value_t = false)]
     no_pin: bool,
 
+    /// Auto-configure threads, NUMA/SMT/IRQ-aware CPU pinning, and safe maxmemory
+    /// from host & cgroup hardware topology (never overrides explicit flags)
+    #[arg(long, default_value_t = false)]
+    auto_configure: bool,
+
+    /// Runtime self-monitoring & auto-tuning mode: off | observe | suggest | auto
+    #[arg(long)]
+    autotune_mode: Option<String>,
+
     /// Microseconds a shard thread busy-polls for work before sleeping
     /// (default 50; 0 sleeps at once). Overrides `idle-poll-us` in the config file.
     #[arg(long)]
@@ -128,6 +137,8 @@ const RUDIS_FLAGS: &[(&str, bool)] = &[
     ("tiered-offload-threshold", true),
     ("tiered-upload-threshold", true),
     ("no-pin", false),
+    ("auto-configure", false),
+    ("autotune-mode", true),
     ("idle-poll-us", true),
     ("tls-port", true),
     ("tls-cert-file", true),
@@ -315,15 +326,35 @@ fn main() {
     }
 
     let allowed_cores = get_process_affinity_cores();
-    let num_cores = if !allowed_cores.is_empty() {
-        allowed_cores.len()
-    } else {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-    };
-
-    let num_shards = server_config.threads.unwrap_or_else(|| num_cores.min(8));
+    let topology = rudis::autoconfig::detect_hardware_topology(&allowed_cores);
+    let auto_plan = rudis::autoconfig::compute_auto_config(
+        topology,
+        args.auto_configure,
+        server_config.threads,
+        server_config.maxmemory_bytes,
+    );
+    if auto_plan.auto_maxmemory_applied
+        && let Some(bytes) = auto_plan.recommended_maxmemory_bytes
+    {
+        rudis::tiering::set_max_memory(port, bytes);
+    }
+    if let Some(ref mode_str) = args.autotune_mode {
+        match rudis::autotune::AutotuneMode::parse(mode_str) {
+            Some(m) => rudis::autotune::set_autotune_mode(m),
+            None => {
+                log_warning!(
+                    "FATAL CONFIG: --autotune-mode expects off|observe|suggest|auto, got '{}'",
+                    mode_str
+                );
+                std::process::exit(1);
+            }
+        }
+    } else if args.auto_configure {
+        rudis::autotune::set_autotune_mode(rudis::autotune::AutotuneMode::Auto);
+    }
+    let num_shards = auto_plan.num_shards;
+    let pinned_cpus = auto_plan.pinned_cpus.clone();
+    rudis::autoconfig::record_startup_plan(auto_plan);
 
     let cluster_enabled = server_config.cluster_enabled;
     {
@@ -661,6 +692,47 @@ fn main() {
         );
     }
     log_notice!("  Shards:       {} worker threads ({})", num_shards, pinned);
+    if let Some(plan) = rudis::autoconfig::startup_plan() {
+        let irq_disp = if plan.reserved_irq_cpus.is_empty() {
+            "none".to_string()
+        } else {
+            plan.reserved_irq_cpus
+                .iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let pin_disp = plan
+            .pinned_cpus
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        log_notice!(
+            "  Topology:     {} physical cores ({} logical, SMT={}, NUMA={}) | pinned=[{}] | reserved_irq=[{}]",
+            plan.topology.physical_cores.len(),
+            plan.topology.logical_cpu_count,
+            if plan.topology.smt_enabled {
+                "on"
+            } else {
+                "off"
+            },
+            plan.topology.numa_nodes,
+            pin_disp,
+            irq_disp,
+        );
+        if plan.auto_maxmemory_applied
+            && let Some(bytes) = plan.recommended_maxmemory_bytes
+        {
+            log_notice!(
+                "  Auto-Config:  maxmemory={} ({}% of {} effective RAM) | autotune-mode={}",
+                rudis::autoconfig::format_bytes_human(bytes),
+                plan.memory_budget_pct,
+                rudis::autoconfig::format_bytes_human(plan.topology.effective_memory_bytes),
+                rudis::autotune::autotune_mode().as_str(),
+            );
+        }
+    }
     if let Some(addr) = metrics_addr {
         log_notice!("  Metrics:      http://{}/metrics", addr);
     }
@@ -709,9 +781,9 @@ fn main() {
         let shard_senders = senders_mesh[shard_id].clone();
         let shard_aof_config = aof_config.clone();
         let shard_tls_config = tls_config.clone();
-        let core_id = if !args.no_pin && shard_id < allowed_cores.len() {
+        let core_id = if !args.no_pin && shard_id < pinned_cpus.len() {
             Some(core_affinity::CoreId {
-                id: allowed_cores[shard_id],
+                id: pinned_cpus[shard_id],
             })
         } else {
             None

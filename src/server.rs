@@ -757,6 +757,7 @@ pub fn run_shard_worker(
                 crate::router::flush_hot_slot_stats(&mem_router);
                 if shard_id == 0 {
                     crate::router::hot_slot_rebalance_tick(&mem_router);
+                    crate::autotune::tick_1s(base_port, num_shards);
                 }
             }
         });

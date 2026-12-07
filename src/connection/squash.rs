@@ -31,6 +31,7 @@ pub(crate) fn is_special_pipeline_cmd(cmd: &Command) -> bool {
             | Command::Auth { .. }
             | Command::Acl(_)
             | Command::Tier(_)
+            | Command::Autotune(_)
             | Command::ConfigGet(_)
             | Command::ConfigSet(_)
             | Command::Xread {
