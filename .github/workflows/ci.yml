@@ -83,6 +83,11 @@ jobs:
       - name: Build Optimized Release Binary
         run: cargo build --release
 
+      - name: Verify live zero-downtime migration from Redis/Valkey to Rudis
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq redis-server
+          python3 scripts/test_valkey_migration.py --ci --rudis-bin target/release/rudis
+
 
   io_uring_tests:
     name: Tests on the io_uring driver (production default)
