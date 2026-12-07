@@ -130,6 +130,10 @@ On Linux, Rudis uses `io_uring` by default. Where `io_uring` is unavailable (mac
 
 ## Architecture Overview
 
+<p align="center">
+  <img src="docs/assets/rudis-architecture.png" alt="Rudis Thread-per-Core Architecture" width="100%">
+</p>
+
 ```
                      Client Requests (RESP2 / RESP3 replies / Memcached text)
                                           │
