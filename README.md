@@ -1,4 +1,6 @@
-# Rudis
+<p align="center">
+  <img src="docs/assets/rudis-banner.png" alt="Rudis — Thread-per-Core Redis-Compatible DB in Rust on io_uring" width="100%">
+</p>
 
 <p align="center">
   <b>A thread-per-core, Redis-compatible in-memory database in Rust, built on Linux <code>io_uring</code>.</b>
