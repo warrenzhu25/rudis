@@ -8537,3 +8537,81 @@ fn test_repl_rdb_channel_is_dual_channel_replication_e2e() {
     assert_eq!(rdb_channel_syncs(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_rudis_parallel_dfly_flow_replication_e2e() {
+    let mport = 26671u16;
+    let rport = 26672u16;
+    let ms = mport.to_string();
+    let rs = rport.to_string();
+    let _master = ServerGuard(spawn_rudis_listening(
+        &["--port", &ms, "--threads", "4", "--no-pin", "--save", ""],
+        mport,
+    ));
+    let _replica = ServerGuard(spawn_rudis_listening(
+        &["--port", &rs, "--threads", "4", "--no-pin", "--save", ""],
+        rport,
+    ));
+
+    let mut m = TcpStream::connect(("127.0.0.1", mport)).unwrap();
+    m.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut r = TcpStream::connect(("127.0.0.1", rport)).unwrap();
+    r.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    // Populate 100 keys across all 4 master shards before replication starts.
+    for i in 0..100 {
+        let k = format!("dfly:init:{i}");
+        let v = format!("val_{i}");
+        assert_eq!(resp_cmd(&mut m, &["SET", &k, &v]), "+OK\r\n");
+    }
+
+    // Enable Rudis-to-Rudis parallel per-shard DFLY FLOW on the replica.
+    assert_eq!(
+        resp_cmd(&mut r, &["CONFIG", "SET", "repl-parallel-flows", "yes"]),
+        "+OK\r\n"
+    );
+    let cfg = resp_cmd(&mut r, &["CONFIG", "GET", "repl-parallel-flows"]);
+    assert!(cfg.contains("yes"), "expected yes, got {cfg}");
+
+    assert_eq!(
+        resp_cmd(&mut r, &["REPLICAOF", "127.0.0.1", &ms]),
+        "+OK\r\n"
+    );
+    wait_for_master_link(&mut r);
+
+    // Verify all 100 initial keys arrived via parallel per-shard RDB chunks.
+    for i in 0..100 {
+        let k = format!("dfly:init:{i}");
+        let v = format!("val_{i}");
+        let want = format!("${}\r\n{}\r\n", v.len(), v);
+        assert_eq!(resp_cmd(&mut r, &["GET", &k]), want, "missing init key {k}");
+    }
+
+    // Stream 40 live writes across all 4 shards and verify they replicate in real time.
+    for i in 0..40 {
+        let k = format!("dfly:live:{i}");
+        let v = format!("live_v_{i}");
+        assert_eq!(resp_cmd(&mut m, &["SET", &k, &v]), "+OK\r\n");
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ok = (0..40).all(|i| {
+            let k = format!("dfly:live:{i}");
+            let v = format!("live_v_{i}");
+            let want = format!("${}\r\n{}\r\n", v.len(), v);
+            resp_cmd(&mut r, &["GET", &k]) == want
+        });
+        if ok {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "live writes did not replicate over parallel DFLY FLOW streams in time"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Cleanly detach and promote.
+    assert_eq!(resp_cmd(&mut r, &["REPLICAOF", "NO", "ONE"]), "+OK\r\n");
+    assert_eq!(resp_cmd(&mut r, &["SET", "after_promote", "ok"]), "+OK\r\n");
+}

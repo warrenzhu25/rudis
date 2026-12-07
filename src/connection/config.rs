@@ -296,6 +296,9 @@ pub fn apply_config_value(
         "dual-channel-replication-enabled" | "repl-rdb-channel" => {
             crate::replication::set_dual_channel_replication(parse_config_bool(name, val_str)?)
         }
+        "repl-parallel-flows" => {
+            crate::replication::set_repl_parallel_flows(parse_config_bool(name, val_str)?)
+        }
         "repl-diskless-sync" => crate::replication::REPL_DISKLESS_SYNC
             .store(parse_config_bool(name, val_str)?, Ordering::Relaxed),
         "latency-tracking-info-percentiles" => {
@@ -817,6 +820,10 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
     (
         "dual-channel-replication-enabled",
         get_with!(|_r| yes_no(crate::replication::dual_channel_replication())),
+    ),
+    (
+        "repl-parallel-flows",
+        get_with!(|_r| yes_no(crate::replication::repl_parallel_flows())),
     ),
     (
         "cross-shard-strict",

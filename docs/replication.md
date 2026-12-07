@@ -5,7 +5,7 @@ This document describes how Rudis replicates data from a master to one or more r
 Rudis implements **two** independent protocols on the master side:
 
 1. **Standard Redis-family replication (`PSYNC`)** — a single TCP connection per replica, wire-compatible with Redis/Valkey replicas and with rudis's own replica implementation. This is the protocol rudis uses when replicating against another rudis node, or against a real Redis/Valkey instance.
-2. **Dragonfly-compatible parallel flow replication (`DFLY FLOW`)** — one TCP connection per shard, reachable only by a client that performs the Dragonfly-specific handshake itself. **Rudis's own replica implementation never uses this path.** It exists on the master side for interoperability with Dragonfly-protocol-aware clients; there is currently no rudis-to-rudis mode that uses it.
+2. **Dragonfly-compatible parallel flow replication (`DFLY FLOW`)** — one TCP connection per shard (`CONFIG SET repl-parallel-flows yes`). When enabled on a Rudis replica, the handshake automatically probes `REPLCONF capa dragonfly`: if the master is a Rudis node, the replica opens **N parallel per-shard TCP flows** (one per master shard) for both full-sync RDB transfer and live steady-state streaming; if the master is Redis or Valkey, it seamlessly falls back to standard `PSYNC2`.
 
 Both protocols share the same underlying replication state (`ReplicationHub`, one instance per listening port) and the same write-propagation call site (`record_mutation`), so a master can serve `PSYNC` replicas and `DFLY FLOW` sessions at the same time.
 
@@ -129,9 +129,9 @@ Returns the same role/offset information in the RESP array format Redis clients 
 
 ---
 
-## 5. The Dragonfly-Compatible `DFLY FLOW` Path
+## 5. The Dragonfly-Compatible `DFLY FLOW` Path (Rudis-to-Rudis Parallel Flows)
 
-This section describes a **master-side-only** capability. It is documented here for completeness and for anyone building a client against it; it is not part of how two rudis nodes replicate with each other.
+Enable parallel per-shard replication on a Rudis replica with `CONFIG SET repl-parallel-flows yes` before issuing `REPLICAOF <host> <port>`. The replica automatically probes `REPLCONF capa dragonfly` and falls back seamlessly to standard `PSYNC2` when replicating from Redis or Valkey.
 
 A client that sends `REPLCONF capa dragonfly` (instead of, or in addition to, `capa psync2`) receives a five-element multibulk reply instead of a plain `+OK`:
 
