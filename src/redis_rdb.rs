@@ -404,9 +404,23 @@ pub fn lzf_decompress_trusted(input: &[u8], ulen: usize) -> RdbResult<Vec<u8>> {
                 return corrupt("LZF output overrun");
             }
             let start = out.len() - back;
-            for k in 0..len {
-                let b = out[start + k];
-                out.push(b);
+            if back == 1 {
+                // Single-byte run-length fill -> lowers to SIMD memset.
+                let b = out[start];
+                out.resize(out.len() + len, b);
+            } else if back >= len {
+                // Non-overlapping back-reference -> lowers to a single memcpy.
+                out.extend_from_within(start..start + len);
+            } else {
+                // Overlapping repeating pattern -> exponential doubling memcpy.
+                let mut rem = len;
+                let mut avail = back;
+                while rem > 0 {
+                    let take = rem.min(avail);
+                    out.extend_from_within(start..start + take);
+                    rem -= take;
+                    avail += take;
+                }
             }
         }
     }

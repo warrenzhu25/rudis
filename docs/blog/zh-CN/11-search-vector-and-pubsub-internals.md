@@ -108,9 +108,9 @@ Rudis 直接把「自我配置 + 自我监控 + 自我调优 + 自我诊断」�
 
 | 模式 | `used_memory` | 进程 RSS | `SET 100K` | `GET 10K` |
 |---|---:|---:|---:|---:|
-| `string-compression no`（默认） | 107.30 MiB | 136.26 MiB | 0.555 s | 42.0 ms |
-| `string-compression yes`（或内存 `>=80%` 自动开启） | **20.35 MiB（−81.0%）** | **48.52 MiB（−64.4%）** | 0.789 s | 58.2 ms |
+| `string-compression no`（默认） | 105.97 MiB | 134.32 MiB | 0.721 s | 46.2 ms |
+| `string-compression yes`（或内存 `>=80%` 自动开启） | **20.34 MiB（−80.8%）** | **47.77 MiB（−64.4%）** | 0.810 s | **49.9 ms** |
 
-- **Valkey 在线零停机迁移（`201,262` keys / `132.59 MB`，8 线程，release 构建，`scripts/test_valkey_migration.py`）：**
-  - **Valkey → Rudis**：全量同步 `0.331 s`（**400.6 MB/s**），切主 **`0.23 ms`**（比 Dragonfly `24.70 ms` 快 **107×**），并发在线写 **0 丢失**，反向复制回滚通过。
-  - **Valkey → Dragonfly**：全量同步 `0.233 s`（`569.6 MB/s`），切主 `24.70 ms`，并发在线写 0 丢失。
+- **Valkey 在线零停机迁移（`201,227` keys / `132.59 MB`，8 线程，release 构建，`scripts/test_valkey_migration.py`）：**
+  - **Valkey → Rudis**：全量同步 `0.247 s`（**536.2 MB/s**），切主 **`0.46 ms`**（比 Dragonfly `20.30 ms` 快 **44×**），并发在线写 **0 丢失**，反向复制回滚通过。
+  - **Valkey → Dragonfly**：全量同步 `0.210 s`（`630.7 MB/s`），切主 `20.30 ms`，并发在线写 0 丢失。

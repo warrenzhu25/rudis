@@ -158,8 +158,8 @@ Measured head-to-head on 8 threads (`200,000 × 512 B` strings + rich types + co
 
 | Migration Path | Full-Sync Link-Up | Sync Throughput | Cutover (`REPLICAOF NO ONE`) | Live Writes Lost | Reverse-Replication Rollback |
 |---|---:|---:|---:|---:|---|
-| **Valkey → Rudis (8T, release)** | **0.331 s** | **400.6 MB/s** | **0.23 ms** (**107× faster**) | **0 / 262** | **PASS** |
-| **Valkey → Dragonfly (8T)** | 0.233 s | 569.6 MB/s | 24.70 ms | 0 / 224 | N/A |
+| **Valkey → Rudis (8T, release)** | **0.247 s** | **536.2 MB/s** | **0.46 ms** (**44× faster**) | **0 / 227** | **PASS** |
+| **Valkey → Dragonfly (8T)** | 0.210 s | 630.7 MB/s | 20.30 ms | 0 / 207 | N/A |
 
 Reproduce locally:
 ```bash
