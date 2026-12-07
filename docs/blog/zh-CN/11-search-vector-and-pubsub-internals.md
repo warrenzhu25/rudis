@@ -101,3 +101,16 @@ Rudis 直接把「自我配置 + 自我监控 + 自我调优 + 自我诊断」�
 | **零热路径开销慢查询自诊断** | `src/slowlog.rs` + `src/autotune.rs` | 仅在耗时跨过 `slowlog-log-slower-than` 的极少数慢路径触发（**正常快路径 0 ns 额外开销**），自动归因 7 类根因（`O_N_FULL_SCAN`、`LARGE_BATCH_OR_PAYLOAD`、`LUA_SCRIPT_EXECUTION`、`MULTI_KEY_CROSS_SHARD`、`MEMORY_PRESSURE_EVICTION`、`HIGH_CONCURRENCY_CONTENTION`、`EVENT_LOOP_OR_OS_STALL`）并给出优化建议，通过 `AUTOTUNE DIAGNOSE` 和结构化 `AUTOTUNE REPORT` JSON 输出。 |
 
 `AUTOTUNE REPORT` 输出的结构化 JSON 同时囊括硬件拓扑、60 秒指标窗口、异常告警、调优审计与慢查询根因汇总——既能直接给运维/仪表盘消费，也为后续接入本地小模型（SLM）做一键智能诊断做好了标准接口。
+
+### Release 实测数据（自适应 LZF 压缩与 Valkey 在线迁移）
+
+- **自适应 LZF 大字符串压缩（`100,000 × ~1 KiB` 真实 JSON，4 线程，release 构建）：**
+
+| 模式 | `used_memory` | 进程 RSS | `SET 100K` | `GET 10K` |
+|---|---:|---:|---:|---:|
+| `string-compression no`（默认） | 107.30 MiB | 136.26 MiB | 0.555 s | 42.0 ms |
+| `string-compression yes`（或内存 `>=80%` 自动开启） | **20.35 MiB（−81.0%）** | **48.52 MiB（−64.4%）** | 0.789 s | 58.2 ms |
+
+- **Valkey 在线零停机迁移（`201,262` keys / `132.59 MB`，8 线程，release 构建，`scripts/test_valkey_migration.py`）：**
+  - **Valkey → Rudis**：全量同步 `0.331 s`（**400.6 MB/s**），切主 **`0.23 ms`**（比 Dragonfly `24.70 ms` 快 **107×**），并发在线写 **0 丢失**，反向复制回滚通过。
+  - **Valkey → Dragonfly**：全量同步 `0.233 s`（`569.6 MB/s`），切主 `24.70 ms`，并发在线写 0 丢失。

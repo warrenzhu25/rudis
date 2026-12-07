@@ -133,3 +133,16 @@ Rudis embeds a self-driving operational layer directly into the binary:
 The `AUTOTUNE REPORT` JSON snapshot is intentionally shaped so that either a human operator, an
 external dashboard, or a future local small language model (SLM) can inspect hardware topology,
 60-second trends, alerts, tuning history, and slow-query root-cause breakdowns in a single call.
+
+### Verified Release Benchmarks (Adaptive LZF & Live Valkey Migration)
+
+- **Adaptive LZF String Compression (`100,000 × ~1 KiB` realistic JSON, 4 threads, release build):**
+
+| Mode | `used_memory` | Process RSS | `SET 100K` | `GET 10K` |
+|---|---:|---:|---:|---:|
+| `string-compression no` (default) | 107.30 MiB | 136.26 MiB | 0.555 s | 42.0 ms |
+| `string-compression yes` (or auto at `>=80%` RAM) | **20.35 MiB (−81.0%)** | **48.52 MiB (−64.4%)** | 0.789 s | 58.2 ms |
+
+- **Live Zero-Downtime Migration from Valkey (`201,262` keys / `132.59 MB`, 8 threads, release build, `scripts/test_valkey_migration.py`):**
+  - **Valkey → Rudis:** `0.331 s` full sync (**400.6 MB/s**), **`0.23 ms` cutover** (**107× faster** than Dragonfly's `24.70 ms`), **0 lost live writes**, reverse-replication rollback verified.
+  - **Valkey → Dragonfly:** `0.233 s` full sync (`569.6 MB/s`), `24.70 ms` cutover, 0 lost live writes.
