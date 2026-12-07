@@ -432,6 +432,9 @@ pub fn apply_config_value(
         "string-compression" => {
             crate::compact::set_string_compression(parse_config_bool(name, val_str)?);
         }
+        "rdb-skip-unsupported-modules" => {
+            crate::redis_rdb::set_rdb_skip_unsupported_modules(parse_config_bool(name, val_str)?);
+        }
         "autotune-mode" => {
             let mode = crate::autotune::AutotuneMode::parse(val_str).ok_or_else(|| {
                 format!(
@@ -688,6 +691,10 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
     (
         "string-compression",
         get_with!(|_r| yes_no(crate::compact::string_compression_enabled())),
+    ),
+    (
+        "rdb-skip-unsupported-modules",
+        get_with!(|_r| yes_no(crate::redis_rdb::rdb_skip_unsupported_modules())),
     ),
     (
         "cluster-require-full-coverage",

@@ -1169,9 +1169,42 @@ pub fn decode_value(t: u8, r: &mut Reader<'_>, now_ms: u64) -> RdbResult<Option<
     }
 }
 
+const RDB_MODULE_OPCODE_EOF: u64 = 0;
+const RDB_MODULE_OPCODE_SINT: u64 = 1;
+const RDB_MODULE_OPCODE_UINT: u64 = 2;
+const RDB_MODULE_OPCODE_FLOAT: u64 = 3;
+const RDB_MODULE_OPCODE_DOUBLE: u64 = 4;
+const RDB_MODULE_OPCODE_STRING: u64 = 5;
+
+/// Skips an RDB v2 module payload (`TYPE_MODULE_2` or `OP_MODULE_AUX`):
+/// a length-encoded 64-bit module ID followed by self-delimiting opcodes
+/// terminated by `RDB_MODULE_OPCODE_EOF`. Returns the module ID.
+fn skip_module_2(r: &mut Reader<'_>) -> RdbResult<u64> {
+    let module_id = r.length()?;
+    loop {
+        match r.length()? {
+            RDB_MODULE_OPCODE_EOF => return Ok(module_id),
+            RDB_MODULE_OPCODE_SINT | RDB_MODULE_OPCODE_UINT => {
+                r.length()?;
+            }
+            RDB_MODULE_OPCODE_FLOAT => {
+                r.take(4)?;
+            }
+            RDB_MODULE_OPCODE_DOUBLE => {
+                r.take(8)?;
+            }
+            RDB_MODULE_OPCODE_STRING => {
+                r.skip_string()?;
+            }
+            other => return Err(RdbError::new(format!("unknown RDB module opcode {other}"))),
+        }
+    }
+}
+
 /// Skips the value of an object of type `t` without building it.
 pub fn skip_value(t: u8, r: &mut Reader<'_>) -> RdbResult<()> {
     match t {
+        TYPE_MODULE_2 if rdb_skip_unsupported_modules() => skip_module_2(r).map(|_| ()),
         TYPE_STRING
         | TYPE_HASH_ZIPMAP
         | TYPE_LIST_ZIPLIST
@@ -2347,6 +2380,19 @@ impl LoadCtx<'_> {
 pub static LAST_RDB_REPL_STREAM_DB: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+static SKIP_UNSUPPORTED_MODULES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether RDB loading skips unsupported `TYPE_MODULE_2` keys and
+/// `OP_MODULE_AUX` records instead of aborting (`CONFIG SET rdb-skip-unsupported-modules`).
+pub fn rdb_skip_unsupported_modules() -> bool {
+    SKIP_UNSUPPORTED_MODULES.load(atomic::Ordering::Relaxed)
+}
+
+pub fn set_rdb_skip_unsupported_modules(enabled: bool) {
+    SKIP_UNSUPPORTED_MODULES.store(enabled, atomic::Ordering::Relaxed);
+}
+
 #[inline]
 pub fn last_rdb_repl_stream_db() -> usize {
     LAST_RDB_REPL_STREAM_DB.load(atomic::Ordering::Relaxed)
@@ -2441,9 +2487,16 @@ fn load_records(r: &mut Reader<'_>, ctx: &mut LoadCtx<'_>, chunk: bool) -> RdbRe
                 }
             }
             OP_MODULE_AUX => {
-                return Err(RdbError::new(
-                    "the RDB contains Redis module auxiliary data, which rudis cannot load",
-                ));
+                if rdb_skip_unsupported_modules() {
+                    let module_id = skip_module_2(r)?;
+                    crate::log_warning!(
+                        "RDB load: skipped unsupported Redis module AUX data (module_id={module_id:#x})"
+                    );
+                } else {
+                    return Err(RdbError::new(
+                        "the RDB contains Redis module auxiliary data, which rudis cannot load",
+                    ));
+                }
             }
             OP_FUNCTION2 => {
                 let code = r.string()?;
@@ -2489,6 +2542,16 @@ fn load_records(r: &mut Reader<'_>, ctx: &mut LoadCtx<'_>, chunk: bool) -> RdbRe
                 let expired = !ctx.keep_expired && exp.is_some_and(|ms| ms <= ctx.now_ms as i64);
                 if expired && ctx.owns(&key) {
                     note_expired_on_load(dbid as usize, &key);
+                }
+                if t == TYPE_MODULE_2 && rdb_skip_unsupported_modules() {
+                    let module_id = skip_module_2(r)?;
+                    if ctx.owns(&key) {
+                        crate::log_warning!(
+                            "RDB load: skipped unsupported Redis module key '{}' (module_id={module_id:#x})",
+                            String::from_utf8_lossy(&key)
+                        );
+                    }
+                    continue;
                 }
                 if !ctx.owns(&key) || (expired && !ctx.strict) {
                     skip_value(t, r)?;
@@ -2874,9 +2937,21 @@ impl StreamingRdbDemuxer {
                     Err(e) => Err(e),
                 },
                 OP_MODULE_AUX => {
-                    return Err(RdbError::new(
-                        "the RDB contains Redis module auxiliary data, which rudis cannot load",
-                    ));
+                    if rdb_skip_unsupported_modules() {
+                        match skip_module_2(&mut r) {
+                            Ok(module_id) => {
+                                crate::log_warning!(
+                                    "Streaming RDB load: skipped unsupported Redis module AUX data (module_id={module_id:#x})"
+                                );
+                                Ok(None)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        return Err(RdbError::new(
+                            "the RDB contains Redis module auxiliary data, which rudis cannot load",
+                        ));
+                    }
                 }
                 OP_FUNCTION2 => match r.string() {
                     Ok(code) => {
@@ -2910,6 +2985,19 @@ impl StreamingRdbDemuxer {
                     Err(e) => Err(e),
                 },
                 t => match r.string() {
+                    Ok(key) if t == TYPE_MODULE_2 && rdb_skip_unsupported_modules() => {
+                        match skip_module_2(&mut r) {
+                            Ok(module_id) => {
+                                self.pending_prefix.clear();
+                                crate::log_warning!(
+                                    "Streaming RDB load: skipped unsupported Redis module key '{}' (module_id={module_id:#x})",
+                                    String::from_utf8_lossy(&key)
+                                );
+                                Ok(None)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
                     Ok(key) => match skip_value(t, &mut r) {
                         Ok(()) => {
                             let consumed = r.position();
@@ -4042,5 +4130,122 @@ mod tests {
                 .contains("duplicate stream consumer PEL entry"),
             "unexpected error: {err2}"
         );
+    }
+
+    /// Dragonfly #7912 / Issue #9: `rdb-skip-unsupported-modules` lets
+    /// Redis Stack / Redis Enterprise migrations skip `TYPE_MODULE_2` keys
+    /// and `OP_MODULE_AUX` records in both standard and streaming RDB loaders.
+    #[test]
+    fn rdb_skip_unsupported_modules_flag_controls_module2_and_aux() {
+        struct ResetFlag;
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                set_rdb_skip_unsupported_modules(false);
+            }
+        }
+        let _guard = ResetFlag;
+
+        // Build a valid RDB v11 payload containing:
+        //  - OP_MODULE_AUX (UINT when + STRING + FLOAT + DOUBLE + SINT + EOF)
+        //  - SELECTDB 0
+        //  - String key "k1" = "v1"
+        //  - Expiring TYPE_MODULE_2 key "mod:key" (all opcodes + EOF)
+        //  - String key "k2" = "v2"
+        //  - OP_EOF + CRC64
+        let mut rdb = Vec::new();
+        rdb.extend_from_slice(b"REDIS0011");
+
+        // OP_MODULE_AUX
+        rdb.push(OP_MODULE_AUX);
+        write_len(&mut rdb, 0x0102_0304_0506); // module_id
+        write_len(&mut rdb, RDB_MODULE_OPCODE_UINT);
+        write_len(&mut rdb, 1); // when = BEFORE_DB
+        write_len(&mut rdb, RDB_MODULE_OPCODE_STRING);
+        write_string(&mut rdb, b"aux-payload");
+        write_len(&mut rdb, RDB_MODULE_OPCODE_FLOAT);
+        rdb.extend_from_slice(&1.5f32.to_le_bytes());
+        write_len(&mut rdb, RDB_MODULE_OPCODE_DOUBLE);
+        rdb.extend_from_slice(&2.25f64.to_le_bytes());
+        write_len(&mut rdb, RDB_MODULE_OPCODE_SINT);
+        write_len(&mut rdb, 42);
+        write_len(&mut rdb, RDB_MODULE_OPCODE_EOF);
+
+        // SELECTDB 0
+        rdb.push(OP_SELECTDB);
+        write_len(&mut rdb, 0);
+
+        // k1 = v1
+        rdb.push(TYPE_STRING);
+        write_string(&mut rdb, b"k1");
+        write_string(&mut rdb, b"v1");
+
+        // Expiring TYPE_MODULE_2 key "mod:key"
+        rdb.push(OP_EXPIRETIME_MS);
+        rdb.extend_from_slice(&4_000_000_000_000u64.to_le_bytes());
+        rdb.push(TYPE_MODULE_2);
+        write_string(&mut rdb, b"mod:key");
+        write_len(&mut rdb, 0xDEAD_BEEF_1234); // module_id
+        write_len(&mut rdb, RDB_MODULE_OPCODE_SINT);
+        write_len(&mut rdb, 7);
+        write_len(&mut rdb, RDB_MODULE_OPCODE_UINT);
+        write_len(&mut rdb, 99);
+        write_len(&mut rdb, RDB_MODULE_OPCODE_FLOAT);
+        rdb.extend_from_slice(&3.5f32.to_le_bytes());
+        write_len(&mut rdb, RDB_MODULE_OPCODE_DOUBLE);
+        rdb.extend_from_slice(&4.5f64.to_le_bytes());
+        write_len(&mut rdb, RDB_MODULE_OPCODE_STRING);
+        write_string(&mut rdb, b"custom-module-blob");
+        write_len(&mut rdb, RDB_MODULE_OPCODE_EOF);
+
+        // k2 = v2
+        rdb.push(TYPE_STRING);
+        write_string(&mut rdb, b"k2");
+        write_string(&mut rdb, b"v2");
+
+        // EOF + CRC64
+        rdb.push(OP_EOF);
+        let crc = crate::table::crc64(&rdb);
+        rdb.extend_from_slice(&crc.to_le_bytes());
+
+        // 1. Default (false): both standard load_file and StreamingRdbDemuxer reject it.
+        set_rdb_skip_unsupported_modules(false);
+        let mut db_strict = crate::shard::ShardDb::new(0);
+        assert!(load_file(&rdb, &mut db_strict, 0, 1, false).is_err());
+
+        let mut demux_strict = StreamingRdbDemuxer::new(1);
+        let mut chunks_strict = vec![Vec::new(); 1];
+        assert!(demux_strict.feed(&rdb, &mut chunks_strict).is_err());
+
+        // 2. Enabled (true): standard load_file skips module AUX + key and loads k1 & k2.
+        set_rdb_skip_unsupported_modules(true);
+        let mut db = crate::shard::ShardDb::new(0);
+        let loaded = load_file(&rdb, &mut db, 0, 1, false).expect("load_file should succeed");
+        assert_eq!(loaded, 2);
+        assert_eq!(db.get(b"k1"), Some(Bytes::from("v1")));
+        assert_eq!(db.get(b"k2"), Some(Bytes::from("v2")));
+        assert_eq!(db.get(b"mod:key"), None);
+
+        // 3. Enabled (true): StreamingRdbDemuxer fed in tiny 7-byte chunks also succeeds
+        //    and produces valid shard chunks containing k1 & k2.
+        let mut demux = StreamingRdbDemuxer::new(1);
+        let mut chunks = vec![Vec::new(); 1];
+        let mut done = false;
+        for slice in rdb.chunks(7) {
+            match demux.feed(slice, &mut chunks).expect("streaming feed ok") {
+                StreamDemuxStatus::NeedMore => {}
+                StreamDemuxStatus::Done => {
+                    done = true;
+                    break;
+                }
+                StreamDemuxStatus::FallbackRequired => panic!("unexpected fallback"),
+            }
+        }
+        assert!(done, "streaming demuxer should reach EOF");
+        let mut db_stream = crate::shard::ShardDb::new(0);
+        let streamed_loaded = load_chunk(&chunks[0], &mut db_stream).expect("load_chunk ok");
+        assert_eq!(streamed_loaded, 2);
+        assert_eq!(db_stream.get(b"k1"), Some(Bytes::from("v1")));
+        assert_eq!(db_stream.get(b"k2"), Some(Bytes::from("v2")));
+        assert_eq!(db_stream.get(b"mod:key"), None);
     }
 }
