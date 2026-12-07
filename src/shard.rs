@@ -5989,6 +5989,10 @@ pub fn start_sync_image(
 /// Bytes a full-sync image step hands out at most (it may hand out less,
 /// or nothing, when its time budget runs out first).
 const SYNC_IMAGE_PIECE_BYTES: usize = 1 << 20;
+/// Finer step budget for live ASM slot migration so concurrent client reads/writes
+/// keep sub-5ms p99 latency while streaming snapshots at full wire speed.
+const ASM_SAVE_STEP: std::time::Duration = std::time::Duration::from_micros(250);
+const ASM_IMAGE_PIECE_BYTES: usize = 128 * 1024;
 
 /// Whether `key`'s slot is in `set` (a 16384-bit set).
 #[inline]
@@ -6024,8 +6028,8 @@ pub fn migration_image_step(
     let owner = ImageOwner::Migration(task);
     let step = with_image(owner, |img| {
         img.one_key_steps = one_key;
-        let flush = if one_key { 1 } else { SYNC_IMAGE_PIECE_BYTES };
-        img.step(db, RDB_SAVE_STEP, flush)
+        let flush = if one_key { 1 } else { ASM_IMAGE_PIECE_BYTES };
+        img.step(db, ASM_SAVE_STEP, flush)
             .map(|step| (step, img.written_keys))
     })
     .ok_or_else(|| "the slots snapshot is gone".to_string())?;

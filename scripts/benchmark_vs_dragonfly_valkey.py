@@ -305,6 +305,8 @@ def compute_stats(values):
     }
 
 def main():
+    from bench_watchdog import install_watchdog
+    install_watchdog(int(os.environ.get("BENCH_TIMEOUT_S", "900")), "benchmark_vs_dragonfly_valkey.py")
     global ITERATIONS
     df_only = "--df-only" in sys.argv or "--dragonfly-only" in sys.argv
     rudis_only = "--rudis-only" in sys.argv

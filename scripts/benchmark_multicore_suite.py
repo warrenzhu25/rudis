@@ -30,6 +30,8 @@ import subprocess
 import re
 import time
 
+from bench_watchdog import install_watchdog, register_proc
+
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUDIS_BIN = os.environ.get("RUDIS_BIN", os.path.join(REPO_DIR, "target", "release", "rudis"))
 DRAGONFLY_BIN = os.environ.get("DRAGONFLY_BIN", "/home/user/dragonfly")
@@ -262,7 +264,9 @@ def start_engine(engine, cores, port):
     else:
         raise ValueError(f"Unknown engine {engine}")
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = register_proc(
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    )
     if not wait_ping(port):
         proc.kill()
         return None
@@ -517,6 +521,7 @@ def generate_markdown(results, out_path):
 
 
 def main():
+    install_watchdog(int(os.environ.get("BENCH_TIMEOUT_S", "1200")), "benchmark_multicore_suite.py")
     final_results = {
         "8_cores": benchmark_at_core_count(8),
         "16_cores": benchmark_at_core_count(16),

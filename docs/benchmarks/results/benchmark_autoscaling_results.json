@@ -7,66 +7,66 @@
     "migrated_keys": 24941,
     "migrated_mb": 24.36,
     "steady_3m_memtier_p16": {
-      "ops_sec": 1118445.7,
-      "p50_ms": 0.799,
-      "p99_ms": 1.735,
-      "p999_ms": 4.959
+      "ops_sec": 996029.8,
+      "p50_ms": 0.839,
+      "p99_ms": 2.511,
+      "p999_ms": 5.663
     },
     "steady_3m_p1": {
-      "duration_s": 4.014,
-      "ops_sec": 11308.7,
-      "total_ops": 45394,
+      "duration_s": 4.013,
+      "ops_sec": 10276.5,
+      "total_ops": 41241,
       "errors": 0,
       "moved_redirects": 0,
       "ask_redirects": 0,
-      "p50_ms": 0.904,
-      "p99_ms": 3.364,
-      "p999_ms": 6.453,
-      "max_ms": 16.206
+      "p50_ms": 0.982,
+      "p99_ms": 3.812,
+      "p999_ms": 7.135,
+      "max_ms": 13.787
     },
     "scale_out_3m_to_4m": {
-      "join_s": 0.371,
-      "migrate_s": 0.27,
-      "keys_per_sec": 92409.8,
-      "mb_per_sec": 90.24,
-      "throughput_retention_pct": 76.2,
+      "join_s": 0.373,
+      "migrate_s": 0.254,
+      "keys_per_sec": 98310.7,
+      "mb_per_sec": 96.01,
+      "throughput_retention_pct": 81.5,
       "client_load": {
-        "duration_s": 0.876,
-        "ops_sec": 8619.5,
-        "total_ops": 7551,
+        "duration_s": 0.86,
+        "ops_sec": 8376.7,
+        "total_ops": 7201,
         "errors": 0,
-        "moved_redirects": 745,
+        "moved_redirects": 642,
         "ask_redirects": 0,
-        "p50_ms": 1.02,
-        "p99_ms": 8.873,
-        "p999_ms": 26.662,
-        "max_ms": 33.355
+        "p50_ms": 1.073,
+        "p99_ms": 7.266,
+        "p999_ms": 20.695,
+        "max_ms": 29.825
       },
       "missing_keys": 0
     },
     "steady_4m_memtier_p16": {
-      "ops_sec": 1012226.7,
-      "p50_ms": 1.135,
-      "p99_ms": 2.591,
-      "p999_ms": 6.303
+      "ops_sec": 942528.7,
+      "p50_ms": 1.215,
+      "p99_ms": 2.911,
+      "p999_ms": 7.455
     },
-    "scale_out_memtier_gain": 0.905,
+    "scale_out_memtier_gain": 0.946,
     "scale_in_4m_to_3m": {
-      "drain_s": 0.508,
-      "keys_per_sec": 49107.2,
-      "mb_per_sec": 47.96,
-      "throughput_retention_pct": 74.8,
+      "drain_s": 0.275,
+      "keys_per_sec": 90849.5,
+      "mb_per_sec": 88.72,
+      "throughput_retention_pct": 77.6,
       "client_load": {
-        "duration_s": 1.113,
-        "ops_sec": 8463.1,
-        "total_ops": 9423,
+        "duration_s": 0.88,
+        "ops_sec": 7972.2,
+        "total_ops": 7019,
         "errors": 0,
-        "moved_redirects": 987,
+        "moved_redirects": 639,
         "ask_redirects": 0,
-        "p50_ms": 0.975,
-        "p99_ms": 12.558,
-        "p999_ms": 20.516,
-        "max_ms": 25.369
+        "p50_ms": 1.01,
+        "p99_ms": 10.307,
+        "p999_ms": 22.296,
+        "max_ms": 38.9
       },
       "missing_keys": 0
     }

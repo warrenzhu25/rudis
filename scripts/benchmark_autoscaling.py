@@ -445,7 +445,8 @@ def rudis_migrate_ranges(dst_port: int, ranges):
         st_str = str(st).lower()
         if any(tok in st_str for tok in ("completed", "success", "finished")):
             return
-        if "failed" in st_str or "cancelled" in st_str:
+        # Only treat failed/canceled as terminal when end_time > 0 (end_time == 0 means auto-retry pending).
+        if ("failed" in st_str or "cancelled" in st_str or "canceled" in st_str) and "('end_time'), (':', 0)" not in st_str:
             raise RuntimeError(f"ASM failed on {dst_port}: {st}")
         time.sleep(0.01)
     raise TimeoutError(f"ASM timed out on {dst_port}")
@@ -700,9 +701,14 @@ def run_engine(engine: str, base_port: int):
         t_in0 = time.perf_counter()
         try:
             if engine == "rudis":
-                # Sequential per-destination ASM drain from single source M3 -> M0, M1, M2
-                for dst_i, s, e in SCALE_RANGES:
-                    rudis_migrate_ranges(ports[dst_i], [(s, e)])
+                # 3 concurrent per-destination ASM drains from M3 -> M0, M1, M2
+                with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                    futs = [
+                        ex.submit(rudis_migrate_ranges, ports[dst_i], [(s, e)])
+                        for dst_i, s, e in SCALE_RANGES
+                    ]
+                    for f in futs:
+                        f.result()
             elif engine == "dragonfly":
                 # Drain M3 -> M0, M1, M2 via DFLYCLUSTER CONFIG migrations on M3
                 migs_in = {

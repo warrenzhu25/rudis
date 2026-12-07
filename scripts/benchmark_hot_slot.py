@@ -26,6 +26,8 @@ import threading
 import time
 from datetime import datetime, timezone
 
+from bench_watchdog import install_watchdog, register_proc
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)
 OUT_JSON = os.path.join(REPO_ROOT, "docs", "benchmarks", "results", "benchmark_hot_slot_results.json")
@@ -237,11 +239,13 @@ def benchmark_server(
     post_init_cmds: list[tuple] | None = None,
 ) -> dict:
     work_dir = tempfile.mkdtemp(prefix=f"hot_slot_{name}_")
-    proc = subprocess.Popen(
-        launch_cmd,
-        cwd=work_dir,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+    proc = register_proc(
+        subprocess.Popen(
+            launch_cmd,
+            cwd=work_dir,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
     )
     try:
         wait_ready(PORT)
@@ -396,6 +400,7 @@ def benchmark_server(
 
 
 def main():
+    install_watchdog(int(os.environ.get("BENCH_TIMEOUT_S", "600")), "benchmark_hot_slot.py")
     hot_tag = "hot"
     nbr_tag = find_same_shard_normal_tag(hot_tag, 8)
     hot_slot = crc16_slot(f"{{{hot_tag}}}".encode())

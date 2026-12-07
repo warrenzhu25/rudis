@@ -2065,13 +2065,19 @@ pub async fn run_migrate_source(
         pause_started = Some(started);
         // Writes that passed the pause gate before it closed, and bytes
         // shards still hold, go out before the end mark.
+        let mut spins = 0u8;
         while crate::connection::writes_running() > 0
             || !crate::replication::streams_flushed(port, router.num_shards)
         {
             if started.elapsed() > pause_timeout() {
                 break;
             }
-            monoio::time::sleep(std::time::Duration::from_millis(1)).await;
+            if spins < 8 {
+                spins += 1;
+                crate::mailbox::yield_now().await;
+            } else {
+                monoio::time::sleep(std::time::Duration::from_micros(100)).await;
+            }
         }
         if started.elapsed() >= pause_timeout() {
             fail(State::Failed, "Write pause timeout (state: handoff)");

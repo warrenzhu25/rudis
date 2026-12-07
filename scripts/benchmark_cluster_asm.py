@@ -22,6 +22,8 @@ import subprocess
 import threading
 import time
 
+from bench_watchdog import install_watchdog, register_proc
+
 RUDIS_BIN = os.environ.get(
     "RUDIS_BIN", "/home/user/github/rudis/target/release/rudis"
 )
@@ -151,7 +153,7 @@ def start_cluster():
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        procs.append(p)
+        procs.append(register_proc(p))
     for n in NODES:
         wait_port(n["port"])
 
@@ -375,6 +377,7 @@ def run_steady_load(master_ports, duration_s, n_workers=12, write_ratio=0.5, sto
 
 
 def main():
+    install_watchdog(int(os.environ.get("BENCH_TIMEOUT_S", "300")), "benchmark_cluster_asm.py")
     os.makedirs(WORK_ROOT, exist_ok=True)
     procs = []
     try:
