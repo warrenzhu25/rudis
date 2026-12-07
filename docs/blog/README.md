@@ -62,3 +62,8 @@ and real commits from the repository.
    (**108.1 MB/s**, 1.36× Dragonfly / 359.5× Valkey), **0.166 s / 0.159 s** (`152.7 MB/s`) on 4T
    nodes, pipelined cross-shard `MULTI/EXEC` at **696K–1.19M tx/s** (3.22×–4.61× Dragonfly), and
    root-causing a pipelined cross-shard `MSET` torn-read bug before promotion.
+11. **[Part 11: Inside Search, Vector/Semantic Cache, Pub/Sub, and Self-Driving Auto-Tune](11-search-vector-and-pubsub-internals.md)**
+   How Rudis's native Rust `FT.*` / HNSW / Product Quantization / `SEMANTIC.*` engine, striped
+   lock-free presence-bitmask Pub/Sub & Redis 7 `SPUBLISH`, and default-on hardware Auto-Configure
+   + `AUTOTUNE` + `TS.*` self-metrics + zero-overhead `AUTOTUNE DIAGNOSE` differ from Redis,
+   Valkey, and Dragonfly, with explicit trade-offs.
