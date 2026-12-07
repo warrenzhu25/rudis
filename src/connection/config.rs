@@ -426,6 +426,9 @@ pub fn apply_config_value(
         "hot-key-cache" => {
             crate::hot_cache::set_enabled(parse_config_bool(name, val_str)?);
         }
+        "string-compression" => {
+            crate::compact::set_string_compression(parse_config_bool(name, val_str)?);
+        }
         "autotune-mode" => {
             let mode = crate::autotune::AutotuneMode::parse(val_str).ok_or_else(|| {
                 format!(
@@ -678,6 +681,10 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
     (
         "autotune-mode",
         get_with!(|_r| crate::autotune::autotune_mode().as_str().to_string()),
+    ),
+    (
+        "string-compression",
+        get_with!(|_r| yes_no(crate::compact::string_compression_enabled())),
     ),
     (
         "cluster-require-full-coverage",

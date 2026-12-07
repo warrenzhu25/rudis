@@ -490,7 +490,79 @@ pub enum CompactStr {
         len: u32,
         ptr: NonNull<u8>,
     },
+    /// An LZF-compressed value of uncompressed length `len` bytes (`>= COMPRESS_MIN`),
+    /// stored in a leaked `Box<[u8]>` laid out as `[clen: u32 LE][lzf_bytes...]`.
+    /// Only used when `string-compression` is enabled AND `4 + clen` drops to a
+    /// strictly smaller jemalloc size class (saving >=20% RAM).
+    HeapCompressed {
+        len: u32,
+        ptr: NonNull<u8>,
+    },
     Shared(Box<Bytes>),
+}
+
+static STRING_COMPRESSION_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Minimum uncompressed byte length considered for adaptive LZF compression.
+pub const COMPRESS_MIN: usize = 256;
+/// Maximum uncompressed byte length compressed inline on `SET` (16 MiB).
+pub const COMPRESS_MAX: usize = 16 * 1024 * 1024;
+
+#[inline(always)]
+pub fn string_compression_enabled() -> bool {
+    STRING_COMPRESSION_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_string_compression(enabled: bool) {
+    STRING_COMPRESSION_ENABLED.store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+/// Approximate jemalloc size class for any allocation size `n`.
+/// Compression only pays when `alloc_class_any(4 + clen) < alloc_class_any(n)`.
+#[inline(always)]
+fn alloc_class_any(n: usize) -> usize {
+    if n <= 128 {
+        n.div_ceil(16) * 16
+    } else if n <= 256 {
+        n.div_ceil(32) * 32
+    } else if n <= 512 {
+        n.div_ceil(64) * 64
+    } else if n <= 1024 {
+        n.div_ceil(128) * 128
+    } else if n <= 4096 {
+        n.div_ceil(256) * 256
+    } else if n <= 16384 {
+        n.div_ceil(1024) * 1024
+    } else {
+        n.div_ceil(4096) * 4096
+    }
+}
+
+/// Attempts adaptive LZF compression of `s`. Returns a leaked `[clen: u32 LE][payload]`
+/// buffer only when it saves >=20% AND drops to a strictly smaller jemalloc size class.
+fn try_compress_heap(s: &[u8]) -> Option<Box<[u8]>> {
+    if !string_compression_enabled() {
+        return None;
+    }
+    try_compress_heap_inner(s)
+}
+
+fn try_compress_heap_inner(s: &[u8]) -> Option<Box<[u8]>> {
+    let n = s.len();
+    if !(COMPRESS_MIN..=COMPRESS_MAX).contains(&n) {
+        return None;
+    }
+    let max_clen = ((n * 4) / 5).saturating_sub(4);
+    let compressed = crate::redis_rdb::lzf_compress(s, max_clen)?;
+    let total = 4 + compressed.len();
+    if alloc_class_any(total) >= alloc_class_any(n) {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(total);
+    buf.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&compressed);
+    Some(buf.into_boxed_slice())
 }
 
 const _: () = assert!(std::mem::size_of::<CompactStr>() == 16);
@@ -808,9 +880,33 @@ impl CompactStr {
         } else if heap_pack_pays(s) {
             let ptr = NonNull::from(Box::leak(pack7_heap(s))).cast::<u8>();
             CompactStr::HeapPacked { len: n as u32, ptr }
+        } else if let Some(cbuf) = try_compress_heap(s) {
+            let ptr = NonNull::from(Box::leak(cbuf)).cast::<u8>();
+            CompactStr::HeapCompressed { len: n as u32, ptr }
         } else {
             CompactStr::from_box(Box::from(s))
         }
+    }
+
+    /// Raw `[clen: u32 LE][lzf_bytes...]` slice of a `HeapCompressed` value.
+    #[inline(always)]
+    fn compressed_raw_slice(&self) -> &[u8] {
+        match self {
+            // SAFETY: a `HeapCompressed` value owns `4 + clen` initialized bytes
+            // at `ptr` (leaked from `try_compress_heap`) until `Drop`.
+            CompactStr::HeapCompressed { ptr, .. } => unsafe {
+                let hdr = std::slice::from_raw_parts(ptr.as_ptr(), 4);
+                let clen = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                std::slice::from_raw_parts(ptr.as_ptr(), 4 + clen)
+            },
+            _ => &[],
+        }
+    }
+
+    /// True for a [`CompactStr::HeapCompressed`] value.
+    #[inline(always)]
+    pub fn is_heap_compressed(&self) -> bool {
+        matches!(self, CompactStr::HeapCompressed { .. })
     }
 
     /// The packed bytes of a `HeapPacked` value (empty otherwise).
@@ -834,6 +930,14 @@ impl CompactStr {
         match self {
             CompactStr::HeapPacked { len, .. } => {
                 unpack7_heap_into(self.packed_slice(), *len as usize, out)
+            }
+            CompactStr::HeapCompressed { len, .. } => {
+                let raw = self.compressed_raw_slice();
+                if let Ok(plain) =
+                    crate::redis_rdb::lzf_decompress_trusted(&raw[4..], *len as usize)
+                {
+                    out.extend_from_slice(&plain);
+                }
             }
             _ => out.extend_from_slice(&self.view()),
         }
@@ -991,6 +1095,12 @@ impl CompactStr {
                 unpack7_heap_into(self.packed_slice(), *len as usize, &mut v);
                 ViewRepr::Owned(v)
             }
+            CompactStr::HeapCompressed { len, .. } => {
+                let raw = self.compressed_raw_slice();
+                let v = crate::redis_rdb::lzf_decompress_trusted(&raw[4..], *len as usize)
+                    .unwrap_or_default();
+                ViewRepr::Owned(v)
+            }
             CompactStr::Shared(b) => ViewRepr::Slice(b),
         })
     }
@@ -1021,7 +1131,9 @@ impl CompactStr {
             CompactStr::Packed5A22(_) | CompactStr::Packed5B22(_) => 22,
             CompactStr::Packed5A23(_) | CompactStr::Packed5B23(_) => 23,
             CompactStr::Packed5A24(_) | CompactStr::Packed5B24(_) => 24,
-            CompactStr::Heap { len, .. } | CompactStr::HeapPacked { len, .. } => *len as usize,
+            CompactStr::Heap { len, .. }
+            | CompactStr::HeapPacked { len, .. }
+            | CompactStr::HeapCompressed { len, .. } => *len as usize,
             CompactStr::Shared(b) => b.len(),
         }
     }
@@ -1035,7 +1147,10 @@ impl CompactStr {
     pub fn is_inline(&self) -> bool {
         !matches!(
             self,
-            CompactStr::Heap { .. } | CompactStr::HeapPacked { .. } | CompactStr::Shared(_)
+            CompactStr::Heap { .. }
+                | CompactStr::HeapPacked { .. }
+                | CompactStr::HeapCompressed { .. }
+                | CompactStr::Shared(_)
         )
     }
 
@@ -1050,6 +1165,7 @@ impl CompactStr {
         match self {
             CompactStr::Heap { len, .. } => *len as usize,
             CompactStr::HeapPacked { len, .. } => packed_len(*len as usize),
+            CompactStr::HeapCompressed { .. } => self.compressed_raw_slice().len(),
             CompactStr::Shared(b) => b.len() + std::mem::size_of::<Bytes>(),
             _ => 0,
         }
@@ -1076,7 +1192,7 @@ impl CompactStr {
     pub fn to_bytes(&self) -> Bytes {
         match self {
             CompactStr::Shared(b) => Bytes::clone(b),
-            CompactStr::HeapPacked { .. } => {
+            CompactStr::HeapPacked { .. } | CompactStr::HeapCompressed { .. } => {
                 let mut v = Vec::new();
                 self.extend_into(&mut v);
                 Bytes::from(v)
@@ -1104,6 +1220,14 @@ impl CompactStr {
 impl Drop for CompactStr {
     #[inline]
     fn drop(&mut self) {
+        if let CompactStr::HeapCompressed { ptr, .. } = *self {
+            let total = self.compressed_raw_slice().len();
+            let raw = std::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), total);
+            // SAFETY: `raw` is exactly the pointer and length leaked from the
+            // `Box<[u8]>` built by `try_compress_heap`; freed once in `Drop`.
+            drop(unsafe { Box::from_raw(raw) });
+            return;
+        }
         if let CompactStr::HeapPacked { len, ptr } = self {
             let raw = std::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), packed_len(*len as usize));
             // SAFETY: `raw` is exactly the pointer and length leaked from the
@@ -1148,6 +1272,11 @@ impl Clone for CompactStr {
             CompactStr::HeapPacked { len, .. } => CompactStr::HeapPacked {
                 len: *len,
                 ptr: NonNull::from(Box::leak(Box::<[u8]>::from(self.packed_slice()))).cast::<u8>(),
+            },
+            CompactStr::HeapCompressed { len, .. } => CompactStr::HeapCompressed {
+                len: *len,
+                ptr: NonNull::from(Box::leak(Box::<[u8]>::from(self.compressed_raw_slice())))
+                    .cast::<u8>(),
             },
             CompactStr::Shared(b) => CompactStr::Shared(b.clone()),
         }
@@ -1686,5 +1815,53 @@ mod tests {
         let mut sh = CompactStr::from(Bytes::from(vec![b'q'; ZERO_COPY_FROM_BYTES_MIN]));
         assert!(matches!(sh, CompactStr::Shared(_)));
         assert!(!sh.try_overwrite_in_place(&vec![b'r'; ZERO_COPY_FROM_BYTES_MIN]));
+    }
+
+    #[test]
+    fn test_adaptive_lzf_heap_compressed_roundtrip_and_incompressible_bypass() {
+        // 1. Compressible 4 KiB JSON payload shrinks drastically and round-trips identically.
+        let json_unit =
+            br#"{"user_id":42,"status":"active","roles":["admin","editor"],"region":"us-west1"},"#;
+        let mut payload = Vec::with_capacity(4096);
+        while payload.len() < 4096 {
+            payload.extend_from_slice(json_unit);
+        }
+        let cbuf = try_compress_heap_inner(&payload).expect("JSON should compress");
+        let ptr = NonNull::from(Box::leak(cbuf)).cast::<u8>();
+        let cs = CompactStr::HeapCompressed {
+            len: payload.len() as u32,
+            ptr,
+        };
+        assert!(cs.is_heap_compressed());
+        assert_eq!(cs.len(), payload.len());
+        assert!(
+            cs.heap_bytes() < payload.len() / 4,
+            "expected >75% RAM reduction, got {} vs {}",
+            cs.heap_bytes(),
+            payload.len()
+        );
+        assert_eq!(cs.view().as_ref(), payload.as_slice());
+        assert_eq!(cs.to_bytes().as_ref(), payload.as_slice());
+        let cloned = cs.clone();
+        assert!(cloned.is_heap_compressed());
+        assert_eq!(cloned.to_vec(), payload);
+        let mut resp = Vec::new();
+        cs.write_resp_bulk(&mut resp);
+        assert!(resp.starts_with(format!("${}\r\n", payload.len()).as_bytes()));
+
+        // 2. Incompressible pseudo-random 4 KiB bytes must bypass compression cleanly.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let rand_buf: Vec<u8> = (0..4096)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        assert!(
+            try_compress_heap_inner(&rand_buf).is_none(),
+            "incompressible random bytes must not be stored compressed"
+        );
     }
 }

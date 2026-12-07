@@ -644,7 +644,29 @@ fn ingest_and_evaluate(
         }
     }
 
-    // 7b. Memory pressure + NVMe tiering enabled -> step down offload threshold gently
+    // 7b. Memory pressure -> enable adaptive LZF string compression (at >=80%)
+    //     and step down NVMe offload threshold (at >=88% when tiering is active).
+    if sample.maxmemory_bytes > 0
+        && sample.mem_pressure_permille >= 800
+        && st.high_mem_streak >= 3
+        && can_tune
+        && !crate::compact::string_compression_enabled()
+        && st.record_action(
+            sample.ts_unix,
+            apply,
+            "string-compression",
+            "no".to_string(),
+            "yes".to_string(),
+            format!(
+                "Memory pressure at {:.1}%; enabling adaptive LZF compression for large strings (>=256 B)",
+                sample.mem_pressure_permille as f64 / 10.0
+            ),
+        )
+        && apply
+    {
+        crate::compact::set_string_compression(true);
+    }
+
     if tier_enabled
         && sample.maxmemory_bytes > 0
         && sample.mem_pressure_permille >= 880

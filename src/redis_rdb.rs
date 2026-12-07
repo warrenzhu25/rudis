@@ -363,11 +363,17 @@ fn parse_f64(s: &[u8]) -> Option<f64> {
 // ---------------------------------------------------------------------------
 
 /// Decompresses an LZF block (Valkey's `lzf_decompress`) that must expand
-/// to exactly `ulen` bytes.
+/// to exactly `ulen` bytes, guarding against untrusted RDB zip-bombs.
 pub fn lzf_decompress(input: &[u8], ulen: usize) -> RdbResult<Vec<u8>> {
     if ulen > input.len().saturating_mul(LZF_MAX_RATIO) {
         return corrupt("LZF uncompressed length is inconsistent");
     }
+    lzf_decompress_trusted(input, ulen)
+}
+
+/// Decompresses a trusted in-memory LZF block (e.g. `CompactStr::HeapCompressed`)
+/// into `ulen` bytes without the untrusted RDB ratio cap.
+pub fn lzf_decompress_trusted(input: &[u8], ulen: usize) -> RdbResult<Vec<u8>> {
     let mut out = Vec::with_capacity(ulen);
     let mut i = 0;
     while i < input.len() {
@@ -408,6 +414,117 @@ pub fn lzf_decompress(input: &[u8], ulen: usize) -> RdbResult<Vec<u8>> {
         return corrupt("LZF uncompressed length mismatch");
     }
     Ok(out)
+}
+
+/// Compresses `input` in standard LZF format (compatible with [`lzf_decompress`]).
+/// Returns `None` early as soon as the compressed output would exceed `max_out`
+/// bytes, avoiding wasted work on incompressible payloads.
+pub fn lzf_compress(input: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    const HSIZE: usize = 1 << 12;
+    const HMASK: usize = HSIZE - 1;
+    const MAX_LIT: usize = 32;
+    const MAX_OFF: usize = 1 << 13; // 8192
+    const MAX_REF: usize = (1 << 8) + (1 << 3); // 264
+
+    let n = input.len();
+    if n < 4 || max_out < 4 {
+        return None;
+    }
+
+    let mut htab = [0u32; HSIZE];
+    let mut out = Vec::with_capacity(max_out.min(n));
+    let mut ip = 0usize;
+    let mut lit_start = 0usize;
+    let mut lit_len = 0usize;
+
+    let flush_lit = |out: &mut Vec<u8>, lit_start: usize, lit_len: &mut usize| -> bool {
+        if *lit_len == 0 {
+            return true;
+        }
+        if out.len() + 1 + *lit_len > max_out {
+            return false;
+        }
+        out.push((*lit_len - 1) as u8);
+        out.extend_from_slice(&input[lit_start..lit_start + *lit_len]);
+        *lit_len = 0;
+        true
+    };
+
+    while ip + 2 < n {
+        let v = ((input[ip] as usize) << 16)
+            | ((input[ip + 1] as usize) << 8)
+            | (input[ip + 2] as usize);
+        let h = ((v >> 12) ^ v) & HMASK;
+        let ref_pos = htab[h] as usize;
+        htab[h] = ip as u32;
+
+        if ip > ref_pos
+            && ip - ref_pos <= MAX_OFF
+            && input[ref_pos] == input[ip]
+            && input[ref_pos + 1] == input[ip + 1]
+            && input[ref_pos + 2] == input[ip + 2]
+        {
+            if !flush_lit(&mut out, lit_start, &mut lit_len) {
+                return None;
+            }
+            let max_len = MAX_REF.min(n - ip);
+            let mut mlen = 3usize;
+            while mlen < max_len && input[ref_pos + mlen] == input[ip + mlen] {
+                mlen += 1;
+            }
+            let off = ip - ref_pos - 1;
+            let enc_len = mlen - 2;
+            let needed = if enc_len < 7 { 2 } else { 3 };
+            if out.len() + needed > max_out {
+                return None;
+            }
+            if enc_len < 7 {
+                out.push(((enc_len << 5) | (off >> 8)) as u8);
+                out.push((off & 0xFF) as u8);
+            } else {
+                out.push(((7 << 5) | (off >> 8)) as u8);
+                out.push((enc_len - 7) as u8);
+                out.push((off & 0xFF) as u8);
+            }
+            // Update hash table for the last 2 positions of the match.
+            let next_ip = ip + mlen;
+            for k in (ip + 1)..next_ip.min(n.saturating_sub(2)) {
+                if k + 2 >= next_ip {
+                    let kv = ((input[k] as usize) << 16)
+                        | ((input[k + 1] as usize) << 8)
+                        | (input[k + 2] as usize);
+                    htab[((kv >> 12) ^ kv) & HMASK] = k as u32;
+                }
+            }
+            ip = next_ip;
+            lit_start = ip;
+        } else {
+            if lit_len == 0 {
+                lit_start = ip;
+            }
+            lit_len += 1;
+            ip += 1;
+            if lit_len == MAX_LIT && !flush_lit(&mut out, lit_start, &mut lit_len) {
+                return None;
+            }
+        }
+    }
+
+    // Emit remaining tail bytes as literal run(s).
+    while ip < n {
+        if lit_len == 0 {
+            lit_start = ip;
+        }
+        lit_len += 1;
+        ip += 1;
+        if lit_len == MAX_LIT && !flush_lit(&mut out, lit_start, &mut lit_len) {
+            return None;
+        }
+    }
+    if !flush_lit(&mut out, lit_start, &mut lit_len) {
+        return None;
+    }
+    Some(out)
 }
 
 /// One element of a ziplist or listpack.
