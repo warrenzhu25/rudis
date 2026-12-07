@@ -179,6 +179,14 @@ pub fn log_command_if_slow(cmd: &Command, duration_us: u64, client_addr: &str, c
         .as_secs();
 
     let (argv, original_argc) = logged_argv(cmd);
+    let approx_arg_bytes: usize = argv.iter().map(|a| a.len()).sum();
+    crate::autotune::record_slow_diagnosis(
+        now_ts,
+        cmd_name,
+        duration_us,
+        original_argc,
+        approx_arg_bytes,
+    );
 
     let entry = SlowlogEntry {
         id,

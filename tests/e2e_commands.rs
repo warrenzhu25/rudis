@@ -16125,4 +16125,25 @@ fn test_autotune_commands_and_config_e2e() {
         ts_info.contains("totalSamples") && ts_info.contains(":3\r\n"),
         "unexpected TS.INFO: {ts_info}"
     );
+
+    // 8. Zero-hot-path-overhead slow-query root-cause diagnosis (AUTOTUNE DIAGNOSE)
+    assert_eq!(
+        resp_cmd_full(&mut c, &["CONFIG", "SET", "slowlog-log-slower-than", "0"]),
+        "+OK\r\n"
+    );
+    let _ = resp_cmd_full(&mut c, &["KEYS", "*"]);
+    assert_eq!(
+        resp_cmd_full(
+            &mut c,
+            &["CONFIG", "SET", "slowlog-log-slower-than", "10000"]
+        ),
+        "+OK\r\n"
+    );
+    let diag = resp_cmd_full(&mut c, &["AUTOTUNE", "DIAGNOSE", "10"]);
+    assert!(
+        diag.contains("total_diagnosed")
+            && diag.contains("cause_summary")
+            && diag.contains("O_N_FULL_SCAN"),
+        "expected O_N_FULL_SCAN diagnosis for KEYS *, got: {diag}"
+    );
 }

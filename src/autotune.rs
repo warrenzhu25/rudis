@@ -135,7 +135,26 @@ const MAX_1S_SAMPLES: usize = 3600; // 1 hour at 1s resolution
 const MAX_1M_SAMPLES: usize = 1440; // 24 hours at 1m resolution
 const MAX_ALERTS: usize = 256;
 const MAX_ACTIONS: usize = 256;
+const MAX_DIAGNOSES: usize = 128;
 const COOLDOWN_SECS: u64 = 30;
+
+/// Zero-hot-path-overhead root-cause breakdown recorded only when a command
+/// crosses `slowlog-log-slower-than` (inspired by SkyWalking / Apache Iggy
+/// poll & slow-path diagnosis).
+#[derive(Debug, Clone)]
+pub struct SlowDiagnosis {
+    pub id: u64,
+    pub ts_unix: u64,
+    pub cmd_name: String,
+    pub duration_us: u64,
+    pub argc: usize,
+    pub approx_arg_bytes: usize,
+    pub mem_pressure_pct: f64,
+    pub ops_per_sec: u64,
+    pub primary_cause: &'static str,
+    pub causes: Vec<&'static str>,
+    pub recommendation: String,
+}
 
 struct AutotuneState {
     samples_1s: VecDeque<MetricSample>,
@@ -143,6 +162,7 @@ struct AutotuneState {
     minute_accum: Vec<MetricSample>,
     alerts: VecDeque<AlertEvent>,
     actions: VecDeque<TuningAction>,
+    diagnoses: VecDeque<SlowDiagnosis>,
     prev_evicted: u64,
     prev_expired: u64,
     prev_hits: u64,
@@ -169,6 +189,7 @@ impl AutotuneState {
             minute_accum: Vec::with_capacity(60),
             alerts: VecDeque::with_capacity(MAX_ALERTS),
             actions: VecDeque::with_capacity(MAX_ACTIONS),
+            diagnoses: VecDeque::with_capacity(MAX_DIAGNOSES),
             prev_evicted: 0,
             prev_expired: 0,
             prev_hits: 0,
@@ -784,6 +805,180 @@ pub fn recent_alerts(limit: usize) -> Vec<AlertEvent> {
         .collect()
 }
 
+/// Classifies a slow command into actionable root causes without adding any
+/// per-request overhead to the fast path.
+fn classify_slow_command(
+    cmd_name: &str,
+    argc: usize,
+    approx_arg_bytes: usize,
+    latest: MetricSample,
+) -> (&'static str, Vec<&'static str>, String) {
+    let upper = cmd_name.to_ascii_uppercase();
+    let mut causes: Vec<&'static str> = Vec::with_capacity(4);
+
+    if matches!(
+        upper.as_str(),
+        "KEYS"
+            | "SMEMBERS"
+            | "HGETALL"
+            | "LRANGE"
+            | "ZRANGE"
+            | "ZRANGEBYSCORE"
+            | "ZREVRANGE"
+            | "SUNION"
+            | "SINTER"
+            | "SDIFF"
+            | "SORT"
+            | "FLUSHDB"
+            | "FLUSHALL"
+            | "SAVE"
+            | "BGSAVE"
+            | "SCAN"
+            | "HSCAN"
+            | "SSCAN"
+            | "ZSCAN"
+            | "FT.SEARCH"
+            | "DUMP"
+            | "RESTORE"
+            | "MIGRATE"
+    ) {
+        causes.push("O_N_FULL_SCAN");
+    }
+
+    if approx_arg_bytes >= 64 * 1024 || argc >= 64 {
+        causes.push("LARGE_BATCH_OR_PAYLOAD");
+    }
+
+    if matches!(
+        upper.as_str(),
+        "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
+    ) {
+        causes.push("LUA_SCRIPT_EXECUTION");
+    }
+
+    if (argc > 2 || upper == "EXEC")
+        && matches!(
+            upper.as_str(),
+            "MGET"
+                | "MSET"
+                | "MSETNX"
+                | "DEL"
+                | "UNLINK"
+                | "EXISTS"
+                | "EXEC"
+                | "RENAME"
+                | "RENAMENX"
+                | "COPY"
+                | "BITOP"
+                | "ZUNIONSTORE"
+                | "ZINTERSTORE"
+        )
+    {
+        causes.push("MULTI_KEY_CROSS_SHARD");
+    }
+
+    if latest.mem_pressure_permille >= 850 || latest.evicted_delta > 0 {
+        causes.push("MEMORY_PRESSURE_EVICTION");
+    }
+
+    if latest.ops_per_sec >= 100_000 || latest.connected_clients >= 500 {
+        causes.push("HIGH_CONCURRENCY_CONTENTION");
+    }
+
+    if causes.is_empty() {
+        causes.push("EVENT_LOOP_OR_OS_STALL");
+    }
+
+    let primary = causes[0];
+    let recommendation = match primary {
+        "O_N_FULL_SCAN" => format!(
+            "Replace unbounded {} with incremental SCAN/HSCAN/ZSCAN or bounded ranges.",
+            upper
+        ),
+        "LARGE_BATCH_OR_PAYLOAD" => format!(
+            "Split large {} ({} args, ~{} B) into smaller chunks or pipelines.",
+            upper, argc, approx_arg_bytes
+        ),
+        "LUA_SCRIPT_EXECUTION" => {
+            "Shorten Lua script critical section or move heavy loops out of single-shard EVAL."
+                .to_string()
+        }
+        "MULTI_KEY_CROSS_SHARD" => {
+            "Use {hash_tag} co-location so multi-key commands hit a single shard without cross-core fan-out."
+                .to_string()
+        }
+        "MEMORY_PRESSURE_EVICTION" => {
+            "Memory pressure/eviction active; raise maxmemory or enable NVMe tiering."
+                .to_string()
+        }
+        "HIGH_CONCURRENCY_CONTENTION" => {
+            "High load/fan-in; check hot keys (HOTKEYS GET) and ensure hot-key-cache / hot-slot-rebalance are enabled."
+                .to_string()
+        }
+        _ => {
+            "Check OS CPU steal, Transparent Huge Pages (THP), or disk fsync stalls on this host."
+                .to_string()
+        }
+    };
+
+    (primary, causes, recommendation)
+}
+
+/// Called strictly on the slow-only path inside `slowlog::log_command_if_slow`.
+/// Zero overhead on normal fast commands.
+pub fn record_slow_diagnosis(
+    ts_unix: u64,
+    cmd_name: &str,
+    duration_us: u64,
+    argc: usize,
+    approx_arg_bytes: usize,
+) {
+    if autotune_mode() == AutotuneMode::Off {
+        return;
+    }
+    let mut st = state().lock();
+    let latest = st.samples_1s.back().copied().unwrap_or_default();
+    let (primary_cause, causes, recommendation) =
+        classify_slow_command(cmd_name, argc, approx_arg_bytes, latest);
+    let id = NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed);
+    if st.diagnoses.len() >= MAX_DIAGNOSES {
+        st.diagnoses.pop_front();
+    }
+    st.diagnoses.push_back(SlowDiagnosis {
+        id,
+        ts_unix,
+        cmd_name: cmd_name.to_string(),
+        duration_us,
+        argc,
+        approx_arg_bytes,
+        mem_pressure_pct: latest.mem_pressure_permille as f64 / 10.0,
+        ops_per_sec: latest.ops_per_sec,
+        primary_cause,
+        causes,
+        recommendation,
+    });
+}
+
+/// Returns `(total_buffered, cause_counts_desc, recent_diagnoses_newest_first)`.
+pub fn recent_diagnoses(limit: usize) -> (usize, Vec<(&'static str, usize)>, Vec<SlowDiagnosis>) {
+    let st = state().lock();
+    let total = st.diagnoses.len();
+    let mut counts: hashbrown::HashMap<&'static str, usize> = hashbrown::HashMap::new();
+    for d in &st.diagnoses {
+        *counts.entry(d.primary_cause).or_insert(0) += 1;
+    }
+    let mut summary: Vec<(&'static str, usize)> = counts.into_iter().collect();
+    summary.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let recent = st
+        .diagnoses
+        .iter()
+        .rev()
+        .take(limit.clamp(1, MAX_DIAGNOSES))
+        .cloned()
+        .collect();
+    (total, summary, recent)
+}
+
 /// Returns the most recent `limit` tuning actions / suggestions (newest first).
 pub fn recent_actions(limit: usize) -> Vec<TuningAction> {
     let st = state().lock();
@@ -888,6 +1083,27 @@ pub fn render_json_report(base_port: u16, num_shards: usize) -> String {
         },
         "alerts": alerts_json,
         "actions": actions_json,
+        "slow_diagnosis": {
+            "total": st.diagnoses.len(),
+            "recent": st
+                .diagnoses
+                .iter()
+                .rev()
+                .take(5)
+                .map(|d| {
+                    serde_json::json!({
+                        "ts": d.ts_unix,
+                        "cmd": d.cmd_name,
+                        "duration_us": d.duration_us,
+                        "argc": d.argc,
+                        "arg_bytes": d.approx_arg_bytes,
+                        "primary_cause": d.primary_cause,
+                        "causes": d.causes,
+                        "recommendation": d.recommendation,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        },
     });
     report.to_string()
 }
@@ -1013,6 +1229,44 @@ pub fn run(base_port: u16, num_shards: usize, args: &[bytes::Bytes], out: &mut V
                 write_bulk_str(out, &a.reason);
             }
         }
+        "DIAGNOSE" => {
+            let limit = match parse_limit_arg(args, 20) {
+                Ok(n) => n,
+                Err(e) => {
+                    out.extend_from_slice(e.as_bytes());
+                    return;
+                }
+            };
+            let (total, summary, recent) = recent_diagnoses(limit);
+            out.extend_from_slice(b"*6\r\n");
+            write_bulk_str(out, "total_diagnosed");
+            out.extend_from_slice(format!(":{}\r\n", total).as_bytes());
+            write_bulk_str(out, "cause_summary");
+            out.extend_from_slice(format!("*{}\r\n", summary.len() * 2).as_bytes());
+            for (cause, cnt) in summary {
+                write_bulk_str(out, cause);
+                out.extend_from_slice(format!(":{}\r\n", cnt).as_bytes());
+            }
+            write_bulk_str(out, "recent");
+            out.extend_from_slice(format!("*{}\r\n", recent.len()).as_bytes());
+            for d in recent {
+                out.extend_from_slice(b"*14\r\n");
+                write_bulk_str(out, "ts");
+                out.extend_from_slice(format!(":{}\r\n", d.ts_unix).as_bytes());
+                write_bulk_str(out, "cmd");
+                write_bulk_str(out, &d.cmd_name);
+                write_bulk_str(out, "duration_us");
+                out.extend_from_slice(format!(":{}\r\n", d.duration_us).as_bytes());
+                write_bulk_str(out, "argc");
+                out.extend_from_slice(format!(":{}\r\n", d.argc).as_bytes());
+                write_bulk_str(out, "arg_bytes");
+                out.extend_from_slice(format!(":{}\r\n", d.approx_arg_bytes).as_bytes());
+                write_bulk_str(out, "primary_cause");
+                write_bulk_str(out, d.primary_cause);
+                write_bulk_str(out, "recommendation");
+                write_bulk_str(out, &d.recommendation);
+            }
+        }
         "REPORT" => {
             if args.len() != 1 {
                 out.extend_from_slice(
@@ -1029,6 +1283,7 @@ pub fn run(base_port: u16, num_shards: usize, args: &[bytes::Bytes], out: &mut V
                 "AUTOTUNE METRICS [count] -- Show recent 1-second time-series metric samples (default 60).",
                 "AUTOTUNE ALERTS [count] -- Show recent self-monitoring anomaly alerts (default 50).",
                 "AUTOTUNE HISTORY [count] -- Show recent tuning actions and suggestions (default 50).",
+                "AUTOTUNE DIAGNOSE [count] -- Show zero-overhead slow-query root-cause breakdown (default 20).",
                 "AUTOTUNE REPORT -- Emit structured JSON diagnostic snapshot (dashboard & SLM ready).",
             ];
             out.extend_from_slice(format!("*{}\r\n", lines.len()).as_bytes());
@@ -1092,5 +1347,25 @@ mod tests {
             assert_eq!(m, want);
             assert_eq!(m.as_str(), input);
         }
+    }
+
+    #[test]
+    fn test_slow_diagnosis_root_cause_classification() {
+        let base = MetricSample::default();
+        let (c1, _, _) = classify_slow_command("KEYS", 2, 10, base);
+        assert_eq!(c1, "O_N_FULL_SCAN");
+
+        let (c2, _, _) = classify_slow_command("MGET", 10, 128, base);
+        assert_eq!(c2, "MULTI_KEY_CROSS_SHARD");
+
+        let (c3, _, _) = classify_slow_command("SET", 3, 128 * 1024, base);
+        assert_eq!(c3, "LARGE_BATCH_OR_PAYLOAD");
+
+        let high_mem = MetricSample {
+            mem_pressure_permille: 920,
+            ..Default::default()
+        };
+        let (c4, _, _) = classify_slow_command("GET", 2, 16, high_mem);
+        assert_eq!(c4, "MEMORY_PRESSURE_EVICTION");
     }
 }
