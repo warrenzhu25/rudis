@@ -147,4 +147,6 @@ HNSW / NVMe 分层状态；跨分片请求通过无锁 SPSC 环形队列路由�
 
 ## 开源协议
 
-MIT License — 详见 [LICENSE](LICENSE)。
+MIT License — 详见 [LICENSE](LICENSE)。仓库内的 Redis/Valkey TCL 测试套件
+（[`tests/redis-tests/`](tests/redis-tests/NOTICE.md)）保留上游原有许可证，不属于 MIT 范围，也不包含在任何 Rudis
+构建产物中；详见 [NOTICE](NOTICE)。

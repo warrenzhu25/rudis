@@ -156,4 +156,6 @@ without a global lock.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). The vendored Redis/Valkey TCL test suites in
+[`tests/redis-tests/`](tests/redis-tests/NOTICE.md) keep their upstream licenses and are not part of any
+Rudis build; see [NOTICE](NOTICE).

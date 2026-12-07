@@ -1,0 +1,15 @@
+Rudis
+Copyright (c) 2026 Warren Zhu and Rudis Contributors.
+Licensed under the MIT License; see LICENSE.
+
+This repository also contains third-party code that is NOT under the MIT
+License and keeps its own license:
+
+- tests/redis-tests/: test suites copied from Redis and Valkey, used only
+  for compatibility testing and not part of any Rudis build artifact.
+  Licensed under RSALv2 / SSPLv1 / AGPLv3 or BSD-3-Clause per file; see
+  tests/redis-tests/NOTICE.md.
+
+- vendor/monoio/: a patched copy of monoio (https://github.com/bytedance/monoio),
+  dual-licensed under MIT or Apache-2.0; see vendor/monoio/LICENSE-MIT,
+  vendor/monoio/LICENSE-APACHE and vendor/monoio/RUDIS_PATCHES.md.
