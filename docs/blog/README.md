@@ -8,7 +8,7 @@ read end-to-end if you just want to understand **how Rudis actually works**, **h
 Valkey and Dragonfly**, **what the real benchmark numbers look like**, and **what bugs and
 bottlenecks we hit along the way**.
 
-This 10-part series tells the full engineering story in plain English, grounded in measured numbers
+This 13-part series tells the full engineering story in plain English, grounded in measured numbers
 and real commits from the repository.
 
 ---
@@ -72,3 +72,9 @@ and real commits from the repository.
    blocking Streams, native Rust JSON & Bloom/Cuckoo/CMS/Top-K, and zero-disk streaming
    incremental RDB + shard-to-shard `DFLY FLOW` replication (658.9 MB/s live Valkey migration,
    1.06× Dragonfly).
+
+13. **[Part 13: Chaos Engineering, Cloud Gray-Failure Self-Healing, and Mining Upstream Production Bugs](13-chaos-engineering-gray-failures-and-upstream-bug-mining.md)**
+    8-scenario live Cluster Chaos suite (36 s, 0 lost `WAIT 1` writes, high-RTT WAN proxy),
+    zero-config gray-failure safeguards (slow-replica protect-master, per-core CPU steal core
+    avoidance, slow-disk AOF `fsync`/IO PSI degradation), and real bugs caught via Valkey/Dragonfly
+    commit mining and CI.

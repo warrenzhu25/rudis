@@ -36,3 +36,6 @@ Rudis 在 [`docs/internal/`](../../internal/) 下有 21 篇源码级规格文档
    深度拆解 Rudis 原生 Rust `FT.*` 全文检索 / HNSW / 乘积量化 PQ / `SEMANTIC.*` 语义缓存、分段无锁存在位图 Pub/Sub & Redis 7 `SPUBLISH`，以及默认开启硬件 Auto-Configure + `AUTOTUNE` + `TS.*` 自监控时序库 + 零热路径开销 `AUTOTUNE DIAGNOSE` 与 Redis/Valkey/Dragonfly 的架构差异与取舍。
 12. **[第 12 篇：无全局锁 Lua 沙箱、Streams、原生 JSON / 概率数据结构与流式增量 RDB](12-lua-streams-json-and-probabilistic-internals.md)**
    拆解每核独立 Lua VM、无护航 VLL 跨分片原子执行与沙箱加固、`io_uring` 协程阻塞 Streams、原生 Rust JSON 与概率数据结构，以及零落盘流式增量 RDB + Shard-to-Shard 直连 `DFLY FLOW`（真实 Valkey 迁移 658.9 MB/s，1.06× 反超 Dragonfly）。
+
+13. **[第 13 篇：混沌工程、云上灰故障自愈，以及上游生产 Bug 挖掘实战](13-chaos-engineering-gray-failures-and-upstream-bug-mining.md)**
+    8 场景实时集群混沌工程套件（36 秒全绿、0 丢 `WAIT 1` 写、高 RTT 抖动网络代理）、三大零配置云上灰故障保护（慢 Replica 自动保主、单核 CPU Steal 动态核避让、慢磁盘/AOF `fsync` 自动降级），以及从 Valkey/Dragonfly 上游 commit 和 CI 中挖出的真实生产缺陷复盘。

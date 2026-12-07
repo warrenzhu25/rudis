@@ -82,7 +82,7 @@ cargo build --release
 ```
 
 Next steps:
-- **How Rudis Works Internally (12-part deep-dive blog series, [English](docs/blog/README.md) | [中文](docs/blog/zh-CN/README.md)):** architecture vs. Valkey/Dragonfly, SIMD bit-level traces, streaming RDB, benchmarks, bug war stories, and a contributor's codebase map
+- **How Rudis Works Internally (13-part deep-dive blog series, [English](docs/blog/README.md) | [中文](docs/blog/zh-CN/README.md)):** architecture vs. Valkey/Dragonfly, SIMD bit-level traces, streaming RDB, chaos engineering, gray-failure self-healing, benchmarks, and bug war stories
 - **Zero-Downtime Migration from Redis / Valkey:** [`docs/migration-from-redis.md`](docs/migration-from-redis.md) and [`scripts/test_valkey_migration.py`](scripts/test_valkey_migration.py)
 - **Built-in HA (1M+2R, Sentinel-compatible):** [`scripts/setup_ha.sh`](scripts/setup_ha.sh) and [`docs/operations.md`](docs/operations.md)
 - **Kubernetes / Helm & Monitoring:** `helm install rudis oci://ghcr.io/warrenzhu25/charts/rudis --version 0.1.0` ([`deploy/helm/rudis/`](deploy/helm/rudis/) and [`deploy/monitoring/`](deploy/monitoring/))
