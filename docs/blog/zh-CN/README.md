@@ -10,7 +10,7 @@ Rudis 在 [`docs/internal/`](../../internal/) 下有 21 篇源码级规格文档
 
 ## 系列目录
 
-- **单页完整合集（9 篇合一）：[Rudis 内部原理（完整合集版）](how-rudis-works-internally-full.md)**
+- **单页完整合集（10 篇合一）：[Rudis 内部原理（完整合集版）](how-rudis-works-internally-full.md)**
 - **发布长文（Show HN 配套）：[像欠债一样测试一个 Redis 兼容数据库](testing-a-database.md)**
 1. **[第 1 篇：Thread-per-Core、`io_uring` 与跨 Shard Mesh](01-thread-per-core-and-io-uring.md)**
    如何无全局锁跑满多核、pipeline squashing 与无锁跨 shard `MGET`/`MSET`、16 核实测对比 Dragonfly v2.1 & Valkey 9.2，以及为什么最初给跨 shard `MSET` 加锁把吞吐打崩了 98%。
@@ -30,3 +30,5 @@ Rudis 在 [`docs/internal/`](../../internal/) 下有 21 篇源码级规格文档
    全子系统正面实测（RDB 对比 8 进程 Valkey、AOF 14.2× 冷启动回放、Lua/Streams/JSON/概率结构/TLS 1.3），以及三轮 `perf` 实战优化：Pub/Sub +248%（9.27M deliv/s）、HNSW KNN 4.1–5.4×（99.1% Recall@10）、全文 BM25 8.86×（18.5K QPS 反超 Dragonfly）与 Lua 沙箱加固。
 9. **[第 9 篇：驯服数据倾斜 — Hot Slot、Single Hot Key、跨核原子 Lua 与混合 `MGET`/`MSET`](09-taming-skew-hot-slots-hot-keys-and-cross-shard-atomicity.md)**
    全面攻克真实生产中的倾斜与跨核并发短板：无护航 VLL 跨分片原子 Lua（**89K/s**，+7.00× 反超 Dragonfly）、两层自动 Hot-Slot 多核打散与核间均衡（`HOT-LUA-1K` **371K/s** +4.82×、同核邻居 p99 **−40.5%**）、Per-Shard 强一致单热 Key 阴影缓存（**4.17M/s**，p99 0.455 ms，4.58× Dragonfly）以及 1,024 键级条纹 Seqlock 优化 80/20 混合 `MGET`/`MSET`（**377K/s**，+7.40×，1.56× Dragonfly）。
+10. **[第 10 篇：250ms 在线集群扩缩容、1,024 条带 VLL 事务锁，以及一次真实撕裂读 Bug 复盘](10-250ms-live-cluster-autoscaling-and-striped-transactions.md)**
+   三方在线集群扩缩容实测（`3M→4M→3M` 与全主从 HA `3M+3R→4M+4R`）：摘除写暂停窗口同步 `fsync()` 后 Scale-Out 仅 **0.237 s（102.9 MB/s，3.66× Dragonfly / 106.5× Valkey）**、Scale-In 仅 **0.225 s（108.1 MB/s，1.36× Dragonfly / 359.5× Valkey）**，1,024 条带键级 VLL 跨分片 `MULTI/EXEC`（**179.2K tx/s**，+3.06×），以及发版前拦截跨分片流水线 `MSET` 撕裂读与 ACL 绕过的完整复盘。

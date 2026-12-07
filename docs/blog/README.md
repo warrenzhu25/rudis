@@ -8,14 +8,14 @@ read end-to-end if you just want to understand **how Rudis actually works**, **h
 Valkey and Dragonfly**, **what the real benchmark numbers look like**, and **what bugs and
 bottlenecks we hit along the way**.
 
-This 9-part series tells the full engineering story in plain English, grounded in measured numbers
+This 10-part series tells the full engineering story in plain English, grounded in measured numbers
 and real commits from the repository.
 
 ---
 
 ## Series Index
 
-- **Read as one single page (all 9 parts merged): [How Rudis Works Internally (Complete Edition)](how-rudis-works-internally-full.md)**
+- **Read as one single page (all 10 parts merged): [How Rudis Works Internally (Complete Edition)](how-rudis-works-internally-full.md)**
 - **Launch Essay (Show HN): [Testing a Redis-Compatible Database Like It Owes You Money](testing-a-database.md)**
 1. **[Part 1: Thread-per-Core, `io_uring`, and the Cross-Shard Mesh](01-thread-per-core-and-io-uring.md)**
    How Rudis partitions keys across cores without global locks, how pipeline squashing and
@@ -56,3 +56,9 @@ and real commits from the repository.
    rebalancing (**371K/s** `HOT-LUA-1K` +4.82×, **−40.5%** noisy-neighbor p99), per-shard coherent
    hot-key shadow cache (**4.17M/s**, p99 0.455 ms, 4.58× Dragonfly), and 1,024-stripe key seqlocks
    for mixed 80/20 `MGET`/`MSET` (**377K/s**, +7.40×, 1.56× Dragonfly).
+10. **[Part 10: 250ms Live Cluster Autoscaling, 1,024-Stripe VLL Transactions, and Catching a Real Torn-Read Bug](10-250ms-live-cluster-autoscaling-and-striped-transactions.md)**
+   3-way online Cluster Autoscaling (`3M→4M→3M` & HA `3M+3R→4M+4R`): **0.237 s** Scale-Out
+   (**102.9 MB/s**, 3.66× faster than Dragonfly, 106.5× faster than Valkey) and **0.225 s**
+   Scale-In (**108.1 MB/s**, 1.36× faster than Dragonfly, 359.5× faster than Valkey) after removing
+   synchronous `fsync()` from ASM handoff, 1,024-stripe VLL cross-shard `MULTI/EXEC` (**179.2K tx/s**,
+   +3.06×), and root-causing a pipelined cross-shard `MSET` torn-read bug before promotion.

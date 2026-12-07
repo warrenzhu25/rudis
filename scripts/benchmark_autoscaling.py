@@ -18,7 +18,6 @@ Phases per engine:
 """
 
 import concurrent.futures
-import faulthandler
 import json
 import os
 import shutil
@@ -28,6 +27,8 @@ import subprocess
 import sys
 import threading
 import time
+
+from bench_watchdog import install_watchdog, register_proc
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUDIS_BIN = os.environ.get("RUDIS_BIN", os.path.join(REPO_ROOT, "target/release/rudis"))
@@ -47,29 +48,6 @@ VALUE_BYTES = int(os.environ.get("AUTOSCALE_VAL_BYTES", "1024"))
 MEMTIER_TIME = int(os.environ.get("AUTOSCALE_MEMTIER_TIME", "6"))
 STEADY_TIME = float(os.environ.get("AUTOSCALE_STEADY_TIME", "4.0"))
 HARD_TIMEOUT_S = int(os.environ.get("AUTOSCALE_TIMEOUT_S", "300"))
-
-_ACTIVE_PROCS = []
-
-
-def _install_watchdog(timeout_s: int):
-    """Hard watchdog to detect hangs, dump all thread tracebacks, kill children, and exit."""
-    faulthandler.enable(all_threads=True)
-
-    def _on_timeout():
-        sys.stderr.write(f"\n[FATAL] benchmark_autoscaling.py hung > {timeout_s}s; dumping tracebacks:\n")
-        faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
-        sys.stderr.flush()
-        for p in list(_ACTIVE_PROCS):
-            try:
-                p.kill()
-            except Exception:
-                pass
-        os._exit(124)
-
-    t = threading.Timer(timeout_s, _on_timeout)
-    t.daemon = True
-    t.start()
-    return t
 
 # 1 thread per node for clean 1-port-per-node Redis Cluster routing (matching
 # benchmark_cluster_asm.py) on dedicated physical cores [8-15]; client on [0-7].
@@ -198,8 +176,9 @@ def spawn_node(engine: str, port: int, cpus: str, data_dir: str, node_idx: int =
         ]
     else:
         raise ValueError(engine)
-    proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    _ACTIVE_PROCS.append(proc)
+    proc = register_proc(
+        subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    )
     wait_ping(port)
     return proc
 
@@ -801,8 +780,243 @@ def run_engine(engine: str, base_port: int):
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def wait_replica_up(replica_port: int, timeout: float = 20.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            _, info = cmd(replica_port, "INFO", "replication", timeout=2.0)
+            if "master_link_status:up" in (info or ""):
+                return
+        except Exception:
+            pass
+        time.sleep(0.05)
+    raise RuntimeError(f"replica on port {replica_port} did not reach master_link_status:up")
+
+
+def verify_keys_on_replica(replica_port: int, keys, timeout: float = 15.0) -> int:
+    """Enable READONLY on replica and verify all migrated keys replicated with 0 missing."""
+    deadline = time.time() + timeout
+    while True:
+        missing = 0
+        with socket.create_connection(("127.0.0.1", replica_port), timeout=10.0) as s:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            f = s.makefile("rb")
+            s.sendall(enc("READONLY"))
+            read_resp(f)
+            for b in range(0, len(keys), 200):
+                chunk = keys[b : b + 200]
+                buf = b"".join(enc("EXISTS", k) for k in chunk)
+                s.sendall(buf)
+                for _ in chunk:
+                    t, v = read_resp(f)
+                    if t != ":" or v != 1:
+                        missing += 1
+        if missing == 0 or time.time() >= deadline:
+            return missing
+        time.sleep(0.1)
+
+
+def run_rudis_ha(base_port: int):
+    """Production HA Cluster Autoscaling: 3M+3R -> 4M+4R -> 3M+3R with full replica integrity."""
+    work_dir = f"/var/tmp/rudis_autoscale_ha_{os.getpid()}"
+    os.makedirs(work_dir, exist_ok=True)
+    m_ports = [base_port + i * 10 for i in range(4)]       # M0..M3 on cores [8-15]
+    r_ports = [base_port + 50 + i * 10 for i in range(4)]  # R0..R3 on cores [16-23]
+    r_cpus = ["16-17", "18-19", "20-21", "22-23"]
+    procs = []
+    try:
+        print(f"\n{'=' * 96}")
+        print(f"  HA CLUSTER AUTOSCALING — RUDIS 3M+3R -> 4M+4R -> 3M+3R ({DATASET_KEYS:,} x {VALUE_BYTES}B)")
+        print(f"{'=' * 96}")
+
+        m_ids = []
+        for i in range(3):
+            procs.append(spawn_node("rudis", m_ports[i], NODE_CPUS[i], os.path.join(work_dir, f"M{i}"), node_idx=i))
+            _, nid = cmd(m_ports[i], "CLUSTER", "MYID")
+            m_ids.append(nid)
+            s, e = INITIAL_SLOTS[i]
+            cmd(m_ports[i], "CLUSTER", "ADDSLOTSRANGE", str(s), str(e))
+        r_ids = []
+        for i in range(3):
+            procs.append(spawn_node("rudis", r_ports[i], r_cpus[i], os.path.join(work_dir, f"R{i}"), node_idx=i + 4))
+            _, rid = cmd(r_ports[i], "CLUSTER", "MYID")
+            r_ids.append(rid)
+        for p in m_ports[1:3] + r_ports[:3]:
+            cmd(m_ports[0], "CLUSTER", "MEET", "127.0.0.1", str(p))
+        for i in range(3):
+            wait_node_known([r_ports[i]], m_ids[i])
+            cmd(r_ports[i], "CLUSTER", "REPLICATE", m_ids[i])
+        wait_cluster_ok(m_ports[:3] + r_ports[:3])
+        for i in range(3):
+            wait_replica_up(r_ports[i])
+        print(f"[0] 3M+3R HA cluster ready (masters={m_ports[:3]}, replicas={r_ports[:3]})")
+
+        dt_load, scale_keys = preload_keys(m_ports[:3], DATASET_KEYS, VALUE_BYTES)
+        mig_mb = (len(scale_keys) * VALUE_BYTES) / (1024 * 1024)
+        print(f"[0] Pre-loaded {DATASET_KEYS:,} x {VALUE_BYTES}B in {dt_load:.2f}s ({len(scale_keys):,} keys / {mig_mb:.1f} MB in 4,096 scale slots)")
+
+        map_3m = [0] * 16384
+        for idx, (s, e) in enumerate(INITIAL_SLOTS):
+            for sl in range(s, e + 1):
+                map_3m[sl] = m_ports[idx]
+
+        mt_3m = run_memtier_cluster(m_ports[0], work_dir, "ha_3m3r")
+        steady_3m = run_steady_load(map_3m, duration_s=STEADY_TIME, n_workers=12, write_ratio=0.5)
+        print(f"[1A] 3M+3R Steady memtier (P16): {mt_3m['ops_sec']:,.0f} ops/s | p50 {mt_3m['p50_ms']:.3f}ms | p99 {mt_3m['p99_ms']:.3f}ms")
+        print(f"[1B] 3M+3R Steady P=1 (12w):     {steady_3m['ops_sec']:,.0f} ops/s | p50 {steady_3m['p50_ms']:.3f}ms | p99 {steady_3m['p99_ms']:.3f}ms")
+
+        # Scale-Out: join M3 + R3 (replica of M3), migrate 4,096 slots into M3 under live traffic
+        t_join0 = time.perf_counter()
+        p_m3 = spawn_node("rudis", m_ports[3], NODE_CPUS[3], os.path.join(work_dir, "M3"), node_idx=3)
+        p_r3 = spawn_node("rudis", r_ports[3], r_cpus[3], os.path.join(work_dir, "R3"), node_idx=7)
+        procs.extend([p_m3, p_r3])
+        _, m3_id = cmd(m_ports[3], "CLUSTER", "MYID")
+        _, r3_id = cmd(r_ports[3], "CLUSTER", "MYID")
+        cmd(m_ports[3], "CLUSTER", "MEET", "127.0.0.1", str(m_ports[0]))
+        cmd(r_ports[3], "CLUSTER", "MEET", "127.0.0.1", str(m_ports[3]))
+        wait_node_known(m_ports + [r_ports[3]], m3_id)
+        cmd(r_ports[3], "CLUSTER", "REPLICATE", m3_id)
+        wait_replica_up(r_ports[3])
+        join_s = time.perf_counter() - t_join0
+
+        stop_out = threading.Event()
+        out_holder = {}
+        t_bg_out = threading.Thread(
+            target=lambda: out_holder.__setitem__(
+                "res", run_steady_load(map_3m, 180.0, n_workers=12, write_ratio=0.5, stop_event=stop_out)
+            ),
+            daemon=True,
+        )
+        t_bg_out.start()
+        time.sleep(0.3)
+
+        t_out0 = time.perf_counter()
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                futs = [ex.submit(rudis_migrate_ranges, m_ports[3], [(s, e)]) for _, s, e in SCALE_RANGES]
+                for f in futs:
+                    f.result()
+            scale_out_s = time.perf_counter() - t_out0
+            time.sleep(0.3)
+        finally:
+            stop_out.set()
+            t_bg_out.join(timeout=5.0)
+
+        during_out = out_holder["res"]
+        ret_out = 100.0 * during_out["ops_sec"] / max(steady_3m["ops_sec"], 1.0)
+        map_4m = list(map_3m)
+        for _, s, e in SCALE_RANGES:
+            for sl in range(s, e + 1):
+                map_4m[sl] = m_ports[3]
+        missing_m3 = verify_keys_on_map(scale_keys, map_4m)
+        missing_r3 = verify_keys_on_replica(r_ports[3], scale_keys)
+        mt_4m = run_memtier_cluster(m_ports[0], work_dir, "ha_4m4r")
+        print(
+            f"[2] HA Scale-Out 3M3R->4M4R: join={join_s:.2f}s | migrate={scale_out_s:.3f}s "
+            f"({len(scale_keys) / scale_out_s:,.0f} keys/s, {mig_mb / scale_out_s:.1f} MB/s) | "
+            f"missing_M3={missing_m3} missing_R3={missing_r3}"
+        )
+        print(
+            f"    Under HA Scale-Out: {during_out['ops_sec']:,.0f} ops/s ({ret_out:.1f}% ret) | "
+            f"p50 {during_out['p50_ms']:.3f}ms | p99 {during_out['p99_ms']:.3f}ms | "
+            f"p99.9 {during_out['p999_ms']:.3f}ms | max {during_out['max_ms']:.2f}ms | errs={during_out['errors']}"
+        )
+        print(f"[2B] 4M+4R Steady memtier (P16): {mt_4m['ops_sec']:,.0f} ops/s | p50 {mt_4m['p50_ms']:.3f}ms | p99 {mt_4m['p99_ms']:.3f}ms")
+
+        # Scale-In: drain M3 -> M0/M1/M2 under live traffic, verify masters & replicas
+        stop_in = threading.Event()
+        in_holder = {}
+        t_bg_in = threading.Thread(
+            target=lambda: in_holder.__setitem__(
+                "res", run_steady_load(map_4m, 180.0, n_workers=12, write_ratio=0.5, stop_event=stop_in)
+            ),
+            daemon=True,
+        )
+        t_bg_in.start()
+        time.sleep(0.3)
+
+        t_in0 = time.perf_counter()
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                futs = [ex.submit(rudis_migrate_ranges, m_ports[dst_i], [(s, e)]) for dst_i, s, e in SCALE_RANGES]
+                for f in futs:
+                    f.result()
+            scale_in_s = time.perf_counter() - t_in0
+            time.sleep(0.3)
+        finally:
+            stop_in.set()
+            t_bg_in.join(timeout=5.0)
+
+        for pr in (p_m3, p_r3):
+            pr.send_signal(signal.SIGINT)
+            try:
+                pr.wait(timeout=5)
+            except Exception:
+                pr.kill()
+
+        during_in = in_holder["res"]
+        ret_in = 100.0 * during_in["ops_sec"] / max(steady_3m["ops_sec"], 1.0)
+        missing_in = verify_keys_on_map(scale_keys, map_3m)
+        # Verify each original replica R0/R1/R2 also received all drained keys
+        missing_reps_in = 0
+        for dst_i, s, e in SCALE_RANGES:
+            sub_keys = [k for k in scale_keys if s <= key_slot(k) <= e]
+            missing_reps_in += verify_keys_on_replica(r_ports[dst_i], sub_keys)
+        print(
+            f"[3] HA Scale-In  4M4R->3M3R: drain={scale_in_s:.3f}s "
+            f"({len(scale_keys) / scale_in_s:,.0f} keys/s, {mig_mb / scale_in_s:.1f} MB/s) | "
+            f"missing_masters={missing_in} missing_replicas={missing_reps_in}"
+        )
+        print(
+            f"    Under HA Scale-In:  {during_in['ops_sec']:,.0f} ops/s ({ret_in:.1f}% ret) | "
+            f"p50 {during_in['p50_ms']:.3f}ms | p99 {during_in['p99_ms']:.3f}ms | "
+            f"p99.9 {during_in['p999_ms']:.3f}ms | max {during_in['max_ms']:.2f}ms | errs={during_in['errors']}"
+        )
+
+        return {
+            "topology": "3M+3R -> 4M+4R -> 3M+3R (full replication active)",
+            "dataset_keys": DATASET_KEYS,
+            "value_bytes": VALUE_BYTES,
+            "migrated_slots": 4096,
+            "migrated_keys": len(scale_keys),
+            "migrated_mb": round(mig_mb, 2),
+            "steady_3m3r_memtier_p16": mt_3m,
+            "steady_3m3r_p1": steady_3m,
+            "scale_out_3m3r_to_4m4r": {
+                "join_and_repl_s": round(join_s, 3),
+                "migrate_s": round(scale_out_s, 3),
+                "keys_per_sec": round(len(scale_keys) / scale_out_s, 1),
+                "mb_per_sec": round(mig_mb / scale_out_s, 2),
+                "throughput_retention_pct": round(ret_out, 1),
+                "client_load": during_out,
+                "missing_master_keys": missing_m3,
+                "missing_replica_keys": missing_r3,
+            },
+            "steady_4m4r_memtier_p16": mt_4m,
+            "scale_in_4m4r_to_3m3r": {
+                "drain_s": round(scale_in_s, 3),
+                "keys_per_sec": round(len(scale_keys) / scale_in_s, 1),
+                "mb_per_sec": round(mig_mb / scale_in_s, 2),
+                "throughput_retention_pct": round(ret_in, 1),
+                "client_load": during_in,
+                "missing_master_keys": missing_in,
+                "missing_replica_keys": missing_reps_in,
+            },
+        }
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.send_signal(signal.SIGINT)
+        for p in procs:
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                p.kill()
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def main():
-    _install_watchdog(HARD_TIMEOUT_S)
+    install_watchdog(HARD_TIMEOUT_S, "benchmark_autoscaling.py")
     engines = sys.argv[1:] if len(sys.argv) > 1 else ["rudis", "dragonfly", "valkey"]
     results = {}
     if os.path.exists(OUT_JSON) and len(sys.argv) > 1:
@@ -813,6 +1027,9 @@ def main():
             results = {}
     base_port = 17200
     for eng in engines:
+        if eng == "rudis-ha":
+            results["rudis_ha_3m3r_to_4m4r"] = run_rudis_ha(17500)
+            continue
         if eng == "valkey" and not os.path.exists(VALKEY_BIN):
             print(f"[!] Skipping valkey ({VALKEY_BIN} not found)")
             continue

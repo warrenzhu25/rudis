@@ -328,6 +328,7 @@ pub struct ClusterHub {
     cant_failover_logged_ms: AtomicU64,
     /// See `broadcast_config`.
     broadcast_state: std::sync::atomic::AtomicU8,
+    save_config_state: std::sync::atomic::AtomicU8,
     /// Down for coverage: some slot has no owner, or only a failed one
     /// (see `update_cluster_state`; with `require_full_coverage`).
     pub coverage_down: AtomicBool,
@@ -479,6 +480,7 @@ impl ClusterHub {
             switch_master_events: parking_lot::Mutex::new(Vec::new()),
             cant_failover_logged_ms: AtomicU64::new(0),
             broadcast_state: std::sync::atomic::AtomicU8::new(0),
+            save_config_state: std::sync::atomic::AtomicU8::new(0),
             coverage_down: AtomicBool::new(false),
             slot_purges: parking_lot::Mutex::new(Vec::new()),
             mf_paused: AtomicBool::new(false),
@@ -1280,7 +1282,7 @@ impl ClusterHub {
                 remove_slots(&mut node.slots, &slots);
             }
         }
-        let _ = self.save_config();
+        self.save_config_async();
         epoch
     }
 
@@ -1555,6 +1557,33 @@ impl ClusterHub {
     /// Coalesced: a reshard calls this per slot, so while one round runs,
     /// further calls only ask for one more round after it (which sends the
     /// configuration as of then).
+    /// Persists `nodes.conf` on a coalescing background thread so latency-critical
+    /// handoff paths (e.g. ASM slot cutover) never stall the `io_uring` event loop
+    /// on synchronous disk `fsync`.
+    pub fn save_config_async(&self) {
+        if self.config_file.read().is_none() {
+            return;
+        }
+        if self.save_config_state.fetch_add(1, Ordering::AcqRel) > 0 {
+            self.save_config_state.store(2, Ordering::Release);
+            return;
+        }
+        let hub = get_cluster_hub(self.port);
+        std::thread::spawn(move || {
+            loop {
+                let _ = hub.save_config();
+                if hub
+                    .save_config_state
+                    .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break;
+                }
+                hub.save_config_state.store(1, Ordering::Release);
+            }
+        });
+    }
+
     pub fn broadcast_config(&self) {
         // 0 idle, 1 a round running, 2 running and another one asked for.
         if self.broadcast_state.fetch_add(1, Ordering::AcqRel) > 0 {

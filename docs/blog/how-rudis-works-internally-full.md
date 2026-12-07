@@ -3289,3 +3289,82 @@ In [`src/router.rs`](../../src/router.rs) and [`src/connection/squash.rs`](../..
 | **Hot Slot Noisy-Neighbor p99** | Tier-1/2 Auto Rebalance & Isolation | 0.37 ms | **0.22 ms (−40.5%)** | **14.2× lower** (3.12 ms) |
 | **Single Hot Key (`100% GET`)** | Per-Shard Coherent Shadow Cache | 3.29M /s (1.74 ms) | **4.17M /s (0.455 ms)** | **4.58× QPS, 11× lower p99** |
 | **Mixed 80/20 `MGET`/`MSET`** | 1,024-Stripe Key Seqlocks + Folding | 50,894 /s | **376,859 /s (+7.40×)** | **1.56×** (241K/s) |
+
+---
+
+# Part 10: 250ms Live Cluster Autoscaling, 1,024-Stripe VLL Transactions, and Catching a Real Torn-Read Bug
+
+
+Most Redis-compatible benchmarks stop at steady-state single-node `GET`/`SET`. Production clusters don't live in steady state: traffic spikes force horizontal **Scale-Out (`3M → 4M`)**, off-peak hours demand **Scale-In (`4M → 3M`)** to cut cloud spend, and cross-shard transactions (`MULTI/EXEC`) and pipelined `MGET`/`MSET` run concurrently through all of it.
+
+In this installment, we cover three real engineering milestones on Rudis `0.1.0`:
+1. **Live Cluster Autoscaling (`3M → 4M → 3M` & HA `3M+3R → 4M+4R`)**: beating **Dragonfly by 3.66×** on Scale-Out (`0.237 s` vs. `0.868 s`) and **1.36×** on Scale-In (`0.225 s` vs. `0.306 s`), and beating **Valkey by 106×–359×** — plus how removing two hidden synchronous `fsync()` calls from the ASM handoff window cut tail latency in half.
+2. **1,024-Stripe Key-Level VLL Locks for Cross-Shard `MULTI/EXEC`**: lifting cross-shard transactions **+3.06×** (`58.5K → 179.2K tx/s`) by replacing 8 shard locks with 1,024 key stripes and per-shard Dekker counters.
+3. **Why Regression Gates Pay for Themselves**: how our pre-promotion E2E run caught a 100%-reproducible cross-shard pipelined `MSET` torn-read bug (and a parallel `EXEC` ACL bypass) before nightly promotion.
+
+---
+
+## 1. Live Cluster Autoscaling: Rudis ASM vs. Dragonfly vs. Valkey
+
+### Benchmark Setup
+
+All three engines run on the same dedicated physical cores (`[8-15]` for masters, `[16-23]` for replicas in HA mode, `[0-7]` for clients) via [`scripts/benchmark_autoscaling.py`](../../scripts/benchmark_autoscaling.py) (protected by our shared hard hang watchdog [`scripts/bench_watchdog.py`](../../scripts/bench_watchdog.py)):
+
+- **Dataset:** `100,000 × 1 KB` keys (`~100 MB`) across 16,384 slots.
+- **Scale-Out (`3M → 4M`):** Join empty master `M3`, migrate **4,096 slots (25% of keyspace = 24,941 keys / 24.4 MB)** in parallel from `M0`, `M1`, `M2` into `M3` under continuous 50:50 `SET`/`GET` traffic. Verify `0` missing keys.
+- **Scale-In (`4M → 3M`):** Drain all **4,096 slots (24.4 MB)** from `M3` back to `M0`/`M1`/`M2` under continuous 50:50 traffic, remove `M3`, and verify `0` missing keys.
+
+### Two Hidden Bottlenecks We Found & Fixed in Rudis ASM
+
+Our initial 3-way run already beat Valkey by ~93× on Scale-Out (`0.270 s` vs. `25.25 s`), but exposed two gaps against Dragonfly:
+1. **Coarse snapshot chunks (`1 ms / 1 MB`)**: `migration_image_step` in `src/shard.rs` borrowed the `io_uring` event loop for up to `1 ms` / `1 MB` per step, pushing live client `p99` to `8.87–12.56 ms`.
+2. **Synchronous `fsync()` inside the write-pause window**: `ClusterHub::take_slots()` on the destination and `DONE` on the source both called synchronous `save_config()` (two `sync_all()` disk flushes = **40–50 ms** of `writes_paused`), stalling the event loop right during slot handoff!
+
+**The fix (in `src/shard.rs`, `src/asm.rs`, `src/cluster.rs`):**
+- Dedicated ASM pacing budget: `ASM_SAVE_STEP = 250 µs` and `ASM_IMAGE_PIECE_BYTES = 128 KiB` (4× finer cooperative yielding on both sender and receiver, yielding every 32 applied commands on the destination).
+- Coalescing background persistence (`ClusterHub::save_config_async()`): `take_slots()` and `DONE` unpause client writes immediately and persist `nodes.conf` asynchronously on a single coalescing worker thread — zero `fsync()` on the `io_uring` thread.
+- Spin-yield (`8 × yield_now()`) before `100 µs` sleep in the handoff drain loop, plus 3-way concurrent Scale-In drain (`M3 → M0/M1/M2`).
+
+### Before → After & 3-Way Results
+
+| Phase (4,096 slots / 24.4 MB) | Rudis Before | **Rudis After** | Dragonfly (`DFLYCLUSTER`) | Valkey (`MIGRATE`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Scale-Out (`3M→4M`)** | 0.270 s (`90.2 MB/s`)<br>ret 76.2% / p99 8.87 ms / max 33.35 ms | **0.237 s (`102.9 MB/s`)**<br>ret 79.7% / p99 8.05 ms / **max 23.95 ms** | 0.868 s (`28.1 MB/s`)<br>ret **86.8%** / p99 **3.99 ms** / max 53.21 ms | 25.247 s (`1.0 MB/s`)<br>ret 56.7% / p99 15.37 ms / max 31.01 ms |
+| **Scale-In (`4M→3M`)** | 0.508 s (`48.0 MB/s`)<br>ret 74.8% / p99 12.56 ms / max 38.90 ms | **0.225 s (`108.1 MB/s`)**<br>ret **83.4%** / p99 8.18 ms / **max 18.52 ms** | 0.306 s (`79.5 MB/s`)<br>ret 83.3% / p99 **4.16 ms** / max 55.59 ms | 80.880 s (`0.3 MB/s`)<br>ret 62.0% / p99 13.80 ms / max 32.65 ms |
+| **4M Steady `memtier` (P16)** | 1,012,227 ops/s | **981,069 ops/s** | 388,221 ops/s | 965,386 ops/s |
+| **Missing / Errors** | 0 / 0 | **0 / 0** | 0 / 0 | 0 / 0 |
+
+### Production HA Autoscaling (`3M+3R → 4M+4R → 3M+3R`)
+
+We also verified Rudis with **full master-replica replication active on all 8 nodes** (`M0..M3` + `R0..R3`):
+- **HA Scale-Out (`3M3R → 4M4R`):** `M3 + R3` join & sync in `0.40 s`, 4,096 slots migrate & replicate live in **`0.353 s` (`69.1 MB/s`, `82.0%` retention, `p99 6.41 ms`)**, **`0` missing on `M3` and `0` missing on `R3`**, 4M+4R steady throughput **`1,100,140 ops/s`**.
+- **HA Scale-In (`4M4R → 3M3R`):** 4,096 slots drain back to `M0/M1/M2` & `R0/R1/R2` in **`0.248 s` (`98.1 MB/s`, `max 26.00 ms`)**, **`0` missing on masters and `0` missing on replicas**.
+
+---
+
+## 2. 1,024-Stripe Key-Level VLL Locks for Cross-Shard `MULTI/EXEC` (+3.06×)
+
+In `22debe8`, switching `MULTI/EXEC` from mailbox-RPC locks to lock-free `ShardTxLock` + parallel `EXEC` batching lifted cross-shard transactions from `58,487` to `112,886 tx/s`. Linux `perf` immediately revealed why it plateaued: **65% of CPU time was idle in `IoUringDriver::inner_park`** because 8 shard-level locks mathematically cap concurrency at **4 simultaneous 2-shard transactions** (`4 / 35 µs ≈ 114K tx/s`).
+
+**The fix (`src/router.rs` & `src/connection/tx.rs`):**
+- Added a **1,024-stripe key-level non-blocking VLL lock table (`KeyTxLocksGuard`)**. Disjoint cross-shard transactions on the same shards acquire distinct stripes in ascending order (~5 ns uncontended) and execute concurrently across all 8 cores.
+- Coordinated with shard-level locks (cross-shard Lua, `pause_cross_shard_writes`, slot rebalance) via **per-shard cache-padded Dekker counters** (`KEY_TX_ACTIVE[64]` ↔ `SHARD_TX_ACTIVE`), eliminating cross-core cache-line bouncing on the hot path.
+- Guarded `unwatch_keys` with `if HAS_WATCHED_KEYS.load(Ordering::Relaxed)` so unwatched transactions skip the global watch map completely.
+
+**Outcome:** Cross-shard `MULTI/EXEC` jumped from `58,487 tx/s` → `112,886 tx/s` → **`179,192 tx/s` (+3.06×)** with full `unit/multi` TCL compatibility.
+
+---
+
+## 3. Catching Real Bugs Before Promotion: Torn-Read `MSET` & ACL Bypass
+
+Running our full E2E suite and Round 2 security audit before nightly promotion caught two critical bugs:
+
+1. **100%-reproducible cross-shard pipelined `MSET` torn reads (`test_cross_shard_mget_sees_mset_and_exec_whole_e2e`):**
+   - **Root cause:** Single-command `MSET` went through `router.mset_atomic()` (protected by `XShardKeyWriteGuard`), whereas pipelined `[MSET, PING]` hit `write_fast_path && Command::Mset` in `src/connection/squash.rs` **without acquiring `XShardKeyWriteGuard`**, causing 40%–99% torn reads against concurrent `MGET`s.
+   - **Fix:** Kept 1-RTT `MSET` pipeline folding **under `folded_mset_guards: SmallVec<[XShardKeyWriteGuard; 4]>`** held until `flush_remote_batches_for` finishes, added stripe-overlap checks against `pending_mget_snaps`, widened `KEY_STRIPES` to **65,536 stripes** (512 KiB, still `u16`-indexed) to eliminate birthday-paradox false conflicts, and sharded `XSHARD_LOCKFREE_WRITERS` per core.
+   - **Result:** Torn reads dropped from `~6,000 / 13,000` to **`0 / 13,000` (100% pass)** for both `MSET` and `EXEC`.
+2. **Round 2 Security Hardening:**
+   - Closed a parallel `EXEC` ACL bypass in `src/connection/tx.rs` by adding `&& !crate::acl::HAS_CUSTOM_ACL.load(Ordering::Relaxed)` to `can_parallel` when the `default` user has custom ACL restrictions.
+   - Added `MAX_JSON_PATH_SEGMENTS = 128` in `src/json.rs` (with unit test) to prevent stack/CPU exhaustion on maliciously deep JSONPath queries.
+
+---

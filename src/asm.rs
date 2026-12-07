@@ -1982,7 +1982,6 @@ pub async fn run_migrate_source(
                         .map(|s| crate::cluster::parse_slot_ranges(&String::from_utf8_lossy(s)))
                         .unwrap_or_default();
                     cluster.claim_slots(&dest, epoch, slots);
-                    let _ = cluster.save_config();
                     router.sync_slot_tables().await;
                     let still_mine = ranges
                         .iter()
@@ -1998,6 +1997,7 @@ pub async fn run_migrate_source(
                         return;
                     }
                     unpause_slots(port, &task_id);
+                    cluster.save_config_async();
                     for &(s, e) in &ranges {
                         for slot in s..=e {
                             crate::slot_stats::reset(Some(slot));
@@ -2364,6 +2364,7 @@ async fn import(
     monoio::spawn(read_stream(reader, buf, cmd_tx, queued.clone()));
     let mut batch: Vec<Vec<crate::resp::Command>> = vec![Vec::new(); router.num_shards];
     let mut stream_ended = false;
+    let mut applied_since_yield: u32 = 0;
     let mut buffer_ended = false;
     let mut accumulated: Option<(std::collections::VecDeque<(crate::resp::Command, u64)>, u64)> =
         None;
@@ -2514,8 +2515,14 @@ async fn import(
             _ if stream_ended => {}
             cmd => {
                 apply_imported(router, &mut batch, cmd).await;
+                applied_since_yield += 1;
                 if cmd_rx.is_empty() {
                     router.flush_replica_batch(&mut batch).await;
+                    applied_since_yield = 0;
+                } else if applied_since_yield >= 32 {
+                    router.flush_replica_batch(&mut batch).await;
+                    applied_since_yield = 0;
+                    crate::mailbox::yield_now().await;
                 }
             }
         }
