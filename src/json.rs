@@ -15,6 +15,9 @@ pub enum PathSegment {
     },
 }
 
+/// Maximum number of segments permitted in a single JSONPath expression.
+pub const MAX_JSON_PATH_SEGMENTS: usize = 128;
+
 /// Parses a JSONPath string into individual segments.
 /// Supports standard RedisJSON syntax: `$`, `.foo`, `$.foo.bar`, `$.items[0]`, `$.items[*]`, `$.items[0:2]`, `["key"]`.
 pub fn parse_json_path(path_str: &str) -> Result<Vec<PathSegment>, String> {
@@ -117,6 +120,12 @@ pub fn parse_json_path(path_str: &str) -> Result<Vec<PathSegment>, String> {
         }
     }
 
+    if segments.len() > MAX_JSON_PATH_SEGMENTS {
+        return Err(format!(
+            "ERR JSONPath exceeds maximum depth of {}",
+            MAX_JSON_PATH_SEGMENTS
+        ));
+    }
     Ok(segments)
 }
 
@@ -1021,5 +1030,13 @@ mod tests {
             Ok(true)
         );
         assert_eq!(v["c"].as_array().unwrap().len(), MAX_SET_INDEX_GAP + 1);
+    }
+
+    #[test]
+    fn test_parse_json_path_rejects_excessive_depth() {
+        let deep = format!("${}", ".a".repeat(MAX_JSON_PATH_SEGMENTS + 10));
+        assert!(parse_json_path(&deep).is_err());
+        let ok_path = format!("${}", ".a".repeat(32));
+        assert!(parse_json_path(&ok_path).is_ok());
     }
 }

@@ -350,6 +350,8 @@ pub(crate) async fn execute_commands_squashed_inner(
     )> = Vec::new();
     let mut pending_mget_snaps: Vec<(usize, Vec<bytes::Bytes>, crate::router::XShardKeyReadSnap)> =
         Vec::new();
+    let mut folded_mset_guards: smallvec::SmallVec<[crate::router::XShardKeyWriteGuard; 4]> =
+        smallvec::SmallVec::new();
     let mut local_cold_gets: smallvec::SmallVec<[(usize, bytes::Bytes); 8]> =
         smallvec::SmallVec::new();
     let mut pending_promotes: smallvec::SmallVec<[(usize, bytes::Bytes, u64, u64); 2]> =
@@ -1175,6 +1177,7 @@ pub(crate) async fn execute_commands_squashed_inner(
                             )
                             .await;
                         }
+                        folded_mset_guards.clear();
                         for (m_idx, m_keys, m_snap) in pending_mget_snaps.drain(..) {
                             if !m_snap.is_consistent() {
                                 let mut tmp = Vec::new();
@@ -1315,42 +1318,74 @@ pub(crate) async fn execute_commands_squashed_inner(
                 }
             }
             folded_int_sums.push((idx, start, responses.len() - start));
-        } else if write_fast_path && let Command::Mset(pairs) = cmd {
-            stat_run.note("MSET");
-            let watched = HAS_WATCHED_KEYS.load(Ordering::Relaxed);
-            let tracking = HAS_TRACKING_CLIENTS.load(Ordering::Relaxed);
-            for (key, value) in pairs {
-                let (target, key_hash) = router.target_shard_and_hash(key.as_ref());
-                if target == router.shard_id {
-                    has_local_writes = true;
-                    if watched {
-                        touch_watched_key(router.port, key.as_ref());
-                    }
-                    if tracking {
-                        notify_key_invalidation(router.port, key.as_ref(), client_id);
-                    }
-                    local_db.table.set_with_hash(key, key_hash, value, None);
-                } else {
-                    let slot = responses.len();
-                    responses.push(CompactResp::empty());
-                    remote_batches[target].push((
-                        slot,
-                        key_hash,
-                        Command::Set {
-                            key,
-                            value,
-                            expire_in: None,
-                            condition: crate::resp::SetCondition::None,
-                            get: false,
-                            keepttl: false,
-                            past_expired: false,
-                        },
-                    ));
-                    remote_targets.insert(target);
-                }
-            }
-            responses[idx] = crate::shard::CompactResp::OK;
         } else if let Command::Mset(pairs) = cmd {
+            let is_cross_mset = router.num_shards > 1
+                && pairs
+                    .first()
+                    .map(|(k, _)| router.target_shard(k))
+                    .is_some_and(|first| {
+                        pairs.iter().any(|(k, _)| router.target_shard(k) != first)
+                    });
+            // Fold MSET into the pipeline's per-shard batches with zero extra RTTs
+            // when `write_fast_path` is active. Cross-shard MSETs hold a key-striped
+            // `XShardKeyWriteGuard` until `flush_remote_batches_for` completes, and
+            // fall through to the flush path below if they overlap a pending MGET or
+            // contend on a stripe.
+            let folded_guard = if write_fast_path {
+                if !is_cross_mset {
+                    Some(None)
+                } else if !pending_mget_snaps
+                    .iter()
+                    .any(|(_, _, snap)| snap.overlaps_pairs(&pairs))
+                {
+                    crate::router::XShardKeyWriteGuard::lock_free_for_pairs(router.shard_id, &pairs)
+                        .map(Some)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(guard_opt) = folded_guard {
+                if let Some(guard) = guard_opt {
+                    folded_mset_guards.push(guard);
+                }
+                stat_run.note("MSET");
+                let watched = HAS_WATCHED_KEYS.load(Ordering::Relaxed);
+                let tracking = HAS_TRACKING_CLIENTS.load(Ordering::Relaxed);
+                for (key, value) in pairs {
+                    let (target, key_hash) = router.target_shard_and_hash(key.as_ref());
+                    if target == router.shard_id {
+                        has_local_writes = true;
+                        if watched {
+                            touch_watched_key(router.port, key.as_ref());
+                        }
+                        if tracking {
+                            notify_key_invalidation(router.port, key.as_ref(), client_id);
+                        }
+                        local_db.table.set_with_hash(key, key_hash, value, None);
+                    } else {
+                        let slot = responses.len();
+                        responses.push(CompactResp::empty());
+                        remote_batches[target].push((
+                            slot,
+                            key_hash,
+                            Command::Set {
+                                key,
+                                value,
+                                expire_in: None,
+                                condition: crate::resp::SetCondition::None,
+                                get: false,
+                                keepttl: false,
+                                past_expired: false,
+                            },
+                        ));
+                        remote_targets.insert(target);
+                    }
+                }
+                responses[idx] = crate::shard::CompactResp::OK;
+                continue;
+            }
             local_db.drain_dropped_tier();
             drop(local_db);
             if !remote_targets.is_empty() {
@@ -1369,6 +1404,7 @@ pub(crate) async fn execute_commands_squashed_inner(
                     is_resp3,
                 )
                 .await;
+                folded_mset_guards.clear();
                 for (m_idx, m_keys, m_snap) in pending_mget_snaps.drain(..) {
                     if !m_snap.is_consistent() {
                         let mut tmp = Vec::new();
@@ -1378,13 +1414,16 @@ pub(crate) async fn execute_commands_squashed_inner(
                     }
                 }
                 stat_run.restart();
-            } else if !pending_mget_snaps.is_empty() {
-                for (m_idx, m_keys, m_snap) in pending_mget_snaps.drain(..) {
-                    if !m_snap.is_consistent() {
-                        let mut tmp = Vec::new();
-                        router.write_mget_resp_atomic(m_keys, &mut tmp).await;
-                        responses[m_idx] = CompactResp::from_vec(tmp);
-                        folded_mgets.retain(|&(fi, _, _)| fi != m_idx);
+            } else {
+                folded_mset_guards.clear();
+                if !pending_mget_snaps.is_empty() {
+                    for (m_idx, m_keys, m_snap) in pending_mget_snaps.drain(..) {
+                        if !m_snap.is_consistent() {
+                            let mut tmp = Vec::new();
+                            router.write_mget_resp_atomic(m_keys, &mut tmp).await;
+                            responses[m_idx] = CompactResp::from_vec(tmp);
+                            folded_mgets.retain(|&(fi, _, _)| fi != m_idx);
+                        }
                     }
                 }
             }
@@ -1394,15 +1433,9 @@ pub(crate) async fn execute_commands_squashed_inner(
                     notify_key_invalidation(router.port, key.as_ref(), client_id);
                 }
             }
-            let is_cross_mset = router.num_shards > 1
-                && pairs
-                    .first()
-                    .map(|(k, _)| router.target_shard(k))
-                    .is_some_and(|first| {
-                        pairs.iter().any(|(k, _)| router.target_shard(k) != first)
-                    });
             if is_cross_mset {
-                if let Some(guard) = crate::router::XShardKeyWriteGuard::lock_free_for_pairs(&pairs)
+                if let Some(guard) =
+                    crate::router::XShardKeyWriteGuard::lock_free_for_pairs(router.shard_id, &pairs)
                 {
                     match router.begin_mset(pairs) {
                         Some(inflight) => inflight_msets.push((idx, inflight, Some(guard))),
@@ -1449,6 +1482,7 @@ pub(crate) async fn execute_commands_squashed_inner(
                 )
                 .await;
             }
+            folded_mset_guards.clear();
             local_buf.clear();
             *fallbacks += 1;
             if execute_command(
@@ -1504,6 +1538,7 @@ pub(crate) async fn execute_commands_squashed_inner(
         )
         .await;
     }
+    folded_mset_guards.clear();
     for (cold_idx, cold_key) in cold_gets {
         if let Some(v) = router.stream_cold_read_local(&cold_key).await {
             responses[cold_idx] = CompactResp::Bulk(v);

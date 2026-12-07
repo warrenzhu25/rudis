@@ -232,7 +232,9 @@ pub(crate) async fn execute_tx_step_inner(
                     record_error_stat("EXECABORT", None);
                     tx_queue.clear();
                     *tx_has_error = false;
-                    unwatch_keys(router.port, client_id);
+                    if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
+                        unwatch_keys(router.port, client_id);
+                    }
                     out_buf.extend_from_slice(b"-EXECABORT Transaction discarded because of: ");
                     out_buf.extend_from_slice(&busy[1..]);
                     return false;
@@ -282,7 +284,9 @@ pub(crate) async fn execute_tx_step_inner(
                     record_error_stat("EXECABORT", None);
                     tx_queue.clear();
                     *tx_has_error = false;
-                    unwatch_keys(router.port, client_id);
+                    if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
+                        unwatch_keys(router.port, client_id);
+                    }
                     out_buf.extend_from_slice(b"-EXECABORT Transaction discarded because of: ");
                     out_buf.extend_from_slice(reason);
                     return false;
@@ -295,7 +299,9 @@ pub(crate) async fn execute_tx_step_inner(
                     record_error_stat("EXECABORT", None);
                     tx_queue.clear();
                     *tx_has_error = false;
-                    unwatch_keys(router.port, client_id);
+                    if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
+                        unwatch_keys(router.port, client_id);
+                    }
                     out_buf.extend_from_slice(
                         b"-EXECABORT Transaction discarded because of previous errors.\r\n",
                     );
@@ -315,7 +321,9 @@ pub(crate) async fn execute_tx_step_inner(
                     record_error_stat("CROSSSLOT", None);
                     tx_queue.clear();
                     *tx_has_error = false;
-                    unwatch_keys(router.port, client_id);
+                    if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
+                        unwatch_keys(router.port, client_id);
+                    }
                     out_buf.extend_from_slice(RESP_ERR_CROSSSLOT);
                     false
                 } else if watch_failed(router, client_id).await {
@@ -324,7 +332,9 @@ pub(crate) async fn execute_tx_step_inner(
                     }
                     tx_queue.clear();
                     *tx_has_error = false;
-                    unwatch_keys(router.port, client_id);
+                    if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
+                        unwatch_keys(router.port, client_id);
+                    }
                     write_resp_null_array(out_buf);
                     false
                 } else {
@@ -334,7 +344,9 @@ pub(crate) async fn execute_tx_step_inner(
                         }
                     }
                     let _write_running = wait_if_tx_paused(router.port, client_id, tx_queue).await;
-                    unwatch_keys(router.port, client_id);
+                    if HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
+                        unwatch_keys(router.port, client_id);
+                    }
                     let mut sorted_shards: smallvec::SmallVec<[usize; 4]> =
                         smallvec::SmallVec::new();
                     for cmd in tx_queue.iter() {
@@ -358,22 +370,43 @@ pub(crate) async fn execute_tx_step_inner(
                         xwrite: None,
                         hub: None,
                     };
+                    let mut _key_tx_locks: Option<crate::router::KeyTxLocksGuard> = None;
                     let mut _key_xwrite: Option<crate::router::XShardKeyWriteGuard> = None;
                     if use_vll {
                         let id = next_tx_id();
-                        cleanup.locks = Some((sorted_shards.to_vec(), id));
-                        router.acquire_tx_locks(&sorted_shards, id).await;
                         let mut all_keys: smallvec::SmallVec<[&[u8]; 8]> =
                             smallvec::SmallVec::new();
+                        let mut has_keyless = false;
                         for cmd in tx_queue.iter() {
+                            let before = all_keys.len();
                             for_each_cmd_key(cmd, |k| all_keys.push(k));
+                            if all_keys.len() == before && cmd.is_write_command() {
+                                has_keyless = true;
+                            }
                         }
-                        if all_keys.is_empty() {
-                            cleanup.xwrite = Some(crate::router::XShardWriteGuard::locked());
+                        if !has_keyless && !all_keys.is_empty() {
+                            if let Some(kg) = crate::router::KeyTxLocksGuard::acquire(
+                                router.shard_id,
+                                all_keys.iter().copied(),
+                                id,
+                            )
+                            .await
+                            {
+                                _key_tx_locks = Some(kg);
+                                _key_xwrite = Some(
+                                    crate::router::XShardKeyWriteGuard::locked_for_keys(all_keys),
+                                );
+                            } else {
+                                cleanup.locks = Some((sorted_shards.to_vec(), id));
+                                router.acquire_tx_locks(&sorted_shards, id).await;
+                                _key_xwrite = Some(
+                                    crate::router::XShardKeyWriteGuard::locked_for_keys(all_keys),
+                                );
+                            }
                         } else {
-                            _key_xwrite = Some(
-                                crate::router::XShardKeyWriteGuard::locked_for_keys(all_keys),
-                            );
+                            cleanup.locks = Some((sorted_shards.to_vec(), id));
+                            router.acquire_tx_locks(&sorted_shards, id).await;
+                            cleanup.xwrite = Some(crate::router::XShardWriteGuard::locked());
                         }
                     }
 
@@ -413,6 +446,7 @@ pub(crate) async fn execute_tx_step_inner(
                         && !HAS_WATCHED_KEYS.load(Ordering::Relaxed)
                         && router.shard_memory_budget().is_none()
                         && NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
+                        && !crate::acl::HAS_CUSTOM_ACL.load(Ordering::Relaxed)
                         && auth_user == "default"
                         && queued.iter().all(|c| {
                             matches!(
