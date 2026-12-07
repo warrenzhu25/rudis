@@ -177,3 +177,32 @@ jobs:
           path: |
             /tmp/rudis_tcl_test_16379.log
             /tmp/rudis_tcl_suites.log
+
+  cluster_chaos:
+    name: Cluster Chaos Engineering Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Keep in sync with rust-toolchain.toml.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.99.0
+
+      - name: Cache cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Run Cluster Chaos Engineering Suite
+        run: python3 scripts/chaos_cluster.py --rudis-bin target/release/rudis

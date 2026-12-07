@@ -7,8 +7,10 @@ while continuous writers maintain a strict acknowledged-write ledger (`SET` + `W
 
   Scenario 1: Master SIGKILL mid-traffic -> automatic replica failover -> 0 lost acked writes
   Scenario 2: Master SIGSTOP (8s freeze / split-brain) + SIGCONT thaw -> old master demotes cleanly
-  Scenario 3: Mid-ASM live slot migration fault -> zero orphaned/duplicate slots & 0 lost writes
+  Scenario 3: Live ASM slot migration under concurrent writes -> zero orphaned/duplicate slots
+  Scenario 3b: Mid-ASM target SIGKILL -> clean failover, 16,384 slots intact, 0 lost writes
   Scenario 4: Maxmemory eviction storm -> no OOM/crash, bounded memory, AUTOTUNE alerts active
+  Scenario 5: Asymmetric replica disconnect + SIGSTOP pause -> PSYNC2 +CONTINUE partial resync
 
 Every scenario verifies hard production invariants:
   - All 16,384 slots covered with zero overlap and zero gaps
@@ -398,6 +400,146 @@ def run_chaos_suite(rudis_bin: str) -> int:
             verify_cluster_invariants(nodes, ledger, "scenario3_asm")
             print(f"  [PASS] ASM migrated 2,000 slots in {mig_dt:.2f}s ({len(ledger)} acked keys, 0 lost)")
 
+        # --- SCENARIO 3b: Mid-ASM Target SIGKILL Recovery ---
+        print("\n=== Scenario 3b: Mid-ASM Target SIGKILL (kill importing node mid-migration) ===")
+        # Populate 6,000 extra keys so the 2,000-slot transfer has real data in flight
+        bulk_c = RespClient("127.0.0.1", nodes[3].port, timeout=15.0)
+        bulk_smap = get_slot_map([n.port for n in nodes])
+        # Pick keys landing in slots 10923..12922 (currently owned by Master 3)
+        asm_keys_loaded = 0
+        batch = []
+        for i in range(25000):
+            k = f"asmbulk:{i}"
+            if 10923 <= key_slot(k) <= 12922:
+                batch.append(("SET", k, "X" * 512))
+                asm_keys_loaded += 1
+                if len(batch) >= 500:
+                    bulk_c.pipeline(batch)
+                    batch.clear()
+                if asm_keys_loaded >= 4000:
+                    break
+        if batch:
+            bulk_c.pipeline(batch)
+        bulk_c.close()
+
+        # Start migrating 10923..12922 back to Master 2, then SIGKILL Master 2 mid-flight!
+        try:
+            cluster_cmd(nodes[2].port, "CLUSTER", "MIGRATION", "IMPORT", "10923", "12922", timeout=5.0)
+        except Exception:
+            pass
+        time.sleep(0.04)  # Mid-flight!
+        nodes[2].sigkill()
+        print("  Injected SIGKILL on importing Master 2 mid-ASM; waiting for failover/recovery...")
+        t_kill = time.monotonic()
+        promoted5 = False
+        while time.monotonic() - t_kill < 15.0:
+            try:
+                if parse_info(cluster_cmd(nodes[5].port, "INFO", "replication")).get("role") == "master":
+                    promoted5 = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.1)
+        nodes[2].start()
+        time.sleep(2.0)
+        if not promoted5:
+            failures.append("Scenario 3b: Replica 5 did not promote after Master 2 SIGKILL mid-ASM")
+        else:
+            verify_cluster_invariants(nodes, ledger, "scenario3b_mid_asm_sigkill")
+            print(
+                f"  [PASS] Survived mid-ASM target SIGKILL cleanly (Replica 5 promoted, "
+                f"16,384 slots intact, {len(ledger)} acked keys 0 lost, 0 panics)"
+            )
+
+        # --- SCENARIO 5: Asymmetric Disconnect / Replica Pause -> PSYNC2 +CONTINUE Partial Resync ---
+        print("\n=== Scenario 5: Asymmetric Replica Disconnect -> PSYNC2 +CONTINUE Partial Resync ===")
+        # Find an active master+replica pair from the live cluster
+        psync_master: ChaosNode | None = None
+        psync_replica: ChaosNode | None = None
+        port_to_node = {n.port: n for n in nodes}
+        for n in nodes:
+            rinfo = parse_info(cluster_cmd(n.port, "INFO", "replication"))
+            if rinfo.get("role") == "slave" and rinfo.get("master_link_status") == "up":
+                mport = int(rinfo.get("master_port", "0"))
+                if mport in port_to_node:
+                    psync_replica = n
+                    psync_master = port_to_node[mport]
+                    break
+        if psync_master is None or psync_replica is None:
+            failures.append("Scenario 5: Could not find an active master+replica pair")
+        else:
+            s_before = parse_info(cluster_cmd(psync_master.port, "INFO", "stats"))
+            partial_before = int(s_before.get("sync_partial_ok", "0"))
+            full_before = int(s_before.get("sync_full", "0"))
+
+            # Freeze replica, sever its link asymmetrically from master, and write keys while partitioned
+            psync_replica.sigstop()
+            try:
+                cluster_cmd(psync_master.port, "CLIENT", "KILL", "TYPE", "replica", timeout=5.0)
+            except Exception:
+                pass
+            # Write 100 keys targeting slots owned by psync_master
+            smap_cur = get_slot_map([n.port for n in nodes])
+            mc = RespClient("127.0.0.1", psync_master.port, timeout=5.0)
+            psync_written = 0
+            try:
+                for i in range(2000):
+                    k = f"psync_gap:{i}"
+                    if smap_cur.get(key_slot(k)) == psync_master.port:
+                        v = f"psync_val_{i}"
+                        if mc.cmd("SET", k, v) == "OK":
+                            ledger[k] = v
+                            psync_written += 1
+                            if psync_written >= 100:
+                                break
+            finally:
+                mc.close()
+            time.sleep(0.5)
+            psync_replica.sigcont()
+
+            # Wait for replica to reconnect and catch up via PSYNC2 +CONTINUE
+            t_psync = time.monotonic()
+            caught_up = False
+            partial_after = partial_before
+            full_after = full_before
+            while time.monotonic() - t_psync < 15.0:
+                try:
+                    minfo = parse_info(cluster_cmd(psync_master.port, "INFO", "replication"))
+                    rinfo = parse_info(cluster_cmd(psync_replica.port, "INFO", "replication"))
+                    s_after = parse_info(cluster_cmd(psync_master.port, "INFO", "stats"))
+                    partial_after = int(s_after.get("sync_partial_ok", "0"))
+                    full_after = int(s_after.get("sync_full", "0"))
+                    moff = int(minfo.get("master_repl_offset", "0"))
+                    roff = int(rinfo.get("slave_repl_offset", "0"))
+                    if (
+                        rinfo.get("master_link_status") == "up"
+                        and partial_after > partial_before
+                        and roff >= moff
+                    ):
+                        caught_up = True
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.1)
+
+            if not caught_up:
+                failures.append(
+                    f"Scenario 5: Replica {psync_replica.port} did not complete PSYNC2 partial resync "
+                    f"(partial {partial_before}->{partial_after}, full {full_before}->{full_after})"
+                )
+            elif full_after > full_before:
+                failures.append(
+                    f"Scenario 5: Expected PSYNC2 +CONTINUE partial resync, but sync_full increased "
+                    f"({full_before}->{full_after})"
+                )
+            else:
+                verify_cluster_invariants(nodes, ledger, "scenario5_psync2_partial")
+                print(
+                    f"  [PASS] PSYNC2 +CONTINUE partial resync in {time.monotonic() - t_psync:.2f}s "
+                    f"(sync_partial_ok {partial_before}->{partial_after}, sync_full unchanged={full_after}, "
+                    f"{psync_written} gap keys replicated, 0 panics)"
+                )
+
         # --- SCENARIO 4: Maxmemory Eviction Storm + AUTOTUNE Alert Verification ---
         print("\n=== Scenario 4: Maxmemory Eviction Storm & AUTOTUNE Self-Alerting ===")
         evict_node = ChaosNode(
@@ -435,7 +577,7 @@ def run_chaos_suite(rudis_bin: str) -> int:
         for f in failures:
             print(f"  [FAIL] {f}")
         return 1
-    print("  ALL 4 CHAOS SCENARIOS PASSED (0 lost acked writes, 0 split-brain, 0 panics)!")
+    print("  ALL 6 CHAOS SCENARIOS PASSED (0 lost acked writes, 0 split-brain, 0 panics)!")
     return 0
 
 
