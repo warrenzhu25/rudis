@@ -825,6 +825,9 @@ fn main() {
             .stack_size(rudis::server::SHARD_THREAD_STACK_SIZE)
             .spawn(move || {
                 rudis::crash::install_thread_stack();
+                if let Some(cid) = core_id {
+                    rudis::autoconfig::register_shard_pin(shard_id, cid.id);
+                }
                 let res = rudis::server::supervise_shard(shard_id, || {
                     run_shard_worker(
                         shard_id,

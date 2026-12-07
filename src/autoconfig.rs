@@ -644,6 +644,106 @@ pub fn startup_plan() -> Option<&'static AutoConfigPlan> {
     STARTUP_PLAN.get()
 }
 
+/// Live OS thread pinning state for one Rudis shard worker.
+#[derive(Debug, Clone, Copy)]
+pub struct ShardPinInfo {
+    pub shard_id: usize,
+    pub tid: i32,
+    pub current_cpu: usize,
+}
+
+static SHARD_PINS: std::sync::OnceLock<parking_lot::Mutex<Vec<ShardPinInfo>>> =
+    std::sync::OnceLock::new();
+
+fn shard_pins_store() -> &'static parking_lot::Mutex<Vec<ShardPinInfo>> {
+    SHARD_PINS.get_or_init(|| parking_lot::Mutex::new(Vec::new()))
+}
+
+/// Registers the calling shard worker thread's OS TID and initial pinned CPU so
+/// AUTOTUNE can monitor per-core CPU steal and migrate away from a noisy neighbor.
+pub fn register_shard_pin(shard_id: usize, cpu_id: usize) {
+    // SAFETY: SYS_gettid takes no arguments and returns the calling thread's kernel TID.
+    #[cfg(target_os = "linux")]
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+    #[cfg(not(target_os = "linux"))]
+    let tid = 0i32;
+
+    let mut pins = shard_pins_store().lock();
+    if let Some(entry) = pins.iter_mut().find(|p| p.shard_id == shard_id) {
+        entry.tid = tid;
+        entry.current_cpu = cpu_id;
+    } else {
+        pins.push(ShardPinInfo {
+            shard_id,
+            tid,
+            current_cpu: cpu_id,
+        });
+    }
+}
+
+/// Returns a snapshot of all currently registered pinned shard workers.
+pub fn registered_shard_pins() -> Vec<ShardPinInfo> {
+    shard_pins_store().lock().clone()
+}
+
+/// Returns permitted, unallocated primary physical-core CPUs from the startup
+/// plan (excluding IRQ-reserved cores and any CPUs in `occupied`).
+pub fn allowed_spare_cpus(occupied: &[usize]) -> Vec<usize> {
+    let Some(plan) = startup_plan() else {
+        return Vec::new();
+    };
+    let mut spares = Vec::new();
+    for core in &plan.topology.physical_cores {
+        let cpu = core.logical_cpu;
+        if !plan.reserved_irq_cpus.contains(&cpu) && !occupied.contains(&cpu) {
+            spares.push(cpu);
+        }
+    }
+    spares
+}
+
+/// Migrates a registered shard worker thread to `target_cpu` using Linux
+/// `sched_setaffinity(2)`. Returns `true` on success.
+pub fn migrate_shard_to_cpu(shard_id: usize, target_cpu: usize) -> bool {
+    let tid = {
+        let pins = shard_pins_store().lock();
+        pins.iter().find(|p| p.shard_id == shard_id).map(|p| p.tid)
+    };
+    let Some(tid) = tid else {
+        return false;
+    };
+    if tid <= 0 {
+        return false;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if target_cpu >= libc::CPU_SETSIZE as usize {
+            return false;
+        }
+        // SAFETY: `set` is zero-initialized, `target_cpu < CPU_SETSIZE` was checked above,
+        // and `sched_setaffinity` safely returns -1 if `tid` no longer exists.
+        let ok = unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut set);
+            libc::CPU_SET(target_cpu, &mut set);
+            libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+        };
+        if ok {
+            let mut pins = shard_pins_store().lock();
+            if let Some(entry) = pins.iter_mut().find(|p| p.shard_id == shard_id) {
+                entry.current_cpu = target_cpu;
+            }
+        }
+        ok
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = target_cpu;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -94,6 +94,7 @@ pub struct MetricSample {
     pub rejected_connections_delta: u64,
     pub repl_max_ack_lag_secs: u64,
     pub repl_max_obuf_pct: u16,
+    pub cpu_max_steal_pct: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +182,9 @@ struct AutotuneState {
     low_hit_streak: u32,
     slow_replica_streak: u32,
     slow_replica_protect_streak: u32,
+    prev_cpu_jiffies: hashbrown::HashMap<usize, (u64, u64)>,
+    steal_streak: hashbrown::HashMap<usize, u32>,
+    last_migrate_ts: hashbrown::HashMap<usize, u64>,
     last_alert_ts: hashbrown::HashMap<String, u64>,
     last_action_ts: hashbrown::HashMap<String, u64>,
 }
@@ -210,6 +214,9 @@ impl AutotuneState {
             low_hit_streak: 0,
             slow_replica_streak: 0,
             slow_replica_protect_streak: 0,
+            prev_cpu_jiffies: hashbrown::HashMap::new(),
+            steal_streak: hashbrown::HashMap::new(),
+            last_migrate_ts: hashbrown::HashMap::new(),
             last_alert_ts: hashbrown::HashMap::new(),
             last_action_ts: hashbrown::HashMap::new(),
         }
@@ -318,6 +325,10 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
     let max_clients = crate::connection::get_max_clients() as u64;
     let tier_enabled = tier.tier_enabled(num_shards).0 != 0;
     let repl_health = crate::replication::get_replication_hub(base_port).replica_health_snapshot();
+    let shard_pins = crate::autoconfig::registered_shard_pins();
+    let occupied_cpus: Vec<usize> = shard_pins.iter().map(|p| p.current_cpu).collect();
+    let spare_cpus = crate::autoconfig::allowed_spare_cpus(&occupied_cpus);
+    let raw_cpu_stat = read_proc_stat_cpu_steal();
 
     let mem_pressure_permille = used_memory_bytes
         .saturating_mul(1000)
@@ -346,6 +357,17 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
     st.prev_slowlog = slowlog_len;
     st.prev_rejected = rejected;
 
+    let per_cpu_steal = compute_per_cpu_steal_pct(&mut st.prev_cpu_jiffies, &raw_cpu_stat);
+    let cpu_max_steal_pct = if shard_pins.is_empty() {
+        per_cpu_steal.values().copied().max().unwrap_or(0)
+    } else {
+        shard_pins
+            .iter()
+            .filter_map(|p| per_cpu_steal.get(&p.current_cpu).copied())
+            .max()
+            .unwrap_or(0)
+    };
+
     let sample = MetricSample {
         ts_unix: ts,
         ops_per_sec,
@@ -363,6 +385,7 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
         rejected_connections_delta: rejected_delta,
         repl_max_ack_lag_secs: repl_health.max_ack_lag_secs,
         repl_max_obuf_pct: repl_health.max_obuf_pct,
+        cpu_max_steal_pct,
     };
 
     let disconnect_slow_id = ingest_and_evaluate(
@@ -374,10 +397,14 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
         num_shards,
         tier_enabled,
     );
+    let migrate_shard = evaluate_cpu_steal(&mut st, ts, &shard_pins, &spare_cpus, &per_cpu_steal);
     drop(st);
 
     if let Some(replica_id) = disconnect_slow_id {
         let _ = crate::replication::get_replication_hub(base_port).disconnect_replica(replica_id);
+    }
+    if let Some((shard_id, _old_cpu, new_cpu)) = migrate_shard {
+        let _ = crate::autoconfig::migrate_shard_to_cpu(shard_id, new_cpu);
     }
 
     // Feed Rudis self-monitoring metrics into built-in RedisTimeSeries (`TS.*`) keys.
@@ -462,6 +489,12 @@ fn ingest_and_evaluate(
                 .minute_accum
                 .iter()
                 .map(|s| s.repl_max_obuf_pct)
+                .max()
+                .unwrap_or(0),
+            cpu_max_steal_pct: st
+                .minute_accum
+                .iter()
+                .map(|s| s.cpu_max_steal_pct)
                 .max()
                 .unwrap_or(0),
         };
@@ -790,6 +823,150 @@ fn ingest_and_evaluate(
     disconnect_slow_replica
 }
 
+/// Parses Linux `/proc/stat` lines for per-CPU `(cpu_id, total_jiffies, steal_jiffies)`.
+/// Skips the aggregate `cpu ` line and any non-`cpuN` lines.
+fn parse_proc_stat_cpu_steal(contents: &str) -> Vec<(usize, u64, u64)> {
+    let mut out = Vec::new();
+    for line in contents.lines() {
+        let Some(rest) = line.strip_prefix("cpu") else {
+            continue;
+        };
+        if !rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            continue;
+        }
+        let mut parts = rest.split_whitespace();
+        let Some(id_str) = parts.next() else {
+            continue;
+        };
+        let Ok(cpu_id) = id_str.parse::<usize>() else {
+            continue;
+        };
+        // Fields after cpuN: user nice system idle iowait irq softirq steal [guest guest_nice]
+        let mut vals = [0u64; 8];
+        let mut count = 0usize;
+        for tok in parts.take(8) {
+            if let Ok(v) = tok.parse::<u64>() {
+                vals[count] = v;
+                count += 1;
+            }
+        }
+        if count >= 8 {
+            let total: u64 = vals.iter().copied().sum();
+            let steal = vals[7];
+            out.push((cpu_id, total, steal));
+        }
+    }
+    out
+}
+
+fn read_proc_stat_cpu_steal() -> Vec<(usize, u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string("/proc/stat") {
+            Ok(s) => parse_proc_stat_cpu_steal(&s),
+            Err(_) => Vec::new(),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Computes per-CPU `steal%` (0..=100) from the delta since the previous 1s sample.
+fn compute_per_cpu_steal_pct(
+    prev: &mut hashbrown::HashMap<usize, (u64, u64)>,
+    cur: &[(usize, u64, u64)],
+) -> hashbrown::HashMap<usize, u16> {
+    let mut pcts = hashbrown::HashMap::with_capacity(cur.len());
+    for &(cpu_id, total, steal) in cur {
+        if let Some(&(prev_total, prev_steal)) = prev.get(&cpu_id) {
+            let d_total = total.saturating_sub(prev_total);
+            let d_steal = steal.saturating_sub(prev_steal);
+            let pct = if d_total > 0 {
+                ((d_steal as u128 * 100) / (d_total as u128)).min(100) as u16
+            } else {
+                0
+            };
+            pcts.insert(cpu_id, pct);
+        }
+        prev.insert(cpu_id, (total, steal));
+    }
+    pcts
+}
+
+const MIGRATE_COOLDOWN_SECS: u64 = 60;
+
+/// Evaluates per-shard CPU steal for noisy-neighbor detection (5s hysteresis)
+/// and optional zero-config dynamic migration to an unallocated healthy spare CPU.
+fn evaluate_cpu_steal(
+    st: &mut AutotuneState,
+    ts: u64,
+    shard_pins: &[crate::autoconfig::ShardPinInfo],
+    spare_cpus: &[usize],
+    per_cpu_steal: &hashbrown::HashMap<usize, u16>,
+) -> Option<(usize, usize, usize)> {
+    let mut migration: Option<(usize, usize, usize)> = None;
+    for pin in shard_pins {
+        let steal_pct = per_cpu_steal.get(&pin.current_cpu).copied().unwrap_or(0);
+        if steal_pct >= 15 {
+            let streak = {
+                let s = st.steal_streak.entry(pin.shard_id).or_insert(0);
+                *s += 1;
+                *s
+            };
+            if streak >= 5 {
+                st.push_alert(
+                    ts,
+                    AlertSeverity::Warn,
+                    "NOISY_NEIGHBOR_CORE",
+                    format!(
+                        "Shard {} pinned to CPU {} experiencing sustained hypervisor CPU steal ({}%)",
+                        pin.shard_id, pin.current_cpu, steal_pct
+                    ),
+                );
+            }
+            if streak >= 5 && steal_pct >= 20 && migration.is_none() {
+                let cooled = st
+                    .last_migrate_ts
+                    .get(&pin.shard_id)
+                    .is_none_or(|&last| ts.saturating_sub(last) >= MIGRATE_COOLDOWN_SECS);
+                if cooled {
+                    // Pick the cleanest unallocated spare core (steal <= 5% and at least 10% cleaner).
+                    let best_spare = spare_cpus
+                        .iter()
+                        .copied()
+                        .map(|cpu| (cpu, per_cpu_steal.get(&cpu).copied().unwrap_or(0)))
+                        .filter(|&(_, s_steal)| s_steal <= 5 && steal_pct >= s_steal + 10)
+                        .min_by_key(|&(_, s_steal)| s_steal);
+                    if let Some((target_cpu, target_steal)) = best_spare {
+                        let reason = format!(
+                            "Shard {} on CPU {} had sustained {}% CPU steal; migrating to spare CPU {} ({}% steal)",
+                            pin.shard_id, pin.current_cpu, steal_pct, target_cpu, target_steal
+                        );
+                        if st.record_action(
+                            ts,
+                            true,
+                            "shard-cpu-avoidance",
+                            format!("shard{}:cpu{}", pin.shard_id, pin.current_cpu),
+                            format!("shard{}:cpu{}", pin.shard_id, target_cpu),
+                            reason.clone(),
+                        ) {
+                            crate::log_warning!("AUTOTUNE CPU-AVOIDANCE: {}", reason);
+                            st.last_migrate_ts.insert(pin.shard_id, ts);
+                            st.steal_streak.insert(pin.shard_id, 0);
+                            migration = Some((pin.shard_id, pin.current_cpu, target_cpu));
+                        }
+                    }
+                }
+            }
+        } else {
+            st.steal_streak.insert(pin.shard_id, 0);
+        }
+    }
+    migration
+}
+
 /// Formats autotune state & live metrics in Prometheus exposition format for `/metrics`.
 pub fn prometheus_metrics_snapshot() -> String {
     let st = state().lock();
@@ -816,7 +993,10 @@ pub fn prometheus_metrics_snapshot() -> String {
          rudis_autotune_repl_max_ack_lag_secs {}\n\
          # HELP rudis_autotune_repl_max_obuf_pct Maximum replica output buffer saturation percent\n\
          # TYPE rudis_autotune_repl_max_obuf_pct gauge\n\
-         rudis_autotune_repl_max_obuf_pct {}\n",
+         rudis_autotune_repl_max_obuf_pct {}\n\
+         # HELP rudis_autotune_cpu_max_steal_pct Maximum hypervisor CPU steal percent across shard cores\n\
+         # TYPE rudis_autotune_cpu_max_steal_pct gauge\n\
+         rudis_autotune_cpu_max_steal_pct {}\n",
         mode_val,
         st.alerts.len(),
         st.actions.len(),
@@ -824,6 +1004,7 @@ pub fn prometheus_metrics_snapshot() -> String {
         latest.ops_per_sec,
         latest.repl_max_ack_lag_secs,
         latest.repl_max_obuf_pct,
+        latest.cpu_max_steal_pct,
     )
 }
 
@@ -1451,6 +1632,7 @@ mod tests {
                 rejected_connections_delta: 0,
                 repl_max_ack_lag_secs: 0,
                 repl_max_obuf_pct: 0,
+                cpu_max_steal_pct: 0,
             };
             ingest_and_evaluate(
                 &mut st,
@@ -1582,5 +1764,66 @@ mod tests {
                 .iter()
                 .any(|a| a.parameter == "slow-replica-disconnect" && a.applied)
         );
+    }
+
+    #[test]
+    fn test_parse_proc_stat_cpu_steal() {
+        let sample = "\
+cpu  1000 10 200 5000 50 0 10 100 0 0
+cpu0 500 5 100 2000 20 0 5 80 0 0
+cpu1 500 5 100 3000 30 0 5 20 0 0
+intr 12345
+";
+        let parsed = parse_proc_stat_cpu_steal(sample);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], (0, 2710, 80));
+        assert_eq!(parsed[1], (1, 3660, 20));
+    }
+
+    #[test]
+    fn test_noisy_neighbor_steal_alert_and_core_avoidance() {
+        let mut st = AutotuneState::new();
+        let pins = vec![
+            crate::autoconfig::ShardPinInfo {
+                shard_id: 0,
+                tid: 100,
+                current_cpu: 1,
+            },
+            crate::autoconfig::ShardPinInfo {
+                shard_id: 1,
+                tid: 101,
+                current_cpu: 2,
+            },
+        ];
+        let mut steal = hashbrown::HashMap::new();
+        steal.insert(1, 25); // dirty core for shard 0
+        steal.insert(2, 0); // healthy core for shard 1
+        steal.insert(5, 2); // spare healthy core
+        steal.insert(6, 0); // cleanest spare healthy core
+
+        // 1. No spare cores -> emits NOISY_NEIGHBOR_CORE after 5s, never steals shard 1's core!
+        for i in 0..5u64 {
+            let mig = evaluate_cpu_steal(&mut st, 10_000 + i, &pins, &[], &steal);
+            assert_eq!(mig, None, "must not migrate when no spare core exists");
+        }
+        assert!(
+            st.alerts.iter().any(|a| a.code == "NOISY_NEIGHBOR_CORE"),
+            "expected NOISY_NEIGHBOR_CORE alert after 5s"
+        );
+
+        // 2. Spare cores available -> migrates shard 0 to cleanest spare core (CPU 6).
+        let mig = evaluate_cpu_steal(&mut st, 10_005, &pins, &[5, 6], &steal);
+        assert_eq!(mig, Some((0, 1, 6)));
+        assert!(
+            st.actions
+                .iter()
+                .any(|a| a.parameter == "shard-cpu-avoidance" && a.applied)
+        );
+
+        // 3. Within 60s cooldown -> must NOT ping-pong even if steal continues.
+        for i in 0..6u64 {
+            let mig2 = evaluate_cpu_steal(&mut st, 10_010 + i, &pins, &[5, 6], &steal);
+            assert_eq!(mig2, None, "must respect 60s anti-ping-pong cooldown");
+        }
     }
 }
