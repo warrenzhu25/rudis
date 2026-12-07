@@ -137,13 +137,13 @@ def wait_ping(port: int, timeout: float = 15.0):
     raise RuntimeError(f"node on port {port} failed to start")
 
 
-def spawn_node(engine: str, port: int, cpus: str, data_dir: str, node_idx: int = 0):
+def spawn_node(engine: str, port: int, cpus: str, data_dir: str, node_idx: int = 0, threads: int = 1):
     os.makedirs(data_dir, exist_ok=True)
     if engine == "rudis":
         argv = [
             "taskset", "-c", cpus, RUDIS_BIN,
             "--port", str(port),
-            "--threads", "1",
+            "--threads", str(threads),
             "--cluster-enabled", "yes",
             "--dir", data_dir,
             "--save", "",
@@ -1015,6 +1015,193 @@ def run_rudis_ha(base_port: int):
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def run_rudis_multicore(base_port: int, threads: int = 4):
+    """Multi-core horizontal autoscaling: 3M x 4T (12 cores) -> 4M x 4T (16 cores) -> 3M x 4T."""
+    work_dir = f"/var/tmp/rudis_autoscale_{threads}t_{os.getpid()}"
+    os.makedirs(work_dir, exist_ok=True)
+    ports = [base_port + i * 20 for i in range(4)]  # stride 20 for 4-thread per-shard ports
+    cpus = ["8-11", "12-15", "16-19", "20-23"]
+    procs = []
+    try:
+        print(f"\n{'=' * 96}")
+        print(f"  MULTICORE CLUSTER AUTOSCALING — RUDIS 3Mx{threads}T -> 4Mx{threads}T -> 3Mx{threads}T ({DATASET_KEYS:,} x {VALUE_BYTES}B)")
+        print(f"{'=' * 96}")
+
+        node_ids = []
+        for i in range(3):
+            procs.append(spawn_node("rudis", ports[i], cpus[i], os.path.join(work_dir, f"M{i}"), node_idx=i, threads=threads))
+            _, nid = cmd(ports[i], "CLUSTER", "MYID")
+            node_ids.append(nid)
+            s, e = INITIAL_SLOTS[i]
+            cmd(ports[i], "CLUSTER", "ADDSLOTSRANGE", str(s), str(e))
+        for i in range(1, 3):
+            cmd(ports[0], "CLUSTER", "MEET", "127.0.0.1", str(ports[i]))
+        wait_cluster_ok(ports[:3])
+        print(f"[0] 3Mx{threads}T cluster ready ({ports[:3]}) on cores [8-19]")
+
+        dt_load, scale_keys = preload_keys(ports[:3], DATASET_KEYS, VALUE_BYTES)
+        mig_mb = (len(scale_keys) * VALUE_BYTES) / (1024 * 1024)
+        print(f"[0] Pre-loaded {DATASET_KEYS:,} x {VALUE_BYTES}B in {dt_load:.2f}s ({len(scale_keys):,} keys / {mig_mb:.1f} MB in 4,096 scale slots)")
+
+        def run_mt_mc(seed_port: int, tag: str):
+            mt_json = os.path.join(work_dir, f"memtier_{tag}.json")
+            mt_cmd = [
+                "taskset", "-c", "0-7", MEMTIER_BIN,
+                "-s", "127.0.0.1", "-p", str(seed_port),
+                "--cluster-mode", "--threads=8", "--clients=8", "--pipeline=16",
+                "--data-size=128", "--ratio=1:1", "--key-pattern=R:R",
+                f"--key-maximum={DATASET_KEYS}", f"--test-time={MEMTIER_TIME}",
+                "--hide-histogram", f"--json-out-file={mt_json}",
+            ]
+            subprocess.run(mt_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            with open(mt_json) as fh:
+                mt_data = json.load(fh)["ALL STATS"]["Totals"]
+            return {
+                "ops_sec": round(mt_data["Ops/sec"], 1),
+                "p50_ms": round(mt_data["Percentile Latencies"]["p50.00"], 3),
+                "p99_ms": round(mt_data["Percentile Latencies"]["p99.00"], 3),
+                "p999_ms": round(mt_data["Percentile Latencies"]["p99.90"], 3),
+            }
+
+        mt_3m = run_mt_mc(ports[0], "3mx4t")
+        print(f"[1] 3Mx{threads}T Steady memtier (P16, 64c, 128B): {mt_3m['ops_sec']:,.0f} ops/s | p50 {mt_3m['p50_ms']:.3f}ms | p99 {mt_3m['p99_ms']:.3f}ms")
+
+        map_3m = [0] * 16384
+        for idx, (s, e) in enumerate(INITIAL_SLOTS):
+            for sl in range(s, e + 1):
+                map_3m[sl] = ports[idx]
+
+        # Scale-Out: join M3 (4 threads on [20-23]) and migrate 4,096 slots in parallel
+        t_join0 = time.perf_counter()
+        procs.append(spawn_node("rudis", ports[3], cpus[3], os.path.join(work_dir, "M3"), node_idx=3, threads=threads))
+        _, nid3 = cmd(ports[3], "CLUSTER", "MYID")
+        node_ids.append(nid3)
+        cmd(ports[3], "CLUSTER", "MEET", "127.0.0.1", str(ports[0]))
+        wait_node_known(ports, nid3)
+        join_s = time.perf_counter() - t_join0
+
+        stop_out = threading.Event()
+        out_holder = {}
+        t_bg_out = threading.Thread(
+            target=lambda: out_holder.__setitem__(
+                "res", run_steady_load(map_3m, 180.0, n_workers=12, write_ratio=0.5, stop_event=stop_out)
+            ),
+            daemon=True,
+        )
+        t_bg_out.start()
+        time.sleep(0.3)
+
+        t_out0 = time.perf_counter()
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                futs = [ex.submit(rudis_migrate_ranges, ports[3], [(s, e)]) for _, s, e in SCALE_RANGES]
+                for f in futs:
+                    f.result()
+            scale_out_s = time.perf_counter() - t_out0
+            time.sleep(0.3)
+        finally:
+            stop_out.set()
+            t_bg_out.join(timeout=5.0)
+
+        during_out = out_holder["res"]
+        map_4m = list(map_3m)
+        for _, s, e in SCALE_RANGES:
+            for sl in range(s, e + 1):
+                map_4m[sl] = ports[3]
+        missing_out = verify_keys_on_map(scale_keys, map_4m)
+        mt_4m = run_mt_mc(ports[0], "4mx4t")
+        gain = mt_4m["ops_sec"] / max(mt_3m["ops_sec"], 1.0)
+        print(
+            f"[2] 4T Scale-Out 3Mx4T->4Mx4T: join={join_s:.2f}s | migrate={scale_out_s:.3f}s "
+            f"({len(scale_keys) / scale_out_s:,.0f} keys/s, {mig_mb / scale_out_s:.1f} MB/s) | missing={missing_out}"
+        )
+        print(
+            f"    Under Scale-Out: {during_out['ops_sec']:,.0f} ops/s | p50 {during_out['p50_ms']:.3f}ms | "
+            f"p99 {during_out['p99_ms']:.3f}ms | max {during_out['max_ms']:.2f}ms | errs={during_out['errors']}"
+        )
+        print(
+            f"[2B] 4Mx{threads}T Steady memtier (P16, 64c, 128B): {mt_4m['ops_sec']:,.0f} ops/s ({gain:.2f}x vs 3Mx{threads}T) | "
+            f"p50 {mt_4m['p50_ms']:.3f}ms | p99 {mt_4m['p99_ms']:.3f}ms"
+        )
+
+        # Scale-In: drain 4,096 slots back from M3 -> M0/M1/M2
+        stop_in = threading.Event()
+        in_holder = {}
+        t_bg_in = threading.Thread(
+            target=lambda: in_holder.__setitem__(
+                "res", run_steady_load(map_4m, 180.0, n_workers=12, write_ratio=0.5, stop_event=stop_in)
+            ),
+            daemon=True,
+        )
+        t_bg_in.start()
+        time.sleep(0.3)
+
+        t_in0 = time.perf_counter()
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                futs = [ex.submit(rudis_migrate_ranges, ports[dst_i], [(s, e)]) for dst_i, s, e in SCALE_RANGES]
+                for f in futs:
+                    f.result()
+            scale_in_s = time.perf_counter() - t_in0
+            time.sleep(0.3)
+        finally:
+            stop_in.set()
+            t_bg_in.join(timeout=5.0)
+
+        procs[3].send_signal(signal.SIGINT)
+        try:
+            procs[3].wait(timeout=5)
+        except Exception:
+            procs[3].kill()
+        during_in = in_holder["res"]
+        missing_in = verify_keys_on_map(scale_keys, map_3m)
+        print(
+            f"[3] 4T Scale-In  4Mx4T->3Mx4T: drain={scale_in_s:.3f}s "
+            f"({len(scale_keys) / scale_in_s:,.0f} keys/s, {mig_mb / scale_in_s:.1f} MB/s) | missing={missing_in}"
+        )
+        print(
+            f"    Under Scale-In:  {during_in['ops_sec']:,.0f} ops/s | p50 {during_in['p50_ms']:.3f}ms | "
+            f"p99 {during_in['p99_ms']:.3f}ms | max {during_in['max_ms']:.2f}ms | errs={during_in['errors']}"
+        )
+
+        return {
+            "topology": f"3Mx{threads}T (12 cores) -> 4Mx{threads}T (16 cores) -> 3Mx{threads}T",
+            "dataset_keys": DATASET_KEYS,
+            "value_bytes": VALUE_BYTES,
+            "migrated_slots": 4096,
+            "migrated_keys": len(scale_keys),
+            "migrated_mb": round(mig_mb, 2),
+            "steady_3m_memtier_p16": mt_3m,
+            "scale_out": {
+                "join_s": round(join_s, 3),
+                "migrate_s": round(scale_out_s, 3),
+                "keys_per_sec": round(len(scale_keys) / scale_out_s, 1),
+                "mb_per_sec": round(mig_mb / scale_out_s, 2),
+                "client_load": during_out,
+                "missing_keys": missing_out,
+            },
+            "steady_4m_memtier_p16": mt_4m,
+            "scale_out_memtier_gain": round(gain, 3),
+            "scale_in": {
+                "drain_s": round(scale_in_s, 3),
+                "keys_per_sec": round(len(scale_keys) / scale_in_s, 1),
+                "mb_per_sec": round(mig_mb / scale_in_s, 2),
+                "client_load": during_in,
+                "missing_keys": missing_in,
+            },
+        }
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.send_signal(signal.SIGINT)
+        for p in procs:
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                p.kill()
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def main():
     install_watchdog(HARD_TIMEOUT_S, "benchmark_autoscaling.py")
     engines = sys.argv[1:] if len(sys.argv) > 1 else ["rudis", "dragonfly", "valkey"]
@@ -1029,6 +1216,9 @@ def main():
     for eng in engines:
         if eng == "rudis-ha":
             results["rudis_ha_3m3r_to_4m4r"] = run_rudis_ha(17500)
+            continue
+        if eng == "rudis-4t":
+            results["rudis_multicore_3mx4t_to_4mx4t"] = run_rudis_multicore(17600, threads=4)
             continue
         if eng == "valkey" and not os.path.exists(VALKEY_BIN):
             print(f"[!] Skipping valkey ({VALKEY_BIN} not found)")

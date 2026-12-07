@@ -60,6 +60,17 @@ Every master runs with a live attached replica (`R0..R3`). During Scale-Out, bot
 
 ---
 
+## 3. Multi-Core Nodes (`3M×4T → 4M×4T → 3M×4T`, 12 → 16 Physical Cores, Rudis 0.1.0)
+
+Each master runs `--threads 4` on 4 dedicated physical cores (`M0: [8-11]`, `M1: [12-15]`, `M2: [16-19]`, `M3: [20-23]`), with parallel multi-shard ASM snapshot streaming across all 4 shards per node:
+
+| Phase | Duration | Rate | Under-Load p50 / p99 / max | Steady `memtier` (P16, 64c) | Missing / Errors |
+| :--- | ---: | ---: | :---: | ---: | :---: |
+| **4T Scale-Out (`3M×4T→4M×4T`)** | **0.166 s** *(join 0.38 s)* | **146.5 MB/s** (`150,000 keys/s`) | 1.81 / **7.51** / **20.18 ms** | **1,643,513 ops/s** *(3M×4T)* | **0 / 0** |
+| **4T Scale-In (`4M×4T→3M×4T`)** | **0.159 s** | **152.7 MB/s** (`156,382 keys/s`) | 1.68 / **6.40** / **18.45 ms** | 1,383,150 ops/s *(4M×4T)* | **0 / 0** |
+
+---
+
 ## Reproducing
 
 ```bash
@@ -68,4 +79,7 @@ AUTOSCALE_TIMEOUT_S=300 python3 -u scripts/benchmark_autoscaling.py
 
 # Run Rudis production HA (3M+3R -> 4M+4R -> 3M+3R) with replica integrity check:
 AUTOSCALE_TIMEOUT_S=90 python3 -u scripts/benchmark_autoscaling.py rudis-ha
+
+# Run Rudis multi-core (3Mx4T -> 4Mx4T -> 3Mx4T, 12 -> 16 cores):
+AUTOSCALE_TIMEOUT_S=90 python3 -u scripts/benchmark_autoscaling.py rudis-4t
 ```

@@ -767,33 +767,60 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
                         }
                     }
                     if has_tx {
-                        for cmd in commands.drain(..) {
-                            let in_b = argvs.pop_front().map_or(0, |a| a.1);
-                            let ss_before = out_buf.len();
-                            let ss_slot =
-                                slot_stats_before(&router, &mut slot_acct, &cmd, in_multi, in_b);
-                            let quit = execute_tx_step(
-                                cmd,
+                        let squashed_tx = !in_multi
+                            && tx_queue.is_empty()
+                            && !tx_has_error
+                            && commands.len() >= 6
+                            && try_execute_tx_pipeline_squashed(
+                                &mut commands,
                                 &router,
+                                &responders,
+                                &mut remote_batches,
+                                &mut items_pool,
+                                &mut squashed_responses,
                                 client_id,
                                 &client_registry,
                                 &mut out_buf,
-                                &mut asking,
-                                &mut authenticated,
-                                &mut auth_user,
-                                &mut in_multi,
-                                &mut tx_queue,
-                                &mut tx_has_error,
+                                authenticated,
+                                &auth_user,
                             )
                             .await;
-                            slot_acct.after(ss_slot, (out_buf.len() - ss_before) as u64);
-                            if quit {
-                                should_quit = true;
-                                break;
-                            }
-                            if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
-                                while let Ok(inval) = track_rx.try_recv() {
-                                    out_buf.extend_from_slice(&inval);
+                        if squashed_tx {
+                            argvs.clear();
+                        } else {
+                            for cmd in commands.drain(..) {
+                                let in_b = argvs.pop_front().map_or(0, |a| a.1);
+                                let ss_before = out_buf.len();
+                                let ss_slot = slot_stats_before(
+                                    &router,
+                                    &mut slot_acct,
+                                    &cmd,
+                                    in_multi,
+                                    in_b,
+                                );
+                                let quit = execute_tx_step(
+                                    cmd,
+                                    &router,
+                                    client_id,
+                                    &client_registry,
+                                    &mut out_buf,
+                                    &mut asking,
+                                    &mut authenticated,
+                                    &mut auth_user,
+                                    &mut in_multi,
+                                    &mut tx_queue,
+                                    &mut tx_has_error,
+                                )
+                                .await;
+                                slot_acct.after(ss_slot, (out_buf.len() - ss_before) as u64);
+                                if quit {
+                                    should_quit = true;
+                                    break;
+                                }
+                                if HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
+                                    while let Ok(inval) = track_rx.try_recv() {
+                                        out_buf.extend_from_slice(&inval);
+                                    }
                                 }
                             }
                         }

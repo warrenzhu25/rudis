@@ -287,5 +287,63 @@
       "missing_master_keys": 0,
       "missing_replica_keys": 0
     }
+  },
+  "rudis_multicore_3mx4t_to_4mx4t": {
+    "topology": "3Mx4T (12 cores) -> 4Mx4T (16 cores) -> 3Mx4T",
+    "dataset_keys": 100000,
+    "value_bytes": 1024,
+    "migrated_slots": 4096,
+    "migrated_keys": 24941,
+    "migrated_mb": 24.36,
+    "steady_3m_memtier_p16": {
+      "ops_sec": 1643512.6,
+      "p50_ms": 2.023,
+      "p99_ms": 4.895,
+      "p999_ms": 10.751
+    },
+    "scale_out": {
+      "join_s": 0.377,
+      "migrate_s": 0.166,
+      "keys_per_sec": 150000.4,
+      "mb_per_sec": 146.48,
+      "client_load": {
+        "duration_s": 0.776,
+        "ops_sec": 5686.4,
+        "total_ops": 4415,
+        "errors": 0,
+        "moved_redirects": 3484,
+        "ask_redirects": 0,
+        "p50_ms": 1.809,
+        "p99_ms": 7.51,
+        "p999_ms": 14.747,
+        "max_ms": 20.183
+      },
+      "missing_keys": 0
+    },
+    "steady_4m_memtier_p16": {
+      "ops_sec": 1383149.6,
+      "p50_ms": 2.479,
+      "p99_ms": 5.407,
+      "p999_ms": 12.031
+    },
+    "scale_out_memtier_gain": 0.842,
+    "scale_in": {
+      "drain_s": 0.159,
+      "keys_per_sec": 156382.4,
+      "mb_per_sec": 152.72,
+      "client_load": {
+        "duration_s": 0.768,
+        "ops_sec": 6255.9,
+        "total_ops": 4807,
+        "errors": 0,
+        "moved_redirects": 3807,
+        "ask_redirects": 0,
+        "p50_ms": 1.682,
+        "p99_ms": 6.398,
+        "p999_ms": 12.773,
+        "max_ms": 18.449
+      },
+      "missing_keys": 0
+    }
   }
 }

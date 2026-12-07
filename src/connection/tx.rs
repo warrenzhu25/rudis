@@ -444,7 +444,7 @@ pub(crate) async fn execute_tx_step_inner(
                         && !crate::hotkeys::active()
                         && !HAS_TRACKING_CLIENTS.load(Ordering::Relaxed)
                         && !HAS_WATCHED_KEYS.load(Ordering::Relaxed)
-                        && router.shard_memory_budget().is_none()
+                        && !(router.shard_memory_budget().is_some() && router.over_maxmemory())
                         && NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
                         && !crate::acl::HAS_CUSTOM_ACL.load(Ordering::Relaxed)
                         && auth_user == "default"
@@ -683,4 +683,233 @@ pub(crate) async fn execute_tx_step_inner(
             }
         }
     }
+}
+
+/// Fast path for a pipelined batch consisting exclusively of `>= 2` complete
+/// `[MULTI, <simple GET/SET/INCRBY>, EXEC]` transactions. Acquires the union of
+/// all key-stripe VLL locks once (ascending order), dispatches all remote shard
+/// commands across every transaction in ONE cross-shard RTT (preserving exact
+/// FIFO per-shard order), and emits all `+OK` / `+QUEUED` / `*N` replies.
+///
+/// Returns `true` if the entire `commands` batch was executed and drained, or
+/// `false` if any precondition fails (caller falls back to `execute_tx_step`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn try_execute_tx_pipeline_squashed(
+    commands: &mut Vec<Command>,
+    router: &Router,
+    responders: &[std::sync::Arc<crate::mailbox::BatchResponder>],
+    remote_batches: &mut [Vec<(usize, u64, Command)>],
+    items_pool: &mut Vec<Vec<(usize, u64, Command)>>,
+    responses: &mut Vec<CompactResp>,
+    client_id: u64,
+    client_registry: &RefCell<hashbrown::HashMap<u64, ClientInfo>>,
+    out_buf: &mut Vec<u8>,
+    authenticated: bool,
+    auth_user: &str,
+) -> bool {
+    if !authenticated
+        || auth_user != "default"
+        || commands.len() < 6
+        || router.num_shards <= 1
+        || router.cluster_enabled
+        || router.aof().is_some()
+        || (router.shard_memory_budget().is_some() && router.over_maxmemory())
+        || (crate::cluster::has_active_cluster(router.base_port)
+            && !crate::cluster::get_cluster_hub(router.base_port)
+                .nodes
+                .read()
+                .is_empty())
+        || crate::replication::has_connected_replicas(router.base_port)
+        || crate::replication::is_loading(router.base_port)
+        || crate::replication::backpressure_active()
+        || crate::acl::HAS_CUSTOM_ACL.load(Ordering::Relaxed)
+        || HAS_WATCHED_KEYS.load(Ordering::Relaxed)
+        || HAS_TRACKING_CLIENTS.load(Ordering::Relaxed)
+        || has_monitor_clients()
+        || crate::slot_stats::accounting(router.cluster_enabled)
+        || crate::hotkeys::active()
+        || NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) != 0
+        || is_client_paused().is_some()
+        || crate::asm::any_write_pause()
+        || crate::block::has_blocked_waiters(router.port)
+        || persistence_misconf(router).is_some()
+        || crate::scripting::script_busy(router.port)
+    {
+        return false;
+    }
+
+    // Check client reply mode and DB; skip if CLIENT REPLY OFF/SKIP is active.
+    let (cur_db, is_resp3) = {
+        let reg = client_registry.borrow();
+        let Some(c) = reg.get(&client_id) else {
+            return false;
+        };
+        if c.reply_mode != crate::resp::ClientReplyMode::On {
+            return false;
+        }
+        (c.db, c.is_resp3)
+    };
+    if is_resp3 {
+        return false;
+    }
+
+    // Validate that `commands` is a clean sequence of >= 2 complete
+    // `[MULTI, <simple single-key ops>, EXEC]` transactions.
+    let mut tx_lens: smallvec::SmallVec<[usize; 16]> = smallvec::SmallVec::new();
+    let mut total_inner = 0usize;
+    let mut has_writes = false;
+    let mut i = 0usize;
+    while i < commands.len() {
+        if !matches!(commands[i], Command::Multi) {
+            return false;
+        }
+        i += 1;
+        let inner_start = i;
+        while i < commands.len() && !matches!(commands[i], Command::Exec) {
+            let ok = matches!(
+                commands[i],
+                Command::Get(_)
+                    | Command::IncrBy(..)
+                    | Command::Set {
+                        condition: crate::resp::SetCondition::None,
+                        get: false,
+                        keepttl: false,
+                        past_expired: false,
+                        ..
+                    }
+            );
+            if !ok {
+                return false;
+            }
+            if commands[i].is_write_command() {
+                has_writes = true;
+            }
+            i += 1;
+        }
+        if i >= commands.len() || !matches!(commands[i], Command::Exec) {
+            return false;
+        }
+        let inner_len = i - inner_start;
+        if inner_len == 0 {
+            return false;
+        }
+        tx_lens.push(inner_len);
+        total_inner += inner_len;
+        i += 1; // consume EXEC
+    }
+    if tx_lens.len() < 2 {
+        return false;
+    }
+
+    // Acquire union of all key-stripe VLL locks once (ascending order, deadlock-free).
+    let tx_id = next_tx_id();
+    let mut all_keys: smallvec::SmallVec<[&[u8]; 32]> =
+        smallvec::SmallVec::with_capacity(total_inner);
+    for cmd in commands.iter() {
+        if let Some(k) = cmd_primary_key(cmd) {
+            all_keys.push(k);
+        }
+    }
+    let Some(_key_tx_locks) =
+        crate::router::KeyTxLocksGuard::acquire(router.shard_id, all_keys.iter().copied(), tx_id)
+            .await
+    else {
+        return false;
+    };
+    let _key_xwrite = crate::router::XShardKeyWriteGuard::locked_for_keys(all_keys);
+    let _write_running = WriteRunning::enter(has_writes);
+
+    CURRENT_DB.set(cur_db);
+    CURRENT_CLIENT_RESP3.set(false);
+    let total_cmds = commands.len() as u64;
+    responses.clear();
+    responses.resize(total_inner, CompactResp::empty());
+
+    let mut targets = crate::shardset::ShardSet::new();
+    let mut local_cmds: smallvec::SmallVec<[(usize, u64, Command); 16]> = smallvec::SmallVec::new();
+    let mut slot = 0usize;
+    for cmd in commands.drain(..) {
+        if matches!(cmd, Command::Multi | Command::Exec) {
+            continue;
+        }
+        if let Some(k) = cmd_primary_key(&cmd) {
+            let (target, key_hash) = router.target_shard_and_hash(k);
+            if target == router.shard_id {
+                local_cmds.push((slot, key_hash, cmd));
+            } else {
+                remote_batches[target].push((slot, key_hash, cmd));
+                targets.insert(target);
+            }
+        }
+        slot += 1;
+    }
+
+    // Execute local commands directly (no allocation per command on SET/GET/INCRBY).
+    if !local_cmds.is_empty() {
+        let mut db = router.local_db.borrow_mut();
+        db.select_db(cur_db);
+        let mut tmp = Vec::with_capacity(32);
+        for (idx, key_hash, cmd) in local_cmds {
+            match cmd {
+                Command::Set {
+                    key,
+                    value,
+                    expire_in,
+                    ..
+                } => {
+                    db.table.set_with_hash(key, key_hash, value, expire_in);
+                    responses[idx] = CompactResp::OK;
+                }
+                Command::Get(key) => match db.table.get_compact_with_hash(key.as_ref(), key_hash) {
+                    Ok(Some(resp)) => responses[idx] = resp,
+                    _ => responses[idx] = CompactResp::null(false),
+                },
+                other => {
+                    tmp.clear();
+                    execute_local_command(&other, &mut db, &mut tmp, None);
+                    responses[idx] = CompactResp::from_slice(&tmp);
+                }
+            }
+        }
+    }
+
+    // Dispatch all remote shards across all K transactions in ONE single RTT!
+    if !targets.is_empty() {
+        flush_remote_batches_for(
+            router,
+            responders,
+            remote_batches,
+            targets,
+            items_pool,
+            responses,
+            false,
+        )
+        .await;
+    }
+
+    if has_writes {
+        crate::snapshot::note_write();
+    }
+
+    // Emit exact FIFO RESP replies: for each tx, +OK, m x +QUEUED, *m + replies.
+    out_buf.reserve(tx_lens.len() * 16 + total_inner * 16);
+    let mut cursor = 0usize;
+    for inner_len in tx_lens {
+        out_buf.extend_from_slice(b"+OK\r\n");
+        for _ in 0..inner_len {
+            out_buf.extend_from_slice(b"+QUEUED\r\n");
+        }
+        write_resp_array_header(out_buf, inner_len);
+        for resp in &responses[cursor..cursor + inner_len] {
+            resp.write_to(out_buf);
+        }
+        cursor += inner_len;
+    }
+
+    if let Some(c) = client_registry.borrow_mut().get_mut(&client_id) {
+        c.last_active = crate::cycleclock::approx_instant();
+        c.last_cmd = "EXEC";
+        c.stats.tot_cmds.fetch_add(total_cmds, Ordering::Relaxed);
+    }
+    true
 }
