@@ -5,8 +5,8 @@ import re
 import os
 import sys
 
-SERVER_BIN = "/home/user/github/rudis/target/release/rudis"
-MEMTIER_BIN = "/home/user/memtier_benchmark/memtier_benchmark"
+SERVER_BIN = os.environ.get("RUDIS_BIN", "target/release/rudis")
+MEMTIER_BIN = os.environ.get("MEMTIER_BIN", "memtier_benchmark")
 PORT = 6379
 DURATION = 10
 THREAD_COUNTS = [1, 2, 4, 8, 16, 32]

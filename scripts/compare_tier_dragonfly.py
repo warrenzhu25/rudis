@@ -6,10 +6,10 @@ import sys
 import json
 import shutil
 
-MEMTIER = "/home/user/memtier_benchmark/memtier_benchmark"
-VALKEY_CLI = "/home/user/valkey/src/valkey-cli"
+MEMTIER = os.environ.get("MEMTIER_BIN", "memtier_benchmark")
+VALKEY_CLI = os.environ.get("VALKEY_CLI", "valkey-cli")
 RUDIS_BIN = "./target/release/rudis"
-DRAGONFLY_BIN = "/home/user/dragonfly"
+DRAGONFLY_BIN = os.environ.get("DRAGONFLY_BIN", "dragonfly")
 
 def wait_for_server(port, timeout=10.0):
     start = time.time()

@@ -152,7 +152,7 @@ squashed the same way as plaintext.
 
 ### SET Workload (100% Writes)
 ```bash
-taskset -c 32-47 /home/user/memtier_benchmark/memtier_benchmark \
+taskset -c 32-47 memtier_benchmark \
     --server 127.0.0.1 --port 6389 --protocol redis \
     --clients 8 --threads 8 --ratio 1:0 --data-size 1024 \
     --pipeline 16 --key-minimum 1 --key-maximum 100000 \
@@ -179,7 +179,7 @@ headroom remains on this workload, and throughput is not obviously CPU-saturated
 
 ### GET Workload (100% Reads)
 ```bash
-taskset -c 32-47 /home/user/memtier_benchmark/memtier_benchmark \
+taskset -c 32-47 memtier_benchmark \
     --server 127.0.0.1 --port 6389 --protocol redis \
     --clients 8 --threads 8 --ratio 0:1 --data-size 1024 \
     --pipeline 16 --key-minimum 1 --key-maximum 100000 \

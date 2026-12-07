@@ -21,8 +21,8 @@ import time
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUDIS_BIN = os.path.join(REPO_DIR, "target", "release", "rudis")
-DRAGONFLY_BIN = "/home/user/dragonfly"
-MEMTIER_BIN = "/home/user/memtier_benchmark/memtier_benchmark"
+DRAGONFLY_BIN = os.environ.get("DRAGONFLY_BIN", "dragonfly")
+MEMTIER_BIN = os.environ.get("MEMTIER_BIN", "memtier_benchmark")
 
 # ---------------------------------------------------------------------------
 # CPU pinning.

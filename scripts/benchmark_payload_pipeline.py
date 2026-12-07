@@ -10,8 +10,8 @@ import os
 import sys
 import json
 
-SERVER_BIN = "/home/user/github/rudis/target/release/rudis"
-MEMTIER_BIN = "/home/user/memtier_benchmark/memtier_benchmark"
+SERVER_BIN = os.environ.get("RUDIS_BIN", "target/release/rudis")
+MEMTIER_BIN = os.environ.get("MEMTIER_BIN", "memtier_benchmark")
 PORT = 6379
 SERVER_THREADS = 16
 SERVER_CORES = f"0-{SERVER_THREADS - 1}"
@@ -21,7 +21,7 @@ DURATION = 5
 PAYLOAD_SIZES = [64, 256, 1024, 4096, 16384, 65536]
 PIPELINE_DEPTHS = [1, 5, 10, 25, 50, 100, 200]
 
-os.makedirs("/home/user/github/rudis/benchmark_logs", exist_ok=True)
+os.makedirs("benchmark_logs", exist_ok=True)
 
 def kill_server():
     subprocess.run(["pkill", "-9", "-x", "rudis"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -196,7 +196,7 @@ def main():
         "pipeline_sweep": pipeline_results
     }
 
-    out_file = "/home/user/github/rudis/benchmark_logs/payload_pipeline_results.json"
+    out_file = "benchmark_logs/payload_pipeline_results.json"
     with open(out_file, "w") as f:
         json.dump(full_data, f, indent=2)
     print(f"\nSaved raw JSON results to: {out_file}")

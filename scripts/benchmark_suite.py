@@ -5,17 +5,17 @@ import os
 import sys
 import json
 
-MEMTIER = "/home/user/memtier_benchmark/memtier_benchmark"
-VALKEY_CLI = "/home/user/valkey/src/valkey-cli"
+MEMTIER = os.environ.get("MEMTIER_BIN", "memtier_benchmark")
+VALKEY_CLI = os.environ.get("VALKEY_CLI", "valkey-cli")
 
 ENGINES = {
     "Rudis": {
         "cmd": ["taskset", "-c", "0-15", "./target/release/rudis", "--threads", "16", "--port", "6379"],
-        "cwd": "/home/user/github/rudis",
+        "cwd": ".",
     },
     "Dragonfly": {
-        "cmd": ["taskset", "-c", "0-15", "/home/user/dragonfly", "--proactor_threads=16", "--port", "6379"],
-        "cwd": "/home/user",
+        "cmd": ["taskset", "-c", "0-15", "dragonfly", "--proactor_threads=16", "--port", "6379"],
+        "cwd": ".",
     },
 }
 

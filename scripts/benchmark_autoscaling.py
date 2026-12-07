@@ -33,13 +33,13 @@ from bench_watchdog import install_watchdog, register_proc
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUDIS_BIN = os.environ.get("RUDIS_BIN", os.path.join(REPO_ROOT, "target/release/rudis"))
 VALKEY_BIN = os.environ.get(
-    "VALKEY_BIN", "/home/user/valkey-stable/src/valkey-server"
+    "VALKEY_BIN", "valkey-server"
 )
 DRAGONFLY_BIN = os.environ.get(
-    "DRAGONFLY_BIN", "/home/user/dragonfly"
+    "DRAGONFLY_BIN", "dragonfly"
 )
 MEMTIER_BIN = os.environ.get(
-    "MEMTIER_BIN", "/home/user/memtier_benchmark/memtier_benchmark"
+    "MEMTIER_BIN", "memtier_benchmark"
 )
 OUT_JSON = os.path.join(REPO_ROOT, "docs/benchmarks/results/benchmark_autoscaling_results.json")
 

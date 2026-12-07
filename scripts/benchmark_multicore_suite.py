@@ -34,9 +34,9 @@ from bench_watchdog import install_watchdog, register_proc
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUDIS_BIN = os.environ.get("RUDIS_BIN", os.path.join(REPO_DIR, "target", "release", "rudis"))
-DRAGONFLY_BIN = os.environ.get("DRAGONFLY_BIN", "/home/user/dragonfly")
-VALKEY_BIN = os.environ.get("VALKEY_BIN", "/home/user/valkey-stable/src/valkey-server")
-MEMTIER_BIN = os.environ.get("MEMTIER_BIN", "/home/user/memtier_benchmark/memtier_benchmark")
+DRAGONFLY_BIN = os.environ.get("DRAGONFLY_BIN", "dragonfly")
+VALKEY_BIN = os.environ.get("VALKEY_BIN", "valkey-server")
+MEMTIER_BIN = os.environ.get("MEMTIER_BIN", "memtier_benchmark")
 
 
 

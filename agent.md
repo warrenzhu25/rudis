@@ -108,14 +108,14 @@ Every commit to `main` must strictly adhere to the following four rules:
 To ensure reproducible, comparable benchmarks across runs:
 
 ### Tool & Environment
-* **Benchmark Tool**: `/home/user/memtier_benchmark/memtier_benchmark`
+* **Benchmark Tool**: `memtier_benchmark`
 * **CPU Core Isolation**:
   * **Server**: Pinned to lower cores (e.g. `taskset -c 0` for 1T, `taskset -c 0-15` for 16T).
   * **Client**: Pinned to upper cores (e.g. `taskset -c 32-63` for 32 client threads).
 
 ### Standard Workload Specification
 ```bash
-taskset -c 32-63 /home/user/memtier_benchmark/memtier_benchmark \
+taskset -c 32-63 memtier_benchmark \
     --server 127.0.0.1 --port 6379 \
     --clients 1 --threads 32 --ratio 1:0 --data-size 1024 \
     --pipeline 100 --key-minimum 1 --key-maximum 1000000 \

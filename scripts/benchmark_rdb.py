@@ -25,14 +25,14 @@ import threading
 import time
 
 RUDIS_BIN = os.environ.get(
-    "RUDIS_BIN", "/home/user/github/rudis/target/release/rudis"
+    "RUDIS_BIN", "target/release/rudis"
 )
-DRAGONFLY_BIN = os.environ.get("DRAGONFLY_BIN", "/home/user/dragonfly")
+DRAGONFLY_BIN = os.environ.get("DRAGONFLY_BIN", "dragonfly")
 VALKEY_BIN = os.environ.get(
-    "VALKEY_BIN", "/home/user/valkey-stable/src/valkey-server"
+    "VALKEY_BIN", "valkey-server"
 )
 MEMTIER_BIN = os.environ.get(
-    "MEMTIER_BIN", "/home/user/memtier_benchmark/memtier_benchmark"
+    "MEMTIER_BIN", "memtier_benchmark"
 )
 
 SERVER_CPUS = os.environ.get("SERVER_CPUS", "8-15")

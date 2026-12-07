@@ -43,7 +43,7 @@ RUDIS_BIN = os.environ.get("RUDIS_BIN", os.path.join(REPO_DIR, "target/release/r
 def find_memtier():
     if "MEMTIER_BIN" in os.environ and os.path.exists(os.environ["MEMTIER_BIN"]):
         return os.environ["MEMTIER_BIN"]
-    default_path = "/home/user/memtier_benchmark/memtier_benchmark"
+    default_path = "memtier_benchmark"
     if os.path.exists(default_path):
         return default_path
     which = shutil.which("memtier_benchmark")

@@ -6,8 +6,8 @@ import os
 import sys
 import json
 
-RUDIS_BIN = "/home/user/github/rudis/target/release/rudis"
-MEMTIER_BIN = "/home/user/memtier_benchmark/memtier_benchmark"
+RUDIS_BIN = os.environ.get("RUDIS_BIN", "target/release/rudis")
+MEMTIER_BIN = os.environ.get("MEMTIER_BIN", "memtier_benchmark")
 PORT = 6389
 
 def get_vm_rss_kb(pid):
@@ -236,8 +236,8 @@ def main():
     final_report["memory"] = run_memory_benchmarks()
     final_report["throughput_16t"] = run_throughput_benchmarks()
 
-    os.makedirs("/home/user/github/rudis/benchmark_logs", exist_ok=True)
-    out_file = "/home/user/github/rudis/benchmark_logs/memory_and_throughput_results.json"
+    os.makedirs("benchmark_logs", exist_ok=True)
+    out_file = "benchmark_logs/memory_and_throughput_results.json"
     with open(out_file, "w") as f:
         json.dump(final_report, f, indent=2)
 

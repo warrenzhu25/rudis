@@ -20,7 +20,7 @@ import subprocess
 import time
 
 RUDIS_BIN = os.environ.get(
-    "RUDIS_BIN", "/home/user/github/rudis/target/release/rudis"
+    "RUDIS_BIN", "target/release/rudis"
 )
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_JSON = os.path.join(REPO_ROOT, "docs/benchmarks/results/benchmark_vset_results.json")

@@ -26,9 +26,9 @@ import subprocess
 import time
 
 RUDIS_BIN = os.environ.get(
-    "RUDIS_BIN", "/home/user/github/rudis/target/release/rudis"
+    "RUDIS_BIN", "target/release/rudis"
 )
-DRAGONFLY_BIN = os.environ.get("DRAGONFLY_BIN", "/home/user/dragonfly")
+DRAGONFLY_BIN = os.environ.get("DRAGONFLY_BIN", "dragonfly")
 
 SERVER_CPUS = os.environ.get("SERVER_CPUS", "8-15")
 CLIENT_CPUS = os.environ.get("CLIENT_CPUS", "0-7")

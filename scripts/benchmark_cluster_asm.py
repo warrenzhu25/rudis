@@ -25,10 +25,10 @@ import time
 from bench_watchdog import install_watchdog, register_proc
 
 RUDIS_BIN = os.environ.get(
-    "RUDIS_BIN", "/home/user/github/rudis/target/release/rudis"
+    "RUDIS_BIN", "target/release/rudis"
 )
 MEMTIER_BIN = os.environ.get(
-    "MEMTIER_BIN", "/home/user/memtier_benchmark/memtier_benchmark"
+    "MEMTIER_BIN", "memtier_benchmark"
 )
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_JSON = os.path.join(REPO_ROOT, "docs/benchmarks/results/benchmark_cluster_asm_results.json")

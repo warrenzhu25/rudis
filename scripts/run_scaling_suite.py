@@ -5,13 +5,13 @@ import re
 import os
 import sys
 
-SERVER_BIN = "/home/user/github/rudis/target/release/rudis"
-MEMTIER_BIN = "/home/user/memtier_benchmark/memtier_benchmark"
+SERVER_BIN = os.environ.get("RUDIS_BIN", "target/release/rudis")
+MEMTIER_BIN = os.environ.get("MEMTIER_BIN", "memtier_benchmark")
 PORT = 6379
 DURATION = 60
 THREAD_COUNTS = [1, 2, 4, 8, 16, 32]
 
-os.makedirs("/home/user/github/rudis/benchmark_logs", exist_ok=True)
+os.makedirs("benchmark_logs", exist_ok=True)
 results = []
 
 def parse_memtier_output(output):
@@ -85,7 +85,7 @@ for t in THREAD_COUNTS:
         raw_out = ""
 
     # Save log
-    log_path = f"/home/user/github/rudis/benchmark_logs/squashed_scaling_{t}t.log"
+    log_path = f"benchmark_logs/squashed_scaling_{t}t.log"
     with open(log_path, "w") as f:
         f.write(raw_out)
 

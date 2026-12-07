@@ -16,8 +16,8 @@ import os
 import sys
 import json
 
-SERVER_BIN = "/home/user/github/rudis/target/release/rudis"
-MEMTIER_BIN = "/home/user/memtier_benchmark/memtier_benchmark"
+SERVER_BIN = os.environ.get("RUDIS_BIN", "target/release/rudis")
+MEMTIER_BIN = os.environ.get("MEMTIER_BIN", "memtier_benchmark")
 PORT = 6379
 SERVER_THREADS = 16
 SERVER_CORES = f"0-{SERVER_THREADS - 1}"
@@ -25,7 +25,7 @@ CLIENT_CORES = "32-63"
 DURATION = 5
 PIPELINE = 50
 
-os.makedirs("/home/user/github/rudis/benchmark_logs", exist_ok=True)
+os.makedirs("benchmark_logs", exist_ok=True)
 
 def kill_server():
     subprocess.run(["pkill", "-9", "-x", "rudis"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -259,7 +259,7 @@ def main():
                 print(f"  {t_name:<16} -> FAILED to parse output", flush=True)
         print()
 
-    out_file = "/home/user/github/rudis/benchmark_logs/specialized_engines_results.json"
+    out_file = "benchmark_logs/specialized_engines_results.json"
     with open(out_file, "w") as f:
         json.dump(all_results, f, indent=2)
     print(f"Saved raw JSON results to: {out_file}")

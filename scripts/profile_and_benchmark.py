@@ -5,15 +5,15 @@ import os
 import sys
 import json
 
-SERVER_BIN = "/home/user/github/rudis/target/release/rudis"
-MEMTIER_BIN = "/home/user/memtier_benchmark/memtier_benchmark"
+SERVER_BIN = os.environ.get("RUDIS_BIN", "target/release/rudis")
+MEMTIER_BIN = os.environ.get("MEMTIER_BIN", "memtier_benchmark")
 PORT = 6379
 DURATION = 10
 THREAD_COUNTS = [1, 2, 4, 8, 16, 32]
 CLIENT_CORES = "32-63"
 
-os.makedirs("/home/user/github/rudis/benchmark_logs", exist_ok=True)
-os.makedirs("/home/user/github/rudis/docs/benchmarks", exist_ok=True)
+os.makedirs("benchmark_logs", exist_ok=True)
+os.makedirs("docs/benchmarks", exist_ok=True)
 
 def parse_memtier_output(output, metric_key="Totals"):
     # lines can start with Sets, Gets, or Totals
@@ -112,7 +112,7 @@ def profile_with_perf(server_threads=16):
     time.sleep(2.0)
 
     # Run perf record for 5 seconds
-    perf_data_path = "/home/user/github/rudis/benchmark_logs/perf.data"
+    perf_data_path = "benchmark_logs/perf.data"
     perf_cmd = [
         "perf", "record",
         "-F", "99",
@@ -179,7 +179,7 @@ def main():
     perf_lines = [line for line in perf_report.splitlines() if line.strip() and not line.startswith("#")][:30]
 
     # Generate Markdown Report
-    md_path = "/home/user/github/rudis/docs/benchmarks/scaling_and_profiling_report.md"
+    md_path = "docs/benchmarks/scaling_and_profiling_report.md"
     with open(md_path, "w") as f:
         f.write("# Rudis High-Concurrency Multi-Core Scaling & CPU Profiling Report\n\n")
         f.write("## 1. Executive Summary & Benchmark Setup\n\n")

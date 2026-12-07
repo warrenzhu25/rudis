@@ -33,9 +33,9 @@ REPO_ROOT = os.path.dirname(SCRIPT_DIR)
 OUT_JSON = os.path.join(REPO_ROOT, "docs", "benchmarks", "results", "benchmark_hot_slot_results.json")
 
 RUDIS_BIN = os.environ.get("RUDIS_BIN", os.path.join(REPO_ROOT, "target", "release", "rudis"))
-DRAGONFLY_BIN = os.environ.get("DRAGONFLY_BIN", "/home/user/dragonfly")
-VALKEY_BIN = os.environ.get("VALKEY_BIN", "/home/user/valkey-stable/src/valkey-server")
-MEMTIER_BIN = os.environ.get("MEMTIER_BIN", "/home/user/memtier_benchmark/memtier_benchmark")
+DRAGONFLY_BIN = os.environ.get("DRAGONFLY_BIN", "dragonfly")
+VALKEY_BIN = os.environ.get("VALKEY_BIN", "valkey-server")
+MEMTIER_BIN = os.environ.get("MEMTIER_BIN", "memtier_benchmark")
 
 SERVER_CPUS = os.environ.get("SERVER_CPUS", "8-15")
 CLIENT_CPUS = os.environ.get("CLIENT_CPUS", "0-7")

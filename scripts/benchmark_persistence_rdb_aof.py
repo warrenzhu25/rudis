@@ -18,9 +18,9 @@ import subprocess
 import sys
 import time
 
-RUDIS_BIN = "/home/user/github/rudis/target/release/rudis"
-DRAGONFLY_BIN = "/home/user/dragonfly"
-MEMTIER_BIN = "/home/user/memtier_benchmark/memtier_benchmark"
+RUDIS_BIN = os.environ.get("RUDIS_BIN", "target/release/rudis")
+DRAGONFLY_BIN = os.environ.get("DRAGONFLY_BIN", "dragonfly")
+MEMTIER_BIN = os.environ.get("MEMTIER_BIN", "memtier_benchmark")
 
 SERVER_CPUS = "16-31"  # 16 physical cores
 CLIENT_CPUS = "0-15"   # 16 disjoint physical cores

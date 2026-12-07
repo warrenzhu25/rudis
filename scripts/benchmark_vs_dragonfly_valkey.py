@@ -23,10 +23,10 @@ import subprocess
 import sys
 import time
 
-RUDIS_BIN = "/home/user/github/rudis/target/release/rudis"
-DRAGONFLY_BIN = "/home/user/dragonfly"
-VALKEY_BIN = "/home/user/valkey-stable/src/valkey-server"
-MEMTIER_BIN = "/home/user/memtier_benchmark/memtier_benchmark"
+RUDIS_BIN = os.environ.get("RUDIS_BIN", "target/release/rudis")
+DRAGONFLY_BIN = os.environ.get("DRAGONFLY_BIN", "dragonfly")
+VALKEY_BIN = os.environ.get("VALKEY_BIN", "valkey-server")
+MEMTIER_BIN = os.environ.get("MEMTIER_BIN", "memtier_benchmark")
 
 SERVER_CPUS = "0-7"
 CLIENT_CPUS = "32-47"

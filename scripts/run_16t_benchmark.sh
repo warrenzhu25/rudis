@@ -1,12 +1,12 @@
 #!/bin/bash
 set -e
 
-SERVER_BIN="/home/user/github/rudis/target/release/rudis"
-MEMTIER_BIN="/home/user/memtier_benchmark/memtier_benchmark"
+SERVER_BIN="${RUDIS_BIN:-target/release/rudis}"
+MEMTIER_BIN="${MEMTIER_BIN:-memtier_benchmark}"
 PORT=6379
 THREADS=16
 DURATION=60
-LOG_FILE="/home/user/github/rudis/benchmark_logs/squashed_16t.log"
+LOG_FILE="benchmark_logs/squashed_16t.log"
 
 echo "=========================================================="
 echo " Starting Rudis Server: $THREADS threads on cores 0-15"
