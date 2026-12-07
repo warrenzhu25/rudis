@@ -104,7 +104,7 @@ without a global lock.
 
 ## Benchmarks
 
-16 physical cores (`0-15`, AMD EPYC 7B13), 64 connections, 1 KB values, `memtier_benchmark`
+16 physical cores (`0-15` on a 32-physical-core Linux VM), 64 connections, 1 KB values, `memtier_benchmark`
 (medians of 3 interleaved 5 s rounds via
 [`scripts/benchmark_multicore_suite.py`](scripts/benchmark_multicore_suite.py)):
 

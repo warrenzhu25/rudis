@@ -26,7 +26,7 @@ search, and even total memory footprint.
 ## Methodology: Clean Cores and Zero-Loss `perf` on Cloud VMs
 
 Performance numbers are only as trustworthy as the harness that produces them. Every benchmark in
-this article runs on an **AMD EPYC 7B13** with strict physical-core isolation: **cores `8–15`** are
+this article runs on a **16+ physical-core Linux VM** with strict physical-core isolation: **cores `8–15`** are
 pinned exclusively to the database server, while **cores `0–7`** run the load generators.
 
 Why separate server and client onto disjoint physical cores? Two reasons. First, sharing a physical

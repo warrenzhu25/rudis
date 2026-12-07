@@ -4,7 +4,7 @@
 
 *Part 1 of [How Rudis Works Internally](README.md).*
 
-Suppose you rent a 32-core AMD EPYC VM, pin a Redis-compatible server to 16 physical cores, and
+Suppose you rent a 32-physical-core Linux VM, pin a Redis-compatible server to 16 physical cores, and
 point `memtier_benchmark` at it from the other 16 cores with 64 connections and a pipeline depth of
 16. If the server is Valkey 9.2 with `--io-threads 16`, something revealing happens: `GET` scales
 respectably to 1.31 million ops/sec, but `SET` hits a wall at **563,486 ops/sec**. Fifteen cores
@@ -32,7 +32,7 @@ caches, and memory is moved between cores in 64-byte chunks called **cache lines
 cores try to acquire the same lock — or even increment the same atomic counter — the hardware cache
 coherence protocol (MESI/MOESI) has to invalidate that cache line in every other core's L1 cache
 and transfer exclusive ownership across the inter-core interconnect. A local L1 cache hit takes
-roughly a nanosecond; bouncing a contested cache line across cores on a multi-CCX EPYC processor
+roughly a nanosecond; bouncing a contested cache line across cores on a modern multi-core server CPU
 takes tens of nanoseconds and stalls the pipeline. For an operation like `GET` or `SET` whose
 actual hash-table lookup takes only a few dozen nanoseconds, lock contention and cache-line
 bouncing quickly cost more than the database work itself.
@@ -168,6 +168,10 @@ that accepted it. Because `LocalDb` is wrapped in `Rc<RefCell<LocalDb>>` instead
 hash table, NVMe tier file (`TierManager`), or Pub/Sub table**. Shared-nothing isolation is not a
 team convention enforced by code review — it is a compile-time invariant. The hot path executes
 with zero atomics, zero mutexes, and zero risk of a data race.
+
+> **For non-Rust readers (`Rc<RefCell<T>>` vs. `Arc<Mutex<T>>` / `Arc<RwLock<T>>`):**
+> - `Arc<Mutex<T>>` / `Arc<RwLock<T>>` are **cross-thread** shared handles: every clone/drop executes an atomic CPU bus instruction (`lock xadd`), and every read/write acquires a lock — causing expensive cross-core cache-line bouncing (tens of nanoseconds per op) under contention.
+> - `Rc<RefCell<T>>` is a **single-thread-only** handle (`!Send`): reference counting is a plain integer `+1`/`-1` (~1 ns, stays in L1 cache, zero atomic instructions, zero OS locks), and Rust's compiler refuses to compile any code that accidentally sends it to another thread. That gives us shared-nothing speed *and* compile-time safety.
 
 What if the deployment environment does not support `io_uring`? For example, Docker's default
 seccomp profile blocks the `io_uring_setup` syscall with `EPERM`, and older Linux kernels lack
@@ -504,7 +508,7 @@ across multiple keys, `MULTI/EXEC` or `{hash_tag}` co-location provides it.
 
 ## Benchmarks: What 16 Cores Look Like (and Where We Still Lose)
 
-We measure multicore throughput with `scripts/benchmark_multicore_suite.py` on an AMD EPYC 7B13 VM:
+We measure multicore throughput with `scripts/benchmark_multicore_suite.py` on a 32-physical-core Linux VM:
 16 physical cores pinned to the server, 16 physical cores pinned to `memtier_benchmark`, SMT
 (hyperthreading) siblings left idle to prevent noisy-neighbor jitter, 64 connections, 1 KB values,
 3 interleaved 5-second rounds, reporting medians against **Dragonfly v2.1** and **Valkey 9.2.0**

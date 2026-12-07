@@ -98,7 +98,7 @@ HNSW / NVMe 分层状态；跨分片请求通过无锁 SPSC 环形队列路由�
 
 ## 核心基准数据
 
-16 物理核（AMD EPYC 7B13）、64 连接、1 KB Value、`memtier_benchmark`（3 轮 5 秒交替取中位数，脚本：
+16 物理核（32 物理核 Linux 虚拟机，服务端独占 16 核、压测客户端独占 16 核）、64 连接、1 KB Value、`memtier_benchmark`（3 轮 5 秒交替取中位数，脚本：
 [`scripts/benchmark_multicore_suite.py`](scripts/benchmark_multicore_suite.py)）：
 
 | 16 核场景 | Rudis | Dragonfly v2.1 | Valkey 9.2.0 | Rudis 对比 Dragonfly |

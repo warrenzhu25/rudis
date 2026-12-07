@@ -9,7 +9,7 @@
 # Part 1: Thread-per-Core, `io_uring`, and the Cross-Shard Mesh
 
 
-Suppose you rent a 32-core AMD EPYC VM, pin a Redis-compatible server to 16 physical cores, and
+Suppose you rent a 32-physical-core Linux VM, pin a Redis-compatible server to 16 physical cores, and
 point `memtier_benchmark` at it from the other 16 cores with 64 connections and a pipeline depth of
 16. If the server is Valkey 9.2 with `--io-threads 16`, something revealing happens: `GET` scales
 respectably to 1.31 million ops/sec, but `SET` hits a wall at **563,486 ops/sec**. Fifteen cores
@@ -37,7 +37,7 @@ caches, and memory is moved between cores in 64-byte chunks called **cache lines
 cores try to acquire the same lock — or even increment the same atomic counter — the hardware cache
 coherence protocol (MESI/MOESI) has to invalidate that cache line in every other core's L1 cache
 and transfer exclusive ownership across the inter-core interconnect. A local L1 cache hit takes
-roughly a nanosecond; bouncing a contested cache line across cores on a multi-CCX EPYC processor
+roughly a nanosecond; bouncing a contested cache line across cores on a modern multi-core server CPU
 takes tens of nanoseconds and stalls the pipeline. For an operation like `GET` or `SET` whose
 actual hash-table lookup takes only a few dozen nanoseconds, lock contention and cache-line
 bouncing quickly cost more than the database work itself.
@@ -509,7 +509,7 @@ across multiple keys, `MULTI/EXEC` or `{hash_tag}` co-location provides it.
 
 ## Benchmarks: What 16 Cores Look Like (and Where We Still Lose)
 
-We measure multicore throughput with `scripts/benchmark_multicore_suite.py` on an AMD EPYC 7B13 VM:
+We measure multicore throughput with `scripts/benchmark_multicore_suite.py` on a 32-physical-core Linux VM:
 16 physical cores pinned to the server, 16 physical cores pinned to `memtier_benchmark`, SMT
 (hyperthreading) siblings left idle to prevent noisy-neighbor jitter, 64 connections, 1 KB values,
 3 interleaved 5-second rounds, reporting medians against **Dragonfly v2.1** and **Valkey 9.2.0**
@@ -2660,7 +2660,7 @@ search, and even total memory footprint.
 ## Methodology: Clean Cores and Zero-Loss `perf` on Cloud VMs
 
 Performance numbers are only as trustworthy as the harness that produces them. Every benchmark in
-this article runs on an **AMD EPYC 7B13** with strict physical-core isolation: **cores `8–15`** are
+this article runs on a **16+ physical-core Linux VM** with strict physical-core isolation: **cores `8–15`** are
 pinned exclusively to the database server, while **cores `0–7`** run the load generators.
 
 Why separate server and client onto disjoint physical cores? Two reasons. First, sharing a physical
@@ -3126,7 +3126,7 @@ Real production traffic is rarely uniform. It fails in four predictable ways:
 3. **Cross-Shard Atomic Lua (`DECR KEYS[1]; INCR KEYS[2]`)**: Two keys live on different cores, yet the script must execute atomically without deadlocking under reverse-order concurrency.
 4. **Mixed 80% `MGET` / 20% `MSET` Pipelines**: A global optimistic write epoch works brilliantly for 100% `MGET` or 100% `MSET`, and collapses catastrophically the moment reads and writes run concurrently.
 
-This chapter walks through how we profiled, redesigned, and benchmarked all four on 8 physical cores (AMD EPYC 7B13, server pinned to cores `8-15`, clients to `0-7`) against **Valkey 8.1.9** (`--io-threads 8`) and **Dragonfly v1.39.0** (`--proactor_threads=8`).
+This chapter walks through how we profiled, redesigned, and benchmarked all four on 8 physical cores (Linux VM, server pinned to cores `8-15`, clients to `0-7`) against **Valkey 8.1.9** (`--io-threads 8`) and **Dragonfly v1.39.0** (`--proactor_threads=8`).
 
 ---
 

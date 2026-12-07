@@ -13,7 +13,7 @@ Real production traffic is rarely uniform. It fails in four predictable ways:
 3. **Cross-Shard Atomic Lua (`DECR KEYS[1]; INCR KEYS[2]`)**: Two keys live on different cores, yet the script must execute atomically without deadlocking under reverse-order concurrency.
 4. **Mixed 80% `MGET` / 20% `MSET` Pipelines**: A global optimistic write epoch works brilliantly for 100% `MGET` or 100% `MSET`, and collapses catastrophically the moment reads and writes run concurrently.
 
-This chapter walks through how we profiled, redesigned, and benchmarked all four on 8 physical cores (AMD EPYC 7B13, server pinned to cores `8-15`, clients to `0-7`) against **Valkey 8.1.9** (`--io-threads 8`) and **Dragonfly v1.39.0** (`--proactor_threads=8`).
+This chapter walks through how we profiled, redesigned, and benchmarked all four on 8 physical cores (Linux VM, server pinned to cores `8-15`, clients to `0-7`) against **Valkey 8.1.9** (`--io-threads 8`) and **Dragonfly v1.39.0** (`--proactor_threads=8`).
 
 ---
 

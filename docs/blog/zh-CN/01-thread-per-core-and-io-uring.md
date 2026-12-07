@@ -4,7 +4,7 @@
 
 *《[Rudis 内部原理](README.md)》系列第 1 篇。*
 
-假设你租了一台 32 核 AMD EPYC 云主机，把一个 Redis 兼容服务器绑在 16 个物理核上，再用另外 16 个物理核跑 `memtier_benchmark`（64 连接、pipeline 深度 16）。如果被测对象是开启 `--io-threads 16` 的 Valkey 9.2，你会看到一个极具启发性的现象：`GET` 能稳步扩展到 131 万 QPS，但 `SET` 却卡死在 **563,486 ops/sec**——15 个核正忙着读写 socket、解析 RESP 协议和序列化回包，可每一条写命令依然只能挤在唯一一条主执行线程里排队。
+假设你租了一台 32 物理核 Linux 云主机，把一个 Redis 兼容服务器绑在 16 个物理核上，再用另外 16 个物理核跑 `memtier_benchmark`（64 连接、pipeline 深度 16）。如果被测对象是开启 `--io-threads 16` 的 Valkey 9.2，你会看到一个极具启发性的现象：`GET` 能稳步扩展到 131 万 QPS，但 `SET` 却卡死在 **563,486 ops/sec**——15 个核正忙着读写 socket、解析 RESP 协议和序列化回包，可每一条写命令依然只能挤在唯一一条主执行线程里排队。
 
 这道单线程天花板，是 Redis 生态里最古老也最核心的架构张力。Redis 的单线程事件循环并不是历史遗留的偶然，它恰恰成就了 Redis 最迷人的特性：任意多 key 命令（`MGET`、`MSET`、`MULTI/EXEC`、Lua 脚本）天然原子。当全进程只有一个线程会碰哈希表时，根本不存在第二个线程来偷看半成品状态或争抢指针。
 
@@ -13,7 +13,7 @@
 1. **共享状态 + 加锁**：在共享内存里维护一张大哈希表，用互斥锁或读写锁保护桶或分区。
 2. **Shared-Nothing（Thread-per-Core）**：把 keyspace 彻底切分，每个 CPU 核心独占属于自己的那一份数据切片，核心之间只通过传递消息来协作。
 
-为什么第一条路在内存 KV 数据库上很难线性扩展？答案藏在 CPU 缓存层级里。在现代服务器处理器上，每个物理核都有自己私有的 L1 和 L2 缓存，内存以 64 字节为单位的 **缓存行（cache line）** 在核间流转。只要两个核心争抢同一把锁——哪怕只是同时递增同一个原子计数器——硬件的缓存一致性协议（MESI/MOESI）就必须把其他核心 L1 里的该缓存行置为失效，再通过核间互联总线把独占权搬运过来。一次本地 L1 缓存命中大约只需 1 纳秒；而在多 CCX 的 EPYC 处理器上，一次高竞争缓存行的跨核弹跳要消耗几十纳秒并直接阻塞指令流水线。对于一次哈希表查找本身只要几十纳秒的 `GET`/`SET` 来说，锁竞争和 cache-line bouncing 很快就会比数据库计算本身还贵。
+为什么第一条路在内存 KV 数据库上很难线性扩展？答案藏在 CPU 缓存层级里。在现代服务器处理器上，每个物理核都有自己私有的 L1 和 L2 缓存，内存以 64 字节为单位的 **缓存行（cache line）** 在核间流转。只要两个核心争抢同一把锁——哪怕只是同时递增同一个原子计数器——硬件的缓存一致性协议（MESI/MOESI）就必须把其他核心 L1 里的该缓存行置为失效，再通过核间互联总线把独占权搬运过来。一次本地 L1 缓存命中大约只需 1 纳秒；而在多核服务器处理器上，一次高竞争缓存行的跨核弹跳要消耗几十纳秒并直接阻塞指令流水线。对于一次哈希表查找本身只要几十纳秒的 `GET`/`SET` 来说，锁竞争和 cache-line bouncing 很快就会比数据库计算本身还贵。
 
 Rudis 选择了第二个世界：基于 Rust 与 Linux `io_uring` 的 **Shared-Nothing、Thread-per-Core 架构**（灵感来自 Seastar 与 Dragonfly），同时在协议层完整兼容标准 Redis 生态（`RESP2`/`RESP3`、`PSYNC2` 与 Redis Cluster）。
 
@@ -99,6 +99,10 @@ Rudis 核心不必再一条条调用 `read()`/`write()`，而是把一批提交�
 同样关键的是在 Rust 里 **如何驱动 `io_uring`**。主流 Rust 异步服务大多使用 **Tokio** 这种多线程 work-stealing 运行时。由于 Tokio 可能在任意 `.await` 点把异步任务从一条 OS 线程“偷”到另一条线程继续执行，它强制要求所有 Future 和捕获状态都实现 `Send + 'static`。这倒逼开发者把共享状态全部塞进 `Arc<Mutex<...>>` 或 `Arc<RwLock<...>>`，把原子引用计数与锁又重新请回了热路径。
 
 Rudis 选择的是严格 thread-per-core 的 **`Monoio`** 运行时。每个客户端连接都通过 `monoio::spawn` 作为 `!Send` 任务派生，生老病死都绑定在当初 `accept` 它的那个物理核上。由于 `LocalDb` 被包在 `Rc<RefCell<LocalDb>>` 里而非 `Arc<RwLock<...>>`，**Rust 编译器在编译期就静态禁止任何其他核心碰触 Shard `i` 的哈希表、NVMe 分层存储（`TierManager`）或 Pub/Sub 表**。Shared-nothing 隔离不再依赖“团队口头约定”或人工 code review，而是写进类型系统的铁律：热路径零原子操作、零互斥锁、零数据竞争风险。
+
+> **给非 Rust 读者的白话补充（`Rc<RefCell<T>>` 和 `Arc<Mutex<T>>` / `Arc<RwLock<T>>` 有什么区别？省了什么开销？）：**
+> - **`Arc<Mutex<T>>` / `Arc<RwLock<T>>`** 是**跨线程共享**工具：`Arc` 每次拷贝/释放都要执行 CPU 原子指令（`lock xadd`）在多个核心间同步计数，`Mutex`/`RwLock` 每次读写都要加锁。在高并发下，哪怕锁没冲突，跨核缓存行抢占也会带来几十纳秒的额外开销；
+> - **`Rc<RefCell<T>>`** 是**单线程专用**工具（带 `!Send` 标记，编译器禁止跨线程传递）：因为数据永远只归当前这一个核独占，它的引用计数只是普通整数 `+1/-1`（约 1 纳秒，完全留在本地 L1 缓存，零原子指令、零操作系统锁），既拿到了无锁极速，又靠编译器保住了内存安全。
 
 如果运行环境不支持 `io_uring` 怎么办？例如 Docker 默认的 seccomp 安全策略会拦截 `io_uring_setup` 并返回 `EPERM`，较老的 Linux 内核也缺少新版 `io_uring` 特性。Rudis 启动时会探测一次 `io_uring`；一旦失败，所有核心自动透明降级到 Monoio 的传统 `epoll` 驱动，并在启动横幅里明确打印提示。这套降级路径不仅在 CI 里通过注入 `EPERM` 专项回归验证，也在每次发版的 Docker 冒烟测试中实机跑通。
 
@@ -315,7 +319,7 @@ Rudis 的做法截然相反。正如前文 pipeline 跟踪所见，`try_squash_p
 
 ## 16 核真实基准：赢在哪，又输在哪
 
-我们使用 `scripts/benchmark_multicore_suite.py` 在 AMD EPYC 7B13 虚拟机上做多核实测：16 个物理核绑给服务端，16 个物理核绑给 `memtier_benchmark`，超线程（SMT）兄弟核全部留空以消除噪声抖动；64 连接、1 KB value、3 轮 5 秒交错跑取中位数，对比最新 **Dragonfly v2.1** 与 **Valkey 9.2.0**（`--io-threads 16`）：
+我们使用 `scripts/benchmark_multicore_suite.py` 在 32 物理核 Linux 虚拟机上做多核实测：16 个物理核绑给服务端，16 个物理核绑给 `memtier_benchmark`，超线程（SMT）兄弟核全部留空以消除噪声抖动；64 连接、1 KB value、3 轮 5 秒交错跑取中位数，对比最新 **Dragonfly v2.1** 与 **Valkey 9.2.0**（`--io-threads 16`）：
 
 | 负载（16 核） | Rudis | Dragonfly v2.1 | Valkey 9.2.0 | Rudis vs. Dragonfly |
 |---|---:|---:|---:|---:|
