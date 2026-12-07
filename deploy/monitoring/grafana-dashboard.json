@@ -196,6 +196,44 @@
           "legendFormat": "tiered keys {{instance}}"
         }
       ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Gray-Failure: Slow Replica Backpressure & ACK Lag",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 39 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "rudis_autotune_repl_max_obuf_pct{instance=~\"$instance\"}",
+          "legendFormat": "max replica obuf % {{instance}}"
+        },
+        {
+          "expr": "rudis_autotune_repl_max_ack_lag_secs{instance=~\"$instance\"}",
+          "legendFormat": "max replica ACK lag (s) {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Gray-Failure: Per-Core CPU Steal & Disk/AOF Fsync",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 39 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "rudis_autotune_cpu_max_steal_pct{instance=~\"$instance\"}",
+          "legendFormat": "max shard CPU steal % {{instance}}"
+        },
+        {
+          "expr": "rudis_autotune_aof_fsync_ms{instance=~\"$instance\"}",
+          "legendFormat": "peak AOF fsync (ms) {{instance}}"
+        },
+        {
+          "expr": "rudis_autotune_io_psi_ratio{instance=~\"$instance\"} * 100",
+          "legendFormat": "IO PSI some avg10 % {{instance}}"
+        }
+      ]
     }
   ]
 }

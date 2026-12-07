@@ -55,4 +55,29 @@ spec:
             severity: warning
           annotations:
             summary: "Rudis cross-shard mailbox ring overflows ({{ `{{ $labels.instance }}` }})"
+        - alert: RudisSlowReplicaBackpressure
+          expr: |
+            rudis_autotune_repl_max_obuf_pct >= 75
+            or rudis_autotune_repl_max_ack_lag_secs >= 10
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Rudis slow replica backpressure detected ({{ `{{ $labels.instance }}` }})"
+        - alert: RudisNoisyNeighborCpuSteal
+          expr: rudis_autotune_cpu_max_steal_pct >= 15
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Rudis shard core hypervisor CPU steal >= 15% ({{ `{{ $labels.instance }}` }})"
+        - alert: RudisSlowDiskIo
+          expr: |
+            rudis_autotune_aof_fsync_ms >= 100
+            or rudis_autotune_io_psi_ratio >= 0.20
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Rudis slow disk I/O or AOF fsync jitter ({{ `{{ $labels.instance }}` }})"
 {{- end }}
