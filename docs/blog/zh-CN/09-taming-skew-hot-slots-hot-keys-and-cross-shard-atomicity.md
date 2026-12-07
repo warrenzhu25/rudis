@@ -108,7 +108,8 @@ Sub-Sharding 解决了“单槽多 Key”的倾斜，但如果**单个 Key（`ho
 - **100% 线性一致性**：
   - `SET` 原地更新缓存并递增 `epoch`（`Release`）后才返回 `+OK`，确保 `95:5 GET:SET` 混合场景下依然全 8 核命中缓存；
   - `DEL`/`INCR`/`APPEND`/`SETRANGE`/`EXPIRE`/`FLUSH`/驱逐同步失效；
-  - `begin_promote`/`finish_promote` 校验 `before_epoch` 防止并发写期间脏晋升；带 TTL 的 Key 自动跳过缓存防惰性过期脏读。
+  - `begin_promote`/`finish_promote` 校验 `before_epoch` 防止并发写期间脏晋升；带 TTL 的 Key 自动跳过缓存防惰性过期脏读；
+  - **写多自适应退避**：如果某个已缓存的热 Key 在 1 秒内收到 ≥ 16 次写入（说明它转成了写热点），自动将其从阴影缓存驱逐并进入 5 秒冷却期，避免写放大、写锁争抢和跨核 L1 抖动（读热路径 0 额外开销）。
 
 ### 前后 A/B 实测（单热 Key `hotkey:1`，64 B，P=16，8 核）
 

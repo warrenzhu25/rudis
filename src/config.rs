@@ -1853,11 +1853,11 @@ mod tests {
         assert!(service.contains("TimeoutStopSec=300s"));
         // READY=1 waits for the dataset load: no start timeout may cut it.
         assert!(service.contains("\nTimeoutStartSec=infinity\n"));
-        // The README shows the unit as shipped.
-        let readme = fs::read_to_string("README.md").unwrap();
+        // docs/reference.md shows the unit as shipped.
+        let reference = fs::read_to_string("docs/reference.md").unwrap();
         assert!(
-            readme.contains(&format!("```ini\n{service}```")),
-            "README.md's copy of rudis.service differs from the file"
+            reference.contains(&format!("```ini\n{service}```")),
+            "docs/reference.md's copy of rudis.service differs from the file"
         );
         assert!(Path::new("LICENSE").exists());
         assert_eq!(
@@ -1875,7 +1875,8 @@ mod tests {
     #[test]
     fn test_docs_truthfulness_and_no_stale_contradictions() {
         let readme = fs::read_to_string("README.md").unwrap();
-        assert!(readme.contains("Type=notify"));
+        let reference = fs::read_to_string("docs/reference.md").unwrap();
+        assert!(reference.contains("Type=notify"));
         assert!(readme.contains("MIT License"));
         let experimental = fs::read_to_string("docs/experimental.md").unwrap();
         assert!(experimental.contains("EXT_TYPE_LLM_QUOTA"));

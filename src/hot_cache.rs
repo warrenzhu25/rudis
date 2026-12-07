@@ -29,6 +29,10 @@ const MAX_CACHED_VALUE_LEN: usize = 4096;
 const SAMPLE_MASK: u32 = 63;
 /// Promote after 16 sampled hits (~1,024 remote GETs on a shard).
 const PROMOTE_THRESHOLD: u32 = 16;
+/// Automatically demote a cached hot key if it receives this many writes within 1 second.
+const WRITE_DEMOTE_THRESHOLD: u32 = 16;
+/// Cooldown after write-heavy demotion before the bucket can re-promote (5 seconds).
+const WRITE_DEMOTE_COOLDOWN_MS: u64 = 5_000;
 
 static HOT_KEY_CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
 /// Fast global gate: false until at least one hot key is promoted.
@@ -56,12 +60,18 @@ struct HotEntry {
     resp: Bytes,
     /// Absolute unix epoch milliseconds when this entry expires (0 = no TTL).
     expire_at_ms: u64,
+    /// Start of the current 1-second write-rate window (ms).
+    write_window_ms: u64,
+    /// Number of mutations observed in the current 1-second window.
+    writes_in_window: u32,
 }
 
 struct HotBucket {
     epoch: AtomicU64,
     occupied: AtomicBool,
     promoting: AtomicBool,
+    /// Unix epoch ms until which promotion is suppressed after write-heavy demotion.
+    cooldown_until_ms: AtomicU64,
     entry: RwLock<Option<HotEntry>>,
 }
 
@@ -71,6 +81,7 @@ impl HotBucket {
             epoch: AtomicU64::new(0),
             occupied: AtomicBool::new(false),
             promoting: AtomicBool::new(false),
+            cooldown_until_ms: AtomicU64::new(0),
             entry: RwLock::new(None),
         }
     }
@@ -197,6 +208,10 @@ pub fn sample_remote_get(key_hash: u64) -> bool {
         return false;
     }
     let idx = (key_hash as usize) & BUCKET_MASK;
+    let cooldown = BUCKETS[idx].cooldown_until_ms.load(Ordering::Relaxed);
+    if cooldown != 0 && now_unix_ms() < cooldown {
+        return false;
+    }
     TLS_SAMPLES.with(|s| {
         let mut arr = s.borrow_mut();
         let slot = &mut arr[idx];
@@ -293,6 +308,8 @@ pub fn finish_promote(
         key: key.clone(),
         resp: encoded.clone(),
         expire_at_ms: 0,
+        write_window_ms: now_unix_ms(),
+        writes_in_window: 0,
     });
     let new_epoch = bucket.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     bucket.occupied.store(true, Ordering::Release);
@@ -327,12 +344,32 @@ pub fn update_or_invalidate_set(key: &[u8], key_hash: u64, value: &[u8]) {
     if value.len() <= MAX_CACHED_VALUE_LEN {
         let mut guard = bucket.entry.write();
         bucket.epoch.fetch_add(1, Ordering::Release);
+        let mut demote = false;
+        let now = now_unix_ms();
         if let Some(ref mut e) = *guard
             && e.key_hash == key_hash
             && e.key.as_ref() == key
         {
-            e.resp = encode_bulk(value);
-            e.expire_at_ms = 0;
+            if now.saturating_sub(e.write_window_ms) >= 1_000 {
+                e.write_window_ms = now;
+                e.writes_in_window = 1;
+            } else {
+                e.writes_in_window = e.writes_in_window.saturating_add(1);
+            }
+            if e.writes_in_window >= WRITE_DEMOTE_THRESHOLD {
+                demote = true;
+            } else {
+                e.resp = encode_bulk(value);
+                e.expire_at_ms = 0;
+            }
+        }
+        if demote {
+            *guard = None;
+            bucket.occupied.store(false, Ordering::Release);
+            bucket.cooldown_until_ms.store(
+                now.saturating_add(WRITE_DEMOTE_COOLDOWN_MS),
+                Ordering::Relaxed,
+            );
         }
         return;
     }
@@ -367,6 +404,7 @@ pub fn invalidate_all() {
         return;
     }
     for bucket in &BUCKETS {
+        bucket.cooldown_until_ms.store(0, Ordering::Relaxed);
         if bucket.occupied.swap(false, Ordering::AcqRel)
             || bucket.promoting.swap(false, Ordering::AcqRel)
         {
@@ -425,5 +463,59 @@ mod tests {
             stale_ep,
         );
         assert!(lookup_resp(port, 0, &key, h).is_none());
+    }
+
+    #[test]
+    fn test_write_heavy_hot_key_auto_demotes_and_cools_down() {
+        let port = 61998;
+        let key = Bytes::from_static(b"hot_write_heavy_key");
+        let h = crate::table::hash_key(&key);
+        let idx = (h as usize) & BUCKET_MASK;
+        BUCKETS[idx].cooldown_until_ms.store(0, Ordering::Relaxed);
+        invalidate_hash(h);
+
+        let ep = begin_promote(h);
+        finish_promote(
+            port,
+            0,
+            key.clone(),
+            h,
+            &CompactResp::Bulk(Bytes::from_static(b"init")),
+            ep,
+        );
+        assert!(lookup_resp(port, 0, &key, h).is_some());
+
+        // Occasional writes (< WRITE_DEMOTE_THRESHOLD) stay cached and coherent.
+        for i in 0..(WRITE_DEMOTE_THRESHOLD - 1) {
+            let v = format!("val_{i}");
+            update_or_invalidate_set(&key, h, v.as_bytes());
+            assert!(
+                lookup_resp(port, 0, &key, h).is_some(),
+                "expected key to stay cached below write demotion threshold (i={i})"
+            );
+        }
+
+        // Crossing WRITE_DEMOTE_THRESHOLD within 1s automatically demotes the key
+        // out of the shadow cache and sets a 5s cooldown against re-promotion.
+        update_or_invalidate_set(&key, h, b"final_write");
+        assert!(
+            lookup_resp(port, 0, &key, h).is_none(),
+            "write-heavy hot key must auto-demote out of shadow cache"
+        );
+        assert!(
+            BUCKETS[idx].cooldown_until_ms.load(Ordering::Relaxed) > now_unix_ms(),
+            "expected active cooldown after write-heavy demotion"
+        );
+
+        // During cooldown, remote GET sampling must NOT trigger re-promotion.
+        for _ in 0..(PROMOTE_THRESHOLD * (SAMPLE_MASK + 1) * 2) {
+            assert!(
+                !sample_remote_get(h),
+                "must not re-promote hot key during write-heavy cooldown"
+            );
+        }
+
+        // Clean up cooldown so other tests are unaffected.
+        BUCKETS[idx].cooldown_until_ms.store(0, Ordering::Relaxed);
     }
 }
