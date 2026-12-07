@@ -110,6 +110,9 @@ HNSW / NVMe 分层状态；跨分片请求通过无锁 SPSC 环形队列路由�
 | `MGET` 10 随机键（pipeline 8） | **1,021,404 ops/s** | 423,544 ops/s | 352,942 ops/s | +141.2% |
 | `DEL` 10 随机键（pipeline 8） | **851,234 ops/s** | 403,231 ops/s | 651,653 ops/s | +111.1% |
 
+- **引擎参数**：Rudis `--threads 16`；Dragonfly `--proactor_threads=16 --cache_mode=false`；Valkey
+  `--io-threads 16 --io-threads-do-reads yes`，均关闭持久化、绑定 `127.0.0.1`，服务端与客户端位于同一台 VM
+  的不同物理核上。以上为单机测试数据，实际结果取决于硬件与负载。
 - **内存占用（1M × 1 KiB 随机值）**：**1,142 B/key**（比 Valkey 9.2.0 的 1,346 B/key 省 15%）；
   1 KiB JSON 开启自适应 LZF 压缩后 **`used_memory` −80.8% / RSS −66.0%**。
 - **迁移与复制**：Valkey → Rudis 实时流式 RDB 加载 **658.9 MB/s**（切流 **0.39 ms**）；原生 per-shard
@@ -127,7 +130,7 @@ HNSW / NVMe 分层状态；跨分片请求通过无锁 SPSC 环形队列路由�
   夜间 CI）：Master `SIGKILL`、`SIGSTOP` 脑裂降级、ASM 在线槽迁移与中途杀目标节点、非对称断连
   `PSYNC2 +CONTINUE`、Maxmemory 淘汰风暴、慢 Replica 灰故障保主、80 ms WAN 抖动代理——严格验证
   **0 丢 `WAIT 1` 确认写、0 脑裂、0 panic**。
-- **持续 6 小时集群 Soak 压测**（[`scripts/soak_cluster.py`](scripts/soak_cluster.py)）守卫 `main` 分支。
+- **持续集群 Soak 压测**（[`scripts/soak_continuous.sh`](scripts/soak_continuous.sh) + [`scripts/soak_cluster.py`](scripts/soak_cluster.py)）：在一台自托管机器上（不在 GitHub Actions 中）跟随 `main` 分支，以 6 小时为一段持续运行 6 节点集群 Soak。
 - **Fuzzing 与 `memtier` A/B 性能回归门禁**：覆盖 RESP / RDB / AOF / Cluster Bus 全部外部输入。
 
 ---

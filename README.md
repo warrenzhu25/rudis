@@ -117,6 +117,9 @@ without a global lock.
 | `MGET` 10 random keys, pipeline 8 | **1,021,404 ops/s** | 423,544 ops/s | 352,942 ops/s | +141.2% |
 | `DEL` 10 random keys, pipeline 8 | **851,234 ops/s** | 403,231 ops/s | 651,653 ops/s | +111.1% |
 
+- **Engine flags:** Rudis `--threads 16`; Dragonfly `--proactor_threads=16 --cache_mode=false`; Valkey
+  `--io-threads 16 --io-threads-do-reads yes`, persistence off. All bound to `127.0.0.1`, server and client on
+  disjoint physical cores of the same VM. Single-host numbers; your hardware and workload will differ.
 - **Memory (1M × 1 KiB random values):** **1,142 B/key** (−15% vs. Valkey 9.2.0's 1,346 B/key); with
   adaptive LZF on 1 KiB JSON: **−80.8% `used_memory` / −66.0% RSS**.
 - **Migration & Replication:** Live Valkey → Rudis streaming RDB at **658.9 MB/s** (**0.39 ms**
@@ -133,9 +136,10 @@ without a global lock.
 - **8-scenario live Cluster Chaos suite** ([`scripts/chaos_cluster.py`](scripts/chaos_cluster.py),
   36 s, nightly CI): Master `SIGKILL`, `SIGSTOP` split-brain demotion, live ASM + mid-ASM target
   `SIGKILL`, asymmetric disconnect `PSYNC2 +CONTINUE`, eviction storm, slow-replica protect-master,
-  and 80 ms WAN jitter proxy — verifying **0 lost `WAIT 1` writes, 0 split-brain, 0 panics**.
-- **Continuous 6-hour cluster soak** ([`scripts/soak_cluster.py`](scripts/soak_cluster.py)) on every
-  change to `main`.
+  and 80 ms WAN jitter proxy — each run asserts **0 lost `WAIT 1` writes, 0 split-brain, 0 panics**.
+- **Continuous cluster soak** ([`scripts/soak_continuous.sh`](scripts/soak_continuous.sh) +
+  [`scripts/soak_cluster.py`](scripts/soak_cluster.py)) on a self-hosted machine (not GitHub Actions):
+  it follows `main` and runs the 6-node cluster soak in 6-hour segments.
 - **Fuzzing & A/B performance gate** on untrusted RESP/RDB/AOF/cluster-bus inputs and `memtier`
   throughput regressions.
 

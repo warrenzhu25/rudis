@@ -15,7 +15,7 @@ agents must uphold when touching this codebase.
 ## Documentation Index
 
 ### Core Architecture & Execution Model
-* **[How Rudis Works Internally (7-Part Blog Series)](blog/README.md)** ([中文版](blog/zh-CN/README.md)): readable, narrative engineering series covering thread-per-core & `io_uring`, 40-byte storage & memory tuning, fork-less 3× full sync & `memfd_create`, built-in Sentinel HA & ASM, NVMe tiering / AI workloads, testing/CI, and a contributor's codebase map — plus the [Show HN launch essay](blog/testing-a-database.md).
+* **[How Rudis Works Internally (13-Part Blog Series)](blog/README.md)** ([中文版](blog/zh-CN/README.md)): readable, narrative engineering series covering thread-per-core & `io_uring`, 40-byte storage & memory tuning, fork-less 3× full sync & `memfd_create`, built-in Sentinel HA & ASM, NVMe tiering / AI workloads, testing/CI, and a contributor's codebase map — plus the [Show HN launch essay](blog/testing-a-database.md).
 * **[Architecture & Threading Model](architecture.md)**: shared-nothing thread-per-core design on Linux `io_uring` (Monoio runtime), `SO_REUSEPORT` kernel ingress balancing, the lock-free cross-shard mesh, and the life of a command request.
 * **[Replication](replication.md)**: the two independent master-side protocols — standard single-connection `PSYNC` (used for all Rudis-to-Rudis replication) and Dragonfly-compatible per-shard `DFLY FLOW` (master-side only, for Dragonfly-protocol clients).
 * **[Pub/Sub Architecture](pub-sub.md)**: the striped shard-presence bitmask that avoids broadcasting every `PUBLISH` to every shard, and Redis 7 slot-bound sharded pub/sub (`SPUBLISH`/`SSUBSCRIBE`).
@@ -31,8 +31,5 @@ agents must uphold when touching this codebase.
 
 ### Benchmarks
 * **[Comprehensive Performance Guide](benchmarks/comprehensive_performance_guide.md)**: AMD EPYC benchmark results, throughput, latency distributions, and profiling methodology — includes an explicit data-provenance note on which figures are reproducible from committed data versus illustrative of methodology only.
-* **[Multicore Benchmark Report](benchmark_multicore_results.md)**: script-generated head-to-head comparison against Dragonfly at 16 and 32 physical cores, including the documented crossover where Dragonfly overtakes Rudis at higher core counts.
+* **[Multicore Benchmark Report](benchmark_multicore_results.md)**: script-generated head-to-head comparison against Dragonfly and Valkey from 1 to 16 physical cores, with engine flags and host partitioning.
 * **[Benchmark Directory & Reproduction Scripts](benchmarks/README.md)**: index of all benchmark documents and the scripts used to reproduce them.
-
-### Other References
-* **[Code Review Notes](code_review.md)**: point-in-time review findings against the codebase.
