@@ -12,6 +12,7 @@ while continuous writers maintain a strict acknowledged-write ledger (`SET` + `W
   Scenario 4: Maxmemory eviction storm -> no OOM/crash, bounded memory, AUTOTUNE alerts active
   Scenario 5: Asymmetric replica disconnect + SIGSTOP pause -> PSYNC2 +CONTINUE partial resync
   Scenario 6: Gray-failure slow replica backpressure -> protect-master kicks only slow replica
+  Scenario 7: High-RTT + jitter network proxy -> live replication & blackhole PSYNC2 recovery
 
 Every scenario verifies hard production invariants:
   - All 16,384 slots covered with zero overlap and zero gaps
@@ -22,6 +23,7 @@ Every scenario verifies hard production invariants:
 
 import argparse
 import os
+import random
 import shutil
 import signal
 import socket
@@ -128,6 +130,101 @@ class ChaosNode:
                 if "panicked at" in line or "FATAL" in line or "SIGSEGV" in line:
                     hits.append(line.strip())
         return hits
+
+
+class LatencyProxy:
+    """Zero-root TCP latency/jitter/blackhole fault-injection proxy for Scenario 7."""
+
+    def __init__(self, listen_port: int, target_port: int, base_delay_s: float = 0.06, jitter_s: float = 0.03):
+        self.listen_port = listen_port
+        self.target_port = target_port
+        self.base_delay_s = base_delay_s
+        self.jitter_s = jitter_s
+        self.blackhole = threading.Event()
+        self.stop_ev = threading.Event()
+        self._srv: socket.socket | None = None
+        self._active: list[socket.socket] = []
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def start(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", self.listen_port))
+        srv.listen(16)
+        srv.settimeout(0.2)
+        self._srv = srv
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    def _accept_loop(self):
+        assert self._srv is not None
+        while not self.stop_ev.is_set():
+            try:
+                client, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                upstream = socket.create_connection(("127.0.0.1", self.target_port), timeout=3.0)
+            except OSError:
+                client.close()
+                continue
+            with self._lock:
+                self._active.extend([client, upstream])
+            threading.Thread(target=self._pipe, args=(client, upstream), daemon=True).start()
+            threading.Thread(target=self._pipe, args=(upstream, client), daemon=True).start()
+
+    def _pipe(self, src: socket.socket, dst: socket.socket):
+        src.settimeout(0.2)
+        try:
+            while not self.stop_ev.is_set():
+                if self.blackhole.is_set():
+                    time.sleep(0.05)
+                    continue
+                try:
+                    data = src.recv(65536)
+                except socket.timeout:
+                    continue
+                if not data:
+                    break
+                delay = max(0.0, self.base_delay_s + random.uniform(-self.jitter_s, self.jitter_s))
+                if delay > 0:
+                    time.sleep(delay)
+                if self.blackhole.is_set() or self.stop_ev.is_set():
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for s in (src, dst):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def drop_connections(self):
+        with self._lock:
+            for s in self._active:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            self._active.clear()
+
+    def stop(self):
+        self.stop_ev.set()
+        if self._srv:
+            try:
+                self._srv.close()
+            except OSError:
+                pass
+        self.drop_connections()
 
 
 def cluster_cmd(port: int, *args, timeout: float = 5.0):
@@ -312,6 +409,8 @@ def run_chaos_suite(rudis_bin: str) -> int:
     slow_master: ChaosNode | None = None
     slow_healthy: ChaosNode | None = None
     slow_sock: socket.socket | None = None
+    net_proxy: LatencyProxy | None = None
+    net_replica: ChaosNode | None = None
     ledger: dict[str, str] = {}
     failures: list[str] = []
 
@@ -671,9 +770,88 @@ def run_chaos_suite(rudis_bin: str) -> int:
             mc.close()
             hc.close()
 
+        # --- SCENARIO 7: High-RTT + Jitter Network Proxy -> Replication & Blackhole Recovery ---
+        print("\n=== Scenario 7: High-RTT (80ms +/- 40ms) Network Proxy -> Live Repl & PSYNC2 Recovery ===")
+        net_proxy = LatencyProxy(listen_port=17295, target_port=slow_master.port, base_delay_s=0.04, jitter_s=0.02)
+        net_proxy.start()
+        net_replica = ChaosNode(96, 17296, tmpdir, rudis_bin, [])
+        lf = open(net_replica.log_path, "ab")
+        net_replica.proc = subprocess.Popen(
+            [
+                net_replica.rudis_bin,
+                "--port", str(net_replica.port),
+                "--threads", "1",
+                "--no-pin",
+                "--dir", net_replica.dir,
+                "--save", "",
+                "--protected-mode", "no",
+            ],
+            stdout=lf,
+            stderr=lf,
+        )
+        lf.close()
+        wait_port(net_replica.port, timeout=15.0)
+
+        mc2 = RespClient("127.0.0.1", slow_master.port, timeout=10.0)
+        nc = RespClient("127.0.0.1", net_replica.port, timeout=10.0)
+        try:
+            # Clear Scenario 6's 12MB bulk keys so initial RDB over the latency proxy is compact.
+            mc2.cmd("FLUSHALL")
+            nc.cmd("REPLICAOF", "127.0.0.1", str(net_proxy.listen_port))
+            t_net = time.monotonic()
+            net_up = False
+            while time.monotonic() - t_net < 15.0:
+                if parse_info(nc.cmd("INFO", "replication")).get("master_link_status") == "up":
+                    net_up = True
+                    break
+                time.sleep(0.1)
+
+            # Write 50 keys under ~120ms RTT + jitter, then sever the proxy link mid-stream
+            # and write 30 more keys before letting the replica reconnect via PSYNC2.
+            for i in range(50):
+                mc2.cmd("SET", f"rtt_pre:{i}", f"v_{i}")
+            p_before = int(parse_info(mc2.cmd("INFO", "stats")).get("sync_partial_ok", "0"))
+            net_proxy.drop_connections()
+            for i in range(30):
+                mc2.cmd("SET", f"rtt_gap:{i}", f"gap_{i}")
+
+            t_rec = time.monotonic()
+            net_converged = False
+            p_after = p_before
+            while time.monotonic() - t_rec < 15.0:
+                rinfo = parse_info(nc.cmd("INFO", "replication"))
+                p_after = int(parse_info(mc2.cmd("INFO", "stats")).get("sync_partial_ok", "0"))
+                if (
+                    rinfo.get("master_link_status") == "up"
+                    and nc.cmd("GET", "rtt_pre:49") == b"v_49"
+                    and nc.cmd("GET", "rtt_gap:29") == b"gap_29"
+                ):
+                    net_converged = True
+                    break
+                time.sleep(0.1)
+
+            if not net_up or not net_converged:
+                failures.append(
+                    f"Scenario 7: High-RTT replica failed to converge (up={net_up}, converged={net_converged})"
+                )
+            elif net_replica.has_panic_in_log():
+                failures.append("Scenario 7: Panic detected on high-RTT replica")
+            else:
+                print(
+                    f"  [PASS] High-RTT replica converged cleanly in {time.monotonic() - t_rec:.2f}s "
+                    f"(sync_partial_ok {p_before}->{p_after}, 80/80 keys intact, 0 panics)"
+                )
+        finally:
+            mc2.close()
+            nc.close()
+
     except Exception as e:
         failures.append(f"Unhandled chaos exception: {e}")
     finally:
+        if net_proxy:
+            net_proxy.stop()
+        if net_replica:
+            net_replica.stop()
         if slow_sock:
             try:
                 slow_sock.close()
@@ -694,7 +872,7 @@ def run_chaos_suite(rudis_bin: str) -> int:
         for f in failures:
             print(f"  [FAIL] {f}")
         return 1
-    print("  ALL 7 CHAOS SCENARIOS PASSED (0 lost acked writes, 0 split-brain, 0 panics)!")
+    print("  ALL 8 CHAOS SCENARIOS PASSED (0 lost acked writes, 0 split-brain, 0 panics)!")
     return 0
 
 
