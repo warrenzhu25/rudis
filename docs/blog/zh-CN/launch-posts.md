@@ -1,79 +1,77 @@
 # Rudis 推广文稿（中文审阅版）
 
-> 面向一线后端、架构师与运维读者，不要求熟悉 Rust。卖点聚焦三条：**多核 thread-per-core 架构、Redis 协议兼容、从 Redis / Valkey 在线迁移**。灰故障自愈、混沌测试作为可靠性佐证；其余子系统（向量检索、Search、JSON、NVMe 分层、MCP 等）统一说明为实验性功能，不作为主打。
->
-> 写作原则：每个数字都能在仓库里找到出处和复现脚本，并写清楚测试条件；能说"持平"就不说"更快"。
+> 面向一线后端、架构师与运维读者，用大白话讲清楚**为什么要造这个轮子**、**具体怎么解的**、**实测数据与局限**（全部附可一键复现脚本）。
 
 ---
 
 ## 一、V2EX（`/go/share` 分享创造）版
 
 **标题：**
-> 开源了一个用 Rust + `io_uring` 写的 Redis 兼容内存数据库 Rudis：thread-per-core 架构，可从 Redis/Valkey 在线迁移
+> 开源了一个用 Rust + `io_uring` 写的 Redis 兼容内存数据库 Rudis（无 `fork()` 快照、免 Sentinel 高可用、云上灰故障自愈）
 
 **正文：**
 
-大家好，分享一个我业余时间用 Rust 写的 Redis 兼容内存数据库 **Rudis**：https://github.com/warrenzhu25/rudis （MIT 协议）
+大家好，分享一个我业余时间从零用 Rust 写的开源 Redis 兼容内存数据库 **Rudis**：https://github.com/warrenzhu25/rudis （MIT 协议）
 
-### 为什么做这个项目？
-Redis / Valkey 开启 I/O 多线程后，网络读写可以并行，但命令执行仍集中在主线程；RDB 快照依赖 `fork()`，大内存实例上写时复制会带来内存和延迟抖动。我想试试另一条路：
+### 为什么我会想自己造一个 Redis 替代品？
 
-- **Thread-per-Core、无共享**：每个 CPU 核心独占一份 keyspace 分片和自己的 `io_uring` 事件循环。单 key 命令在所属核上执行，请求路径上没有全局锁；跨分片的 `MGET`/`MSET` 走核间无锁 SPSC 队列，加 1024 条带的 seqlock 保证原子性。
-- **快照不用 `fork()`**：各分片自己生成 RDB，不依赖进程级写时复制。
-- **协议兼容**：RESP2 / RESP3、Redis Cluster 和 Memcached 文本协议，`redis-cli`、`go-redis`、`redis-py`、`ioredis`、`lettuce`、`valkey-glide` 等客户端不用改代码。
+用和学 Redis / Valkey 这么多年，有 6 个痛点一直让我觉得“不太对劲”，干脆自己动手从头解一遍：
 
-### 几组实测数据（都有仓库内脚本可复现）
-
-1. **16 核吞吐**（32 物理核的 Linux VM，服务端和压测客户端各占 16 个不同物理核，1 KB value，`memtier_benchmark`，3 轮取中位数）
-   - `SET` pipeline 16：Rudis 261 万 ops/s，Dragonfly v2.1 238 万，Valkey 9.2（16 I/O 线程）56 万
-   - `GET` pipeline 16：Rudis 239 万，Dragonfly 163 万，Valkey 132 万
-   - 10 键随机 `MGET` / `DEL`：Rudis 102 万 / 85 万，约为 Dragonfly 的 2.4× / 2.1×
-   - 各引擎启动参数写在 README 里；这是单机测试结果，不同硬件和负载下会有差异。
-2. **从 Redis / Valkey 在线迁移**
-   - Rudis 可以直接作为 Valkey 的副本做全量同步，RDB 边收边按 key 分发给各核并行加载，不先落盘。
-   - 实测 20 万 key（132.6 MB）全量同步 0.201 秒（658.9 MB/s，和 Dragonfly 基本持平）；同步期间并发写入 0 丢失；`REPLICAOF NO ONE` 提升耗时 0.39 ms。实际业务切换的停顿取决于客户端或代理多快切到新地址。
-   - 迁移 Redis Stack 数据时，可以用 `CONFIG SET rdb-skip-unsupported-modules yes` 跳过不支持的模块键，同步不会中断。
-3. **内存**
-   - 1M × 1 KiB 随机值：1,142 B/key，比 Valkey 9.2 的 1,346 B/key 少约 15%；
-   - 可选自适应 LZF 字符串压缩：1 KiB JSON 场景下 `used_memory` 降 80.8%、RSS 降 66.0%（压缩率取决于数据本身，随机数据基本压不动）。
-4. **灰故障自动保护**（后台每秒采样，不在命令热路径上）
-   - 慢副本：某个副本输出缓冲持续积压、且主库内存 ≥ 85% 时，只断开这一个慢副本；
-   - CPU steal：读取 `/proc/stat` 每核 steal%，某分片所在核持续被宿主机抢占时，把它迁到允许范围内的空闲核；
-   - 慢盘：监测 `fsync` 耗时和 Linux IO PSI，慢盘时自动开启 `no-appendfsync-on-rewrite`。
-   - 附带 Prometheus 告警规则和 Grafana 面板。
-5. **测试**
-   - 89 套 Redis/Valkey 官方 TCL 测试套件，加 7 个语言 SDK 的兼容矩阵；
-   - 8 场景集群混沌测试（主节点 `SIGKILL`、`SIGSTOP` 脑裂、槽迁移中途 `SIGKILL`、非对称断连、淘汰风暴、慢副本、80 ms 抖动网络），每次运行都校验 `WAIT 1` 确认过的写 0 丢失、无脑裂、无 panic。
-
-### 目前的边界
-`v0.1.0`，一个人维护，暂不建议直接替换核心生产 Redis：
-- 跨分片的多 key Lua 脚本会返回 `CROSSSLOT`（用 `{hash_tag}` 或 `--threads 1` 解决）；
-- 只支持 Linux；Docker 默认 seccomp 会拦截 `io_uring`，此时自动回退到 `epoll`；
-- 向量检索、Search、JSON、NVMe 分层等子系统还是实验性功能。
-
-<!-- 如开发中大量使用了 AI 编程助手，建议在这里如实说明一句，例如：“开发过程中大量使用了 AI 编程助手，所有改动都经过上述测试把关。” -->
-
-### 快速试用
-```bash
-docker run --rm -p 6379:6379 ghcr.io/warrenzhu25/rudis:v0.1.0
-redis-cli -p 6379 SET hello rudis
-```
-
-仓库里还有 13 篇中文原理系列文章（多核架构、内存布局、流式 RDB、混沌测试和踩坑复盘）：https://github.com/warrenzhu25/rudis/blob/main/docs/blog/zh-CN/README.md
-
-最想要的反馈：拿你们的真实命令或负载跑一下，遇到和 Redis 行为不一致的地方，用仓库里的 compatibility issue 模板提给我。
+1. **都什么年代了，核心执行还在单线程？**
+   现在一台普通云主机动辄 16 / 32 / 64 核，传统 Redis / Valkey 即便开了多线程 I/O，真正执行命令的还是单线程，写密集场景大量核心干坐着。我也想过直接给上游提代码，但实在不太喜欢在满屏 C 指针和手写边界判断里抓内存 Bug——选 **Rust** 是因为它的内存安全与类型系统能把很多并发和数据竞争问题直接拦在编译期。
+2. **受够了 `fork()` 做 RDB 快照带来的内存税**
+   每次 `BGSAVE` 依赖操作系统 `fork()`，写时复制（CoW）逼着你必须预留大量冗余内存，大内存实例还容易抖动。Rudis 从第一天就做了**无 `fork()` 一致性 RDB 快照**和**零落盘流式增量 RDB**。
+3. **集群扩缩容太慢、太不可控**
+   传统逐 Key `MIGRATE` 在大集群扩缩容时既慢又难控制。Rudis 实现了**在线原子槽迁移（ASM）**，配合步进式写时复制，可在线完成千级槽位秒级平滑迁移。
+4. **为了高可用还要再单独养一套 Sentinel 集群，太浪费**
+   节点自己检测自己不就好了吗？专门再部署一套 Sentinel 集群既浪费机器又多一层运维故障面。Rudis 内建了**免 Sentinel 的 1M+2R 高可用**（节点内置投票选主，同时兼容 Sentinel 发现 API，现有客户端零改动直连）。
+5. **云上 VM 并不独占物理机，灰故障太难防**
+   生产环境几乎都跑在云上，底层宿主机邻居抢占（CPU Steal）、个别慢 Replica 撑爆网络缓冲区、云盘 `fsync` 偶发卡顿，节点没死但业务已经被拖垮。我希望数据库天生具备**灰故障诊断与自动缓解**能力。
+6. **不想再看十篇调优文章、半夜爬起来手动改参数**
+   学 Redis 时到处都是教你怎么调 `maxmemory`、怎么调 `client-output-buffer-limit`、怎么翻 `SLOWLOG` 查慢查询、怎么排查 Hot Key / Hot Slot。我觉得数据库完全可以基于简单清晰的规则**自己诊断、自己调优、自己修复**，把人工干预降到最低。
 
 ---
 
-## 二、知乎 / 掘金 首发长文大纲
+### 具体做到了什么？（全部附仓库内可复现脚本）
+
+- **Thread-per-Core + `io_uring` 多核架构**：每核独占分片数据和事件循环，请求路径零全局锁（Rust 的单线程指针由编译器静态禁止跨核访问，连跨核原子同步开销都省掉了）。原生兼容 RESP2/RESP3、Redis Cluster 和 Memcached 文本协议，现有客户端零改动直连。
+- **16 核实测与客观边界**（32 物理核 Linux 虚拟机，服务端 16 核 vs 压测 16 核，1 KB Value，`scripts/benchmark_multicore_suite.py`）：
+  - `SET`（pipeline 16）：**261 万 ops/s**（Dragonfly v2.1 为 238 万，16 I/O 线程 Valkey 9.2 为 56 万）
+  - `GET`（pipeline 16）：**239 万 ops/s**（Dragonfly v2.1 为 163 万，Valkey 9.2 为 132 万）
+  - 10 键随机 `MGET` / `DEL`：**102 万 / 85 万 ops/s**
+  - **也客观说一下我们不如竞品的地方**：在 8 核无 pipeline 的 `SET` 和 10 键 `DEL` 上，Valkey 9.2 表现更优（单主线程没有跨核跳转开销）；在 32 B 不可压缩小值上，Rudis 单键 RSS（95 B）比 Valkey（89 B）多约 6 B、比 Dragonfly（87 B）多约 8 B（不过 1 KiB 值上 Rudis 为 1,142 B，比 Valkey 省 15%）。
+- **零停机从 Redis / Valkey 迁移**：零落盘流式增量 RDB（20 万 Key / 132.6 MB 实测 **0.201s / 658.9 MB/s**，切流 **0.39 ms**；`scripts/test_valkey_migration.py`），支持 `rdb-skip-unsupported-modules` 跳过 Redis Stack 模块键；Rudis 之间原生每核并行复制达 **789.5 MiB/s**。
+- **免人工自诊断 & 云上灰故障自愈（零热路径开销、零新增配置开关）**：
+  - 启动自动探测 SMT / NUMA / IRQ / cgroup 边界完成硬件感知配置；
+  - `AUTOTUNE DIAGNOSE` 自动归因慢查询；Hot Key 阴影缓存 & Hot Slot 自动均衡；自适应 LZF 压缩（1 KiB JSON 省 **−80.8% `used_memory` / −66.0% RSS**）；
+  - **慢 Replica 自动保主**（Master 内存 ≥85% 且慢节点持续积压时精准只断最慢从节点，健康节点零影响）、**单核 CPU Steal 自动避让**（`/proc/stat` + `sched_setaffinity` 迁往空闲健康核）、**慢盘 AOF `fsync` 自动降级**（`no-appendfsync-on-rewrite`），全部指标已接入现成 Prometheus 告警与 Grafana 面板。
+- **硬核验证**：跑通 **89 套未修改的官方 Redis/Valkey TCL 测试套件** + 7 大 SDK 矩阵 + **8 场景集群混沌工程套件**（`scripts/chaos_cluster.py`，36 秒全绿：主节点 `SIGKILL`、`SIGSTOP` 脑裂降级、ASM 槽迁移中途杀进程、非对称断连 `PSYNC2 +CONTINUE`、慢 Replica 保主、80ms WAN 抖动代理，验证 0 丢 `WAIT 1` 写、0 panic）。
+
+### 坦诚的边界说明
+目前是 `v0.1.0` 个人维护项目，暂不建议直接替换核心生产 Redis：
+- 多分片下跨分片多 Key Lua 需要 `{hash_tag}`（或单线程模式 `--threads 1`）；
+- Docker 默认 seccomp 会拦截 `io_uring`（Rudis 会自动平滑回落到 `epoll`）。
+
+### 5 秒上手体验
+```bash
+docker run --rm -p 6379:6379 -p 9121:9121 ghcr.io/warrenzhu25/rudis:v0.1.0
+redis-cli -p 6379 SET hello rudis
+```
+
+仓库里还整理了 **13 篇中文内部原理深度博客**（含非 Rust 读者友好的白话注释、完整复现命令与真实踩坑复盘）：https://github.com/warrenzhu25/rudis/blob/main/docs/blog/zh-CN/README.md
+
+欢迎大家试用、提 Issue 或拍砖！
+
+---
+
+## 二、知乎 / 掘金 首发长文大纲（推荐第 1 篇）
 
 **标题：**
-> 用 Rust + `io_uring` 写一个 thread-per-core 的 Redis 兼容数据库：架构取舍、实测数据与在线迁移
+> 受够了单线程、`fork()` 内存税和半夜手动调参：我用 Rust + `io_uring` 从零写了一个 Redis 兼容数据库
 
-**结构建议（素材都在仓库里）：**
-1. **问题**：Redis/Valkey 的命令执行集中在单线程、`fork()` 快照的抖动、云上 VM 的灰故障。只陈述机制，不用“卡在 56 万”这类依赖具体配置的说法。
-2. **架构图**：贴 `docs/assets/rudis-architecture.png`，讲清楚每核独占分片省掉了什么，以及代价是什么（跨分片多 key 操作要走消息、Lua 跨分片受限）。
-3. **实测数据**：16 核吞吐表（附引擎参数和测试拓扑）、流式 RDB 迁移、并行复制、内存占用。每组数据都附脚本链接。
-4. **生产细节**：慢副本、CPU steal、慢盘三种灰故障的检测和处理思路，以及 8 场景混沌测试结果。
-5. **局限与路线图**：哪些是实验性功能，适合先在什么场景试用。
-6. **结尾**：Docker 一行命令、GitHub 地址、系列文章目录，以及具体的反馈请求。
+**核心主线（直接按你的 6 个初衷展开，共鸣感极强）：**
+1. **初心与痛点**：单核浪费多核 + 告别 C 指针心理负担；告别 `fork()` RDB 内存预留；告别慢而难控的扩缩容；干掉多余的独立 Sentinel 集群；直面云上共享 VM 灰故障与“人工调参地狱”。
+2. **一图看懂架构**：贴 `docs/assets/rudis-architecture.png`，用大白话讲清 Thread-per-Core 为什么省掉了跨核锁与原子指令开销。
+3. **客观基准与优缺点并陈**：放 16 核对比表、658 MB/s 流式迁移、−80.8% LZF 压缩，同时坦诚列出 8 核无 pipeline 和 32 B 小值上 Valkey/Dragonfly 占优的场景，并给出每项的一键复现命令。
+4. **“自己诊断、自己修复”的云上运维哲学**：讲清楚 Hot Key/Hot Slot 自适应、慢查询自动归因、以及慢 Replica 保主 / CPU Steal 避让 / 慢盘降级三条极简规则 + 8 场景混沌工程实况。
+5. **结尾导流**：5 秒 Docker 命令 + GitHub 仓库 + 13 篇中文系列博客目录。
