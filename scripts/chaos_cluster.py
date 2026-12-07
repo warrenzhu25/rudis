@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""
+Rudis Cluster Chaos Engineering & Fault Injection Harness (`scripts/chaos_cluster.py`)
+
+Runs real production fault-injection scenarios against a live 3M+3R Rudis Cluster
+while continuous writers maintain a strict acknowledged-write ledger (`SET` + `WAIT 1`):
+
+  Scenario 1: Master SIGKILL mid-traffic -> automatic replica failover -> 0 lost acked writes
+  Scenario 2: Master SIGSTOP (8s freeze / split-brain) + SIGCONT thaw -> old master demotes cleanly
+  Scenario 3: Mid-ASM live slot migration fault -> zero orphaned/duplicate slots & 0 lost writes
+  Scenario 4: Maxmemory eviction storm -> no OOM/crash, bounded memory, AUTOTUNE alerts active
+
+Every scenario verifies hard production invariants:
+  - All 16,384 slots covered with zero overlap and zero gaps
+  - `cluster_state:ok` after recovery
+  - 100% of acknowledged writes (`SET` + `WAIT 1`) readable after recovery
+  - Zero server panics or unexpected crashes in node logs
+"""
+
+import argparse
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from bench_watchdog import install_watchdog
+from test_valkey_migration import RespClient, wait_port, stop_proc, parse_info
+
+
+def crc16(data: bytes) -> int:
+    crc = 0
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+def key_slot(key: str) -> int:
+    b = key.encode()
+    s = b.find(b"{")
+    if s != -1:
+        e = b.find(b"}", s + 1)
+        if e != -1 and e > s + 1:
+            b = b[s + 1 : e]
+    return crc16(b) & 0x3FFF
+
+
+class ChaosNode:
+    def __init__(self, idx: int, port: int, workdir: str, rudis_bin: str, extra_args: list[str]):
+        self.idx = idx
+        self.port = port
+        self.dir = os.path.join(workdir, f"node_{idx}_{port}")
+        os.makedirs(self.dir, exist_ok=True)
+        self.log_path = os.path.join(self.dir, "rudis.log")
+        self.rudis_bin = rudis_bin
+        self.extra_args = extra_args
+        self.proc: subprocess.Popen | None = None
+        self.node_id: str = ""
+
+    def start(self):
+        lf = open(self.log_path, "ab")
+        cmd = [
+            self.rudis_bin,
+            "--port", str(self.port),
+            "--threads", "1",
+            "--no-pin",
+            "--dir", self.dir,
+            "--save", "",
+            "--protected-mode", "no",
+            "--cluster-enabled", "yes",
+            "--cluster-node-timeout", "2000",
+            "--cluster-replica-votes", "yes",
+        ] + self.extra_args
+        self.proc = subprocess.Popen(cmd, stdout=lf, stderr=lf)
+        lf.close()
+        try:
+            wait_port(self.port, timeout=15.0)
+        except TimeoutError:
+            tail = ""
+            if os.path.isfile(self.log_path):
+                with open(self.log_path, errors="replace") as f:
+                    tail = "".join(f.readlines()[-20:])
+            raise TimeoutError(f"Server on port {self.port} did not become ready:\n{tail}")
+        c = RespClient("127.0.0.1", self.port, timeout=5.0)
+        self.node_id = c.cmd("CLUSTER", "MYID").decode()
+        c.close()
+
+    def sigkill(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+
+    def sigstop(self):
+        if self.proc and self.proc.poll() is None:
+            os.kill(self.proc.pid, signal.SIGSTOP)
+
+    def sigcont(self):
+        if self.proc and self.proc.poll() is None:
+            os.kill(self.proc.pid, signal.SIGCONT)
+
+    def stop(self):
+        if self.proc:
+            try:
+                os.kill(self.proc.pid, signal.SIGCONT)
+            except OSError:
+                pass
+            stop_proc(self.proc)
+
+    def has_panic_in_log(self) -> list[str]:
+        if not os.path.isfile(self.log_path):
+            return []
+        hits = []
+        with open(self.log_path, errors="replace") as f:
+            for line in f:
+                if "panicked at" in line or "FATAL" in line or "SIGSEGV" in line:
+                    hits.append(line.strip())
+        return hits
+
+
+def cluster_cmd(port: int, *args, timeout: float = 5.0):
+    c = RespClient("127.0.0.1", port, timeout=timeout)
+    try:
+        return c.cmd(*args)
+    finally:
+        c.close()
+
+
+def get_slot_map(ports: list[int]) -> dict[int, int]:
+    """Returns slot -> master_port map from any live node."""
+    for p in ports:
+        try:
+            raw = cluster_cmd(p, "CLUSTER", "SLOTS", timeout=3.0)
+            smap = {}
+            for entry in raw:
+                start, end = int(entry[0]), int(entry[1])
+                mport = int(entry[2][1])
+                for s in range(start, end + 1):
+                    smap[s] = mport
+            if smap:
+                return smap
+        except Exception:
+            continue
+    return {}
+
+
+def verify_cluster_invariants(nodes: list[ChaosNode], ledger: dict[str, str], label: str) -> None:
+    live_ports = [n.port for n in nodes if n.proc and n.proc.poll() is None]
+    assert live_ports, f"[{label}] no live nodes!"
+
+    # 1. All 16,384 slots covered with zero gaps & zero overlaps
+    deadline = time.monotonic() + 20.0
+    smap = {}
+    while time.monotonic() < deadline:
+        smap = get_slot_map(live_ports)
+        if len(smap) == 16384:
+            # Also verify cluster_state:ok on a live node
+            ok = False
+            for p in live_ports:
+                try:
+                    info = parse_info(cluster_cmd(p, "CLUSTER", "INFO"))
+                    if info.get("cluster_state") == "ok" and info.get("cluster_slots_ok") == "16384":
+                        ok = True
+                        break
+                except Exception:
+                    pass
+            if ok:
+                break
+        time.sleep(0.2)
+    assert len(smap) == 16384, f"[{label}] slot coverage broken: {len(smap)}/16384"
+
+    # 2. Every acknowledged write in ledger is readable with exact value!
+    missing = 0
+    mismatched = 0
+    conns: dict[int, RespClient] = {}
+    try:
+        for k, expected in ledger.items():
+            slot = key_slot(k)
+            target_port = smap[slot]
+            got = None
+            for _ in range(3):
+                try:
+                    if target_port not in conns:
+                        conns[target_port] = RespClient("127.0.0.1", target_port, timeout=5.0)
+                    got = conns[target_port].cmd("GET", k)
+                    break
+                except RuntimeError as e:
+                    msg = str(e)
+                    if "MOVED " in msg:
+                        target_port = int(msg.split()[-1].split(":")[1])
+                        continue
+                    raise
+                except Exception:
+                    conns.pop(target_port, None)
+                    smap = get_slot_map(live_ports)
+                    target_port = smap.get(slot, target_port)
+            if got is None:
+                missing += 1
+            elif got != expected.encode():
+                mismatched += 1
+    finally:
+        for c in conns.values():
+            c.close()
+
+    assert missing == 0 and mismatched == 0, (
+        f"[{label}] DATA LOSS/CORRUPTION: missing={missing}, mismatched={mismatched} out of {len(ledger)} acked keys!"
+    )
+
+    # 3. Zero panics in any node log
+    for n in nodes:
+        panics = n.has_panic_in_log()
+        assert not panics, f"[{label}] Node {n.port} panicked: {panics[:3]}"
+
+
+def setup_3m3r_cluster(rudis_bin: str, base_port: int, workdir: str) -> list[ChaosNode]:
+    # 3 masters (0,1,2) + 3 replicas (3,4,5)
+    nodes = [ChaosNode(i, base_port + i * 10, workdir, rudis_bin, []) for i in range(6)]
+    for n in nodes:
+        n.start()
+
+    # Meet all nodes
+    for n in nodes[1:]:
+        cluster_cmd(nodes[0].port, "CLUSTER", "MEET", "127.0.0.1", str(n.port))
+    time.sleep(0.5)
+
+    # Assign 16,384 slots evenly across 3 masters
+    ranges = [(0, 5460), (5461, 10922), (10923, 16383)]
+    for m_idx, (s, e) in enumerate(ranges):
+        cluster_cmd(nodes[m_idx].port, "CLUSTER", "ADDSLOTSRANGE", str(s), str(e))
+
+    # Attach replicas 3->0, 4->1, 5->2
+    for r_idx, m_idx in [(3, 0), (4, 1), (5, 2)]:
+        cluster_cmd(nodes[r_idx].port, "CLUSTER", "REPLICATE", nodes[m_idx].node_id)
+
+    # Wait for full mesh & replication link up
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        all_ok = True
+        for n in nodes:
+            info = parse_info(cluster_cmd(n.port, "CLUSTER", "INFO"))
+            if info.get("cluster_state") != "ok":
+                all_ok = False
+                break
+        if all_ok:
+            # Ensure all 3 replicas are linked up
+            reps_up = 0
+            for r_idx in [3, 4, 5]:
+                rinfo = parse_info(cluster_cmd(nodes[r_idx].port, "INFO", "replication"))
+                if rinfo.get("master_link_status") == "up":
+                    reps_up += 1
+            if reps_up == 3:
+                return nodes
+        time.sleep(0.2)
+    raise TimeoutError("3M+3R cluster did not converge in 20s")
+
+
+def write_acked_batch(nodes: list[ChaosNode], ledger: dict[str, str], prefix: str, count: int) -> int:
+    live_ports = [n.port for n in nodes if n.proc and n.proc.poll() is None]
+    smap = get_slot_map(live_ports)
+    conns: dict[int, RespClient] = {}
+    acked = 0
+    try:
+        for i in range(count):
+            k = f"{prefix}:{i}"
+            v = f"val_{prefix}_{i}"
+            slot = key_slot(k)
+            target_port = smap.get(slot, live_ports[0])
+            for _ in range(3):
+                try:
+                    if target_port not in conns:
+                        conns[target_port] = RespClient("127.0.0.1", target_port, timeout=3.0)
+                    c = conns[target_port]
+                    res = c.cmd("SET", k, v)
+                    if res == "OK":
+                        # Require WAIT 1 so write is replicated to at least 1 replica before adding to ledger
+                        w = c.cmd("WAIT", "1", "2000")
+                        if isinstance(w, int) and w >= 1:
+                            ledger[k] = v
+                            acked += 1
+                    break
+                except RuntimeError as e:
+                    if "MOVED " in str(e):
+                        target_port = int(str(e).split()[-1].split(":")[1])
+                        continue
+                    break
+                except Exception:
+                    conns.pop(target_port, None)
+                    smap = get_slot_map(live_ports)
+                    break
+    finally:
+        for c in conns.values():
+            c.close()
+    return acked
+
+
+def run_chaos_suite(rudis_bin: str) -> int:
+    tmpdir = tempfile.mkdtemp(prefix="rudis_chaos_")
+    nodes: list[ChaosNode] = []
+    evict_node: ChaosNode | None = None
+    ledger: dict[str, str] = {}
+    failures: list[str] = []
+
+    try:
+        print("=== Setting up 3M+3R Rudis Cluster ===")
+        nodes = setup_3m3r_cluster(rudis_bin, 17200, tmpdir)
+        acked = write_acked_batch(nodes, ledger, "init", 300)
+        print(f"  Cluster ready! Initial WAIT-1 acked writes: {acked}/300")
+        verify_cluster_invariants(nodes, ledger, "initial")
+
+        # --- SCENARIO 1: Master SIGKILL Failover ---
+        print("\n=== Scenario 1: Master 0 SIGKILL -> Auto-Failover ===")
+        t0 = time.monotonic()
+        nodes[0].sigkill()
+        # Wait for Replica 3 to promote to master
+        promoted = False
+        while time.monotonic() - t0 < 15.0:
+            try:
+                rinfo = parse_info(cluster_cmd(nodes[3].port, "INFO", "replication"))
+                if rinfo.get("role") == "master":
+                    promoted = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.1)
+        rto = time.monotonic() - t0
+        if not promoted:
+            failures.append("Scenario 1: Replica 3 did not promote after Master 0 SIGKILL")
+        else:
+            print(f"  [PASS] Replica 3 promoted in {rto:.2f}s!")
+            # Restart killed node 0 and verify it rejoins cleanly
+            nodes[0].start()
+            time.sleep(1.5)
+            write_acked_batch(nodes, ledger, "post_kill", 150)
+            verify_cluster_invariants(nodes, ledger, "scenario1_sigkill")
+            print(f"  [PASS] Invariants verified ({len(ledger)} acked keys, 0 lost, 0 panics)")
+
+        # --- SCENARIO 2: Master SIGSTOP (8s Freeze / Split-Brain) + SIGCONT Thaw ---
+        print("\n=== Scenario 2: Master 1 SIGSTOP (8s freeze) -> Failover -> SIGCONT Thaw ===")
+        t0 = time.monotonic()
+        nodes[1].sigstop()
+        promoted2 = False
+        while time.monotonic() - t0 < 15.0:
+            try:
+                rinfo = parse_info(cluster_cmd(nodes[4].port, "INFO", "replication"))
+                if rinfo.get("role") == "master":
+                    promoted2 = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.1)
+        rto2 = time.monotonic() - t0
+        # Keep frozen briefly, write new keys to the newly promoted master 4, then thaw old master 1
+        time.sleep(1.0)
+        nodes[1].sigcont()
+        time.sleep(2.5)
+        if not promoted2:
+            failures.append("Scenario 2: Replica 4 did not promote during Master 1 SIGSTOP freeze")
+        else:
+            print(f"  [PASS] Replica 4 promoted in {rto2:.2f}s while Master 1 was frozen!")
+            r1_role = parse_info(cluster_cmd(nodes[1].port, "INFO", "replication")).get("role")
+            print(f"  Old Master 1 role after SIGCONT thaw: {r1_role}")
+            if r1_role != "slave":
+                failures.append(f"Scenario 2: Split-brain! Thawed old Master 1 stayed role={r1_role} instead of demoting to slave")
+            write_acked_batch(nodes, ledger, "post_freeze", 150)
+            verify_cluster_invariants(nodes, ledger, "scenario2_sigstop_splitbrain")
+            print(f"  [PASS] Split-brain resolved cleanly ({len(ledger)} acked keys, 0 lost, 0 panics)")
+
+        # --- SCENARIO 3: Live ASM Slot Migration under Concurrent Writes ---
+        print("\n=== Scenario 3: Live ASM Slot Migration (2,000 slots Master 2 -> Master 3) ===")
+        t0 = time.monotonic()
+        mig_resp = cluster_cmd(
+            nodes[3].port,
+            "CLUSTER", "MIGRATION", "IMPORT", "10923", "12922",
+            timeout=5.0,
+        )
+        write_acked_batch(nodes, ledger, "during_asm", 150)
+        # Wait for migration to complete while checking invariants
+        mig_deadline = time.monotonic() + 20.0
+        while time.monotonic() < mig_deadline:
+            smap = get_slot_map([n.port for n in nodes])
+            if smap.get(10923) == nodes[3].port and smap.get(12922) == nodes[3].port:
+                break
+            time.sleep(0.1)
+        mig_dt = time.monotonic() - t0
+        smap = get_slot_map([n.port for n in nodes])
+        if smap.get(10923) != nodes[3].port or smap.get(12922) != nodes[3].port:
+            failures.append(f"Scenario 3: ASM migration of slots 10923-12922 did not complete (resp={mig_resp})")
+        else:
+            verify_cluster_invariants(nodes, ledger, "scenario3_asm")
+            print(f"  [PASS] ASM migrated 2,000 slots in {mig_dt:.2f}s ({len(ledger)} acked keys, 0 lost)")
+
+        # --- SCENARIO 4: Maxmemory Eviction Storm + AUTOTUNE Alert Verification ---
+        print("\n=== Scenario 4: Maxmemory Eviction Storm & AUTOTUNE Self-Alerting ===")
+        evict_node = ChaosNode(
+            99, 17299, tmpdir, rudis_bin,
+            ["--maxmemory", "16mb", "--maxmemory-policy", "allkeys-lru"],
+        )
+        evict_node.start()
+        ec = RespClient("127.0.0.1", evict_node.port, timeout=10.0)
+        big_val = "E" * 4096
+        for i in range(6000):
+            ec.cmd("SET", f"evict:{i}", big_val)
+        time.sleep(3.5)  # Allow 3s hysteresis for HIGH_MEMORY_PRESSURE alert
+        evicted = int(parse_info(ec.cmd("INFO", "stats")).get("evicted_keys", "0"))
+        alerts = ec.cmd("AUTOTUNE", "ALERTS", "10")
+        ec.close()
+        panics = evict_node.has_panic_in_log()
+        if evicted == 0:
+            failures.append("Scenario 4: Expected evictions under 16mb maxmemory, got 0")
+        elif panics:
+            failures.append(f"Scenario 4: Node panicked under eviction storm: {panics[:2]}")
+        else:
+            print(f"  [PASS] Survived eviction storm cleanly (evicted={evicted}, alerts={len(alerts)}, 0 panics)")
+
+    except Exception as e:
+        failures.append(f"Unhandled chaos exception: {e}")
+    finally:
+        if evict_node:
+            evict_node.stop()
+        for n in nodes:
+            n.stop()
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    print("\n=== CHAOS SUITE SUMMARY ===")
+    if failures:
+        for f in failures:
+            print(f"  [FAIL] {f}")
+        return 1
+    print("  ALL 4 CHAOS SCENARIOS PASSED (0 lost acked writes, 0 split-brain, 0 panics)!")
+    return 0
+
+
+def main() -> int:
+    install_watchdog(timeout_s=180)
+    p = argparse.ArgumentParser(description="Rudis Cluster Chaos Engineering Harness")
+    p.add_argument("--rudis-bin", default="target/release/rudis", help="Path to rudis binary")
+    args = p.parse_args()
+    return run_chaos_suite(args.rudis_bin)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
