@@ -95,6 +95,8 @@ pub struct MetricSample {
     pub repl_max_ack_lag_secs: u64,
     pub repl_max_obuf_pct: u16,
     pub cpu_max_steal_pct: u16,
+    pub aof_fsync_ms: u64,
+    pub io_psi_permille: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +184,7 @@ struct AutotuneState {
     low_hit_streak: u32,
     slow_replica_streak: u32,
     slow_replica_protect_streak: u32,
+    slow_disk_streak: u32,
     prev_cpu_jiffies: hashbrown::HashMap<usize, (u64, u64)>,
     steal_streak: hashbrown::HashMap<usize, u32>,
     last_migrate_ts: hashbrown::HashMap<usize, u64>,
@@ -214,6 +217,7 @@ impl AutotuneState {
             low_hit_streak: 0,
             slow_replica_streak: 0,
             slow_replica_protect_streak: 0,
+            slow_disk_streak: 0,
             prev_cpu_jiffies: hashbrown::HashMap::new(),
             steal_streak: hashbrown::HashMap::new(),
             last_migrate_ts: hashbrown::HashMap::new(),
@@ -329,6 +333,8 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
     let occupied_cpus: Vec<usize> = shard_pins.iter().map(|p| p.current_cpu).collect();
     let spare_cpus = crate::autoconfig::allowed_spare_cpus(&occupied_cpus);
     let raw_cpu_stat = read_proc_stat_cpu_steal();
+    let aof_fsync_ms = crate::aof::take_max_aof_fsync_ms();
+    let io_psi_permille = read_io_psi_avg10_permille();
 
     let mem_pressure_permille = used_memory_bytes
         .saturating_mul(1000)
@@ -386,6 +392,8 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
         repl_max_ack_lag_secs: repl_health.max_ack_lag_secs,
         repl_max_obuf_pct: repl_health.max_obuf_pct,
         cpu_max_steal_pct,
+        aof_fsync_ms,
+        io_psi_permille,
     };
 
     let disconnect_slow_id = ingest_and_evaluate(
@@ -495,6 +503,18 @@ fn ingest_and_evaluate(
                 .minute_accum
                 .iter()
                 .map(|s| s.cpu_max_steal_pct)
+                .max()
+                .unwrap_or(0),
+            aof_fsync_ms: st
+                .minute_accum
+                .iter()
+                .map(|s| s.aof_fsync_ms)
+                .max()
+                .unwrap_or(0),
+            io_psi_permille: st
+                .minute_accum
+                .iter()
+                .map(|s| s.io_psi_permille)
                 .max()
                 .unwrap_or(0),
         };
@@ -680,6 +700,44 @@ fn ingest_and_evaluate(
     } else {
         st.slow_replica_streak = 0;
         st.slow_replica_protect_streak = 0;
+    }
+
+    // 6c. Slow disk / AOF fsync jitter detection (3s hysteresis) + automatic
+    //     no-appendfsync-on-rewrite protection to shield foreground latency.
+    if sample.aof_fsync_ms >= 100 || sample.io_psi_permille >= 200 {
+        st.slow_disk_streak += 1;
+        if st.slow_disk_streak >= 3 {
+            st.push_alert(
+                sample.ts_unix,
+                AlertSeverity::Warn,
+                "SLOW_DISK_IO",
+                format!(
+                    "Sustained slow disk I/O (aof_fsync={}ms, io_psi={:.1}%)",
+                    sample.aof_fsync_ms,
+                    sample.io_psi_permille as f64 / 10.0
+                ),
+            );
+            if !crate::aof::no_appendfsync_on_rewrite() {
+                let reason = format!(
+                    "Sustained slow disk I/O (aof_fsync={}ms, io_psi={:.1}%); enabling no-appendfsync-on-rewrite to protect foreground latency",
+                    sample.aof_fsync_ms,
+                    sample.io_psi_permille as f64 / 10.0
+                );
+                if st.record_action(
+                    sample.ts_unix,
+                    true,
+                    "no-appendfsync-on-rewrite",
+                    "no".to_string(),
+                    "yes".to_string(),
+                    reason.clone(),
+                ) {
+                    crate::log_warning!("AUTOTUNE SLOW-DISK: {}", reason);
+                    crate::aof::set_no_appendfsync_on_rewrite(true);
+                }
+            }
+        }
+    } else {
+        st.slow_disk_streak = 0;
     }
 
     // 7. Closed-loop auto-tuning rules (suggest / auto modes)
@@ -873,6 +931,39 @@ fn read_proc_stat_cpu_steal() -> Vec<(usize, u64, u64)> {
     }
 }
 
+/// Parses Linux `/proc/pressure/io` `some avg10=X.XX` into permille (0..=1000).
+fn parse_io_psi_avg10_permille(contents: &str) -> u16 {
+    for line in contents.lines() {
+        if !line.starts_with("some ") {
+            continue;
+        }
+        for tok in line.split_whitespace() {
+            if let Some(val) = tok.strip_prefix("avg10=")
+                && let Ok(pct) = val.parse::<f64>()
+                && pct.is_finite()
+                && pct >= 0.0
+            {
+                return (pct * 10.0).round().min(1000.0) as u16;
+            }
+        }
+    }
+    0
+}
+
+fn read_io_psi_avg10_permille() -> u16 {
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string("/proc/pressure/io") {
+            Ok(s) => parse_io_psi_avg10_permille(&s),
+            Err(_) => 0,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
 /// Computes per-CPU `steal%` (0..=100) from the delta since the previous 1s sample.
 fn compute_per_cpu_steal_pct(
     prev: &mut hashbrown::HashMap<usize, (u64, u64)>,
@@ -996,7 +1087,13 @@ pub fn prometheus_metrics_snapshot() -> String {
          rudis_autotune_repl_max_obuf_pct {}\n\
          # HELP rudis_autotune_cpu_max_steal_pct Maximum hypervisor CPU steal percent across shard cores\n\
          # TYPE rudis_autotune_cpu_max_steal_pct gauge\n\
-         rudis_autotune_cpu_max_steal_pct {}\n",
+         rudis_autotune_cpu_max_steal_pct {}\n\
+         # HELP rudis_autotune_aof_fsync_ms Peak AOF fsync latency in milliseconds over the last second\n\
+         # TYPE rudis_autotune_aof_fsync_ms gauge\n\
+         rudis_autotune_aof_fsync_ms {}\n\
+         # HELP rudis_autotune_io_psi_ratio Linux IO pressure stall (some avg10) ratio\n\
+         # TYPE rudis_autotune_io_psi_ratio gauge\n\
+         rudis_autotune_io_psi_ratio {:.4}\n",
         mode_val,
         st.alerts.len(),
         st.actions.len(),
@@ -1005,6 +1102,8 @@ pub fn prometheus_metrics_snapshot() -> String {
         latest.repl_max_ack_lag_secs,
         latest.repl_max_obuf_pct,
         latest.cpu_max_steal_pct,
+        latest.aof_fsync_ms,
+        latest.io_psi_permille as f64 / 1000.0,
     )
 }
 
@@ -1633,6 +1732,8 @@ mod tests {
                 repl_max_ack_lag_secs: 0,
                 repl_max_obuf_pct: 0,
                 cpu_max_steal_pct: 0,
+                aof_fsync_ms: 0,
+                io_psi_permille: 0,
             };
             ingest_and_evaluate(
                 &mut st,
@@ -1825,5 +1926,60 @@ intr 12345
             let mig2 = evaluate_cpu_steal(&mut st, 10_010 + i, &pins, &[5, 6], &steal);
             assert_eq!(mig2, None, "must respect 60s anti-ping-pong cooldown");
         }
+    }
+
+    #[test]
+    fn test_parse_io_psi_avg10_permille() {
+        let psi = "\
+some avg10=23.45 avg60=10.00 avg300=5.00 total=123456
+full avg10=12.34 avg60=5.00 avg300=2.00 total=65432
+";
+        assert_eq!(parse_io_psi_avg10_permille(psi), 235);
+        assert_eq!(parse_io_psi_avg10_permille(""), 0);
+    }
+
+    #[test]
+    fn test_slow_disk_io_alert_and_auto_degradation() {
+        struct ResetFlag;
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                crate::aof::set_no_appendfsync_on_rewrite(false);
+            }
+        }
+        let _guard = ResetFlag;
+        crate::aof::set_no_appendfsync_on_rewrite(false);
+
+        let mut st = AutotuneState::new();
+        let empty_repl = crate::replication::ReplicaHealthSnapshot::default();
+        for i in 0..3u64 {
+            let s = MetricSample {
+                ts_unix: 20_000 + i,
+                aof_fsync_ms: 150,
+                io_psi_permille: 250,
+                ..Default::default()
+            };
+            ingest_and_evaluate(
+                &mut st,
+                s,
+                &empty_repl,
+                AutotuneMode::Observe,
+                6379,
+                4,
+                false,
+            );
+        }
+        assert!(
+            st.alerts.iter().any(|a| a.code == "SLOW_DISK_IO"),
+            "expected SLOW_DISK_IO alert after 3s"
+        );
+        assert!(
+            crate::aof::no_appendfsync_on_rewrite(),
+            "expected no-appendfsync-on-rewrite auto-enabled under sustained slow disk"
+        );
+        assert!(
+            st.actions
+                .iter()
+                .any(|a| a.parameter == "no-appendfsync-on-rewrite" && a.applied)
+        );
     }
 }

@@ -5,6 +5,28 @@ use std::sync::atomic::Ordering;
 use crate::resp::Command;
 use crate::shard::ShardDb;
 
+static MAX_AOF_FSYNC_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NO_APPENDFSYNC_ON_REWRITE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn record_aof_fsync_us(us: u64) {
+    MAX_AOF_FSYNC_US.fetch_max(us, Ordering::Relaxed);
+}
+
+/// Returns the peak AOF `fsync` duration (in ms) observed since the last call
+/// and resets the accumulator for the next 1s AUTOTUNE window.
+pub fn take_max_aof_fsync_ms() -> u64 {
+    MAX_AOF_FSYNC_US.swap(0, Ordering::Relaxed) / 1000
+}
+
+pub fn no_appendfsync_on_rewrite() -> bool {
+    NO_APPENDFSYNC_ON_REWRITE.load(Ordering::Relaxed)
+}
+
+pub fn set_no_appendfsync_on_rewrite(enabled: bool) {
+    NO_APPENDFSYNC_ON_REWRITE.store(enabled, Ordering::Relaxed);
+}
+
 /// Absolute unix-ms deadline `d` from now. Expiries are written to the AOF as
 /// absolute times (like Redis' PEXPIREAT/PXAT propagation) so that downtime
 /// between write and replay does not extend a key's lifetime.
@@ -550,7 +572,9 @@ impl AofWriter {
         }
         let file = aof.borrow().get_file();
         if let Some(file) = &file {
+            let t0 = std::time::Instant::now();
             file.sync_data().await?;
+            record_aof_fsync_us(t0.elapsed().as_micros() as u64);
         }
         let swapped = {
             let w = aof.borrow();
@@ -663,7 +687,9 @@ impl AofWriter {
     pub async fn sync(&mut self) -> std::io::Result<()> {
         self.flush().await?;
         if let Some(file) = &self.file {
+            let t0 = std::time::Instant::now();
             file.sync_data().await?;
+            record_aof_fsync_us(t0.elapsed().as_micros() as u64);
         }
         Ok(())
     }

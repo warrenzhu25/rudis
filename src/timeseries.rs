@@ -204,7 +204,7 @@ pub fn record_self_metrics(ts_ms: u64, sample: &crate::autotune::MetricSample) {
     };
 
     let mut st = store().write();
-    let entries: [(&str, &str, f64); 13] = [
+    let entries: [(&str, &str, f64); 15] = [
         (
             "rudis:metrics:ops_per_sec",
             "ops_per_sec",
@@ -269,6 +269,16 @@ pub fn record_self_metrics(ts_ms: u64, sample: &crate::autotune::MetricSample) {
             "rudis:metrics:cpu_max_steal_pct",
             "cpu_max_steal_pct",
             sample.cpu_max_steal_pct as f64,
+        ),
+        (
+            "rudis:metrics:aof_fsync_ms",
+            "aof_fsync_ms",
+            sample.aof_fsync_ms as f64,
+        ),
+        (
+            "rudis:metrics:io_psi_pct",
+            "io_psi_pct",
+            sample.io_psi_permille as f64 / 10.0,
         ),
     ];
 
@@ -830,6 +840,8 @@ mod tests {
             repl_max_ack_lag_secs: 0,
             repl_max_obuf_pct: 0,
             cpu_max_steal_pct: 0,
+            aof_fsync_ms: 0,
+            io_psi_permille: 0,
         };
         record_self_metrics(sample.ts_unix * 1000, &sample);
 

@@ -435,6 +435,9 @@ pub fn apply_config_value(
         "rdb-skip-unsupported-modules" => {
             crate::redis_rdb::set_rdb_skip_unsupported_modules(parse_config_bool(name, val_str)?);
         }
+        "no-appendfsync-on-rewrite" => {
+            crate::aof::set_no_appendfsync_on_rewrite(parse_config_bool(name, val_str)?);
+        }
         "autotune-mode" => {
             let mode = crate::autotune::AutotuneMode::parse(val_str).ok_or_else(|| {
                 format!(
@@ -695,6 +698,10 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
     (
         "rdb-skip-unsupported-modules",
         get_with!(|_r| yes_no(crate::redis_rdb::rdb_skip_unsupported_modules())),
+    ),
+    (
+        "no-appendfsync-on-rewrite",
+        get_with!(|_r| yes_no(crate::aof::no_appendfsync_on_rewrite())),
     ),
     (
         "cluster-require-full-coverage",
@@ -1537,7 +1544,6 @@ static REDIS_ONLY_CONFIGS: &[&str] = &[
     "max-new-connections-per-cycle",
     "max-new-tls-connections-per-cycle",
     "maxmemory-eviction-tenacity",
-    "no-appendfsync-on-rewrite",
     "pidfile",
     "prefetch-batch-max-size",
     "proc-title-template",
