@@ -8615,3 +8615,120 @@ fn test_rudis_parallel_dfly_flow_replication_e2e() {
     assert_eq!(resp_cmd(&mut r, &["REPLICAOF", "NO", "ONE"]), "+OK\r\n");
     assert_eq!(resp_cmd(&mut r, &["SET", "after_promote", "ok"]), "+OK\r\n");
 }
+
+/// Dragonfly #7913 regression test: in a cascading replication chain
+/// `M1 -> R1 -> R2`, when intermediate replica `R1` switches to an independent
+/// master `M2` holding a different dataset, `R1`'s full sync must force
+/// downstream replica `R2` to resync cleanly with zero stale keys from `M1`.
+#[test]
+fn test_cascading_replication_upstream_switch_e2e() {
+    let m1_port = 26681u16;
+    let r1_port = 26682u16;
+    let r2_port = 26683u16;
+    let m2_port = 26684u16;
+
+    let m1s = m1_port.to_string();
+    let r1s = r1_port.to_string();
+    let r2s = r2_port.to_string();
+    let m2s = m2_port.to_string();
+
+    let _m1 = ServerGuard(spawn_rudis_listening(
+        &["--port", &m1s, "--threads", "2", "--no-pin", "--save", ""],
+        m1_port,
+    ));
+    let _r1 = ServerGuard(spawn_rudis_listening(
+        &["--port", &r1s, "--threads", "2", "--no-pin", "--save", ""],
+        r1_port,
+    ));
+    let _r2 = ServerGuard(spawn_rudis_listening(
+        &["--port", &r2s, "--threads", "2", "--no-pin", "--save", ""],
+        r2_port,
+    ));
+    let _m2 = ServerGuard(spawn_rudis_listening(
+        &["--port", &m2s, "--threads", "2", "--no-pin", "--save", ""],
+        m2_port,
+    ));
+
+    let mut m1 = TcpStream::connect(("127.0.0.1", m1_port)).unwrap();
+    m1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut r1 = TcpStream::connect(("127.0.0.1", r1_port)).unwrap();
+    r1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut r2 = TcpStream::connect(("127.0.0.1", r2_port)).unwrap();
+    r2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut m2 = TcpStream::connect(("127.0.0.1", m2_port)).unwrap();
+    m2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    // Populate distinct datasets on M1 and M2.
+    for i in 0..30 {
+        assert_eq!(
+            resp_cmd(&mut m1, &["SET", &format!("shared:{i}"), "from_m1"]),
+            "+OK\r\n"
+        );
+        assert_eq!(
+            resp_cmd(&mut m1, &["SET", &format!("m1_only:{i}"), "stale"]),
+            "+OK\r\n"
+        );
+        assert_eq!(
+            resp_cmd(&mut m2, &["SET", &format!("shared:{i}"), "from_m2"]),
+            "+OK\r\n"
+        );
+        assert_eq!(
+            resp_cmd(&mut m2, &["SET", &format!("m2_only:{i}"), "fresh"]),
+            "+OK\r\n"
+        );
+    }
+
+    // Build cascading chain: M1 -> R1 -> R2.
+    assert_eq!(
+        resp_cmd(&mut r1, &["REPLICAOF", "127.0.0.1", &m1s]),
+        "+OK\r\n"
+    );
+    wait_for_master_link(&mut r1);
+    assert_eq!(
+        resp_cmd(&mut r2, &["REPLICAOF", "127.0.0.1", &r1s]),
+        "+OK\r\n"
+    );
+    wait_for_master_link(&mut r2);
+
+    assert_eq!(resp_cmd(&mut r2, &["GET", "shared:0"]), "$7\r\nfrom_m1\r\n");
+    assert_eq!(resp_cmd(&mut r2, &["GET", "m1_only:0"]), "$5\r\nstale\r\n");
+
+    // Switch intermediate replica R1 to independent master M2.
+    assert_eq!(
+        resp_cmd(&mut r1, &["REPLICAOF", "127.0.0.1", &m2s]),
+        "+OK\r\n"
+    );
+    wait_for_master_link(&mut r1);
+
+    // Wait for downstream R2 to be forced into full resync and converge to M2's dataset.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let shared = resp_cmd(&mut r2, &["GET", "shared:0"]);
+        let stale = resp_cmd(&mut r2, &["GET", "m1_only:0"]);
+        let fresh = resp_cmd(&mut r2, &["GET", "m2_only:0"]);
+        if shared == "$7\r\nfrom_m2\r\n" && stale == "$-1\r\n" && fresh == "$5\r\nfresh\r\n" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "downstream R2 failed to converge after R1 switched to M2: shared={shared:?}, stale={stale:?}, fresh={fresh:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Verify all 30 keys on R2 match M2 with zero stale M1 keys remaining.
+    for i in 0..30 {
+        assert_eq!(
+            resp_cmd(&mut r2, &["GET", &format!("shared:{i}")]),
+            "$7\r\nfrom_m2\r\n"
+        );
+        assert_eq!(
+            resp_cmd(&mut r2, &["GET", &format!("m1_only:{i}")]),
+            "$-1\r\n"
+        );
+        assert_eq!(
+            resp_cmd(&mut r2, &["GET", &format!("m2_only:{i}")]),
+            "$5\r\nfresh\r\n"
+        );
+    }
+}

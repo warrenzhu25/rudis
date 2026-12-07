@@ -1396,6 +1396,7 @@ fn decode_stream(t: u8, r: &mut Reader<'_>) -> RdbResult<RudisStream> {
             }
         }
         let mut consumers: hashbrown::HashMap<Bytes, StreamConsumer> = Default::default();
+        let mut claimed: hashbrown::HashSet<StreamId> = Default::default();
         for _ in 0..r.length()? {
             let cname = r.bytes()?;
             let seen_time_ms = r.ms_time()? as u64;
@@ -1413,11 +1414,13 @@ fn decode_stream(t: u8, r: &mut Reader<'_>) -> RdbResult<RudisStream> {
                 let pe = pel
                     .get_mut(&id)
                     .ok_or_else(|| RdbError::new("consumer PEL entry not in the group PEL"))?;
-                if !pe.consumer.is_empty() && pe.consumer != cname {
+                if cpel.insert(id, pe.delivery_time_ms).is_some() {
+                    return corrupt("duplicate stream consumer PEL entry");
+                }
+                if !claimed.insert(id) || (!pe.consumer.is_empty() && pe.consumer != cname) {
                     return corrupt("stream PEL entry owned by two consumers");
                 }
                 pe.consumer = cname.clone();
-                cpel.insert(id, pe.delivery_time_ms);
             }
             let consumer = StreamConsumer {
                 name: cname.clone(),
@@ -3892,5 +3895,152 @@ mod tests {
         let mut empty_set = vec![TYPE_SET];
         write_len(&mut empty_set, 0);
         assert!(decode_dump_body(&empty_set, 0).is_err());
+    }
+
+    /// Valkey #4073: a corrupt stream RDB payload where two consumers claim
+    /// the same pending entry (shared NACK) or one consumer lists the same
+    /// message ID twice in its PEL must be rejected as corrupt.
+    #[test]
+    fn corrupt_stream_shared_and_duplicate_pel_rejected() {
+        let mut s = RudisStream::new();
+        let id1 = StreamId::new(1, 1);
+        let id2 = StreamId::new(2, 1);
+        s.entries.insert(
+            id1,
+            vec![(Bytes::from_static(b"f"), Bytes::from_static(b"v1"))],
+        );
+        s.entries.insert(
+            id2,
+            vec![(Bytes::from_static(b"f"), Bytes::from_static(b"v2"))],
+        );
+        s.last_id = id2;
+        s.entries_added = 2;
+        let mut g = StreamGroup {
+            name: Bytes::from_static(b"grp"),
+            last_delivered_id: id2,
+            entries_read: Some(2),
+            consumers: Default::default(),
+            pel: BTreeMap::new(),
+            next_nack_seq: 0,
+        };
+        let mut c1 = StreamConsumer {
+            name: Bytes::from_static(b"consumer1"),
+            seen_time_ms: 1000,
+            active_time_ms: Some(1000),
+            pel: BTreeMap::new(),
+        };
+        let mut c2 = StreamConsumer {
+            name: Bytes::from_static(b"consumer2"),
+            seen_time_ms: 1000,
+            active_time_ms: Some(1000),
+            pel: BTreeMap::new(),
+        };
+        g.pel.insert(
+            id1,
+            StreamPelEntry {
+                consumer: c1.name.clone(),
+                delivery_time_ms: 1000,
+                delivery_count: 1,
+                nack_seq: 0,
+            },
+        );
+        g.pel.insert(
+            id2,
+            StreamPelEntry {
+                consumer: c2.name.clone(),
+                delivery_time_ms: 1000,
+                delivery_count: 1,
+                nack_seq: 0,
+            },
+        );
+        c1.pel.insert(id1, 1000);
+        c2.pel.insert(id2, 1000);
+        g.consumers.insert(c1.name.clone(), c1);
+        g.consumers.insert(c2.name.clone(), c2);
+        s.groups.insert(g.name.clone(), g);
+        s.rebuild_nodes();
+
+        let dump = dump_value(&RudisValue::Stream(Box::new(s))).unwrap();
+        let body = dump[..dump.len() - 10].to_vec();
+        assert!(decode_dump_body(&body, 0).is_ok());
+
+        // Case 1: Shared NACK across two consumers — replace consumer2's PEL ID (2-1)
+        // with consumer1's ID (1-1).
+        let mut id_2_1 = [0u8; 16];
+        id_2_1[..8].copy_from_slice(&2u64.to_be_bytes());
+        id_2_1[8..].copy_from_slice(&1u64.to_be_bytes());
+        let mut id_1_1 = [0u8; 16];
+        id_1_1[..8].copy_from_slice(&1u64.to_be_bytes());
+        id_1_1[8..].copy_from_slice(&1u64.to_be_bytes());
+
+        let last_pos = body
+            .windows(16)
+            .rposition(|w| w == id_2_1)
+            .expect("consumer2 PEL ID 2-1 present in dump body");
+        let mut shared_nack = body.clone();
+        shared_nack[last_pos..last_pos + 16].copy_from_slice(&id_1_1);
+        let err = decode_dump_body(&shared_nack, 0)
+            .expect_err("shared NACK across two consumers must be rejected");
+        assert!(
+            err.to_string().contains("owned by two consumers"),
+            "unexpected error: {err}"
+        );
+
+        // Case 2: Duplicate PEL entry within the same consumer.
+        let mut s2 = RudisStream::new();
+        s2.entries.insert(
+            id1,
+            vec![(Bytes::from_static(b"f"), Bytes::from_static(b"v1"))],
+        );
+        s2.entries.insert(
+            id2,
+            vec![(Bytes::from_static(b"f"), Bytes::from_static(b"v2"))],
+        );
+        s2.last_id = id2;
+        s2.entries_added = 2;
+        let mut g2 = StreamGroup {
+            name: Bytes::from_static(b"grp"),
+            last_delivered_id: id2,
+            entries_read: Some(2),
+            consumers: Default::default(),
+            pel: BTreeMap::new(),
+            next_nack_seq: 0,
+        };
+        let mut sole = StreamConsumer {
+            name: Bytes::from_static(b"sole"),
+            seen_time_ms: 1000,
+            active_time_ms: Some(1000),
+            pel: BTreeMap::new(),
+        };
+        for id in [id1, id2] {
+            g2.pel.insert(
+                id,
+                StreamPelEntry {
+                    consumer: sole.name.clone(),
+                    delivery_time_ms: 1000,
+                    delivery_count: 1,
+                    nack_seq: 0,
+                },
+            );
+            sole.pel.insert(id, 1000);
+        }
+        g2.consumers.insert(sole.name.clone(), sole);
+        s2.groups.insert(g2.name.clone(), g2);
+        s2.rebuild_nodes();
+
+        let dump2 = dump_value(&RudisValue::Stream(Box::new(s2))).unwrap();
+        let mut dup_pel = dump2[..dump2.len() - 10].to_vec();
+        let last_pos2 = dup_pel
+            .windows(16)
+            .rposition(|w| w == id_2_1)
+            .expect("consumer PEL ID 2-1 present");
+        dup_pel[last_pos2..last_pos2 + 16].copy_from_slice(&id_1_1);
+        let err2 = decode_dump_body(&dup_pel, 0)
+            .expect_err("duplicate consumer PEL entry must be rejected");
+        assert!(
+            err2.to_string()
+                .contains("duplicate stream consumer PEL entry"),
+            "unexpected error: {err2}"
+        );
     }
 }

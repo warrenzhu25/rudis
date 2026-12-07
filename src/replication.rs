@@ -5972,6 +5972,11 @@ async fn run_parallel_dfly_flows(
         }
 
         let ok = load_err.is_none();
+        if ok {
+            // Disconnect any downstream sub-replicas and clear stale backlog
+            // before replacing our dataset with the new upstream full sync.
+            hub.attach_to_new_master();
+        }
         for (_, commit_tx, _) in &jobs {
             let _ = commit_tx.send(ok);
         }
@@ -5998,6 +6003,7 @@ async fn run_parallel_dfly_flows(
             return is_sync_cancelled(&cancel_rx);
         }
 
+        hub.finish_full_resync(&master_replid, 0);
         crate::server::set_rdb_last_load_keys_loaded(router.base_port, total_keys);
         hub.last_master_io_secs
             .store(unix_secs(), Ordering::Relaxed);
@@ -6196,6 +6202,7 @@ async fn run_parallel_dfly_flows(
         return is_sync_cancelled(&cancel_rx);
     }
 
+    hub.attach_to_new_master();
     if let Err(e) = router
         .finish_stream_rdb_load(stream_session, true, &[])
         .await
@@ -6204,6 +6211,7 @@ async fn run_parallel_dfly_flows(
         return is_sync_cancelled(&cancel_rx);
     }
 
+    hub.finish_full_resync(&master_replid, 0);
     hub.last_master_io_secs
         .store(unix_secs(), Ordering::Relaxed);
     if let ReplicationRole::Slave {
