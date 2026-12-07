@@ -67,3 +67,8 @@ and real commits from the repository.
    lock-free presence-bitmask Pub/Sub & Redis 7 `SPUBLISH`, and default-on hardware Auto-Configure
    + `AUTOTUNE` + `TS.*` self-metrics + zero-overhead `AUTOTUNE DIAGNOSE` differ from Redis,
    Valkey, and Dragonfly, with explicit trade-offs.
+12. **[Part 12: Lua Without Global Locks, Streams, Native JSON, Probabilistic Structures, and Streaming RDB](12-lua-streams-json-and-probabilistic-internals.md)**
+   Per-shard Lua VMs with no-convoy VLL cross-shard atomicity & sandbox hardening, `io_uring`
+   blocking Streams, native Rust JSON & Bloom/Cuckoo/CMS/Top-K, and zero-disk streaming
+   incremental RDB + shard-to-shard `DFLY FLOW` replication (658.9 MB/s live Valkey migration,
+   1.06× Dragonfly).

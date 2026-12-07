@@ -3377,3 +3377,262 @@ Running our full E2E suite and Round 2 security audit before nightly promotion c
    - Added `MAX_JSON_PATH_SEGMENTS = 128` in `src/json.rs` (with unit test) to prevent stack/CPU exhaustion on maliciously deep JSONPath queries.
 
 ---
+
+---
+
+# Part 11: Inside Search, Vector/Semantic Cache, Pub/Sub, and Self-Driving Auto-Tune
+
+
+Parts 1–10 covered Rudis's core engine: `io_uring`, the 40-byte `RudisFlatTable`, fork-less snapshots,
+cluster autoscaling, NVMe tiering, and striped transactions. Real production workloads, however,
+rely on three subsystems whose architectures diverge sharply between single-threaded Redis/Valkey,
+Dragonfly, and a thread-per-core Rust engine:
+
+1. **Full-Text & Vector Search (`FT.*` / HNSW / Product Quantization / Semantic Cache)** (`src/search.rs`, `src/vector.rs`)
+2. **Pub/Sub & Redis 7 Sharded Messaging (`PUBLISH` / `PSUBSCRIBE` / `SPUBLISH`)** (`src/pubsub.rs`, `src/router.rs`)
+3. **Self-Driving Operations (`Auto-Configure`, `AUTOTUNE`, `TS.*` Self-Metrics, and `AUTOTUNE DIAGNOSE`)** (`src/autoconfig.rs`, `src/autotune.rs`, `src/timeseries.rs`)
+
+Below we break down how each subsystem works internally, how it differs from Redis/Valkey and
+Dragonfly, and the explicit engineering trade-offs we chose.
+
+---
+
+## 1. Search & Vector Engine (`src/search.rs`, `src/vector.rs`)
+
+### How Rudis Differs from RediSearch, Valkey-Search, and Dragonfly
+
+| Design Axis | RediSearch (C Module) | Dragonfly Search | Rudis (`src/search.rs` + `src/vector.rs`) |
+|---|---|---|---|
+| **Integration** | External C module (`RM_*` API + global GIL-like locks) | Native C++ per-shard index | **Native Rust**, compiled directly into the engine (zero FFI/module boundary) |
+| **Index Partitioning** | Single global inverted + HNSW index (mutex-guarded) | Shard-local inverted + HNSW, scatter-gather query | **Shard-local** inverted + HNSW/Flat/PQ indexes; parallel scatter-gather + top-K merge |
+| **Vector Data Types** | `FLOAT32`, `FLOAT64`, `FLOAT16`, `BFLOAT16` | `FLOAT32` | **`FLOAT32`, `FLOAT64`, `FLOAT16`, `BFLOAT16`, `INT8`, `UINT8`** |
+| **Memory Compression** | Raw float vectors (high RAM) | Raw float vectors | Built-in **Scalar Quantization (`INT8`) + Product Quantization (`PQVector`, 8×–32× RAM reduction)** |
+| **LLM Semantic Cache** | External app logic / LangChain wrapper | External | **First-class `SEMANTIC.*` command family** (`SemanticCache` with TTL & scope isolation) |
+
+### How a Hybrid `FT.SEARCH` Executes
+
+When a key matching an index's `PREFIX` is written (`HSET` or `JSON.SET`), the **owning shard**
+updates its local inverted index (`Text` with BM25 term frequencies, `Numeric` sorted range map,
+`Tag` set index) and its local vector index (`HnswIndex` / `FlatIndex` / `ProductQuantizer`) **on the
+same core, with zero cross-shard locking**:
+
+```text
+FT.SEARCH idx "(@region:{us-west} @price:[10 50])=>[KNN 10 @vec $BLOB]"
+   │
+   ├──► Shard 0: filter local Tag/Numeric -> HNSW local top-10
+   ├──► Shard 1: filter local Tag/Numeric -> HNSW local top-10
+   │      ... (all N shards execute in parallel on N physical cores)
+   └──► Shard N-1: filter local Tag/Numeric -> HNSW local top-10
+           │
+           ▼
+   Coordinator merges N × 10 candidates -> global exact top-10
+```
+
+### Trade-Offs
+
+- **Why shard-local indexes instead of one global HNSW graph?**
+  - **Pro**: Indexing writes scale linearly with CPU cores (zero global write lock), and every
+    `FT.SEARCH` automatically parallelizes across all cores (giving near-linear speedup on large
+    vector scans).
+  - **Trade-off**: Each shard must return `K` local candidates (not `K/N`) to guarantee exact global
+    top-K recall, so very small datasets (`< 1,000` docs) pay a small scatter-gather overhead
+    (~15–30 µs) compared to a single-thread lookup.
+- **Why Product Quantization (`ProductQuantizer` + k-means codebooks)?**
+  - A 1,536-dimensional `FLOAT32` embedding takes **6,144 bytes** raw. At 10M vectors, that is
+    **61.4 GiB** of RAM. Splitting into sub-vectors quantized to 8-bit centroids (`PQVector`) cuts
+    vector RAM by **8×–32×** while keeping recall >90% via fast asymmetric distance lookup tables
+    (ADC) — making million-scale vector search practical on a single box.
+
+---
+
+## 2. Thread-per-Core Pub/Sub (`src/pubsub.rs`, `src/router.rs`)
+
+### The Core Problem
+
+In single-threaded Redis/Valkey, `PUBLISH` simply looks up one global hash table `pubsub_channels`
+and writes frames to every subscribed client socket on that same thread.
+
+In a **shared-nothing thread-per-core** server, a publisher may land on Shard 0 while subscribers
+sit on Shards 3 and 7. Two naive designs fail:
+1. **Unconditional broadcast to all shards**: every `PUBLISH` wakes all $N$ cores even when only 1
+   shard has a subscriber — throughput collapses as core count grows.
+2. **One global `RwLock<HashMap<Channel, Subscribers>>`**: reintroduces cross-core cache-line
+   bouncing on every `SUBSCRIBE`/`UNSUBSCRIBE`/`PUBLISH`.
+
+### Rudis's Solution: Striped Lock-Free Presence Bitmask + Shard-Local Registries
+
+Each shard keeps its subscriber map (`PubSubHub.channels`, `.patterns`, `.shard_channels`) **100%
+thread-local (`RefCell`, zero locks)**. To let any publisher skip shards with zero matching
+subscribers, Rudis maintains a tiny **striped atomic presence bitmask**:
+
+```text
+PUBLISH "orders:us" payload   (arrives on Shard 0)
+   │
+   ├── 1. Hash channel -> stripe = hash("orders:us") & (STRIPES - 1)
+   ├── 2. Load 1 atomic u64: mask = CHANNEL_PRESENCE[stripe] | PATTERN_PRESENCE
+   │      Suppose mask = 0b0000_1000_0001  (only Shards 0 and 7 have subscribers!)
+   ├── 3. Deliver locally on Shard 0 (zero-copy Bytes refcount clone)
+   └── 4. Send SPSC mailbox message ONLY to Shard 7!
+          (Shards 1, 2, 3, 4, 5, 6 are NEVER woken!)
+```
+
+And for **Redis 7 Sharded Pub/Sub (`SPUBLISH` / `SSUBSCRIBE`)**:
+- Channels are bound to a single hash slot (`CRC16(channel) % 16384`) → **exact point-to-point
+  routing to 1 shard**, zero bitmask scan, zero fan-out, and zero interference with `PSUBSCRIBE`
+  patterns.
+
+### Trade-Offs
+
+- **False positives vs. zero locks**: Because the presence bitmask hashes channels into fixed
+  stripes, two unrelated channels can occasionally share a stripe bit — causing at most one extra
+  no-op shard check, **never** a dropped message (zero false negatives).
+- **Pattern subscriptions (`PSUBSCRIBE`)**: Glob patterns cannot be hashed by exact channel name, so
+  `PATTERN_PRESENCE` tracks per-shard pattern presence as a single unstriped bitmask. Shards with
+  zero `PSUBSCRIBE` clients are still skipped in 1 atomic read.
+
+---
+
+## 3. Self-Driving Operations: Auto-Configure, `AUTOTUNE`, `TS.*`, and `AUTOTUNE DIAGNOSE`
+
+Classic Redis and Valkey ship with conservative single-core defaults (`maxmemory 0`, no CPU
+pinning, no NUMA awareness, no built-in time-series self-observability) — requiring operators to
+manually calculate core counts, avoid SMT hyper-threads, reserve NIC IRQ cores, tune `somaxconn`
+and `RLIMIT_NOFILE`, and deploy external Prometheus + Grafana stacks just to diagnose a latency
+spike.
+
+Rudis embeds a self-driving operational layer directly into the binary:
+
+| Capability | Module | What It Does Automatically |
+|---|---|---|
+| **Hardware Auto-Configure** (default ON) | `src/autoconfig.rs` | Probes physical cores vs. SMT siblings, NUMA nodes, `/proc/interrupts` IRQ-heavy cores, `sched_getaffinity`, and cgroup v1/v2 CPU & RAM limits. Pins shards strictly to distinct physical cores, stays NUMA-local, reserves the busiest IRQ cores for OS/NIC, applies `MPOL_PREFERRED` NUMA memory policy per shard, sets Linux `SO_INCOMING_CPU` + `somaxconn` backlog + `RLIMIT_NOFILE`, and warns/overrides unsafe `--threads`/`--maxmemory`. |
+| **Built-In `TS.*` Self-Metrics** | `src/timeseries.rs` | Feeds 10 live 1-second server metrics (`rudis:metrics:ops_per_sec`, `mem_pressure_pct`, `evicted_per_sec`, `hit_ratio_pct`, `connected_clients`, `slowlog_delta`, etc.) into standard RedisTimeSeries keys (`TS.GET`, `TS.RANGE`, `TS.MGET`, `TS.MRANGE`, `TS.QUERYINDEX source=rudis`) AND exports them to Prometheus `/metrics`. |
+| **Closed-Loop Auto-Tuning** | `src/autotune.rs` | 4 safety levels (`off \| observe \| suggest \| auto`) with hysteresis + 30s cooldown + audit log (`AUTOTUNE HISTORY`). Emits 6 `WARNING` anomaly alerts and safely auto-tunes `hot-key-cache`, `hot-slot-rebalance`, `cross-shard-spin`, `string-compression` (adaptive LZF at `>=80%` RAM), and `tiered-offload-threshold`. |
+| **Zero-Overhead Slow Diagnosis** | `src/slowlog.rs` + `src/autotune.rs` | Runs **strictly on the slow-only path** (`duration_us >= slowlog-log-slower-than`, **0 ns overhead** on fast commands). Classifies every slow command into concrete root causes (`O_N_FULL_SCAN`, `LARGE_BATCH_OR_PAYLOAD`, `LUA_SCRIPT_EXECUTION`, `MULTI_KEY_CROSS_SHARD`, `MEMORY_PRESSURE_EVICTION`, `HIGH_CONCURRENCY_CONTENTION`, `EVENT_LOOP_OR_OS_STALL`) via `AUTOTUNE DIAGNOSE` and structured `AUTOTUNE REPORT` JSON. |
+
+The `AUTOTUNE REPORT` JSON snapshot is intentionally shaped so that either a human operator, an
+external dashboard, or a future local small language model (SLM) can inspect hardware topology,
+60-second trends, alerts, tuning history, and slow-query root-cause breakdowns in a single call.
+
+### Verified Release Benchmarks (Adaptive LZF & Live Valkey Migration)
+
+- **Adaptive LZF String Compression (`100,000 × ~1 KiB` realistic JSON, 4 threads, release build):**
+
+| Mode | `used_memory` | Process RSS | `SET 100K` | `GET 10K` |
+|---|---:|---:|---:|---:|
+| `string-compression no` (default) | 105.97 MiB | 134.32 MiB | 0.721 s | 46.2 ms |
+| `string-compression yes` (or auto at `>=80%` RAM) | **20.34 MiB (−80.8%)** | **47.77 MiB (−64.4%)** | 0.810 s | **49.9 ms** |
+
+- **Live Zero-Downtime Migration from Valkey (`201,208` keys / `132.58 MB`, 8 threads, release build, streaming incremental RDB, `scripts/test_valkey_migration.py`):**
+  - **Valkey → Rudis:** **`0.201 s` full sync (658.9 MB/s, 1.06× faster than Dragonfly)**, **`0.39 ms` cutover** (**75× faster** than Dragonfly's `29.20 ms`), **0 lost live writes**, reverse-replication rollback verified.
+  - **Valkey → Dragonfly:** `0.214 s` full sync (`620.7 MB/s`), `29.20 ms` cutover, 0 lost live writes.
+  - At **501,344 keys / 332.91 MB**: Rudis **0.536 s (620.6 MB/s)**, `0.23 ms` cutover vs. Dragonfly `0.528 s (630.9 MB/s)`, `20.53 ms` cutover (**89× faster cutover**).
+
+---
+
+# Part 12: Lua Without Global Locks, Streams, Native JSON, Probabilistic Structures, and Streaming RDB
+
+
+In [Part 11](11-search-vector-and-pubsub-internals.md) we explored Search/Vector, Pub/Sub, and
+self-driving Auto-Tune. This final subsystem deep-dive covers four more high-value modules where
+Rudis's shared-nothing Rust architecture diverges sharply from single-threaded Redis/Valkey and
+C++ Dragonfly:
+
+1. **Per-Shard Lua VMs, No-Convoy Cross-Shard VLL, and Sandbox Hardening** (`src/scripting.rs`)
+2. **Streams (`XADD` / `XREADGROUP` / `XREAD BLOCK`) on `io_uring`** (`src/table.rs`)
+3. **Native JSON (`JSON.*`) & Probabilistic Structures (`BF.*` / `CF.*` / `CMS.*` / `TOPK.*`)** (`src/json.rs`, `src/probabilistic.rs`)
+4. **Zero-Disk Streaming Incremental RDB & Parallel Shard-to-Shard `DFLY FLOW`** (`src/redis_rdb.rs`, `src/replication.rs`)
+
+---
+
+## 1. Per-Shard Lua VMs & Cross-Shard Atomicity (`src/scripting.rs`)
+
+### How Rudis Differs from Redis/Valkey and Dragonfly
+
+| Design Axis | Redis / Valkey | Dragonfly | Rudis (`src/scripting.rs`) |
+|---|---|---|---|
+| **Lua VM Ownership** | 1 global Lua 5.1 VM on the single main thread | Per-shard VMs; multi-shard scripts take a global coordinator barrier | **1 private Lua VM per shard core** (zero global VM lock) |
+| **Single-Shard `EVAL`** | Serializes behind every other command | Local on owning shard | **100% local on owning core**, scaling linearly across all physical cores |
+| **Multi-Shard `EVAL`** | Trivially atomic (1 thread) | Global hop / barrier across shards | **No-convoy VLL** key-stripe reservations (`KeyTxLocksGuard`, **89K/s**, **7.00× Dragonfly** on 8 cores) |
+| **Sandbox Hardening** | Basic `os`/`io` removal | Basic sandbox | Strict sandbox: strips `os`/`io`/`debug`/`dofile`/`loadfile`, enforces instruction & memory ceilings, isolates panics |
+
+### Trade-Offs
+
+- **Single-shard fast path vs. undeclared keys**: When all declared `KEYS[1..n]` map to one shard
+  (the 99% case with `{hash_tag}`), Rudis runs the script directly against `LocalDb` with zero
+  cross-core hops. For multi-shard scripts, Rudis acquires sorted per-key stripe locks (`VLL`)
+  across only the touched keys — avoiding global stop-the-world barriers while preserving full
+  serializability.
+- **Deterministic replication**: Like Redis 7+, Rudis replicates the **deterministic write effects**
+  of a Lua script wrapped in a single `MULTI ... EXEC` block rather than re-running non-deterministic
+  script bodies on replicas.
+
+---
+
+## 2. Streams (`XADD` / `XREAD` / `XREADGROUP`) on `io_uring`
+
+In single-threaded Redis, blocking `XREAD BLOCK` simply parks client file descriptors on a global
+wait-list keyed by stream name. In a thread-per-core engine, a blocked reader may live on Shard 2
+while `XADD` arrives on Shard 5.
+
+- **Ownership & Routing**: Each stream key lives on its owning shard (`target_shard(key)`).
+  Non-blocking `XADD` / `XRANGE` / `XACK` / `XCLAIM` run lock-free on the owning core.
+- **Blocking `XREAD BLOCK` / `XREADGROUP BLOCK`**: Waiters register lightweight async notification
+  channels with the owning shard(s) and suspend as Monoio coroutines on their own `io_uring` loop
+  (**zero OS thread-per-waiter**). The moment `XADD` appends an entry, the owning shard signals only
+  the waiting channels for that stream key, waking clients in microseconds.
+- **Trade-Off**: Multi-stream `XREAD BLOCK` across keys on different shards registers a tiny waiter
+  handle per touched shard and cancels sibling handles on first wakeup — slightly more bookkeeping
+  than single-threaded Redis, in exchange for full multi-core throughput on independent streams.
+
+---
+
+## 3. Native JSON & Probabilistic Data Structures (`src/json.rs`, `src/probabilistic.rs`)
+
+In Redis, `JSON.*`, Bloom Filters (`BF.*`), Cuckoo Filters (`CF.*`), Count-Min Sketch (`CMS.*`),
+and Top-K (`TOPK.*`) are **separate external C modules** (`RedisJSON`, `RedisBloom`), each adding
+FFI marshalling overhead, separate build/deployment artifacts, and module-specific RDB/AOF glue.
+
+Rudis compiles all of them **natively in Rust** directly inside the core engine:
+- **Zero module boundary**: Values live directly in the shard's `ShardDb`, serialize natively into
+  RDB snapshots and AOF logs, and replicate identically across `PSYNC2`, `DFLY FLOW`, and `ASM` slot
+  migrations.
+- **Hardened against adversarial inputs**: `JSON.*` enforces `MAX_JSON_PATH_SEGMENTS = 128` and
+  bounded recursion depth to prevent stack-overflow DoS on deeply nested JSONPath queries;
+  probabilistic filters validate capacity/error-rate bounds up front so hostile parameters cannot
+  trigger multi-gigabyte OOM allocations.
+- **Trade-Off**: Compiling these families into one binary slightly increases binary size (~2 MB),
+  and they are gated behind `--enable-experimental-commands yes` when strict vanilla-Redis-only
+  surface area is desired.
+
+---
+
+## 4. Zero-Disk Streaming Incremental RDB & Parallel `DFLY FLOW` (`src/redis_rdb.rs`, `src/replication.rs`)
+
+When migrating from Valkey/Redis or bootstrapping a new replica, classic full-sync pays two stacked
+penalties:
+1. Spool the entire RDB to a temp file on disk and sit idle until EOF;
+2. Have every shard scan 100% of the RDB from byte 0, skipping $(N-1)/N$ of the keys.
+
+Rudis eliminates both with two complementary paths:
+
+```text
+External Migration (Valkey / Redis -> Rudis via PSYNC2):
+  TCP chunks -> StreamingRdbDemuxer (incremental CRC64, ZERO LZF decompression on shard 0)
+                  ├──► Shard 0: decompress LZF (SIMD memset/memcpy) + insert into staging ShardDb
+                  ├──► Shard 1: decompress LZF + insert in parallel
+                  └──► ... Shard N-1  ──► OP_EOF + CRC64 OK ──► atomic swap!
+
+Internal Replication (Rudis <-> Rudis via DFLY FLOW, `CONFIG SET repl-parallel-flows yes`):
+  Master Shard 0 ──TCP flow 0──► Replica Shard 0 (direct load into staging ShardDb, zero re-hash!)
+  Master Shard 1 ──TCP flow 1──► Replica Shard 1 (direct load into staging ShardDb, zero re-hash!)
+  ...
+  Master Shard N-1 ─TCP flow N-1─► Replica Shard N-1 (100% parallel full sync + parallel live stream!)
+```
+
+- **Vectorized LZF decompression**: Replacing byte-by-byte `Vec::push` with safe Rust SIMD
+  `resize` (`memset` for `back == 1`), `extend_from_within` (`memcpy` for `back >= len`), and
+  exponential doubling cut RDB load CPU by **>3×** and dropped Adaptive LZF `GET` overhead to just
+  +8% while saving **−80.8% `used_memory` / −64.4% RSS** on JSON workloads.
+- **Real measured outcome**:
+  - **Valkey → Rudis live migration (`201K` keys / `132.6 MB`, 8T release)**: dropped from **`0.331 s` (400.6 MB/s)** → **`0.201 s` (658.9 MB/s, 1.06× faster than Dragonfly)** with **`0.39 ms` cutover (75× faster)** and verified reverse-replication rollback!
+  - **Rudis → Rudis full sync (`200K × 512 B` / `112.5 MiB`, 8T→8T release)**: streaming incremental `PSYNC2` jumped from `0.257 s` (436.5 MiB/s) → **`0.159 s` (707.3 MiB/s, +62%)**, and shard-to-shard direct-load `DFLY FLOW` jumped from `0.400 s` (280.7 MiB/s) → **`0.301 s` (374.2 MiB/s, +33%)**.

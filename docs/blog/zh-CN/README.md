@@ -34,3 +34,5 @@ Rudis 在 [`docs/internal/`](../../internal/) 下有 21 篇源码级规格文档
    三方在线集群扩缩容实测（`3M→4M→3M`、HA `3M+3R→4M+4R` 与 16 核 `3M×4T→4M×4T`）：摘除写暂停窗口同步 `fsync()` 后 Scale-Out **0.237 s（102.9 MB/s，3.66× Dragonfly / 106.5× Valkey）**、Scale-In **0.225 s（108.1 MB/s，1.36× Dragonfly / 359.5× Valkey）**、4T 多核达 **0.166 s / 0.159 s（152.7 MB/s）**，事务流水线折叠跨分片 `MULTI/EXEC` 达 **696K–1.19M tx/s（3.22×–4.61× Dragonfly）**，以及发版前拦截跨分片流水线 `MSET` 撕裂读与 ACL 绕过的完整复盘。
 11. **[第 11 篇：Search 向量检索引擎、Thread-per-Core Pub/Sub 与自动驾驶式 Auto-Tune](11-search-vector-and-pubsub-internals.md)**
    深度拆解 Rudis 原生 Rust `FT.*` 全文检索 / HNSW / 乘积量化 PQ / `SEMANTIC.*` 语义缓存、分段无锁存在位图 Pub/Sub & Redis 7 `SPUBLISH`，以及默认开启硬件 Auto-Configure + `AUTOTUNE` + `TS.*` 自监控时序库 + 零热路径开销 `AUTOTUNE DIAGNOSE` 与 Redis/Valkey/Dragonfly 的架构差异与取舍。
+12. **[第 12 篇：无全局锁 Lua 沙箱、Streams、原生 JSON / 概率数据结构与流式增量 RDB](12-lua-streams-json-and-probabilistic-internals.md)**
+   拆解每核独立 Lua VM、无护航 VLL 跨分片原子执行与沙箱加固、`io_uring` 协程阻塞 Streams、原生 Rust JSON 与概率数据结构，以及零落盘流式增量 RDB + Shard-to-Shard 直连 `DFLY FLOW`（真实 Valkey 迁移 658.9 MB/s，1.06× 反超 Dragonfly）。

@@ -5688,8 +5688,15 @@ async fn run_parallel_dfly_flows(
     };
     let auth_cmd = master_auth_command(hub.port);
 
-    // Phase 1: Open `master_shards` parallel TCP connections and fetch every
-    // shard's RDB chunk concurrently.
+    let Ok(stream_session) = router.begin_stream_rdb_load() else {
+        return false;
+    };
+    let same_shard_count = master_shards == router.num_shards;
+
+    // Phase 1 & 2 (overlapped): Open `master_shards` parallel TCP connections.
+    // When `master_shards == router.num_shards`, each flow ships its raw shard
+    // RDB chunk directly to local shard `sid` with ZERO concatenation and ZERO
+    // re-hashing, overlapping network transfer with parallel shard loading!
     let mut rxs = Vec::with_capacity(master_shards);
     for sid in 0..master_shards {
         let (tx, rx) = flume::bounded(1);
@@ -5698,13 +5705,14 @@ async fn run_parallel_dfly_flows(
         let sync_c = sync_id.clone();
         let auth_c = auth_cmd.clone();
         let cancel_c = cancel_rx.clone();
+        let direct_tx = same_shard_count.then(|| stream_session.chunk_txs[sid].clone());
         monoio::spawn(async move {
             let Ok(mut s) = TcpStream::connect(&addr).await else {
                 let _ = tx.send(Err(format!("flow {sid}: connect failed")));
                 return;
             };
-            let mut buf = bytes::BytesMut::with_capacity(65536);
-            let mut read_buf = vec![0u8; 64 * 1024];
+            let mut buf = bytes::BytesMut::with_capacity(256 * 1024);
+            let mut read_buf = vec![0u8; 256 * 1024];
             if let Some(auth) = auth_c {
                 if s.write_all(auth).await.0.is_err() {
                     let _ = tx.send(Err(format!("flow {sid}: auth write failed")));
@@ -5775,41 +5783,69 @@ async fn run_parallel_dfly_flows(
                 let _ = tx.send(Err(format!("flow {sid}: missing chunk CRLF")));
                 return;
             }
-            let _ = tx.send(Ok((sid, chunk, s, buf, read_buf)));
+            let nbytes = chunk.len();
+            let leftover_chunk = if let Some(dtx) = direct_tx {
+                if !chunk.is_empty() && dtx.send_async(chunk).await.is_err() {
+                    let _ = tx.send(Err(format!("flow {sid}: local shard loader closed")));
+                    return;
+                }
+                Vec::new()
+            } else {
+                chunk
+            };
+            let _ = tx.send(Ok((sid, nbytes, leftover_chunk, s, buf, read_buf)));
         });
     }
 
     let mut flows = Vec::with_capacity(master_shards);
     let mut total_chunk_bytes = 0usize;
+    let mut flow_err: Option<String> = None;
     for rx in rxs {
         match rx.recv_async().await {
-            Ok(Ok((sid, chunk, s, buf, read_buf))) => {
-                total_chunk_bytes += chunk.len();
-                flows.push((sid, chunk, s, buf, read_buf));
+            Ok(Ok((sid, nbytes, leftover_chunk, s, buf, read_buf))) => {
+                total_chunk_bytes += nbytes;
+                if !same_shard_count && !leftover_chunk.is_empty() && flow_err.is_none() {
+                    let mut demux = crate::redis_rdb::StreamingRdbDemuxer::new(router.num_shards);
+                    let mut out_chunks = vec![Vec::new(); router.num_shards];
+                    let _ = demux.feed(b"REDIS0011\xFE\x00", &mut out_chunks);
+                    if let Err(e) = demux.feed(&leftover_chunk, &mut out_chunks) {
+                        flow_err = Some(e.to_string());
+                    } else {
+                        for (dst_sid, c) in out_chunks.into_iter().enumerate() {
+                            if !c.is_empty()
+                                && let Err(e) = stream_session.send_chunk(dst_sid, c).await
+                            {
+                                flow_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                flows.push((sid, s, buf, read_buf));
             }
             Ok(Err(e)) => {
-                crate::log_warning!("DFLY FLOW sync aborted: {}", e);
-                return is_sync_cancelled(&cancel_rx);
+                if flow_err.is_none() {
+                    flow_err = Some(e);
+                }
             }
-            Err(_) => return is_sync_cancelled(&cancel_rx),
+            Err(_) => {
+                if flow_err.is_none() {
+                    flow_err = Some("flow task dropped".to_string());
+                }
+            }
         }
     }
 
-    // Phase 2: Assemble valid RDB image from all shard chunks and load across all
-    // local shards in parallel. Prefix each chunk with SELECTDB 0 (`0xFE 0x00`).
-    let mut rdb = Vec::with_capacity(32 + total_chunk_bytes + flows.len() * 2 + 9);
-    rdb.extend_from_slice(b"REDIS0011\xFA\x09redis-ver\x057.2.0");
-    for (_, chunk, _, _, _) in &flows {
-        if !chunk.is_empty() {
-            rdb.extend_from_slice(&[0xFE, 0x00]);
-            rdb.extend_from_slice(chunk);
-        }
+    if let Some(e) = flow_err {
+        crate::log_warning!("DFLY FLOW sync aborted: {}", e);
+        let _ = router
+            .finish_stream_rdb_load(stream_session, false, &[])
+            .await;
+        return is_sync_cancelled(&cancel_rx);
     }
-    rdb.push(0xFF);
-    rdb.extend_from_slice(&[0u8; 8]);
 
     if let Err(e) = router
-        .restore_rdb_bytes_async_verified(bytes::Bytes::from(rdb), true)
+        .finish_stream_rdb_load(stream_session, true, &[])
         .await
     {
         crate::log_warning!("DFLY FLOW RDB load failed: {}", e);
@@ -5837,7 +5873,7 @@ async fn run_parallel_dfly_flows(
     // TCP sockets until cancelled or any flow drops.
     let (drop_tx, drop_rx) = flume::bounded::<()>(master_shards + 1);
     let stop_flag = Arc::new(AtomicBool::new(false));
-    for (_sid, _chunk, mut stream, mut buf, mut read_buf) in flows {
+    for (_sid, mut stream, mut buf, mut read_buf) in flows {
         let router_c = router.clone();
         let hub_c = hub.clone();
         let stop_c = stop_flag.clone();
