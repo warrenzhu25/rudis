@@ -826,6 +826,7 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
                         }
                     } else if batch_paused
                         || is_client_paused().is_some()
+                        || cross_shard_strict()
                         || HAS_TRACKING_CLIENTS.load(Ordering::Relaxed)
                         || has_monitor_clients()
                         || crate::slot_stats::accounting(router.cluster_enabled)
