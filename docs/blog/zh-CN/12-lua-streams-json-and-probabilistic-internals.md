@@ -21,7 +21,7 @@
 |---|---|---|---|
 | **Lua VM 归属** | 单线程全局 1 个 Lua 5.1 VM | 每 shard 独立 VM；跨分片脚本触发全局协调屏障 | **每物理核私有 1 个 Lua VM**（零全局 VM 锁） |
 | **单分片 `EVAL`** | 与所有其他命令串行排队 | 归属 shard 本地执行 | **100% 本核原地执行**，随物理核数线性扩展 |
-| **多分片 `EVAL`** | 单线程天然原子 | 跨 shard 全局同步屏障 | **无护航 VLL 键级条纹锁**（`KeyTxLocksGuard`，8 核 **89K/s**，**7.00× 反超 Dragonfly**） |
+| **多分片 `EVAL`** | 单线程天然原子 | 跨 shard 全局同步屏障 | **无护航 VLL 键级条纹锁**（`KeyTxLocksGuard`，8 核 **89K/s**，对比 Dragonfly 为 **7.00×**） |
 | **沙箱安全加固** | 移除基础 `os`/`io` | 基础沙箱 | 严格沙箱：剥离 `os`/`io`/`debug`/`dofile`/`loadfile`，强制指令数/内存上限与 panic 隔离 |
 
 ### 关键取舍
@@ -72,5 +72,24 @@ Rudis 直接把它们**原生编译进 Rust 核心引擎**：
 
 - **向量化 LZF 解压**：把逐字节 `Vec::push` 替换为 100% safe Rust 的 `memset`（`back == 1`）+ 单次 `memcpy`（`back >= len`）+ 指数倍增拷贝后，RDB 加载 CPU 降幅超 **3×**，自适应 LZF `GET` 读延迟开销仅 +8%（同时 JSON 场景省 **−80.8% `used_memory` / −64.4% RSS**）。
 - **端到端实测**：
-  - **Valkey → Rudis 零停机迁移（201K keys / 132.6 MB，8 线程 release）**：从 **`0.331 s`（400.6 MB/s）** 提速至 **`0.201 s`（658.9 MB/s，1.06× 反超 Dragonfly）**，切主 **`0.39 ms`（快 75×）** 且通过反向复制回滚验证；
-  - **Rudis → Rudis 全量同步（`1M × 512 B` / `544.4 MiB`，8T→8T release）**：流式增量 `PSYNC2` 从原本 `1.25 s`（436 MiB/s）提速至 **`0.850 s`（640.7 MiB/s）**，而 8 核原生 `DFLY FLOW`（每条 TCP 流直接跑在对应 shard 自己的 `io_uring` 线程）冲至 **`0.690 s`（789.5 MiB/s，比原版快 1.81×，比流式 `PSYNC2` 再快 +23.2%）**。
+  - **Valkey → Rudis 零停机迁移（201K keys / 132.6 MB，8 线程 release）**：从 `0.331 s`（400.6 MB/s）提速至 **`0.201 s`（658.9 MB/s，对比 Dragonfly 为 1.06×）**，切主 **`0.39 ms`** 且通过反向复制回滚验证；
+  - **Rudis → Rudis 全量同步（`1M × 512 B` / `544.4 MiB`，8T→8T release）**：流式增量 `PSYNC2` 从原本 `1.25 s`（436 MiB/s）提速至 **`0.850 s`（640.7 MiB/s）**，而 8 核原生 `DFLY FLOW`（每条 TCP 流直接跑在对应 shard 自己的 `io_uring` 线程）达到 **`0.690 s`（789.5 MiB/s，比原版快 1.81×，比流式 `PSYNC2` 再快 +23.2%）**。
+
+### 优缺点取舍与本地复现
+
+- **客观边界与取舍**：
+  - `DFLY FLOW` 并行多流仅在 Rudis ↔ Rudis 之间生效；对接 Redis / Valkey 时自动回落到标准 `PSYNC2` + 流式增量 RDB。
+  - 多分片模式下，跨分片多 Key Lua 脚本需要 `{hash_tag}`（而单线程 Redis / Valkey 无需 hash tag 即可原生原子执行任意多 Key 脚本）。
+- **一键本地复现命令**：
+  ```bash
+  cargo build --release
+  # Valkey -> Rudis 零停机在线迁移与 Dragonfly 对比（docs/migration-from-redis.md）
+  python3 scripts/test_valkey_migration.py \
+    --rudis-bin target/release/rudis \
+    --valkey-bin /path/to/valkey-server \
+    --dragonfly-bin /path/to/dragonfly
+  # 子系统综合基准（Lua、Streams、JSON、概率结构、AOF/RDB）
+  python3 scripts/benchmark_subsystems.py
+  # 复制与 DFLY FLOW 端到端测试套件（88 项）
+  cargo test --release --test e2e_replication -- --test-threads=1
+  ```

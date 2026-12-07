@@ -120,12 +120,18 @@ without a global lock.
 - **Engine flags:** Rudis `--threads 16`; Dragonfly `--proactor_threads=16 --cache_mode=false`; Valkey
   `--io-threads 16 --io-threads-do-reads yes`, persistence off. All bound to `127.0.0.1`, server and client on
   disjoint physical cores of the same VM. Single-host numbers; your hardware and workload will differ.
-- **Memory (1M × 1 KiB random values):** **1,142 B/key** (−15% vs. Valkey 9.2.0's 1,346 B/key); with
-  adaptive LZF on 1 KiB JSON: **−80.8% `used_memory` / −66.0% RSS**.
-- **Migration & Replication:** Live Valkey → Rudis streaming RDB at **658.9 MB/s** (**0.39 ms**
-  cutover); native per-shard `DFLY FLOW` parallel sync at **789.5 MiB/s**.
-- Full 1-to-16-core scaling & reproduction commands:
-  [`docs/benchmark_multicore_results.md`](docs/benchmark_multicore_results.md).
+- **Memory (1M × 1 KiB random values):** **1,142 B/key** (−15% vs. Valkey 9.2.0's 1,346 B/key, within 2.3% of Dragonfly's 1,116 B/key); with adaptive LZF on 1 KiB JSON: **−80.8% `used_memory` / −66.0% RSS**.
+- **Migration & Replication:** Live Valkey → Rudis streaming RDB at **658.9 MB/s** (**0.39 ms** cutover; vs. Dragonfly 620.0 MB/s / 29.2 ms); native Rudis↔Rudis `DFLY FLOW` parallel sync at **789.5 MiB/s**.
+- **Where Valkey / Dragonfly lead (trade-offs):** At 8 cores without pipelining, Valkey 9.2 beats Rudis on unpipelined `SET` and 10-key `DEL` (single main thread avoids cross-shard hops); on 32 B incompressible values, Rudis uses ~6 B/key more RSS than Valkey (95 B vs. 89 B) and ~8 B/key more than Dragonfly (87 B); cross-shard Lua scripts require `{hash_tags}`.
+- **Reproduce yourself:**
+  ```bash
+  # 16-core throughput (full report: docs/benchmark_multicore_results.md)
+  python3 scripts/benchmark_multicore_suite.py
+  # Live Valkey -> Rudis zero-downtime migration (docs/migration-from-redis.md)
+  python3 scripts/test_valkey_migration.py --rudis-bin target/release/rudis --valkey-bin /path/to/valkey-server
+  # 8-scenario cluster chaos suite (36s, zero root)
+  python3 scripts/chaos_cluster.py --rudis-bin target/release/rudis
+  ```
 
 ---
 

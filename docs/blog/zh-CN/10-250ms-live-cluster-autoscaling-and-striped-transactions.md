@@ -52,7 +52,7 @@
 
 ---
 
-## 2. 跨分片 `MULTI/EXEC` 突破 1.19M tx/s（反超 Dragonfly 3.22×–4.61×）
+## 2. 跨分片 `MULTI/EXEC` 达到 1.19M tx/s（对比 Dragonfly 3.22×–4.61×）
 
 在引入无锁 `ShardTxLock`、1,024 条带键级非阻塞 VLL 锁表（`KeyTxLocksGuard`）与每分片 cache-line 隔离的 Dekker 计数器（`KEY_TX_ACTIVE[64]` ↔ `SHARD_TX_ACTIVE`）消除 8 分片护航锁争用后，`perf` 在 `P=4 / P=16` 流水线事务压测下仍显示 **60% CPU 空等在 `IoUringDriver::inner_park`**：同一连接流水线中的多个 `[MULTI, SET, SET, EXEC]` 仍在逐个串行等待跨核 RTT。
 

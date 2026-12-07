@@ -112,6 +112,23 @@ Rudis 直接把「自我配置 + 自我监控 + 自我调优 + 自我诊断」�
 | `string-compression yes`（或内存 `>=80%` 自动开启） | **20.34 MiB（−80.8%）** | **47.77 MiB（−64.4%）** | 0.810 s | **49.9 ms** |
 
 - **Valkey 在线零停机迁移（`201,208` keys / `132.58 MB`，8 线程，release 构建，流式增量 RDB，`scripts/test_valkey_migration.py`）：**
-  - **Valkey → Rudis**：全量同步 **`0.201 s`（658.9 MB/s，1.06× 反超 Dragonfly）**，切主 **`0.39 ms`**（比 Dragonfly `29.20 ms` 快 **75×**），并发在线写 **0 丢失**，反向复制回滚通过。
+  - **Valkey → Rudis**：全量同步 **`0.201 s`（658.9 MB/s，对比 Dragonfly 为 1.06×）**，切主 **`0.39 ms`**（对比 Dragonfly `29.20 ms`），并发在线写 **0 丢失**，反向复制回滚通过。
   - **Valkey → Dragonfly**：全量同步 `0.214 s`（`620.7 MB/s`），切主 `29.20 ms`，并发在线写 0 丢失。
-  - 放大到 **501,344 keys / 332.91 MB**：Rudis **`0.536 s`（620.6 MB/s）**、切主 **`0.23 ms`** vs. Dragonfly `0.528 s`（`630.9 MB/s`）、切主 `20.53 ms`（切主快 **89×**）。
+  - 放大到 **501,344 keys / 332.91 MB**：Rudis `0.536 s`（`620.6 MB/s`）、切主 **`0.23 ms`** vs. Dragonfly **`0.528 s`（`630.9 MB/s`）**、切主 `20.53 ms`（该规模下 Dragonfly 全量加载略快约 1.5%，Rudis 切主停顿更短）。
+
+### 优缺点取舍与本地复现
+
+- **需要注意的取舍**：开启 `string-compression yes` 会对可压缩字符串的 `SET`/`GET` 带来约 8%–12% 的 CPU 开销（内存紧张时收益显著，内存充裕时默认关闭即可）；Search/HNSW 属于扩展引擎，追求纯 Redis 接口时可通过关闭 `--enable-experimental-commands` 隐藏。
+- **一键本地复现命令**：
+  ```bash
+  cargo build --release
+  # Search / HNSW / BM25 基准（完整记录：docs/benchmarks/search_hnsw.md）
+  python3 scripts/benchmark_search_hnsw.py
+  # Pub/Sub 与 Sharded Pub/Sub 扇出基准
+  python3 scripts/benchmark_pubsub.py
+  # Valkey -> Rudis 零停机在线迁移与 Dragonfly 对比（docs/migration-from-redis.md）
+  python3 scripts/test_valkey_migration.py \
+    --rudis-bin target/release/rudis \
+    --valkey-bin /path/to/valkey-server \
+    --dragonfly-bin /path/to/dragonfly
+  ```

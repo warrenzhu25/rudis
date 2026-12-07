@@ -8,7 +8,7 @@
 
 在 Rudis `v0.1.0` 发布后，我们对**所有剩余核心用户态子系统**做了一次地毯式体检——涵盖 RDB 快照（包含 8 进程单机 Valkey 部署）、AOF 持久化、Pub/Sub 与分片 Pub/Sub、RediSearch 与 HNSW 向量检索、Lua 脚本、Streams、JSON、概率数据结构、阻塞 `BLPOP` 以及 ACL / TLS 1.3——并在同等硬件下正面对比 **Valkey 8.1.9** 与 **Dragonfly v1.39.0**。
 
-凡是跑输的地方，我们绝不靠拍脑袋猜：直接执行一套闭环工程流程——挂载 Linux `perf` 采样、定位消耗 CPU 的精确 Rust 符号、从第一性原理搞清硬件为什么把周期花在这里、做外科手术式修复，再跑同轮 A/B 基准复测。五轮集中剖析下来，原本落后的 **Pub/Sub** 与 **RediSearch / HNSW** 直接拿到 **2.1×–21.9×** 跨越式提速，不仅在扇出、向量检索、全文检索全面反超两位竞品，连总内存占用也压到了 Dragonfly 之下。
+凡是跑输的地方，我们绝不靠拍脑袋猜：直接执行一套闭环工程流程——挂载 Linux `perf` 采样、定位消耗 CPU 的精确 Rust 符号、从第一性原理搞清硬件为什么把周期花在这里、做外科手术式修复，再跑同轮 A/B 基准复测。五轮集中剖析下来，原本落后的 **Pub/Sub** 与 **RediSearch / HNSW** 获得了 **2.1×–21.9×** 提速，扇出、向量检索、全文检索与内存占用都补齐了短板。
 
 ---
 
@@ -123,7 +123,7 @@ Lua、Streams、原生 JSON、HyperLogLog、概率过滤结构以及 ACL/TLS 1.3
 - `bm25_score` 在倒排链内层循环里对每条 posting 重复哈希词项并重新计算 `ln()`。
 - `add_hash_document` 把每条 512 B 的二进制 `FLOAT32` 向量按有损 UTF-8 解码成 ~1.5 KB 满是 `\u{FFFD}` 乱码的字符串塞进 `doc.fields`，并且把单块向量又多拷贝了一份存进 `multi_vector_fields`。
 
-把这些债还清后（加入 O(1) `multi_chunk_counts` 计数器、`tag_index` 倒排索引、外提 `idf`/`inv_avgdl`、`And` 交集从小倒排链出发、`select_nth_unstable_by` Top-K 局部排序，并彻底移除向量 UTF-8 乱码与冗余副本），`KNN-10` 立刻从 **2,779 → 9,319 QPS（3.35×）**，`TAG+KNN` 从 **1,217 → 6,736 QPS（5.53×，反超 Dragonfly）**，`BM25` 从 **2,083 → 7,466 QPS（3.58×）**，内存直降 **−29.7%**。
+把这些债还清后（加入 O(1) `multi_chunk_counts` 计数器、`tag_index` 倒排索引、外提 `idf`/`inv_avgdl`、`And` 交集从小倒排链出发、`select_nth_unstable_by` Top-K 局部排序，并彻底移除向量 UTF-8 乱码与冗余副本），`KNN-10` 从 **2,779 → 9,319 QPS（3.35×）**，`TAG+KNN` 从 **1,217 → 6,736 QPS（5.53×，高于 Dragonfly）**，`BM25` 从 **2,083 → 7,466 QPS（3.58×）**，内存下降 **−29.7%**。
 
 ### 第二层剖析：`perf` 直击 HNSW 内循环（`74cd336`）
 
@@ -165,7 +165,7 @@ impl VisitedTable {
 }
 ```
 
-每次查询前复位只需要一次整数自增 `epoch += 1`：**零堆分配、零 `memset`、零 SipHash**。两项改动落地后，`Pure HNSW KNN-10` 飙升 **4.1×–5.4×**（`2,779 → 11.4K–15.1K QPS`，保持 **99.1% Recall@10**），`TAG+KNN` 达到 **7,700 QPS（反超 Dragonfly +72.5%）**，单文档内存降至 **8,479 B/doc（−30.1%）**，写入速度也提升了 **+40.4%**。
+每次查询前复位只需要一次整数自增 `epoch += 1`：**零堆分配、零 `memset`、零 SipHash**。两项改动落地后，`Pure HNSW KNN-10` 提升 **4.1×–5.4×**（`2,779 → 11.4K–15.1K QPS`，保持 **99.1% Recall@10**），`TAG+KNN` 达到 **7,700 QPS（对比 Dragonfly +72.5%）**，单文档内存降至 **8,479 B/doc（−30.1%）**，写入速度也提升了 **+40.4%**。
 
 ---
 
@@ -187,7 +187,7 @@ impl VisitedTable {
 2. 将 `DocScoreMap`、`id_to_meta` 与 `key_to_id` 统一切换为 `hashbrown::HashMap`（底层使用 `foldhash`），彻底甩掉内部整型 ID 上的加密哈希开销。
 3. 将 `QueryAst::FieldScope` 改为原地 `sub_scores.retain(...)`，零二次分配、零重复哈希。
 
-复测结果（[`docs/benchmarks/search_hnsw.md`](../../benchmarks/search_hnsw.md)）：**Full-Text BM25** 从 `2,083 → 7,718 → 18,464 QPS`（较基线 **8.86×**，p50 **1.47 ms**，**反超 Dragonfly 的 16,180 QPS 达 +14.1%**）；**Text Pre-Filter KNN-10** 同步飙升至 `1,378 → 7,238 → 11,735 QPS`（较基线 **8.52×**）。
+复测结果（[`docs/benchmarks/search_hnsw.md`](../../benchmarks/search_hnsw.md)）：**Full-Text BM25** 从 `2,083 → 7,718 → 18,464 QPS`（较基线 **8.86×**，p50 **1.47 ms**，**对比 Dragonfly 的 16,180 QPS 为 +14.1%**）；**Text Pre-Filter KNN-10** 同步提升至 `1,378 → 7,238 → 11,735 QPS`（较基线 **8.52×**）。
 
 ---
 
@@ -217,7 +217,7 @@ impl VisitedTable {
 
 - **写入建索引**暴涨 **13.97×**（`1,491 → 20,831 docs/s`，较基线 **19.62×**；2 万文档建索引耗时从 `13.42 s` 骤降至 **`0.96 s`**）。
 - **内存占用**直降 **−43.5%**（`8,479 → 4,791 B/doc`，总 PSS `111.4 MB`，几乎追平 Dragonfly 的 `109.5 MB`）。
-- **四项查询吞吐同步再上一个台阶**——因为那 63 MB 死图不再把活跃 HNSW 页挤出 L3 缓存：`Pure HNSW KNN-10` 飙到 **19,742 QPS**、`TAG+KNN` **11,585 QPS**、`Full-Text BM25` **21,769 QPS**、`Text+KNN` **15,647 QPS**，四项查询全面反超 Dragonfly。
+- **四项查询吞吐同步再上一个台阶**——因为那 63 MB 死图不再把活跃 HNSW 页挤出 L3 缓存：`Pure HNSW KNN-10` 达到 **19,742 QPS**、`TAG+KNN` **11,585 QPS**、`Full-Text BM25` **21,769 QPS**、`Text+KNN` **15,647 QPS**，四项查询均高于同机 Dragonfly 基线。
 
 ---
 
@@ -278,4 +278,4 @@ impl VisitedTable {
 1. **先采样，再推演。** 动手前没人能猜到 `flume` 回执通道吃掉了 Pub/Sub 22% 的 CPU，也没人会想到 `QueryAst::FieldScope` 光是重哈希第二份 `HashMap` 就烧掉 BM25 13.7% 的算力。`perf record -e task-clock:u -F 999` 只要十秒钟，而且从不撒谎。
 2. **先修算法与架构，再抠 SIMD。** 预计算 `inv_norm` 确实让 HNSW 内循环快了一大截，但真正带来 **13.97×** 写入飞跃、并顺带把所有查询再往上抬一截的，是拆掉那把被遗忘的全局 `RwLock`（第四轮）。
 3. **绝不要在稠密整型内循环里付加密哈希和堆分配的税。** 把 `HashSet<usize>` + `SipHash` 换成代际标记表 `VisitedTable`、稠密 `doc_lens` 数组和 `foldhash`，就能把内存受限的内循环变成可预测的 L1/L2 缓存命中。
-4. **省内存就是提性能。** 把 2 万文档的检索内存砍掉 **−66.7%**（`251.4 MB → 96.8 MB PSS`），不仅让总内存反超 Dragonfly，更把工作集压进了更快的缓存层级，直接把 `KNN-10` 推过 **21.6K QPS（p50 1.16 ms）**。
+4. **省内存就是提性能。** 把 2 万文档的检索内存降低 **−66.7%**（`251.4 MB → 96.8 MB PSS`），不仅内存低于同机 Dragonfly，更把工作集压进了更快的缓存层级，将 `KNN-10` 推至 **21.6K QPS（p50 1.16 ms）**。

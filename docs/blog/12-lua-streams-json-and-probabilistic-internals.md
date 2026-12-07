@@ -108,3 +108,22 @@ Internal Replication (Rudis <-> Rudis via DFLY FLOW, `CONFIG SET repl-parallel-f
 - **Real measured outcome**:
   - **Valkey → Rudis live migration (`201K` keys / `132.6 MB`, 8T release)**: dropped from **`0.331 s` (400.6 MB/s)** → **`0.201 s` (658.9 MB/s, 1.06× faster than Dragonfly)** with **`0.39 ms` cutover (75× faster)** and verified reverse-replication rollback!
   - **Rudis → Rudis full sync (`1M × 512 B` / `544.4 MiB`, 8T→8T release)**: streaming incremental `PSYNC2` dropped from `1.25 s` (436 MiB/s) → **`0.850 s` (640.7 MiB/s)**, and true 8-core native `DFLY FLOW` (each TCP flow running directly on its owning shard's `io_uring` reactor) reached **`0.690 s` (789.5 MiB/s, 1.81× faster than buffered `PSYNC2`, +23.2% over streaming `PSYNC2`)**.
+
+### Trade-Offs & How to Reproduce
+
+- **Trade-offs:**
+  - `DFLY FLOW` parallel replication requires both master and replica to be Rudis (when replicating from Redis/Valkey, Rudis automatically falls back to standard `PSYNC2` + streaming incremental RDB).
+  - Cross-shard Lua scripts cannot run transparently without `{hash_tags}` on multi-shard deployments (whereas single-threaded Redis/Valkey runs arbitrary multi-key Lua out of the box).
+- **Reproduce yourself:**
+  ```bash
+  cargo build --release
+  # Live Valkey -> Rudis migration vs. Dragonfly (docs/migration-from-redis.md)
+  python3 scripts/test_valkey_migration.py \
+    --rudis-bin target/release/rudis \
+    --valkey-bin /path/to/valkey-server \
+    --dragonfly-bin /path/to/dragonfly
+  # Subsystem benchmarks (Lua, Streams, JSON, Probabilistic, AOF/RDB)
+  python3 scripts/benchmark_subsystems.py
+  # End-to-end replication & DFLY FLOW test suite (88 tests)
+  cargo test --release --test e2e_replication -- --test-threads=1
+  ```

@@ -82,4 +82,27 @@ And two **bonus production bugs caught by CI** while hardening the branch:
 
 ---
 
+## 5. Limitations & How to Reproduce
+
+- **Honest limitations:**
+  - Per-core CPU steal avoidance (`#13`) can only migrate a shard when an unallocated clean core exists inside Rudis's permitted `cpuset`; if every permitted core is already occupied by a shard, Rudis alerts without stealing another shard's core.
+  - Auto-enabling `no-appendfsync-on-rewrite yes` (`#14`) trades a slightly wider durability window during slow-disk AOF rewrites in exchange for keeping foreground p99 latency bounded.
+  - Scenario 7's `LatencyProxy` tests realistic TCP RTT/jitter and mid-stream disconnects without requiring root `tc netem`; full kernel packet-reordering/ECN testing still requires `tc` on a privileged host.
+- **Reproduce locally (no root required):**
+  ```bash
+  cargo build --release
+  # Full 8-scenario live Cluster Chaos suite (~36 s)
+  python3 scripts/chaos_cluster.py --rudis-bin target/release/rudis
+  # Unit & E2E tests for gray-failure safeguards and upstream bug audits
+  cargo test --lib test_slow_replica_alert_and_master_protection
+  cargo test --lib test_noisy_neighbor_steal_alert_and_core_avoidance
+  cargo test --lib test_slow_disk_io_alert_and_auto_degradation
+  cargo test --lib corrupt_stream_shared_and_duplicate_pel_rejected
+  cargo test --lib rdb_skip_unsupported_modules_flag_controls_module2_and_aux
+  cargo test --test e2e_replication test_slow_replica_protect_master_keeps_healthy_replica_e2e -- --exact
+  cargo test --test e2e_replication test_cascading_replication_upstream_switch_e2e -- --exact
+  ```
+
+---
+
 *Previous: [Part 12: Lua Without Global Locks, Streams, Native JSON, Probabilistic Structures, and Streaming RDB](12-lua-streams-json-and-probabilistic-internals.md) | [Series Index](README.md)*

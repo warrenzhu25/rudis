@@ -38,8 +38,8 @@ Rudis 原生兼容 RESP2、RESP3、Redis Cluster 与 Memcached 文本协议，�
 - **全面 Redis 生态兼容**：支持 String、Hash（含字段 TTL）、List、Set、ZSet、Streams 与消费者组、
   Bitmap、HyperLogLog、Geo、`MULTI`/`EXEC`、沙箱化 Lua & Functions、Pub/Sub（含 Sharded）、ACL、
   TLS、客户端缓存，以及同端口 Memcached 文本协议。
-- **零停机从 Redis / Valkey 在线迁移**：零落盘流式增量 RDB 加载（**658.9 MB/s**、**1.06× 反超
-  Dragonfly**、**0.39 ms** 切流；[迁移指南](docs/migration-from-redis.md)），并支持
+- **零停机从 Redis / Valkey 在线迁移**：零落盘流式增量 RDB 加载（**658.9 MB/s**、对比 Dragonfly
+  `620.0 MB/s` 为 **1.06×**、**0.39 ms** 切流；[迁移指南](docs/migration-from-redis.md)），并支持
   `rdb-skip-unsupported-modules` 跳过 Redis Stack 模块键。
 - **高速持久化与高可用**：无 `fork()` 一致性 RDB、AOF、`PSYNC2`、原生 per-shard 并行 `DFLY FLOW`
   复制（1M × 512 B 达 **789.5 MiB/s**）、零 Sentinel 内建 1M+2R 高可用，以及支持在线原子槽迁移
@@ -113,12 +113,18 @@ HNSW / NVMe 分层状态；跨分片请求通过无锁 SPSC 环形队列路由�
 - **引擎参数**：Rudis `--threads 16`；Dragonfly `--proactor_threads=16 --cache_mode=false`；Valkey
   `--io-threads 16 --io-threads-do-reads yes`，均关闭持久化、绑定 `127.0.0.1`，服务端与客户端位于同一台 VM
   的不同物理核上。以上为单机测试数据，实际结果取决于硬件与负载。
-- **内存占用（1M × 1 KiB 随机值）**：**1,142 B/key**（比 Valkey 9.2.0 的 1,346 B/key 省 15%）；
-  1 KiB JSON 开启自适应 LZF 压缩后 **`used_memory` −80.8% / RSS −66.0%**。
-- **迁移与复制**：Valkey → Rudis 实时流式 RDB 加载 **658.9 MB/s**（切流 **0.39 ms**）；原生 per-shard
-  `DFLY FLOW` 并行全量复制 **789.5 MiB/s**。
-- 完整 1–16 核扩展报告与一键复现命令：
-  [`docs/benchmark_multicore_results.md`](docs/benchmark_multicore_results.md)。
+- **内存占用（1M × 1 KiB 随机值）**：**1,142 B/key**（比 Valkey 9.2.0 的 1,346 B/key 省 15%，比 Dragonfly 的 1,116 B/key 略多 2.3%）；1 KiB JSON 开启自适应 LZF 压缩后 **`used_memory` −80.8% / RSS −66.0%**。
+- **迁移与复制**：Valkey → Rudis 实时流式 RDB 加载 **658.9 MB/s**（切流 **0.39 ms**，对比 Dragonfly `620.0 MB/s` / `29.2 ms`）；Rudis 间原生 per-shard `DFLY FLOW` 并行全量复制 **789.5 MiB/s**。
+- **客观边界与竞品优势**：在 8 核无 pipeline 的 `SET` 和 10 键 `DEL` 上，Valkey 9.2 表现更优（单主线程无跨核跳转开销）；在 32 B 不可压缩小值上，Rudis 单键 RSS（95 B）比 Valkey（89 B）多约 6 B、比 Dragonfly（87 B）多约 8 B；跨分片多 Key Lua 需要 `{hash_tag}`。
+- **一键本地复现**：
+  ```bash
+  # 16 核多核基准（完整报告：docs/benchmark_multicore_results.md）
+  python3 scripts/benchmark_multicore_suite.py
+  # Valkey -> Rudis 零停机在线迁移实测（docs/migration-from-redis.md）
+  python3 scripts/test_valkey_migration.py --rudis-bin target/release/rudis --valkey-bin /path/to/valkey-server
+  # 8 场景实时集群混沌工程套件（36 秒、零 root）
+  python3 scripts/chaos_cluster.py --rudis-bin target/release/rudis
+  ```
 
 ---
 

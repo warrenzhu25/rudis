@@ -146,4 +146,21 @@ external dashboard, or a future local small language model (SLM) can inspect har
 - **Live Zero-Downtime Migration from Valkey (`201,208` keys / `132.58 MB`, 8 threads, release build, streaming incremental RDB, `scripts/test_valkey_migration.py`):**
   - **Valkey → Rudis:** **`0.201 s` full sync (658.9 MB/s, 1.06× faster than Dragonfly)**, **`0.39 ms` cutover** (**75× faster** than Dragonfly's `29.20 ms`), **0 lost live writes**, reverse-replication rollback verified.
   - **Valkey → Dragonfly:** `0.214 s` full sync (`620.7 MB/s`), `29.20 ms` cutover, 0 lost live writes.
-  - At **501,344 keys / 332.91 MB**: Rudis **0.536 s (620.6 MB/s)**, `0.23 ms` cutover vs. Dragonfly `0.528 s (630.9 MB/s)`, `20.53 ms` cutover (**89× faster cutover**).
+  - At **501,344 keys / 332.91 MB**: Rudis **0.536 s (620.6 MB/s)**, `0.23 ms` cutover vs. Dragonfly **`0.528 s` (`630.9 MB/s`)**, `20.53 ms` cutover (Dragonfly is ~1.5% faster on raw bulk load at 501K keys; Rudis's cutover pause is 89× shorter).
+
+### How to Reproduce & Trade-Offs
+
+- **Trade-offs to keep in mind:** Enabling `string-compression yes` adds ~8–12% CPU overhead on `SET`/`GET` of compressible payloads (worth it under memory pressure, unnecessary when RAM is plentiful). Full-text and HNSW indices are compiled into the core binary and gated behind `--enable-experimental-commands` when a strict vanilla-Redis surface is desired.
+- **Reproduce these benchmarks:**
+  ```bash
+  cargo build --release
+  # Search / HNSW / BM25 benchmark (recorded report: docs/benchmarks/search_hnsw.md)
+  python3 scripts/benchmark_search_hnsw.py
+  # Pub/Sub & Sharded Pub/Sub fanout benchmark
+  python3 scripts/benchmark_pubsub.py
+  # Live Valkey -> Rudis zero-downtime migration & Dragonfly comparison (docs/migration-from-redis.md)
+  python3 scripts/test_valkey_migration.py \
+    --rudis-bin target/release/rudis \
+    --valkey-bin /path/to/valkey-server \
+    --dragonfly-bin /path/to/dragonfly
+  ```

@@ -76,4 +76,27 @@ Rudis 采用一 shard 绑一核的 shared-nothing 架构，当云上某物理核
 
 ---
 
+## 5. 已知局限与一键复现
+
+- **客观局限与取舍**：
+  - 单核 CPU Steal 动态核避让（`#13`）仅在允许的 `cpuset` 内存在空闲健康核时才迁移；如果所有允许核都已占满，只会告警而不强占其他分片的核。
+  - 慢盘自动开启 `no-appendfsync-on-rewrite yes`（`#14`）是用重写期间略宽的持久化窗口换取前台 p99 延迟稳定（与 Redis 官方同名参数语义一致）。
+  - Scenario 7 的 `LatencyProxy` 无需 root 权限即可在 CI 复现 TCP 高 RTT / 抖动与断连，但内核级乱序丢包仍需在特权环境配合 `tc netem` 测试。
+- **一键本地复现（无需 root）**：
+  ```bash
+  cargo build --release
+  # 全套 8 场景实时集群混沌工程套件（约 36 秒）
+  python3 scripts/chaos_cluster.py --rudis-bin target/release/rudis
+  # 灰故障自愈与上游 Bug 审计单测 / E2E
+  cargo test --lib test_slow_replica_alert_and_master_protection
+  cargo test --lib test_noisy_neighbor_steal_alert_and_core_avoidance
+  cargo test --lib test_slow_disk_io_alert_and_auto_degradation
+  cargo test --lib corrupt_stream_shared_and_duplicate_pel_rejected
+  cargo test --lib rdb_skip_unsupported_modules_flag_controls_module2_and_aux
+  cargo test --test e2e_replication test_slow_replica_protect_master_keeps_healthy_replica_e2e -- --exact
+  cargo test --test e2e_replication test_cascading_replication_upstream_switch_e2e -- --exact
+  ```
+
+---
+
 *上一篇：[第 12 篇：无全局锁 Lua 沙箱、Streams、原生 JSON / 概率数据结构与流式增量 RDB](12-lua-streams-json-and-probabilistic-internals.md) | [系列目录](README.md)*

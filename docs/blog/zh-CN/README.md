@@ -27,15 +27,15 @@ Rudis 在 [`docs/internal/`](../../internal/) 下有 21 篇源码级规格文档
 7. **[第 7 篇：贡献者地图 — 代码结构、端到端新增命令与工程红线](07-contributing-guide-and-codebase-map.md)**
    `src/` 逐模块速查、6 步端到端新增 Redis 命令清单（解析 → ACL → 路由 → AOF/复制 → RESP3 → 测试）、5 条工程红线与本地测试命令，帮助新贡献者快速提交第一个 PR。
 8. **[第 8 篇：用 Linux `perf` 全量体检与压榨每一个子系统](08-profiling-and-optimizing-subsystems.md)**
-   全子系统正面实测（RDB 对比 8 进程 Valkey、AOF 14.2× 冷启动回放、Lua/Streams/JSON/概率结构/TLS 1.3），以及三轮 `perf` 实战优化：Pub/Sub +248%（9.27M deliv/s）、HNSW KNN 4.1–5.4×（99.1% Recall@10）、全文 BM25 8.86×（18.5K QPS 反超 Dragonfly）与 Lua 沙箱加固。
+   全子系统正面实测（RDB 对比 8 进程 Valkey、AOF 14.2× 冷启动回放、Lua/Streams/JSON/概率结构/TLS 1.3），以及三轮 `perf` 实战优化：Pub/Sub +248%（9.27M deliv/s）、HNSW KNN 4.1–5.4×（99.1% Recall@10）、全文 BM25 8.86×（18.5K QPS，对比 Dragonfly +14.1%）与 Lua 沙箱加固。
 9. **[第 9 篇：驯服数据倾斜 — Hot Slot、Single Hot Key、跨核原子 Lua 与混合 `MGET`/`MSET`](09-taming-skew-hot-slots-hot-keys-and-cross-shard-atomicity.md)**
-   全面攻克真实生产中的倾斜与跨核并发短板：无护航 VLL 跨分片原子 Lua（**89K/s**，+7.00× 反超 Dragonfly）、两层自动 Hot-Slot 多核打散与核间均衡（`HOT-LUA-1K` **371K/s** +4.82×、同核邻居 p99 **−40.5%**）、Per-Shard 强一致单热 Key 阴影缓存（**4.17M/s**，p99 0.455 ms，4.58× Dragonfly）以及 1,024 键级条纹 Seqlock 优化 80/20 混合 `MGET`/`MSET`（**377K/s**，+7.40×，1.56× Dragonfly）。
+   全面攻克真实生产中的倾斜与跨核并发短板：无护航 VLL 跨分片原子 Lua（**89K/s**，+7.00×，高于 Dragonfly）、两层自动 Hot-Slot 多核打散与核间均衡（`HOT-LUA-1K` **371K/s** +4.82×、同核邻居 p99 **−40.5%**）、Per-Shard 强一致单热 Key 阴影缓存（**4.17M/s**，p99 0.455 ms，4.58× Dragonfly）以及 1,024 键级条纹 Seqlock 优化 80/20 混合 `MGET`/`MSET`（**377K/s**，+7.40×，1.56× Dragonfly）。
 10. **[第 10 篇：250ms 在线集群扩缩容、1,024 条带 VLL 事务锁，以及一次真实撕裂读 Bug 复盘](10-250ms-live-cluster-autoscaling-and-striped-transactions.md)**
    三方在线集群扩缩容实测（`3M→4M→3M`、HA `3M+3R→4M+4R` 与 16 核 `3M×4T→4M×4T`）：摘除写暂停窗口同步 `fsync()` 后 Scale-Out **0.237 s（102.9 MB/s，3.66× Dragonfly / 106.5× Valkey）**、Scale-In **0.225 s（108.1 MB/s，1.36× Dragonfly / 359.5× Valkey）**、4T 多核达 **0.166 s / 0.159 s（152.7 MB/s）**，事务流水线折叠跨分片 `MULTI/EXEC` 达 **696K–1.19M tx/s（3.22×–4.61× Dragonfly）**，以及发版前拦截跨分片流水线 `MSET` 撕裂读与 ACL 绕过的完整复盘。
 11. **[第 11 篇：Search 向量检索引擎、Thread-per-Core Pub/Sub 与自动驾驶式 Auto-Tune](11-search-vector-and-pubsub-internals.md)**
    深度拆解 Rudis 原生 Rust `FT.*` 全文检索 / HNSW / 乘积量化 PQ / `SEMANTIC.*` 语义缓存、分段无锁存在位图 Pub/Sub & Redis 7 `SPUBLISH`，以及默认开启硬件 Auto-Configure + `AUTOTUNE` + `TS.*` 自监控时序库 + 零热路径开销 `AUTOTUNE DIAGNOSE` 与 Redis/Valkey/Dragonfly 的架构差异与取舍。
 12. **[第 12 篇：无全局锁 Lua 沙箱、Streams、原生 JSON / 概率数据结构与流式增量 RDB](12-lua-streams-json-and-probabilistic-internals.md)**
-   拆解每核独立 Lua VM、无护航 VLL 跨分片原子执行与沙箱加固、`io_uring` 协程阻塞 Streams、原生 Rust JSON 与概率数据结构，以及零落盘流式增量 RDB + Shard-to-Shard 直连 `DFLY FLOW`（真实 Valkey 迁移 658.9 MB/s，1.06× 反超 Dragonfly）。
+   拆解每核独立 Lua VM、无护航 VLL 跨分片原子执行与沙箱加固、`io_uring` 协程阻塞 Streams、原生 Rust JSON 与概率数据结构，以及零落盘流式增量 RDB + Shard-to-Shard 直连 `DFLY FLOW`（真实 Valkey 迁移 658.9 MB/s，对比 Dragonfly 1.06×）。
 
 13. **[第 13 篇：混沌工程、云上灰故障自愈，以及上游生产 Bug 挖掘实战](13-chaos-engineering-gray-failures-and-upstream-bug-mining.md)**
     8 场景实时集群混沌工程套件（36 秒全绿、0 丢 `WAIT 1` 写、高 RTT 抖动网络代理）、三大零配置云上灰故障保护（慢 Replica 自动保主、单核 CPU Steal 动态核避让、慢磁盘/AOF `fsync` 自动降级），以及从 Valkey/Dragonfly 上游 commit 和 CI 中挖出的真实生产缺陷复盘。
