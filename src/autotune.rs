@@ -88,6 +88,10 @@ pub struct MetricSample {
     pub keyspace_hits_delta: u64,
     pub keyspace_misses_delta: u64,
     pub slowlog_len: u64,
+    pub connected_clients: u64,
+    pub max_clients: u64,
+    pub slowlog_delta: u64,
+    pub rejected_connections_delta: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,10 +147,16 @@ struct AutotuneState {
     prev_expired: u64,
     prev_hits: u64,
     prev_misses: u64,
+    prev_slowlog: u64,
+    prev_rejected: u64,
     has_prev: bool,
     high_mem_streak: u32,
     eviction_streak: u32,
     high_ops_streak: u32,
+    low_ops_streak: u32,
+    slowlog_streak: u32,
+    client_util_streak: u32,
+    low_hit_streak: u32,
     last_alert_ts: hashbrown::HashMap<String, u64>,
     last_action_ts: hashbrown::HashMap<String, u64>,
 }
@@ -163,10 +173,16 @@ impl AutotuneState {
             prev_expired: 0,
             prev_hits: 0,
             prev_misses: 0,
+            prev_slowlog: 0,
+            prev_rejected: 0,
             has_prev: false,
             high_mem_streak: 0,
             eviction_streak: 0,
             high_ops_streak: 0,
+            low_ops_streak: 0,
+            slowlog_streak: 0,
+            client_util_streak: 0,
+            low_hit_streak: 0,
             last_alert_ts: hashbrown::HashMap::new(),
             last_action_ts: hashbrown::HashMap::new(),
         }
@@ -270,6 +286,10 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
     let hits = crate::server_stats::total(crate::server_stats::Stat::KeyspaceHits);
     let misses = crate::server_stats::total(crate::server_stats::Stat::KeyspaceMisses);
     let slowlog_len = crate::slowlog::SLOWLOG_COMMANDS_COUNT.load(Ordering::Relaxed);
+    let rejected = crate::server_stats::total(crate::server_stats::Stat::RejectedConnections);
+    let connected_clients = crate::connection::connected_clients(base_port) as u64;
+    let max_clients = crate::connection::get_max_clients() as u64;
+    let tier_enabled = tier.tier_enabled(num_shards).0 != 0;
 
     let mem_pressure_permille = used_memory_bytes
         .saturating_mul(1000)
@@ -277,21 +297,26 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
         .map_or(0, |v| v.min(u16::MAX as u64) as u16);
 
     let mut st = state().lock();
-    let (evicted_delta, expired_delta, hits_delta, misses_delta) = if st.has_prev {
-        (
-            evicted.saturating_sub(st.prev_evicted),
-            expired.saturating_sub(st.prev_expired),
-            hits.saturating_sub(st.prev_hits),
-            misses.saturating_sub(st.prev_misses),
-        )
-    } else {
-        st.has_prev = true;
-        (0, 0, 0, 0)
-    };
+    let (evicted_delta, expired_delta, hits_delta, misses_delta, slowlog_delta, rejected_delta) =
+        if st.has_prev {
+            (
+                evicted.saturating_sub(st.prev_evicted),
+                expired.saturating_sub(st.prev_expired),
+                hits.saturating_sub(st.prev_hits),
+                misses.saturating_sub(st.prev_misses),
+                slowlog_len.saturating_sub(st.prev_slowlog),
+                rejected.saturating_sub(st.prev_rejected),
+            )
+        } else {
+            st.has_prev = true;
+            (0, 0, 0, 0, 0, 0)
+        };
     st.prev_evicted = evicted;
     st.prev_expired = expired;
     st.prev_hits = hits;
     st.prev_misses = misses;
+    st.prev_slowlog = slowlog_len;
+    st.prev_rejected = rejected;
 
     let sample = MetricSample {
         ts_unix: ts,
@@ -304,9 +329,17 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
         keyspace_hits_delta: hits_delta,
         keyspace_misses_delta: misses_delta,
         slowlog_len,
+        connected_clients,
+        max_clients,
+        slowlog_delta,
+        rejected_connections_delta: rejected_delta,
     };
 
-    ingest_and_evaluate(&mut st, sample, mode, num_shards);
+    ingest_and_evaluate(&mut st, sample, mode, base_port, num_shards, tier_enabled);
+    drop(st);
+
+    // Feed Rudis self-monitoring metrics into built-in RedisTimeSeries (`TS.*`) keys.
+    crate::timeseries::record_self_metrics(ts.saturating_mul(1000), &sample);
 }
 
 /// Pure core evaluation function (also exercised directly by unit tests).
@@ -314,7 +347,9 @@ fn ingest_and_evaluate(
     st: &mut AutotuneState,
     sample: MetricSample,
     mode: AutotuneMode,
+    base_port: u16,
     num_shards: usize,
+    tier_enabled: bool,
 ) {
     if st.samples_1s.len() >= MAX_1S_SAMPLES {
         st.samples_1s.pop_front();
@@ -345,6 +380,18 @@ fn ingest_and_evaluate(
             .iter()
             .map(|s| s.keyspace_misses_delta)
             .sum();
+        let sum_slowlog = st.minute_accum.iter().map(|s| s.slowlog_delta).sum();
+        let sum_rejected = st
+            .minute_accum
+            .iter()
+            .map(|s| s.rejected_connections_delta)
+            .sum();
+        let max_clients_seen = st
+            .minute_accum
+            .iter()
+            .map(|s| s.connected_clients)
+            .max()
+            .unwrap_or(0);
         let agg = MetricSample {
             ts_unix: sample.ts_unix,
             ops_per_sec: avg_ops,
@@ -356,6 +403,10 @@ fn ingest_and_evaluate(
             keyspace_hits_delta: sum_hits,
             keyspace_misses_delta: sum_misses,
             slowlog_len: sample.slowlog_len,
+            connected_clients: max_clients_seen,
+            max_clients: sample.max_clients,
+            slowlog_delta: sum_slowlog,
+            rejected_connections_delta: sum_rejected,
         };
         if st.samples_1m.len() >= MAX_1M_SAMPLES {
             st.samples_1m.pop_front();
@@ -407,11 +458,90 @@ fn ingest_and_evaluate(
         st.eviction_streak = 0;
     }
 
-    // 3. High multi-core read/write traffic -> closed-loop hot-key cache & hot-slot rebalance
+    // 3. Slowlog spike detection (3-second hysteresis)
+    if sample.slowlog_delta >= 10 {
+        st.slowlog_streak += 1;
+        if st.slowlog_streak >= 3 {
+            st.push_alert(
+                sample.ts_unix,
+                AlertSeverity::Warn,
+                "SLOWLOG_SPIKE",
+                format!(
+                    "Sustained slow command spike ({} slow cmds/s); inspect SLOWLOG GET",
+                    sample.slowlog_delta
+                ),
+            );
+        }
+    } else {
+        st.slowlog_streak = 0;
+    }
+
+    // 4. Client connection pool saturation (>= 85% of maxclients for 3s)
+    if sample.max_clients > 0
+        && sample.connected_clients.saturating_mul(100) >= sample.max_clients.saturating_mul(85)
+    {
+        st.client_util_streak += 1;
+        if st.client_util_streak >= 3 {
+            st.push_alert(
+                sample.ts_unix,
+                AlertSeverity::Warn,
+                "HIGH_CLIENT_UTILIZATION",
+                format!(
+                    "Connected clients at {}/{} (>=85% of maxclients)",
+                    sample.connected_clients, sample.max_clients
+                ),
+            );
+        }
+    } else {
+        st.client_util_streak = 0;
+    }
+
+    // 5. Rejected connections (immediate alert, cooldown-protected)
+    if sample.rejected_connections_delta > 0 {
+        st.push_alert(
+            sample.ts_unix,
+            AlertSeverity::Warn,
+            "REJECTED_CONNECTIONS",
+            format!(
+                "Rejected {} client connection(s) due to maxclients limit ({})",
+                sample.rejected_connections_delta, sample.max_clients
+            ),
+        );
+    }
+
+    // 6. Low cache hit ratio (<50% on >=1000 lookups/s for 10 consecutive seconds)
+    let total_lookups = sample
+        .keyspace_hits_delta
+        .saturating_add(sample.keyspace_misses_delta);
+    if total_lookups >= 1000
+        && sample.keyspace_hits_delta.saturating_mul(100) < total_lookups.saturating_mul(50)
+    {
+        st.low_hit_streak += 1;
+        if st.low_hit_streak >= 10 {
+            let pct = (sample.keyspace_hits_delta as f64) * 100.0 / (total_lookups as f64);
+            st.push_alert(
+                sample.ts_unix,
+                AlertSeverity::Warn,
+                "LOW_CACHE_HIT_RATIO",
+                format!(
+                    "Sustained low keyspace hit ratio ({:.1}% over {} lookups/s)",
+                    pct, total_lookups
+                ),
+            );
+        }
+    } else {
+        st.low_hit_streak = 0;
+    }
+
+    // 7. Closed-loop auto-tuning rules (suggest / auto modes)
+    let can_tune = matches!(mode, AutotuneMode::Suggest | AutotuneMode::Auto);
+    let apply = mode == AutotuneMode::Auto;
+
+    // 7a. High multi-core traffic -> hot-key-cache, hot-slot-rebalance, cross-shard-spin
     if num_shards > 1 && sample.ops_per_sec >= 50_000 {
         st.high_ops_streak += 1;
-        if st.high_ops_streak >= 5 && matches!(mode, AutotuneMode::Suggest | AutotuneMode::Auto) {
-            let apply = mode == AutotuneMode::Auto;
+        st.low_ops_streak = 0;
+        if st.high_ops_streak >= 5 && can_tune {
             if !crate::hot_cache::enabled()
                 && sample.keyspace_hits_delta > sample.keyspace_misses_delta
                 && st.record_action(
@@ -445,10 +575,109 @@ fn ingest_and_evaluate(
             {
                 crate::router::set_hot_slot_rebalance(true);
             }
+            if sample.ops_per_sec >= 100_000 {
+                let cur_spin = crate::mailbox::cross_shard_spin();
+                if cur_spin < 200
+                    && st.record_action(
+                        sample.ts_unix,
+                        apply,
+                        "cross-shard-spin",
+                        cur_spin.to_string(),
+                        "200".to_string(),
+                        format!(
+                            "High multi-shard throughput ({} ops/s); raising mailbox spin to reduce wakeup latency",
+                            sample.ops_per_sec
+                        ),
+                    )
+                    && apply
+                {
+                    crate::mailbox::set_cross_shard_spin(200);
+                }
+            }
         }
     } else {
         st.high_ops_streak = 0;
+        if num_shards > 1 && sample.ops_per_sec < 5_000 {
+            st.low_ops_streak += 1;
+            if st.low_ops_streak >= 30 && can_tune {
+                let cur_spin = crate::mailbox::cross_shard_spin();
+                if cur_spin > 50
+                    && st.record_action(
+                        sample.ts_unix,
+                        apply,
+                        "cross-shard-spin",
+                        cur_spin.to_string(),
+                        "50".to_string(),
+                        format!(
+                            "Sustained low load ({} ops/s for 30s); lowering mailbox spin to save CPU",
+                            sample.ops_per_sec
+                        ),
+                    )
+                    && apply
+                {
+                    crate::mailbox::set_cross_shard_spin(50);
+                }
+            }
+        } else {
+            st.low_ops_streak = 0;
+        }
     }
+
+    // 7b. Memory pressure + NVMe tiering enabled -> step down offload threshold gently
+    if tier_enabled
+        && sample.maxmemory_bytes > 0
+        && sample.mem_pressure_permille >= 880
+        && st.high_mem_streak >= 5
+        && can_tune
+    {
+        let cur_pct = crate::tiering::get_offload_threshold_pct(base_port);
+        if cur_pct > 40 {
+            let next_pct = cur_pct.saturating_sub(5).max(40);
+            if st.record_action(
+                sample.ts_unix,
+                apply,
+                "tiered-offload-threshold",
+                cur_pct.to_string(),
+                next_pct.to_string(),
+                format!(
+                    "Sustained memory pressure ({:.1}%); lowering NVMe offload threshold to prevent eviction",
+                    sample.mem_pressure_permille as f64 / 10.0
+                ),
+            ) && apply
+            {
+                crate::tiering::set_offload_threshold_pct(base_port, next_pct);
+            }
+        }
+    }
+}
+
+/// Formats autotune state & live metrics in Prometheus exposition format for `/metrics`.
+pub fn prometheus_metrics_snapshot() -> String {
+    let st = state().lock();
+    let latest = st.samples_1s.back().copied().unwrap_or_default();
+    let mode_val = autotune_mode() as u8;
+    format!(
+        "# HELP rudis_autotune_mode Active autotune mode (0=off, 1=observe, 2=suggest, 3=auto)\n\
+         # TYPE rudis_autotune_mode gauge\n\
+         rudis_autotune_mode {}\n\
+         # HELP rudis_autotune_alerts_buffered Number of recent autotune alerts retained\n\
+         # TYPE rudis_autotune_alerts_buffered gauge\n\
+         rudis_autotune_alerts_buffered {}\n\
+         # HELP rudis_autotune_actions_buffered Number of recent autotune actions/suggestions retained\n\
+         # TYPE rudis_autotune_actions_buffered gauge\n\
+         rudis_autotune_actions_buffered {}\n\
+         # HELP rudis_autotune_mem_pressure_ratio Current used_memory / maxmemory ratio\n\
+         # TYPE rudis_autotune_mem_pressure_ratio gauge\n\
+         rudis_autotune_mem_pressure_ratio {:.4}\n\
+         # HELP rudis_autotune_ops_per_sec Instantaneous operations per second observed by autotune\n\
+         # TYPE rudis_autotune_ops_per_sec gauge\n\
+         rudis_autotune_ops_per_sec {}\n",
+        mode_val,
+        st.alerts.len(),
+        st.actions.len(),
+        latest.mem_pressure_permille as f64 / 1000.0,
+        latest.ops_per_sec,
+    )
 }
 
 /// Renders `AUTOTUNE STATUS` as a RESP key-value array.
@@ -835,8 +1064,12 @@ mod tests {
                 keyspace_hits_delta: 1000,
                 keyspace_misses_delta: 100,
                 slowlog_len: 0,
+                connected_clients: 10,
+                max_clients: 10_000,
+                slowlog_delta: 0,
+                rejected_connections_delta: 0,
             };
-            ingest_and_evaluate(&mut st, s, AutotuneMode::Observe, 4);
+            ingest_and_evaluate(&mut st, s, AutotuneMode::Observe, 6379, 4, false);
         }
         assert_eq!(st.samples_1s.len(), 65);
         assert_eq!(st.samples_1m.len(), 1);

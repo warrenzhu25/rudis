@@ -909,6 +909,11 @@ pub enum Command {
     Hotkeys(Vec<Bytes>),
     /// `AUTOTUNE <subcommand> ...` (see `crate::autotune`).
     Autotune(Vec<Bytes>),
+    /// RedisTimeSeries-compatible `TS.*` commands (see `crate::timeseries`).
+    TimeSeries {
+        cmd: &'static str,
+        args: Vec<Bytes>,
+    },
     /// `FAILOVER ABORT`, or `FAILOVER [TO host port [FORCE]] [TIMEOUT ms]`.
     Failover {
         abort: bool,
@@ -3614,6 +3619,42 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             arity_min(&args, 2, "autotune")?;
             Ok(Some(Command::Autotune(args[1..].to_vec())))
         }
+        "TS.CREATE" => Ok(Some(Command::TimeSeries {
+            cmd: "TS.CREATE",
+            args: args[1..].to_vec(),
+        })),
+        "TS.ADD" => Ok(Some(Command::TimeSeries {
+            cmd: "TS.ADD",
+            args: args[1..].to_vec(),
+        })),
+        "TS.GET" => Ok(Some(Command::TimeSeries {
+            cmd: "TS.GET",
+            args: args[1..].to_vec(),
+        })),
+        "TS.RANGE" => Ok(Some(Command::TimeSeries {
+            cmd: "TS.RANGE",
+            args: args[1..].to_vec(),
+        })),
+        "TS.REVRANGE" => Ok(Some(Command::TimeSeries {
+            cmd: "TS.REVRANGE",
+            args: args[1..].to_vec(),
+        })),
+        "TS.MGET" => Ok(Some(Command::TimeSeries {
+            cmd: "TS.MGET",
+            args: args[1..].to_vec(),
+        })),
+        "TS.MRANGE" => Ok(Some(Command::TimeSeries {
+            cmd: "TS.MRANGE",
+            args: args[1..].to_vec(),
+        })),
+        "TS.QUERYINDEX" => Ok(Some(Command::TimeSeries {
+            cmd: "TS.QUERYINDEX",
+            args: args[1..].to_vec(),
+        })),
+        "TS.INFO" => Ok(Some(Command::TimeSeries {
+            cmd: "TS.INFO",
+            args: args[1..].to_vec(),
+        })),
         "MONITOR" => {
             arity_exact(&args, 1, "monitor")?;
             Ok(Some(Command::Monitor))

@@ -16024,4 +16024,105 @@ fn test_autotune_commands_and_config_e2e() {
     assert!(parsed["window_60s"].is_object());
     assert!(parsed["alerts"].is_array());
     assert!(parsed["actions"].is_array());
+
+    // 7. RedisTimeSeries (TS.*) compatibility + Rudis self-metrics time series
+    let idx = resp_cmd_full(&mut c, &["TS.QUERYINDEX", "source=rudis"]);
+    assert!(
+        idx.contains("rudis:metrics:ops_per_sec") && idx.contains("rudis:metrics:mem_pressure_pct"),
+        "expected built-in rudis:metrics:* series, got: {idx}"
+    );
+    let mget = resp_cmd_full(
+        &mut c,
+        &[
+            "TS.MGET",
+            "WITHLABELS",
+            "FILTER",
+            "source=rudis",
+            "metric=ops_per_sec",
+        ],
+    );
+    assert!(
+        mget.contains("rudis:metrics:ops_per_sec") && mget.contains("self_metrics"),
+        "unexpected TS.MGET: {mget}"
+    );
+    let mrange = resp_cmd_full(
+        &mut c,
+        &[
+            "TS.MRANGE",
+            "-",
+            "+",
+            "WITHLABELS",
+            "FILTER",
+            "source=rudis",
+            "metric=mem_pressure_pct",
+        ],
+    );
+    assert!(
+        mrange.contains("rudis:metrics:mem_pressure_pct"),
+        "unexpected TS.MRANGE: {mrange}"
+    );
+
+    // User-defined TS.CREATE / TS.ADD / TS.GET / TS.RANGE AGGREGATION / TS.REVRANGE / TS.INFO
+    assert_eq!(
+        resp_cmd_full(
+            &mut c,
+            &[
+                "TS.CREATE",
+                "sensor:temp",
+                "RETENTION",
+                "60000",
+                "LABELS",
+                "env",
+                "prod"
+            ],
+        ),
+        "+OK\r\n"
+    );
+    assert_eq!(
+        resp_cmd_full(&mut c, &["TS.ADD", "sensor:temp", "10000", "20"]),
+        ":10000\r\n"
+    );
+    assert_eq!(
+        resp_cmd_full(&mut c, &["TS.ADD", "sensor:temp", "11000", "30"]),
+        ":11000\r\n"
+    );
+    assert_eq!(
+        resp_cmd_full(&mut c, &["TS.ADD", "sensor:temp", "15000", "50"]),
+        ":15000\r\n"
+    );
+    let ts_get = resp_cmd_full(&mut c, &["TS.GET", "sensor:temp"]);
+    assert_eq!(ts_get, "*2\r\n:15000\r\n$2\r\n50\r\n");
+
+    let ts_agg = resp_cmd_full(
+        &mut c,
+        &[
+            "TS.RANGE",
+            "sensor:temp",
+            "-",
+            "+",
+            "AGGREGATION",
+            "avg",
+            "5000",
+        ],
+    );
+    assert!(
+        ts_agg.contains(":10000\r\n$2\r\n25\r\n"),
+        "expected avg(20,30)=25: {ts_agg}"
+    );
+    assert!(
+        ts_agg.contains(":15000\r\n$2\r\n50\r\n"),
+        "expected bucket 15000=50: {ts_agg}"
+    );
+
+    let ts_rev = resp_cmd_full(
+        &mut c,
+        &["TS.REVRANGE", "sensor:temp", "-", "+", "COUNT", "1"],
+    );
+    assert_eq!(ts_rev, "*1\r\n*2\r\n:15000\r\n$2\r\n50\r\n");
+
+    let ts_info = resp_cmd_full(&mut c, &["TS.INFO", "sensor:temp"]);
+    assert!(
+        ts_info.contains("totalSamples") && ts_info.contains(":3\r\n"),
+        "unexpected TS.INFO: {ts_info}"
+    );
 }

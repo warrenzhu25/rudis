@@ -76,6 +76,7 @@ pub fn format_prometheus_metrics(port: u16, total_used_memory: usize) -> String 
         stats.ram_hits.load(Ordering::Relaxed),
         stats.ram_misses.load(Ordering::Relaxed),
     ) + &format_server_stats()
+        + &crate::autotune::prometheus_metrics_snapshot()
 }
 
 /// The INFO `# Stats` counters as Prometheus counters.

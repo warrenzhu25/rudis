@@ -64,10 +64,13 @@ struct Args {
     #[arg(long, default_value_t = false)]
     no_pin: bool,
 
-    /// Auto-configure threads, NUMA/SMT/IRQ-aware CPU pinning, and safe maxmemory
-    /// from host & cgroup hardware topology (never overrides explicit flags)
+    /// Auto-configure is enabled by default (kept for CLI compatibility)
     #[arg(long, default_value_t = false)]
     auto_configure: bool,
+
+    /// Disable startup hardware auto-configuration (threads, maxmemory, overrides)
+    #[arg(long, default_value_t = false)]
+    no_auto_configure: bool,
 
     /// Runtime self-monitoring & auto-tuning mode: off | observe | suggest | auto
     #[arg(long)]
@@ -138,6 +141,7 @@ const RUDIS_FLAGS: &[(&str, bool)] = &[
     ("tiered-upload-threshold", true),
     ("no-pin", false),
     ("auto-configure", false),
+    ("no-auto-configure", false),
     ("autotune-mode", true),
     ("idle-poll-us", true),
     ("tls-port", true),
@@ -325,14 +329,34 @@ fn main() {
             .set_requirepass(pass);
     }
 
+    if server_config.threads == Some(0) {
+        log_fatal!("FATAL CONFIG: --threads must be >= 1, got 0");
+        std::process::exit(1);
+    }
+
+    let auto_configure_enabled = !args.no_auto_configure || args.auto_configure;
+    if let Some((old_nofile, new_nofile)) = rudis::autoconfig::raise_nofile_limit(
+        (server_config.maxclients as u64).saturating_add(1024),
+    ) {
+        log_notice!(
+            "Auto-Config raised RLIMIT_NOFILE soft limit from {} to {} (for maxclients={})",
+            old_nofile,
+            new_nofile,
+            server_config.maxclients
+        );
+    }
+
     let allowed_cores = get_process_affinity_cores();
     let topology = rudis::autoconfig::detect_hardware_topology(&allowed_cores);
     let auto_plan = rudis::autoconfig::compute_auto_config(
         topology,
-        args.auto_configure,
+        auto_configure_enabled,
         server_config.threads,
         server_config.maxmemory_bytes,
     );
+    for w in &auto_plan.warnings {
+        log_warning!("[AUTO-CONFIG] {}", w);
+    }
     if auto_plan.auto_maxmemory_applied
         && let Some(bytes) = auto_plan.recommended_maxmemory_bytes
     {
@@ -342,14 +366,14 @@ fn main() {
         match rudis::autotune::AutotuneMode::parse(mode_str) {
             Some(m) => rudis::autotune::set_autotune_mode(m),
             None => {
-                log_warning!(
+                log_fatal!(
                     "FATAL CONFIG: --autotune-mode expects off|observe|suggest|auto, got '{}'",
                     mode_str
                 );
                 std::process::exit(1);
             }
         }
-    } else if args.auto_configure {
+    } else if auto_configure_enabled {
         rudis::autotune::set_autotune_mode(rudis::autotune::AutotuneMode::Auto);
     }
     let num_shards = auto_plan.num_shards;
@@ -725,10 +749,17 @@ fn main() {
             && let Some(bytes) = plan.recommended_maxmemory_bytes
         {
             log_notice!(
-                "  Auto-Config:  maxmemory={} ({}% of {} effective RAM) | autotune-mode={}",
+                "  Auto-Config:  maxmemory={} ({}% of {} effective RAM) | tcp_backlog={} | numa_mem=preferred | net=SO_INCOMING_CPU | autotune-mode={}",
                 rudis::autoconfig::format_bytes_human(bytes),
                 plan.memory_budget_pct,
                 rudis::autoconfig::format_bytes_human(plan.topology.effective_memory_bytes),
+                plan.recommended_tcp_backlog,
+                rudis::autotune::autotune_mode().as_str(),
+            );
+        } else {
+            log_notice!(
+                "  Auto-Config:  tcp_backlog={} | numa_mem=preferred | net=SO_INCOMING_CPU | autotune-mode={}",
+                plan.recommended_tcp_backlog,
                 rudis::autotune::autotune_mode().as_str(),
             );
         }

@@ -310,6 +310,7 @@ fn spawn_startup_load(
         .spawn(move || {
             if let Some(core) = core_id {
                 core_affinity::set_for_current(core);
+                crate::autoconfig::apply_numa_local_mempolicy(core.id);
             }
             let started = std::time::Instant::now();
             let before = crate::allocator::raw_thread_net_bytes();
@@ -522,6 +523,7 @@ pub fn run_shard_worker(
     }
     if let Some(core) = core_id {
         core_affinity::set_for_current(core);
+        crate::autoconfig::apply_numa_local_mempolicy(core.id);
     }
 
     ADOPTED_CLIENT_SEQ.with(|s| s.set(((shard_id as u64) << 48) | (1u64 << 47) | 1));
@@ -566,9 +568,12 @@ pub fn run_shard_worker(
         crate::acl::share_acl_with_port(shard_port, base_port);
         crate::connection::set_node_port(shard_port, base_port);
 
-        // 1. One SO_REUSEPORT listener per configured `bind` address.
+        // 1. One SO_REUSEPORT listener per configured `bind` address, with
+        // Linux SO_INCOMING_CPU steered to this shard's pinned physical core.
         let bind_addrs = crate::netsec::bind_addrs(base_port);
-        let bound = crate::netsec::bind_all(&bind_addrs, shard_port, 4096)
+        let tcp_backlog = crate::autoconfig::recommended_tcp_backlog();
+        let incoming_cpu = core_id.map(|c| c.id);
+        let bound = crate::netsec::bind_all_on_cpu(&bind_addrs, shard_port, tcp_backlog, incoming_cpu)
             .unwrap_or_else(|e| panic!("[Shard {}] {}", shard_id, e));
         let listen_addrs: Vec<SocketAddr> = bound.iter().map(|(a, _)| *a).collect();
         let listeners: Vec<monoio::net::TcpListener> = bound
@@ -580,7 +585,7 @@ pub fn run_shard_worker(
             .collect();
 
         let tls_listeners: Vec<monoio::net::TcpListener> = if let Some(ref tls_cfg) = tls_config {
-            crate::netsec::bind_all(&bind_addrs, tls_cfg.tls_port, 4096)
+            crate::netsec::bind_all_on_cpu(&bind_addrs, tls_cfg.tls_port, tcp_backlog, incoming_cpu)
                 .unwrap_or_else(|e| panic!("[Shard {}] TLS: {}", shard_id, e))
                 .into_iter()
                 .map(|(_, l)| {

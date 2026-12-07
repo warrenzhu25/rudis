@@ -66,15 +66,19 @@ pub struct AutoConfigPlan {
     pub pinned_cpus: Vec<usize>,
     /// Physical core logical IDs intentionally reserved for OS / network IRQs.
     pub reserved_irq_cpus: Vec<usize>,
-    /// Recommended `maxmemory` in bytes (applied only when user did not set one and
-    /// `--auto-configure` is enabled).
+    /// Recommended `maxmemory` in bytes (applied when user did not set one, or when
+    /// user's explicit value exceeds effective host/cgroup RAM under auto-configure).
     pub recommended_maxmemory_bytes: Option<u64>,
-    /// Memory reserve percentage kept free for OS/fragmentation/CoW.
+    /// Memory budget percentage of effective RAM allocated to `maxmemory`.
     pub memory_budget_pct: u8,
-    /// Whether `num_shards` was auto-selected (vs. explicitly passed by user).
+    /// Whether `num_shards` was auto-selected or overridden from an unsafe user value.
     pub auto_threads_applied: bool,
-    /// Whether `maxmemory` was auto-selected (vs. explicitly passed by user).
+    /// Whether `maxmemory` was auto-selected or overridden from an unsafe user value.
     pub auto_maxmemory_applied: bool,
+    /// Recommended TCP listen backlog derived from `/proc/sys/net/core/somaxconn`.
+    pub recommended_tcp_backlog: i32,
+    /// Validation warnings and automatic overrides emitted during startup planning.
+    pub warnings: Vec<String>,
 }
 
 /// Parses Linux CPU list syntax such as `"0-3,8,10-11"` into sorted CPU IDs.
@@ -411,8 +415,26 @@ pub fn compute_auto_config(
     numa_worker_pools.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
 
     let usable_phys = quota_phys.saturating_sub(irq_reserve).max(1);
+    let mut warnings = Vec::new();
+    let max_logical = topology.logical_cpu_count.max(1);
     let (num_shards, auto_threads_applied) = match explicit_threads {
-        Some(t) => (t.max(1), false),
+        Some(t) if auto_configure && t > max_logical => {
+            let safe = usable_phys.min(64);
+            warnings.push(format!(
+                "Requested --threads {} exceeds available logical CPUs ({}); auto-configure overriding to {} physical worker(s) to prevent severe context-switch thrashing.",
+                t, max_logical, safe
+            ));
+            (safe, true)
+        }
+        Some(t) => {
+            if t > total_phys && topology.smt_enabled {
+                warnings.push(format!(
+                    "Requested --threads {} exceeds {} physical core(s) (SMT enabled); some shards will share physical cores.",
+                    t, total_phys
+                ));
+            }
+            (t.max(1), false)
+        }
         None if auto_configure => (usable_phys.min(64), true),
         None => (usable_phys.min(8), false),
     };
@@ -467,8 +489,32 @@ pub fn compute_auto_config(
     } else {
         None
     };
-    let auto_maxmemory_applied =
+    let mut auto_maxmemory_applied =
         auto_configure && explicit_maxmemory.is_none() && recommended_maxmemory_bytes.is_some();
+    if let Some(explicit_mm) = explicit_maxmemory
+        && explicit_mm > 0
+        && topology.effective_memory_bytes > 0
+        && explicit_mm > topology.effective_memory_bytes
+    {
+        if auto_configure && let Some(rec) = recommended_maxmemory_bytes {
+            warnings.push(format!(
+                "Requested --maxmemory {} exceeds effective host/cgroup RAM {}; auto-configure overriding to {} ({}% safe budget) to prevent OOM kills.",
+                format_bytes_human(explicit_mm),
+                format_bytes_human(topology.effective_memory_bytes),
+                format_bytes_human(rec),
+                memory_budget_pct
+            ));
+            auto_maxmemory_applied = true;
+        } else {
+            warnings.push(format!(
+                "Requested --maxmemory {} exceeds effective host/cgroup RAM {}; risk of kernel OOM kill.",
+                format_bytes_human(explicit_mm),
+                format_bytes_human(topology.effective_memory_bytes)
+            ));
+        }
+    }
+
+    let recommended_tcp_backlog = read_somaxconn();
 
     AutoConfigPlan {
         topology,
@@ -479,6 +525,100 @@ pub fn compute_auto_config(
         memory_budget_pct,
         auto_threads_applied,
         auto_maxmemory_applied,
+        recommended_tcp_backlog,
+        warnings,
+    }
+}
+
+/// Reads `/proc/sys/net/core/somaxconn` and returns a safe TCP listen backlog in `[4096, 65535]`.
+pub fn read_somaxconn() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+            && let Ok(v) = s.trim().parse::<i32>()
+            && v > 0
+        {
+            return v.clamp(4096, 65535);
+        }
+    }
+    4096
+}
+
+/// Returns the startup-probed TCP backlog (or 4096 if startup plan wasn't recorded, e.g. unit tests).
+pub fn recommended_tcp_backlog() -> i32 {
+    startup_plan()
+        .map(|p| p.recommended_tcp_backlog)
+        .unwrap_or(4096)
+}
+
+/// Raises the process `RLIMIT_NOFILE` soft limit up to `min(hard_limit, desired)`.
+/// Returns `Some((old_soft, new_soft))` if raised.
+pub fn raise_nofile_limit(desired: u64) -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `getrlimit` and `setrlimit` operate on a valid stack-allocated `libc::rlimit`
+    // struct and only adjust the current process's RLIMIT_NOFILE soft limit within rlim_max.
+    unsafe {
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) != 0 {
+            return None;
+        }
+        let target = desired.min(rl.rlim_max);
+        if target > rl.rlim_cur {
+            let old = rl.rlim_cur;
+            rl.rlim_cur = target;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &rl) == 0 {
+                return Some((old, target));
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = desired;
+    None
+}
+
+/// Returns the NUMA node for `cpu_id` using the recorded startup plan (or 0 on non-NUMA).
+pub fn numa_node_for_cpu(cpu_id: usize) -> usize {
+    if let Some(plan) = startup_plan() {
+        for core in &plan.topology.physical_cores {
+            if core.logical_cpu == cpu_id || core.siblings.contains(&cpu_id) {
+                return core.numa_node;
+            }
+        }
+    }
+    0
+}
+
+/// Applies `MPOL_PREFERRED` NUMA memory policy on the current shard thread so kernel page
+/// allocations prefer the NUMA node local to `cpu_id`, gracefully falling back if full.
+pub fn apply_numa_local_mempolicy(cpu_id: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        const MPOL_PREFERRED: libc::c_int = 1;
+        let node = numa_node_for_cpu(cpu_id);
+        if node >= 64 {
+            return false;
+        }
+        let mask: libc::c_ulong = 1u64 << node;
+        let maxnode: libc::c_ulong = (node as libc::c_ulong) + 2;
+        // SAFETY: `set_mempolicy` only reads `mask` for `maxnode` bits and sets the
+        // calling thread's Linux NUMA allocation preference.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_set_mempolicy,
+                MPOL_PREFERRED,
+                &mask as *const libc::c_ulong,
+                maxnode,
+            )
+        };
+        rc == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cpu_id;
+        false
     }
 }
 
@@ -595,5 +735,18 @@ mod tests {
         assert_eq!(plan.memory_budget_pct, 70);
         let mm = plan.recommended_maxmemory_bytes.unwrap();
         assert!((1400 * (1 << 20)..=1500 * (1 << 20)).contains(&mm));
+    }
+
+    #[test]
+    fn test_unsafe_user_threads_and_maxmemory_are_overridden_with_warnings() {
+        let topo = make_2socket_smt_topology(); // 16 phys / 32 logical / 128 GiB RAM
+        // User asks for 999 threads and 512 GiB RAM -> both clearly unsafe -> overridden!
+        let plan = compute_auto_config(topo, true, Some(999), Some(512 * (1 << 30)));
+        assert_eq!(plan.num_shards, 14);
+        assert!(plan.auto_threads_applied);
+        assert!(plan.auto_maxmemory_applied);
+        assert_eq!(plan.warnings.len(), 2);
+        assert!(plan.warnings[0].contains("--threads 999"));
+        assert!(plan.warnings[1].contains("--maxmemory"));
     }
 }

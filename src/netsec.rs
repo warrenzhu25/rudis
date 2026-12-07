@@ -203,11 +203,14 @@ pub const MODULE_COMMAND_NOT_ALLOWED: &[u8] = b"-ERR MODULE command not allowed.
 /// Reply sent (then the connection is closed) when protected mode refuses a client.
 pub const PROTECTED_MODE_DENIED: &[u8] = b"-DENIED Running in protected mode because protected mode is enabled and no password is set for the default user. In this mode connections are only accepted from the loopback interface. If you want to connect from external computers you may adopt one of the following solutions: 1) Just disable protected mode sending the command 'CONFIG SET protected-mode no' from the loopback interface by connecting from the same host the server is running, however MAKE SURE the server is not publicly accessible from internet if you do so. Use CONFIG REWRITE to make this change permanent. 2) Alternatively you can just disable the protected mode by editing the configuration file, and setting the protected mode option to 'no', and then restarting the server. 3) If you started the server manually just for testing, restart it with the '--protected-mode no' option. 4) Set up an authentication password for the default user. NOTE: You only need to do one of the above things in order for the server to start accepting connections from the outside.\r\n";
 
-/// Creates one non-blocking `SO_REUSEPORT` listener on `ip:port`.
-pub fn bind_reuseport_listener(
+/// Creates one non-blocking `SO_REUSEPORT` listener on `ip:port`, optionally binding
+/// `SO_INCOMING_CPU` on Linux so kernel RSS/RPS steers incoming connections to the
+/// pinned shard CPU core.
+pub fn bind_reuseport_listener_on_cpu(
     ip: IpAddr,
     port: u16,
     backlog: i32,
+    incoming_cpu: Option<usize>,
 ) -> std::io::Result<std::net::TcpListener> {
     let domain = if ip.is_ipv6() {
         Domain::IPV6
@@ -224,22 +227,48 @@ pub fn bind_reuseport_listener(
     socket.set_nonblocking(true)?;
     let _ = socket.set_recv_buffer_size(512 * 1024);
     let _ = socket.set_send_buffer_size(512 * 1024);
+    #[cfg(target_os = "linux")]
+    if let Some(cpu) = incoming_cpu {
+        use std::os::fd::AsRawFd;
+        let cpu_i32 = cpu as libc::c_int;
+        // SAFETY: Valid socket fd and pointer to `c_int` of length `size_of::<c_int>()`.
+        // Best-effort: older kernels or containers without SO_INCOMING_CPU ignore errors.
+        unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_INCOMING_CPU,
+                &cpu_i32 as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = incoming_cpu;
     socket.bind(&SocketAddr::new(ip, port).into())?;
     socket.listen(backlog)?;
     Ok(socket.into())
 }
 
-/// Binds every address in `addrs` on `port`. Optional (`-`) addresses that
-/// fail are skipped; a required address failing, or nothing bound at all, is
-/// an error.
-pub fn bind_all(
+/// Creates one non-blocking `SO_REUSEPORT` listener on `ip:port`.
+pub fn bind_reuseport_listener(
+    ip: IpAddr,
+    port: u16,
+    backlog: i32,
+) -> std::io::Result<std::net::TcpListener> {
+    bind_reuseport_listener_on_cpu(ip, port, backlog, None)
+}
+
+/// Binds every address in `addrs` on `port`, optionally attaching `SO_INCOMING_CPU`.
+pub fn bind_all_on_cpu(
     addrs: &[BindAddr],
     port: u16,
     backlog: i32,
+    incoming_cpu: Option<usize>,
 ) -> Result<Vec<(SocketAddr, std::net::TcpListener)>, String> {
     let mut out = Vec::with_capacity(addrs.len());
     for b in addrs {
-        match bind_reuseport_listener(b.ip, port, backlog) {
+        match bind_reuseport_listener_on_cpu(b.ip, port, backlog, incoming_cpu) {
             Ok(l) => out.push((SocketAddr::new(b.ip, port), l)),
             Err(e) if b.optional => {
                 tracing::debug!("skipping optional bind address {}:{}: {}", b.ip, port, e);
@@ -257,6 +286,17 @@ pub fn bind_all(
         return Err(format!("No bind address could be bound on port {}", port));
     }
     Ok(out)
+}
+
+/// Binds every address in `addrs` on `port`. Optional (`-`) addresses that
+/// fail are skipped; a required address failing, or nothing bound at all, is
+/// an error.
+pub fn bind_all(
+    addrs: &[BindAddr],
+    port: u16,
+    backlog: i32,
+) -> Result<Vec<(SocketAddr, std::net::TcpListener)>, String> {
+    bind_all_on_cpu(addrs, port, backlog, None)
 }
 
 /// Fails if something already listens on `port` at any of `addrs`.

@@ -1024,6 +1024,10 @@ pub(super) async fn execute_command_inner(
             crate::autotune::run(router.base_port, router.num_shards, &args, out);
             false
         }
+        Command::TimeSeries { cmd, args } => {
+            crate::timeseries::run(cmd, &args, out);
+            false
+        }
         cmd @ Command::Tier(..) => server::exec_tier(cmd, router, out).await,
         cmd @ (Command::ConfigGet(..) | Command::ConfigSet(..)) => other::exec_config_get(cmd, router, client_id, out).await,
         cmd @ Command::Cluster(..) => cluster::exec_cluster(cmd, router, out).await,

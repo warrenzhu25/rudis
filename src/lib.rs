@@ -13,6 +13,7 @@ pub mod asm;
 pub mod autoconfig;
 pub mod autotune;
 pub mod slot_stats;
+pub mod timeseries;
 
 pub mod block;
 pub mod cluster;

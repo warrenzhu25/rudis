@@ -32,6 +32,7 @@ pub(crate) fn is_special_pipeline_cmd(cmd: &Command) -> bool {
             | Command::Acl(_)
             | Command::Tier(_)
             | Command::Autotune(_)
+            | Command::TimeSeries { .. }
             | Command::ConfigGet(_)
             | Command::ConfigSet(_)
             | Command::Xread {
