@@ -143,6 +143,7 @@ external dashboard, or a future local small language model (SLM) can inspect har
 | `string-compression no` (default) | 105.97 MiB | 134.32 MiB | 0.721 s | 46.2 ms |
 | `string-compression yes` (or auto at `>=80%` RAM) | **20.34 MiB (−80.8%)** | **47.77 MiB (−64.4%)** | 0.810 s | **49.9 ms** |
 
-- **Live Zero-Downtime Migration from Valkey (`201,227` keys / `132.59 MB`, 8 threads, release build, `scripts/test_valkey_migration.py`):**
-  - **Valkey → Rudis:** `0.247 s` full sync (**536.2 MB/s**), **`0.46 ms` cutover** (**44× faster** than Dragonfly's `20.30 ms`), **0 lost live writes**, reverse-replication rollback verified.
-  - **Valkey → Dragonfly:** `0.210 s` full sync (`630.7 MB/s`), `20.30 ms` cutover, 0 lost live writes.
+- **Live Zero-Downtime Migration from Valkey (`201,208` keys / `132.58 MB`, 8 threads, release build, streaming incremental RDB, `scripts/test_valkey_migration.py`):**
+  - **Valkey → Rudis:** **`0.201 s` full sync (658.9 MB/s, 1.06× faster than Dragonfly)**, **`0.39 ms` cutover** (**75× faster** than Dragonfly's `29.20 ms`), **0 lost live writes**, reverse-replication rollback verified.
+  - **Valkey → Dragonfly:** `0.214 s` full sync (`620.7 MB/s`), `29.20 ms` cutover, 0 lost live writes.
+  - At **501,344 keys / 332.91 MB**: Rudis **0.536 s (620.6 MB/s)**, `0.23 ms` cutover vs. Dragonfly `0.528 s (630.9 MB/s)`, `20.53 ms` cutover (**89× faster cutover**).

@@ -2728,6 +2728,235 @@ pub fn load_chunk(data: &[u8], db: &mut crate::shard::ShardDb) -> RdbResult<usiz
     Ok(ctx.count)
 }
 
+/// Result of feeding a TCP chunk into [`StreamingRdbDemuxer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamDemuxStatus {
+    /// Need more bytes from the TCP stream.
+    NeedMore,
+    /// `OP_EOF` and (for RDB v5+) CRC64 checksum verified cleanly.
+    Done,
+    /// Stream uses a legacy Rudis extension (`EXT_AUX_KEY`) or pre-v5 format;
+    /// caller should fall back to buffered full-RDB loading.
+    FallbackRequired,
+}
+
+/// Incremental, zero-decompression RDB stream demultiplexer.
+///
+/// As TCP chunks arrive from a Valkey/Redis/Rudis primary, this demuxer slices
+/// complete RDB key-value records on the fly without decompressing LZF payloads,
+/// computes the incremental CRC64 checksum, and appends each raw record directly
+/// into the owning shard's chunk buffer (`out_chunks[target_shard(key)]`).
+/// Each shard can then decompress and insert its own keys in parallel while the
+/// primary is still streaming the rest of the RDB.
+pub struct StreamingRdbDemuxer {
+    buf: Vec<u8>,
+    pos: usize,
+    header_parsed: bool,
+    rdb_ver: u32,
+    crc: u64,
+    current_db: usize,
+    shard_db: Vec<usize>,
+    pending_prefix: Vec<u8>,
+    staged_functions: Vec<String>,
+}
+
+impl StreamingRdbDemuxer {
+    pub fn new(num_shards: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(256 * 1024),
+            pos: 0,
+            header_parsed: false,
+            rdb_ver: 0,
+            crc: 0,
+            current_db: 0,
+            shard_db: vec![0; num_shards.max(1)],
+            pending_prefix: Vec::with_capacity(16),
+            staged_functions: Vec::new(),
+        }
+    }
+
+    pub fn take_staged_functions(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.staged_functions)
+    }
+
+    /// Feeds newly arrived TCP bytes into the demuxer, appending raw shard-owned
+    /// RDB record bytes into `out_chunks[shard_id]`.
+    pub fn feed(
+        &mut self,
+        incoming: &[u8],
+        out_chunks: &mut [Vec<u8>],
+    ) -> RdbResult<StreamDemuxStatus> {
+        if !incoming.is_empty() {
+            self.buf.extend_from_slice(incoming);
+        }
+        let num_shards = out_chunks.len().max(1);
+
+        if !self.header_parsed {
+            if self.buf.len() - self.pos < 9 {
+                return Ok(StreamDemuxStatus::NeedMore);
+            }
+            let hdr = &self.buf[self.pos..self.pos + 9];
+            let ver = header_version(hdr)?;
+            if !(5..=MAX_RDB_VERSION).contains(&ver) {
+                return Ok(StreamDemuxStatus::FallbackRequired);
+            }
+            self.rdb_ver = ver;
+            self.crc = crate::table::crc64_update(0, hdr);
+            self.pos += 9;
+            self.header_parsed = true;
+            LAST_RDB_REPL_STREAM_DB.store(0, atomic::Ordering::Relaxed);
+        }
+
+        let max_dbs = crate::config::databases_count();
+        while self.pos < self.buf.len() {
+            let step_start = self.pos;
+            let slice_rem = &self.buf[step_start..];
+            let mut r = Reader::new(slice_rem);
+            let op = match r.u8() {
+                Ok(b) => b,
+                Err(_) => break,
+            };
+
+            let step_res: RdbResult<Option<StreamDemuxStatus>> = match op {
+                OP_EOF => {
+                    if slice_rem.len() < 1 + 8 {
+                        Err(truncated())
+                    } else {
+                        let crc_with_eof = crate::table::crc64_update(self.crc, &[OP_EOF]);
+                        let expected = le_u64(slice_rem, 1)?;
+                        if expected != 0 && expected != crc_with_eof {
+                            return corrupt(
+                                "RDB CRC error: CRC64 checksum mismatch in streaming RDB",
+                            );
+                        }
+                        self.crc = crc_with_eof;
+                        self.pos = step_start + 9;
+                        return Ok(StreamDemuxStatus::Done);
+                    }
+                }
+                OP_SELECTDB => match r.length() {
+                    Ok(dbid) => {
+                        let d = dbid as usize;
+                        if d >= max_dbs {
+                            return Err(RdbError::new(format!(
+                                "the RDB has keys in database {d}; rudis is configured with {max_dbs} databases"
+                            )));
+                        }
+                        self.current_db = d;
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                },
+                OP_RESIZEDB => r.length().and_then(|_| r.length()).map(|_| None),
+                OP_SLOT_INFO => r
+                    .length()
+                    .and_then(|_| r.length())
+                    .and_then(|_| r.length())
+                    .map(|_| None),
+                OP_AUX => match r.string().and_then(|k| r.string().map(|v| (k, v))) {
+                    Ok((k, v)) => {
+                        note_repl_aux(&k, &v);
+                        if k.as_ref() == EXT_AUX_KEY {
+                            return Ok(StreamDemuxStatus::FallbackRequired);
+                        }
+                        if k.as_ref() == b"repl-stream-db"
+                            && let Ok(s) = std::str::from_utf8(&v)
+                            && let Ok(d) = s.parse::<usize>()
+                            && d < max_dbs
+                        {
+                            LAST_RDB_REPL_STREAM_DB.store(d, atomic::Ordering::Relaxed);
+                        }
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                },
+                OP_MODULE_AUX => {
+                    return Err(RdbError::new(
+                        "the RDB contains Redis module auxiliary data, which rudis cannot load",
+                    ));
+                }
+                OP_FUNCTION2 => match r.string() {
+                    Ok(code) => {
+                        if let Ok(s) = std::str::from_utf8(&code) {
+                            self.staged_functions.push(s.to_string());
+                        }
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                },
+                OP_FREQ => r.u8().map(|_| None),
+                OP_IDLE => r.length().map(|_| None),
+                OP_EXPIRETIME => match r.take(4) {
+                    Ok(_) => {
+                        let consumed = r.position();
+                        self.pending_prefix.clear();
+                        self.pending_prefix
+                            .extend_from_slice(&slice_rem[..consumed]);
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                },
+                OP_EXPIRETIME_MS => match r.take(8) {
+                    Ok(_) => {
+                        let consumed = r.position();
+                        self.pending_prefix.clear();
+                        self.pending_prefix
+                            .extend_from_slice(&slice_rem[..consumed]);
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                },
+                t => match r.string() {
+                    Ok(key) => match skip_value(t, &mut r) {
+                        Ok(()) => {
+                            let consumed = r.position();
+                            let sid = crate::router::target_shard(&key, num_shards);
+                            let dst = &mut out_chunks[sid];
+                            if self.shard_db[sid] != self.current_db {
+                                write_selectdb(dst, self.current_db);
+                                self.shard_db[sid] = self.current_db;
+                            }
+                            if !self.pending_prefix.is_empty() {
+                                dst.extend_from_slice(&self.pending_prefix);
+                                self.pending_prefix.clear();
+                            }
+                            dst.extend_from_slice(&slice_rem[..consumed]);
+                            Ok(None)
+                        }
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                },
+            };
+
+            match step_res {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {
+                    let consumed = r.position();
+                    self.crc = crate::table::crc64_update(self.crc, &slice_rem[..consumed]);
+                    self.pos = step_start + consumed;
+                }
+                Err(e) if e.message() == "unexpected end of data" => {
+                    // Incomplete record at end of current TCP buffer; wait for more bytes.
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Compact consumed prefix to keep buffer memory bounded.
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= 64 * 1024 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+
+        Ok(StreamDemuxStatus::NeedMore)
+    }
+}
+
 /// Loads an RDB preamble from the start of `data` (a pure RDB file or a
 /// hybrid RDB-preamble + RESP-tail AOF file) into `db`, keeping every key,
 /// and returns `(preamble_byte_len, keys_loaded)`.

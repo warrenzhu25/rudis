@@ -837,6 +837,8 @@ pub enum ShardMessage {
     },
     /// A replica's asynchronous full-sync load (see [`AsyncLoad`]).
     AsyncLoadRdb(Box<AsyncLoad>),
+    /// A replica's incremental streaming RDB load (see [`StreamLoad`]).
+    StreamLoadRdb(Box<StreamLoad>),
     /// Loads a migrated extended structure (see `asm::load_ext`).
     AsmLoadExt {
         records: Vec<u8>,
@@ -1038,6 +1040,71 @@ pub async fn run_async_load(
     let res = db.borrow_mut().adopt_loaded_dataset(target, shard_id, aof);
     crate::allocator::flush_thread_cache();
     let _ = done.send(res);
+}
+
+/// One shard's half of an incremental streaming full-sync RDB load: receives
+/// shard-owned raw RDB chunks over `chunk_rx` as TCP bytes arrive from the
+/// primary, parses & inserts them into a staging `ShardDb` in parallel across
+/// all shards, and atomically swaps on `commit == true`.
+pub struct StreamLoad {
+    pub chunk_rx: flume::Receiver<Vec<u8>>,
+    pub aof_dir: Option<std::path::PathBuf>,
+    pub loaded: flume::Sender<Result<u64, String>>,
+    pub commit: flume::Receiver<bool>,
+    pub done: flume::Sender<Result<(), String>>,
+}
+
+pub async fn run_stream_load(
+    db: &std::rc::Rc<std::cell::RefCell<ShardDb>>,
+    aof: &crate::aof::AofSlot,
+    shard_id: usize,
+    job: StreamLoad,
+) {
+    let StreamLoad {
+        chunk_rx,
+        aof_dir,
+        loaded,
+        commit,
+        done,
+    } = job;
+    let mut target = db.borrow().new_load_target(shard_id);
+    let mut total_keys = 0u64;
+    let mut load_err: Option<String> = None;
+
+    while let Ok(chunk) = chunk_rx.recv_async().await {
+        if load_err.is_some() || chunk.is_empty() {
+            continue;
+        }
+        match crate::redis_rdb::load_chunk(&chunk, &mut target) {
+            Ok(n) => total_keys += n as u64,
+            Err(e) => load_err = Some(e.to_string()),
+        }
+    }
+
+    let res = match load_err {
+        None => {
+            target.rebuild_search_indices();
+            Ok(total_keys)
+        }
+        Some(e) => Err(e),
+    };
+    crate::allocator::flush_thread_cache();
+    let ok = res.is_ok();
+    let _ = loaded.send(res);
+    if !(ok && commit.recv_async().await.unwrap_or(false)) {
+        drop(target);
+        crate::allocator::flush_thread_cache();
+        let _ = done.send(Ok(()));
+        return;
+    }
+    if crate::scripting::script_suspended() {
+        crate::scripting::wait_script_done().await;
+    }
+    let writer = aof.get();
+    let aof = aof_dir.as_deref().zip(writer.as_ref());
+    let swap_res = db.borrow_mut().adopt_loaded_dataset(target, shard_id, aof);
+    crate::allocator::flush_thread_cache();
+    let _ = done.send(swap_res);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

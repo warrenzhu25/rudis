@@ -763,6 +763,31 @@ const MAX_SPILL_ATTEMPTS_PER_CALL: usize = 1024;
 /// The router handles dispatching operations.
 /// If the key belongs to the current shard, it directly touches `local_db` without locking.
 /// If the key belongs to a peer shard, it routes the message across cores via the mesh.
+/// Active handle for an incremental streaming RDB load across all shards.
+pub struct StreamRdbSession {
+    pub(crate) chunk_txs: Vec<flume::Sender<Vec<u8>>>,
+    pub(crate) jobs: Vec<(
+        flume::Receiver<Result<u64, String>>,
+        flume::Sender<bool>,
+        flume::Receiver<Result<(), String>>,
+    )>,
+}
+
+impl StreamRdbSession {
+    /// Sends one shard-owned raw RDB chunk to `shard_id` for immediate parallel
+    /// decompression and insertion.
+    #[inline]
+    pub async fn send_chunk(&self, shard_id: usize, chunk: Vec<u8>) -> Result<(), String> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        self.chunk_txs[shard_id]
+            .send_async(chunk)
+            .await
+            .map_err(|_| format!("shard {shard_id} stream loader closed"))
+    }
+}
+
 #[derive(Clone)]
 pub struct Router {
     pub shard_id: usize,
@@ -6679,6 +6704,50 @@ impl Router {
         self.restore_rdb_bytes_async_verified(data, false).await
     }
 
+    /// Starts an incremental streaming RDB load across all shards. Each shard
+    /// spawns `run_stream_load` immediately and processes shard-owned raw RDB
+    /// chunks in parallel as TCP bytes arrive from the primary.
+    pub fn begin_stream_rdb_load(&self) -> Result<StreamRdbSession, String> {
+        let aof_dir = self.aof().as_ref().map(|_| self.db_dir.clone());
+        let mut chunk_txs = Vec::with_capacity(self.num_shards);
+        let mut jobs = Vec::with_capacity(self.num_shards);
+        let mut local_job = None;
+
+        for (sid, sender) in self.senders.iter().enumerate() {
+            let (chunk_tx, chunk_rx) = flume::bounded::<Vec<u8>>(64);
+            let (loaded_tx, loaded_rx) = flume::bounded(1);
+            let (commit_tx, commit_rx) = flume::bounded(1);
+            let (done_tx, done_rx) = flume::bounded(1);
+            let job = crate::shard::StreamLoad {
+                chunk_rx,
+                aof_dir: aof_dir.clone(),
+                loaded: loaded_tx,
+                commit: commit_rx,
+                done: done_tx,
+            };
+            if sid == self.shard_id {
+                local_job = Some(job);
+            } else {
+                sender
+                    .send(ShardMessage::StreamLoadRdb(Box::new(job)))
+                    .map_err(|_| format!("shard {sid} is gone"))?;
+            }
+            chunk_txs.push(chunk_tx);
+            jobs.push((loaded_rx, commit_tx, done_rx));
+        }
+
+        if let Some(job) = local_job {
+            let db = self.local_db.clone();
+            let slot = self.aof_slot.clone();
+            let sid = self.shard_id;
+            monoio::spawn(async move {
+                crate::shard::run_stream_load(&db, &slot, sid, job).await;
+            });
+        }
+
+        Ok(StreamRdbSession { chunk_txs, jobs })
+    }
+
     pub async fn restore_rdb_bytes_async_verified(
         &self,
         data: Bytes,
@@ -6762,6 +6831,63 @@ impl Router {
         }
         crate::server::set_rdb_last_load_keys_loaded(self.base_port, loaded);
         Ok(())
+    }
+
+    /// Commits or aborts an incremental streaming RDB load started with
+    /// [`Self::begin_stream_rdb_load`].
+    pub async fn finish_stream_rdb_load(
+        &self,
+        session: StreamRdbSession,
+        commit_requested: bool,
+        staged_functions: &[String],
+    ) -> Result<u64, String> {
+        let StreamRdbSession { chunk_txs, jobs } = session;
+        // Close all chunk channels so every shard exits its `chunk_rx` loop.
+        drop(chunk_txs);
+
+        let mut result: Result<u64, String> = Ok(0);
+        for (loaded_rx, _, _) in &jobs {
+            let shard_result = loaded_rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("shard dropped the stream load".to_string()));
+            result = match (result, shard_result) {
+                (Ok(n), Ok(m)) => Ok(n + m),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            };
+        }
+        let commit = commit_requested && result.is_ok();
+        if commit {
+            self.forget_global_search_indices();
+            for code in staged_functions {
+                if let Err(e) = crate::scripting::load_function(code, true) {
+                    tracing::warn!("Streaming RDB load: skipping function library: {e}");
+                }
+            }
+        }
+        for (_, commit_tx, _) in &jobs {
+            let _ = commit_tx.send(commit);
+        }
+        let mut swapped = Ok(());
+        for (_, _, done_rx) in &jobs {
+            let r = done_rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("shard dropped the stream load".to_string()));
+            swapped = swapped.and(r);
+        }
+        if !commit_requested {
+            return Ok(0);
+        }
+        let loaded = result?;
+        if let Err(e) = swapped {
+            let _ = self
+                .load_full_sync_rdb_on_all_shards(Bytes::new(), false)
+                .await;
+            return Err(e);
+        }
+        crate::server::set_rdb_last_load_keys_loaded(self.base_port, loaded);
+        Ok(loaded)
     }
 
     /// Loads `data` on every shard; the keys loaded in all.

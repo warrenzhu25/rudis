@@ -2621,6 +2621,13 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                 .await;
                         });
                     }
+                    ShardMessage::StreamLoadRdb(job) => {
+                        let db = cross_shard_db.clone();
+                        let slot = cross_shard_aof_slot.clone();
+                        monoio::spawn(async move {
+                            crate::shard::run_stream_load(&db, &slot, shard_id, *job).await;
+                        });
+                    }
                     ShardMessage::ExecuteReplicaCmd { db, cmd, responder } => {
                         crate::connection::CURRENT_DB.set(db);
                         let mut sdb = cross_shard_db.borrow_mut();

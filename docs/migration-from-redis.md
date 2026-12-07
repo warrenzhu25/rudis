@@ -158,8 +158,10 @@ Measured head-to-head on 8 threads (`200,000 × 512 B` strings + rich types + co
 
 | Migration Path | Full-Sync Link-Up | Sync Throughput | Cutover (`REPLICAOF NO ONE`) | Live Writes Lost | Reverse-Replication Rollback |
 |---|---:|---:|---:|---:|---|
-| **Valkey → Rudis (8T, release)** | **0.247 s** | **536.2 MB/s** | **0.46 ms** (**44× faster**) | **0 / 227** | **PASS** |
-| **Valkey → Dragonfly (8T)** | 0.210 s | 630.7 MB/s | 20.30 ms | 0 / 207 | N/A |
+| **Valkey → Rudis (8T, release, streaming RDB)** | **0.201 s** (**1.06× faster**) | **658.9 MB/s** | **0.39 ms** (**75× faster**) | **0 / 208** | **PASS** |
+| **Valkey → Dragonfly (8T)** | 0.214 s | 620.7 MB/s | 29.20 ms | 0 / 210 | N/A |
+
+At **501,344 keys / 332.91 MB**, Valkey → Rudis finishes full-sync in **0.536 s (620.6 MB/s)** vs. Dragonfly's **0.528 s (630.9 MB/s)** — saturating Valkey's own single-core RDB emitter while cutting over in **0.23 ms vs. 20.53 ms (89× faster)**.
 
 Reproduce locally:
 ```bash

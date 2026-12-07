@@ -4779,6 +4779,11 @@ enum SpoolSink {
     #[cfg(target_os = "linux")]
     Memfd(std::fs::File),
     Memory(Vec<u8>),
+    Streaming {
+        demux: crate::redis_rdb::StreamingRdbDemuxer,
+        out_chunks: Vec<Vec<u8>>,
+        status: crate::redis_rdb::StreamDemuxStatus,
+    },
 }
 
 /// Receives a full sync's RDB into a temp file (default, `repl-diskless-load
@@ -4800,6 +4805,57 @@ struct RdbSpool {
 }
 
 impl RdbSpool {
+    /// Creates a zero-disk streaming demux spool that slices raw RDB records
+    /// by owning shard on the fly as TCP chunks arrive.
+    fn create_streaming(header: RdbLen, num_shards: usize) -> Self {
+        let mut out_chunks = Vec::with_capacity(num_shards.max(1));
+        for _ in 0..num_shards.max(1) {
+            out_chunks.push(Vec::with_capacity(32 * 1024));
+        }
+        RdbSpool {
+            sink: SpoolSink::Streaming {
+                demux: crate::redis_rdb::StreamingRdbDemuxer::new(num_shards),
+                out_chunks,
+                status: crate::redis_rdb::StreamDemuxStatus::NeedMore,
+            },
+            header,
+            written: 0,
+            carry: Vec::with_capacity(RDB_EOF_MARK_LEN),
+            crc: 0,
+            tail: [0; 8],
+            tail_len: 0,
+        }
+    }
+
+    fn streaming_status(&self) -> Option<crate::redis_rdb::StreamDemuxStatus> {
+        match &self.sink {
+            SpoolSink::Streaming { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    fn take_ready_stream_chunks(&mut self, min_bytes: usize) -> Vec<(usize, Vec<u8>)> {
+        let mut ready = Vec::new();
+        if let SpoolSink::Streaming { out_chunks, .. } = &mut self.sink {
+            for (sid, buf) in out_chunks.iter_mut().enumerate() {
+                if buf.len() >= min_bytes && !buf.is_empty() {
+                    let cap = if min_bytes > 0 { 32 * 1024 } else { 0 };
+                    let chunk = std::mem::replace(buf, Vec::with_capacity(cap));
+                    ready.push((sid, chunk));
+                }
+            }
+        }
+        ready
+    }
+
+    fn take_streaming_functions(&mut self) -> Vec<String> {
+        if let SpoolSink::Streaming { demux, .. } = &mut self.sink {
+            demux.take_staged_functions()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Picks in-memory diskless spooling when `repl-diskless-load` is on (and
     /// `maxmemory` is unset), otherwise creates a temp file in `dir`.
     fn create_for_sync(dir: &std::path::Path, port: u16, header: RdbLen) -> std::io::Result<Self> {
@@ -4889,7 +4945,7 @@ impl RdbSpool {
             SpoolSink::File { path, .. } => Some(path.as_path()),
             #[cfg(target_os = "linux")]
             SpoolSink::Memfd(_) => None,
-            SpoolSink::Memory(_) => None,
+            SpoolSink::Memory(_) | SpoolSink::Streaming { .. } => None,
         }
     }
 
@@ -4903,6 +4959,25 @@ impl RdbSpool {
             #[cfg(target_os = "linux")]
             SpoolSink::Memfd(file) => file.write_all(slice)?,
             SpoolSink::Memory(buf) => buf.extend_from_slice(slice),
+            SpoolSink::Streaming {
+                demux,
+                out_chunks,
+                status,
+            } => {
+                if *status == crate::redis_rdb::StreamDemuxStatus::NeedMore {
+                    match demux.feed(slice, out_chunks) {
+                        Ok(s) => *status = s,
+                        Err(e) => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                e.to_string(),
+                            ));
+                        }
+                    }
+                }
+                self.written += slice.len();
+                return Ok(());
+            }
         }
         self.written += slice.len();
         if self.tail_len + slice.len() <= 8 {
@@ -5031,6 +5106,7 @@ impl RdbSpool {
                 bytes::Bytes::from_owner(map)
             }
             SpoolSink::Memory(buf) => bytes::Bytes::from(buf),
+            SpoolSink::Streaming { .. } => bytes::Bytes::new(),
         };
         let mut crc_verified = false;
         if bytes.len() >= 18
@@ -5884,6 +5960,7 @@ async fn run_replica_worker(
     // Failed attempts are retried every 50ms; like Redis (which retries once
     // a second) log at most one attempt's progress and errors per second.
     let mut last_logged_attempt: Option<std::time::Instant> = None;
+    let mut disable_streaming_once = false;
 
     'reconnect_loop: loop {
         if is_sync_cancelled(&cancel_rx) {
@@ -6291,7 +6368,7 @@ async fn run_replica_worker(
             hub.link_phase.store(LINK_SYNC, Ordering::Relaxed);
             // Our dataset is an earlier point of the master's history: it
             // keeps being served until the new one is loaded.
-            let async_loading =
+            let mut async_loading =
                 async_load_wanted(&hub.replid(), &new_replid).then(|| AsyncLoadingGuard::new(&hub));
             // Our own history stays usable until the new dataset loads
             // (`attach_to_new_master`): a transfer that breaks off leaves
@@ -6355,166 +6432,359 @@ async fn run_replica_worker(
                     }
                 };
 
-                // 6. Receive the RDB (`rdb_len` bytes, or up to the EOF mark)
-                // into a spool file.
-                let mut spool =
-                    match RdbSpool::create_for_sync(&router.db_dir, router.port, rdb_header) {
-                        Ok(spool) => spool,
+                // 6. Receive the RDB (`rdb_len` bytes, or up to the EOF mark).
+                // Fast streaming path: demux raw records by owning shard and
+                // load across all shards IN PARALLEL as TCP chunks arrive
+                // (overlapping LZF decompression & insert with master RDB generation).
+                let try_streaming = !disable_streaming_once
+                    && !dual_stream
+                    && !matches!(rdb_header, RdbLen::Bytes(0))
+                    && crate::connection::key_load_delay_us() == 0;
+                if try_streaming && let Ok(stream_session) = router.begin_stream_rdb_load() {
+                    let mut spool = RdbSpool::create_streaming(rdb_header, router.num_shards);
+                    let mut rdb_read_buf = vec![0u8; 256 * 1024];
+                    let mut stream_err: Option<String> = None;
+                    let mut fallback_needed = false;
+
+                    let init_done = match spool.feed(&mut buf) {
+                        Ok(done) => done,
                         Err(e) => {
-                            crate::log_warning!(
-                                "Opening the temp file for the RDB from MASTER failed: {}",
-                                e
-                            );
-                            if is_sync_cancelled(&cancel_rx) {
-                                break 'reconnect_loop;
-                            }
-                            monoio::time::sleep(std::time::Duration::from_millis(1000)).await;
-                            continue 'reconnect_loop;
+                            stream_err = Some(e.to_string());
+                            false
                         }
                     };
-                let mut rdb_read_buf = vec![0u8; 1 << 20];
-                let received = match spool.feed(&mut buf) {
-                    Ok(true) => Ok(()),
-                    Err(e) => Err(format!("writing the temp file: {e}")),
-                    Ok(false) => loop {
-                        let res = read_from_master(&mut stream, &mut rdb_read_buf).await;
-                        match res {
-                            Ok(0) | Err(_) => {
-                                if is_timeout(&res) {
-                                    log_bulk_timeout();
-                                }
-                                break Err("connection lost".to_string());
-                            }
-                            Ok(n) => {
-                                hub.last_master_io_secs
-                                    .store(unix_secs(), Ordering::Relaxed);
-                                match spool.feed_slice(&rdb_read_buf[..n]) {
-                                    Ok(Some(tail)) => {
-                                        if !tail.is_empty() {
-                                            buf.extend_from_slice(tail);
-                                        }
-                                        break Ok(());
-                                    }
-                                    Ok(None) => {}
-                                    Err(e) => break Err(format!("writing the temp file: {e}")),
-                                }
-                            }
-                        }
-                    },
-                };
-                let rdb_len = spool.written as u64;
-                let rdb_bytes = received.and_then(|()| {
-                    spool
-                        .finish()
-                        .map_err(|e| format!("mapping the temp file: {e}"))
-                });
-                let (rdb_bytes, rdb_crc_verified) = match rdb_bytes {
-                    Ok(b) => b,
-                    Err(e) => {
-                        crate::log_warning!("I/O error trying to sync with MASTER: {}", e);
-                        if let ReplicationRole::Slave {
-                            ref mut link_status,
-                            ..
-                        } = *hub.role.write()
+                    if stream_err.is_none() {
+                        if spool.streaming_status()
+                            == Some(crate::redis_rdb::StreamDemuxStatus::FallbackRequired)
                         {
-                            *link_status = "down".to_string();
+                            fallback_needed = true;
+                        } else {
+                            for (sid, chunk) in spool.take_ready_stream_chunks(16 * 1024) {
+                                if let Err(e) = stream_session.send_chunk(sid, chunk).await {
+                                    stream_err = Some(e);
+                                    break;
+                                }
+                            }
                         }
+                    }
+
+                    if !init_done && stream_err.is_none() && !fallback_needed {
+                        loop {
+                            let res = read_from_master(&mut stream, &mut rdb_read_buf).await;
+                            match res {
+                                Ok(0) | Err(_) => {
+                                    if is_timeout(&res) {
+                                        log_bulk_timeout();
+                                    }
+                                    stream_err = Some("connection lost".to_string());
+                                    break;
+                                }
+                                Ok(n) => {
+                                    hub.last_master_io_secs
+                                        .store(unix_secs(), Ordering::Relaxed);
+                                    match spool.feed_slice(&rdb_read_buf[..n]) {
+                                        Ok(done_tail) => {
+                                            if spool.streaming_status()
+                                                == Some(
+                                                    crate::redis_rdb::StreamDemuxStatus::FallbackRequired,
+                                                )
+                                            {
+                                                fallback_needed = true;
+                                                break;
+                                            }
+                                            let threshold =
+                                                if done_tail.is_some() { 1 } else { 16 * 1024 };
+                                            for (sid, chunk) in
+                                                spool.take_ready_stream_chunks(threshold)
+                                            {
+                                                if let Err(e) =
+                                                    stream_session.send_chunk(sid, chunk).await
+                                                {
+                                                    stream_err = Some(e);
+                                                    break;
+                                                }
+                                            }
+                                            if let Some(tail) = done_tail {
+                                                if !tail.is_empty() {
+                                                    buf.extend_from_slice(tail);
+                                                }
+                                                break;
+                                            }
+                                            if stream_err.is_some() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            stream_err = Some(e.to_string());
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if init_done && stream_err.is_none() && !fallback_needed {
+                        for (sid, chunk) in spool.take_ready_stream_chunks(1) {
+                            if let Err(e) = stream_session.send_chunk(sid, chunk).await {
+                                stream_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+
+                    if fallback_needed {
+                        let _ = router
+                            .finish_stream_rdb_load(stream_session, false, &[])
+                            .await;
+                        disable_streaming_once = true;
+                        if is_sync_cancelled(&cancel_rx) {
+                            break 'reconnect_loop;
+                        }
+                        continue 'reconnect_loop;
+                    }
+
+                    let ok_eof = stream_err.is_none()
+                        && spool.streaming_status()
+                            == Some(crate::redis_rdb::StreamDemuxStatus::Done);
+                    if !ok_eof && stream_err.is_none() {
+                        stream_err = Some("incomplete RDB stream (missing EOF/CRC64)".to_string());
+                    }
+
+                    if let Some(e) = stream_err {
+                        let _ = router
+                            .finish_stream_rdb_load(stream_session, false, &[])
+                            .await;
+                        crate::log_warning!(
+                            "Failed to stream-load RDB from MASTER {}:{}: {}",
+                            master_host,
+                            master_port,
+                            e
+                        );
+                        if async_loading.is_some() {
+                            crate::log_notice!(
+                                "MASTER <-> REPLICA sync: Discarding the half-loaded data and keeping the old dataset"
+                            );
+                        } else {
+                            // Non-swapdb failed load leaves the dataset empty (matching Redis).
+                            router.flush_for_full_sync().await;
+                            hub.forget_master_history();
+                        }
+                        drop(async_loading);
                         if is_sync_cancelled(&cancel_rx) {
                             break 'reconnect_loop;
                         }
                         monoio::time::sleep(std::time::Duration::from_millis(50)).await;
                         continue 'reconnect_loop;
                     }
-                };
-                (rdb_bytes, rdb_len, rdb_crc_verified)
-            };
-            crate::log_notice!(
-                "MASTER <-> REPLICA sync: received {} bytes from master to disk",
-                rdb_len
-            );
 
-            // 7. Restore RDB into router. A failed load leaves the dataset
-            // empty; forget the master's history too, so the next attempt
-            // is a full resync rather than a partial one on top of nothing.
-            hub.attach_to_new_master();
-            let async_loading =
-                async_loading.filter(|_| crate::router::Router::can_load_async(&rdb_bytes));
-            if async_loading.is_none() {
-                crate::log_notice!("MASTER <-> REPLICA sync: Flushing old data");
-            }
-            crate::log_notice!("MASTER <-> REPLICA sync: Loading DB in memory");
-            let loaded = {
-                // (Already loading if it was while receiving.)
-                let _loading =
-                    receiving.or_else(|| async_loading.is_none().then(|| LoadingGuard::new(&hub)));
-                // A broken main connection shows up in the streaming loop,
-                // which resumes from what was applied.
-                let side = dual_stream
-                    .then(|| {
-                        let budget =
-                            dual_channel_buffer_limit().map(|l| l.saturating_sub(buf.len()));
-                        SideReader::start(std::os::unix::io::AsRawFd::as_raw_fd(&stream), budget)
-                            .ok()
-                    })
-                    .flatten();
-                let loaded = if async_loading.is_some() {
-                    router
-                        .restore_rdb_bytes_async_verified(rdb_bytes, rdb_crc_verified)
+                    let rdb_len = spool.written as u64;
+                    let staged_functions = spool.take_streaming_functions();
+                    hub.attach_to_new_master();
+                    if async_loading.is_none() {
+                        crate::log_notice!("MASTER <-> REPLICA sync: Flushing old data");
+                    }
+                    crate::log_notice!("MASTER <-> REPLICA sync: Loading DB in memory");
+                    match router
+                        .finish_stream_rdb_load(stream_session, true, &staged_functions)
                         .await
+                    {
+                        Ok(_) => {
+                            crate::log_notice!(
+                                "MASTER <-> REPLICA sync: received {} bytes from master (streaming)",
+                                rdb_len
+                            );
+                            hub.finish_full_resync(&new_replid, initial_offset);
+                        }
+                        Err(e) => {
+                            crate::log_warning!(
+                                "Failed to commit streaming RDB from MASTER {}:{}: {}",
+                                master_host,
+                                master_port,
+                                e
+                            );
+                            if async_loading.is_none() {
+                                hub.forget_master_history();
+                            }
+                            drop(async_loading);
+                            if is_sync_cancelled(&cancel_rx) {
+                                break 'reconnect_loop;
+                            }
+                            monoio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                            continue 'reconnect_loop;
+                        }
+                    }
+                    // Reset one-shot fallback flag on success.
+                    disable_streaming_once = false;
+                    // Return sentinel indicating streaming load already completed.
+                    (bytes::Bytes::new(), rdb_len, true)
                 } else {
-                    // The old dataset goes first, a piece at a time between
-                    // clients (who get -LOADING), or in the background
-                    // with replica-lazy-flush, as Redis does.
-                    router.flush_for_full_sync().await;
-                    // The load yields between steps too, so clients get
-                    // -LOADING (and INFO `loading:1`) meanwhile rather than
-                    // a stalled thread; with the old dataset gone, loading
-                    // into a fresh one and swapping it in is the same as
-                    // loading in place. Legacy-encoded files load blocking.
-                    if crate::router::Router::can_load_async(&rdb_bytes) {
+                    let mut spool =
+                        match RdbSpool::create_for_sync(&router.db_dir, router.port, rdb_header) {
+                            Ok(spool) => spool,
+                            Err(e) => {
+                                crate::log_warning!(
+                                    "Opening the temp file for the RDB from MASTER failed: {}",
+                                    e
+                                );
+                                if is_sync_cancelled(&cancel_rx) {
+                                    break 'reconnect_loop;
+                                }
+                                monoio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                                continue 'reconnect_loop;
+                            }
+                        };
+                    let mut rdb_read_buf = vec![0u8; 1 << 20];
+                    let received = match spool.feed(&mut buf) {
+                        Ok(true) => Ok(()),
+                        Err(e) => Err(format!("writing the temp file: {e}")),
+                        Ok(false) => loop {
+                            let res = read_from_master(&mut stream, &mut rdb_read_buf).await;
+                            match res {
+                                Ok(0) | Err(_) => {
+                                    if is_timeout(&res) {
+                                        log_bulk_timeout();
+                                    }
+                                    break Err("connection lost".to_string());
+                                }
+                                Ok(n) => {
+                                    hub.last_master_io_secs
+                                        .store(unix_secs(), Ordering::Relaxed);
+                                    match spool.feed_slice(&rdb_read_buf[..n]) {
+                                        Ok(Some(tail)) => {
+                                            if !tail.is_empty() {
+                                                buf.extend_from_slice(tail);
+                                            }
+                                            break Ok(());
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => break Err(format!("writing the temp file: {e}")),
+                                    }
+                                }
+                            }
+                        },
+                    };
+                    let rdb_len = spool.written as u64;
+                    let rdb_bytes = received.and_then(|()| {
+                        spool
+                            .finish()
+                            .map_err(|e| format!("mapping the temp file: {e}"))
+                    });
+                    let (rdb_bytes, rdb_crc_verified) = match rdb_bytes {
+                        Ok(b) => b,
+                        Err(e) => {
+                            crate::log_warning!("I/O error trying to sync with MASTER: {}", e);
+                            if let ReplicationRole::Slave {
+                                ref mut link_status,
+                                ..
+                            } = *hub.role.write()
+                            {
+                                *link_status = "down".to_string();
+                            }
+                            if is_sync_cancelled(&cancel_rx) {
+                                break 'reconnect_loop;
+                            }
+                            monoio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            continue 'reconnect_loop;
+                        }
+                    };
+                    (rdb_bytes, rdb_len, rdb_crc_verified)
+                }
+            };
+            if !rdb_bytes.is_empty() || !rdb_crc_verified {
+                crate::log_notice!(
+                    "MASTER <-> REPLICA sync: received {} bytes from master to disk",
+                    rdb_len
+                );
+
+                // 7. Restore RDB into router. A failed load leaves the dataset
+                // empty; forget the master's history too, so the next attempt
+                // is a full resync rather than a partial one on top of nothing.
+                hub.attach_to_new_master();
+                let async_loading = async_loading
+                    .take()
+                    .filter(|_| crate::router::Router::can_load_async(&rdb_bytes));
+                if async_loading.is_none() {
+                    crate::log_notice!("MASTER <-> REPLICA sync: Flushing old data");
+                }
+                crate::log_notice!("MASTER <-> REPLICA sync: Loading DB in memory");
+                let loaded = {
+                    // (Already loading if it was while receiving.)
+                    let _loading = receiving
+                        .or_else(|| async_loading.is_none().then(|| LoadingGuard::new(&hub)));
+                    // A broken main connection shows up in the streaming loop,
+                    // which resumes from what was applied.
+                    let side = dual_stream
+                        .then(|| {
+                            let budget =
+                                dual_channel_buffer_limit().map(|l| l.saturating_sub(buf.len()));
+                            SideReader::start(
+                                std::os::unix::io::AsRawFd::as_raw_fd(&stream),
+                                budget,
+                            )
+                            .ok()
+                        })
+                        .flatten();
+                    let loaded = if async_loading.is_some() {
                         router
                             .restore_rdb_bytes_async_verified(rdb_bytes, rdb_crc_verified)
                             .await
                     } else {
-                        router
-                            .restore_rdb_bytes_verified(rdb_bytes, rdb_crc_verified)
-                            .await
+                        // The old dataset goes first, a piece at a time between
+                        // clients (who get -LOADING), or in the background
+                        // with replica-lazy-flush, as Redis does.
+                        router.flush_for_full_sync().await;
+                        // The load yields between steps too, so clients get
+                        // -LOADING (and INFO `loading:1`) meanwhile rather than
+                        // a stalled thread; with the old dataset gone, loading
+                        // into a fresh one and swapping it in is the same as
+                        // loading in place. Legacy-encoded files load blocking.
+                        if crate::router::Router::can_load_async(&rdb_bytes) {
+                            router
+                                .restore_rdb_bytes_async_verified(rdb_bytes, rdb_crc_verified)
+                                .await
+                        } else {
+                            router
+                                .restore_rdb_bytes_verified(rdb_bytes, rdb_crc_verified)
+                                .await
+                        }
+                    };
+                    if let Some(side) = side {
+                        let (read, err) = side.finish();
+                        buf.extend_from_slice(&read);
+                        if let Some(e) = err {
+                            crate::log_warning!(
+                                "Reading the stream from MASTER while loading: {}",
+                                e
+                            );
+                        }
                     }
+                    loaded
                 };
-                if let Some(side) = side {
-                    let (read, err) = side.finish();
-                    buf.extend_from_slice(&read);
-                    if let Some(e) = err {
-                        crate::log_warning!("Reading the stream from MASTER while loading: {}", e);
-                    }
-                }
-                loaded
-            };
-            if let Err(e) = loaded {
-                crate::log_warning!(
-                    "Failed to load the RDB from MASTER {}:{}: {}",
-                    master_host,
-                    master_port,
-                    e
-                );
-                if async_loading.is_some() {
-                    // The old dataset, an earlier point of the same
-                    // history, is still served: the next attempt can load
-                    // asynchronously again.
-                    crate::log_notice!(
-                        "MASTER <-> REPLICA sync: Discarding the half-loaded data and keeping the old dataset"
+                if let Err(e) = loaded {
+                    crate::log_warning!(
+                        "Failed to load the RDB from MASTER {}:{}: {}",
+                        master_host,
+                        master_port,
+                        e
                     );
-                } else {
-                    hub.forget_master_history();
+                    if async_loading.is_some() {
+                        // The old dataset, an earlier point of the same
+                        // history, is still served: the next attempt can load
+                        // asynchronously again.
+                        crate::log_notice!(
+                            "MASTER <-> REPLICA sync: Discarding the half-loaded data and keeping the old dataset"
+                        );
+                    } else {
+                        hub.forget_master_history();
+                    }
+                    drop(async_loading);
+                    if is_sync_cancelled(&cancel_rx) {
+                        break 'reconnect_loop;
+                    }
+                    monoio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                    continue 'reconnect_loop;
                 }
-                drop(async_loading);
-                if is_sync_cancelled(&cancel_rx) {
-                    break 'reconnect_loop;
-                }
-                monoio::time::sleep(std::time::Duration::from_millis(1000)).await;
-                continue 'reconnect_loop;
+                hub.finish_full_resync(&new_replid, initial_offset);
             }
-            hub.finish_full_resync(&new_replid, initial_offset);
             drop(async_loading);
         }
 
