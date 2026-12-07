@@ -11,6 +11,7 @@ while continuous writers maintain a strict acknowledged-write ledger (`SET` + `W
   Scenario 3b: Mid-ASM target SIGKILL -> clean failover, 16,384 slots intact, 0 lost writes
   Scenario 4: Maxmemory eviction storm -> no OOM/crash, bounded memory, AUTOTUNE alerts active
   Scenario 5: Asymmetric replica disconnect + SIGSTOP pause -> PSYNC2 +CONTINUE partial resync
+  Scenario 6: Gray-failure slow replica backpressure -> protect-master kicks only slow replica
 
 Every scenario verifies hard production invariants:
   - All 16,384 slots covered with zero overlap and zero gaps
@@ -308,6 +309,9 @@ def run_chaos_suite(rudis_bin: str) -> int:
     tmpdir = tempfile.mkdtemp(prefix="rudis_chaos_")
     nodes: list[ChaosNode] = []
     evict_node: ChaosNode | None = None
+    slow_master: ChaosNode | None = None
+    slow_healthy: ChaosNode | None = None
+    slow_sock: socket.socket | None = None
     ledger: dict[str, str] = {}
     failures: list[str] = []
 
@@ -563,9 +567,122 @@ def run_chaos_suite(rudis_bin: str) -> int:
         else:
             print(f"  [PASS] Survived eviction storm cleanly (evicted={evicted}, alerts={len(alerts)}, 0 panics)")
 
+        # --- SCENARIO 6: Gray-Failure Slow Replica Backpressure -> Auto Protect-Master ---
+        print("\n=== Scenario 6: Gray-Failure Slow Replica Backpressure -> Auto Protect-Master ===")
+        slow_master = ChaosNode(
+            97, 17297, tmpdir, rudis_bin,
+            ["--cluster-enabled", "no", "--maxmemory", "12mb", "--maxmemory-policy", "allkeys-lru"],
+        )
+        slow_healthy = ChaosNode(
+            98, 17298, tmpdir, rudis_bin,
+            ["--cluster-enabled", "no"],
+        )
+        # ChaosNode.start() expects cluster mode for MYID; start non-cluster nodes directly via Popen.
+        for sn in (slow_master, slow_healthy):
+            lf = open(sn.log_path, "ab")
+            cmd = [
+                sn.rudis_bin,
+                "--port", str(sn.port),
+                "--threads", "1",
+                "--no-pin",
+                "--dir", sn.dir,
+                "--save", "",
+                "--protected-mode", "no",
+            ] + [a for a in sn.extra_args if a not in ("--cluster-enabled", "no")]
+            sn.proc = subprocess.Popen(cmd, stdout=lf, stderr=lf)
+            lf.close()
+            wait_port(sn.port, timeout=15.0)
+
+        mc = RespClient("127.0.0.1", slow_master.port, timeout=10.0)
+        hc = RespClient("127.0.0.1", slow_healthy.port, timeout=10.0)
+        try:
+            mc.cmd("CONFIG", "SET", "client-output-buffer-limit", "replica 64mb 2mb 60")
+            hc.cmd("REPLICAOF", "127.0.0.1", str(slow_master.port))
+            t_up = time.monotonic()
+            while time.monotonic() - t_up < 10.0:
+                if parse_info(hc.cmd("INFO", "replication")).get("master_link_status") == "up":
+                    break
+                time.sleep(0.1)
+
+            # Attach a raw TCP slow replica that completes PSYNC and then stops reading.
+            slow_sock = socket.create_connection(("127.0.0.1", slow_master.port), timeout=5.0)
+            slow_sock.sendall(
+                b"*3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n$5\r\n17399\r\n"
+                b"*3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$3\r\neof\r\n"
+                b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n"
+            )
+            time.sleep(0.2)
+            try:
+                slow_sock.recv(8192)
+            except Exception:
+                pass
+            slow_sock.sendall(b"*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n0\r\n")
+
+            t_wait = time.monotonic()
+            while time.monotonic() - t_wait < 5.0:
+                if parse_info(mc.cmd("INFO", "replication")).get("connected_slaves") == "2":
+                    break
+                time.sleep(0.05)
+
+            # Fill master to >=85% of 12mb while backing up slow_sock's output buffer.
+            big_v = "S" * 4096
+            batch = []
+            for i in range(3200):
+                batch.append(("SET", f"gray:{i}", big_v))
+                if len(batch) >= 200:
+                    mc.pipeline(batch)
+                    batch.clear()
+            if batch:
+                mc.pipeline(batch)
+
+            # Verify AUTOTUNE protect-master disconnects ONLY the slow replica within 12s.
+            t_prot = time.monotonic()
+            protected = False
+            while time.monotonic() - t_prot < 12.0:
+                hist = str(mc.cmd("AUTOTUNE", "HISTORY", "10"))
+                rinfo = parse_info(mc.cmd("INFO", "replication"))
+                if "slow-replica-disconnect" in hist and rinfo.get("connected_slaves") == "1":
+                    protected = True
+                    break
+                time.sleep(0.2)
+
+            if not protected:
+                failures.append("Scenario 6: AUTOTUNE protect-master did not disconnect slow replica cleanly")
+            else:
+                # Verify healthy replica stayed up and receives live writes.
+                mc.cmd("SET", "after_gray_protect", "healthy_ok")
+                t_sync = time.monotonic()
+                got_live = False
+                while time.monotonic() - t_sync < 5.0:
+                    if hc.cmd("GET", "after_gray_protect") == b"healthy_ok":
+                        got_live = True
+                        break
+                    time.sleep(0.05)
+                if not got_live:
+                    failures.append("Scenario 6: Healthy replica was disrupted by slow-replica protection")
+                elif slow_master.has_panic_in_log() or slow_healthy.has_panic_in_log():
+                    failures.append("Scenario 6: Panic detected during gray-failure slow replica test")
+                else:
+                    print(
+                        f"  [PASS] Auto protect-master kicked ONLY slow replica in {time.monotonic() - t_prot:.2f}s "
+                        "(healthy replica untouched, 0 panics)"
+                    )
+        finally:
+            mc.close()
+            hc.close()
+
     except Exception as e:
         failures.append(f"Unhandled chaos exception: {e}")
     finally:
+        if slow_sock:
+            try:
+                slow_sock.close()
+            except Exception:
+                pass
+        if slow_healthy:
+            slow_healthy.stop()
+        if slow_master:
+            slow_master.stop()
         if evict_node:
             evict_node.stop()
         for n in nodes:
@@ -577,7 +694,7 @@ def run_chaos_suite(rudis_bin: str) -> int:
         for f in failures:
             print(f"  [FAIL] {f}")
         return 1
-    print("  ALL 6 CHAOS SCENARIOS PASSED (0 lost acked writes, 0 split-brain, 0 panics)!")
+    print("  ALL 7 CHAOS SCENARIOS PASSED (0 lost acked writes, 0 split-brain, 0 panics)!")
     return 0
 
 
