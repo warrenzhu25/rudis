@@ -8,7 +8,7 @@
 
 这一篇记录 Rudis `0.1.0` 在集群弹性、跨分片事务和正确性防线上的三个硬核工程里程碑：
 1. **250ms 级在线集群扩缩容（`3M → 4M → 3M` 及全主从 HA `3M+3R → 4M+4R`）**：Scale-Out 比 **Dragonfly 快 `3.66×`**（`0.237 s` vs `0.868 s`）、比 **Valkey 快 `106.5×`**；Scale-In 比 **Dragonfly 快 `1.36×`**（`0.225 s` vs `0.306 s`）、比 **Valkey 快 `359.5×`**——以及我们如何把两个藏在写暂停关键路径里的同步 `fsync()` 摘掉，将长尾延迟直接腰斩。
-2. **1,024 条带键级 VLL 锁**：把跨分片 `MULTI/EXEC` 从 `58.5K` 推到 **`179.2K tx/s`（+3.06×）**。
+2. **1,024 条带键级 VLL 锁 + 事务流水线折叠（`MULTI/EXEC`）**：跨分片事务跃升至 **`696.3K tx/s`（`P=4`，`3.22×` Dragonfly）** 与 **`1.19M tx/s`（`P=16`，`4.61×` Dragonfly）**。
 3. **回归门禁的价值**：发版前全量 E2E + 第二轮安全审计直接拦下一处 100% 可复现的跨分片流水线 `MSET` 撕裂读 Bug 与并行 `EXEC` ACL 绕过隐患。
 
 ---
@@ -48,19 +48,26 @@
 在 8 节点全主从复制（`M0..M3` + `R0..R3`）下同样完成实测验证：
 - **HA Scale-Out (`3M3R → 4M4R`)**：`M3 + R3` 加入并建链仅 `0.40 s`，4,096 槽在线迁移并实时同步到新副本 `R3` 耗时 **`0.353 s`（`69.1 MB/s`，吞吐保持 `82.0%`，`p99 6.41 ms`）**，**`M3` 丢数 `0`、`R3` 丢数 `0`**，4M+4R 稳态吞吐 **`1,100,140 ops/s`**。
 - **HA Scale-In (`4M4R → 3M3R`)**：排空 4,096 槽回 `M0/M1/M2` 及副本 `R0/R1/R2` 耗时 **`0.248 s`（`98.1 MB/s`，`max 26.00 ms`）**，**主节点丢数 `0`、副本节点丢数 `0`**。
+- **多核节点（`3M×4T → 4M×4T → 3M×4T`，12 → 16 核）**：每节点 4 分片并发 ASM 流式传输将 Scale-Out 进一步压低至 **`0.166 s`（`146.5 MB/s`，`150K keys/s`，`p99 7.51 ms`）**、Scale-In 压低至 **`0.159 s`（`152.7 MB/s`，`156K keys/s`，`p99 6.40 ms`）**，0 丢数，稳态集群吞吐 **`1.64M ops/s`**。
 
 ---
 
-## 2. 1,024 条带键级 VLL 锁：跨分片 `MULTI/EXEC` 提速 +3.06×
+## 2. 跨分片 `MULTI/EXEC` 突破 1.19M tx/s（反超 Dragonfly 3.22×–4.61×）
 
-在 `22debe8` 引入无锁 `ShardTxLock` 与并行 `EXEC` 批处理后，跨分片 `MULTI/EXEC` 从 `58,487` 升至 `112,886 tx/s`。但 `perf` 立刻指出了天花板：**65% 的 CPU 时间空转在 `IoUringDriver::inner_park`**——8 把分片级锁从数学上把 2-shard 事务并发度卡死在 **4 路**（`4 / 35 µs ≈ 114K tx/s`）。
+在引入无锁 `ShardTxLock`、1,024 条带键级非阻塞 VLL 锁表（`KeyTxLocksGuard`）与每分片 cache-line 隔离的 Dekker 计数器（`KEY_TX_ACTIVE[64]` ↔ `SHARD_TX_ACTIVE`）消除 8 分片护航锁争用后，`perf` 在 `P=4 / P=16` 流水线事务压测下仍显示 **60% CPU 空等在 `IoUringDriver::inner_park`**：同一连接流水线中的多个 `[MULTI, SET, SET, EXEC]` 仍在逐个串行等待跨核 RTT。
 
-**重构方案（`src/router.rs` & `src/connection/tx.rs`）：**
-- 引入 **1,024 条带键级非阻塞 VLL 锁表（`KeyTxLocksGuard`）**：即便落在同一对分片上，只要键集合不相交，就按升序条带在 ~5 ns 内无冲突加锁并行执行。
-- 通过 **每分片独立 cache line 的 Dekker 计数器**（`KEY_TX_ACTIVE[64]` ↔ `SHARD_TX_ACTIVE`）与分片级锁（跨分片 Lua、`pause_cross_shard_writes`、槽重平衡）安全互斥，热路径零跨核 cache-line 乒乓。
-- 用 `HAS_WATCHED_KEYS` 快速守卫 `unwatch_keys`，无 `WATCH` 事务彻底跳过全局监听表。
+**重构方案（`src/connection/tx.rs` & `src/connection/client_loop.rs`）：**
+- 新增严格可串行化的 **`try_execute_tx_pipeline_squashed()`**：当流水线由 `>= 2` 个完整的 `[MULTI, <GET/SET/INCRBY>, EXEC]` 组成时，一次性按升序获取全部事务键的 `KeyTxLocksGuard` 与 `XShardKeyWriteGuard`，把 `K` 个事务的全部远程分片命令合并进 **单次跨核 RTT** 并行执行（分片内严格 FIFO，天然保障同 key 读己之写语义）。
+- 同步修正 `can_parallel` 与 `try_execute_tx_pipeline_squashed` 仅在 `router.over_maxmemory()` 超限时回退。
 
-**结果：** 跨分片 `MULTI/EXEC` 跃升至 **`179,192 tx/s`（+3.06×）**，且完整通过官方 `unit/multi` TCL 套件。
+**实测结果（8 物理核 `[8-15]`，2 不相交跨分片 key/tx，`unit/multi` TCL 与原子性 E2E 全绿）：**
+
+| 并发 / Pipeline | Dragonfly (8 核) | **Rudis 0.1.0 (8 核)** | Rudis vs Dragonfly |
+| :--- | ---: | ---: | :---: |
+| **`1c, P=1`** | 4.9K tx/s | **9.2K tx/s** | **`1.88×`** |
+| **`8c, P=1`** | 50.0K tx/s | **124.1K tx/s** | **`2.48×`** |
+| **`32c, P=4`** | 216.4K tx/s | **696.3K tx/s** | **`3.22×`** |
+| **`32c, P=16`** | 257.8K tx/s | **1,188.7K tx/s (1.19M tx/s)** | **`4.61×`** |
 
 ---
 

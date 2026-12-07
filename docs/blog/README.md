@@ -57,8 +57,8 @@ and real commits from the repository.
    hot-key shadow cache (**4.17M/s**, p99 0.455 ms, 4.58× Dragonfly), and 1,024-stripe key seqlocks
    for mixed 80/20 `MGET`/`MSET` (**377K/s**, +7.40×, 1.56× Dragonfly).
 10. **[Part 10: 250ms Live Cluster Autoscaling, 1,024-Stripe VLL Transactions, and Catching a Real Torn-Read Bug](10-250ms-live-cluster-autoscaling-and-striped-transactions.md)**
-   3-way online Cluster Autoscaling (`3M→4M→3M` & HA `3M+3R→4M+4R`): **0.237 s** Scale-Out
-   (**102.9 MB/s**, 3.66× faster than Dragonfly, 106.5× faster than Valkey) and **0.225 s**
-   Scale-In (**108.1 MB/s**, 1.36× faster than Dragonfly, 359.5× faster than Valkey) after removing
-   synchronous `fsync()` from ASM handoff, 1,024-stripe VLL cross-shard `MULTI/EXEC` (**179.2K tx/s**,
-   +3.06×), and root-causing a pipelined cross-shard `MSET` torn-read bug before promotion.
+   3-way online Cluster Autoscaling (`3M→4M→3M`, HA `3M+3R→4M+4R`, and 16-core `3M×4T→4M×4T`):
+   **0.237 s** Scale-Out (**102.9 MB/s**, 3.66× Dragonfly / 106.5× Valkey), **0.225 s** Scale-In
+   (**108.1 MB/s**, 1.36× Dragonfly / 359.5× Valkey), **0.166 s / 0.159 s** (`152.7 MB/s`) on 4T
+   nodes, pipelined cross-shard `MULTI/EXEC` at **696K–1.19M tx/s** (3.22×–4.61× Dragonfly), and
+   root-causing a pipelined cross-shard `MSET` torn-read bug before promotion.

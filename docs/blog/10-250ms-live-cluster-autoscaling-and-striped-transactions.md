@@ -8,7 +8,7 @@ Most Redis-compatible benchmarks stop at steady-state single-node `GET`/`SET`. P
 
 In this installment, we cover three real engineering milestones on Rudis `0.1.0`:
 1. **Live Cluster Autoscaling (`3M → 4M → 3M` & HA `3M+3R → 4M+4R`)**: beating **Dragonfly by 3.66×** on Scale-Out (`0.237 s` vs. `0.868 s`) and **1.36×** on Scale-In (`0.225 s` vs. `0.306 s`), and beating **Valkey by 106×–359×** — plus how removing two hidden synchronous `fsync()` calls from the ASM handoff window cut tail latency in half.
-2. **1,024-Stripe Key-Level VLL Locks for Cross-Shard `MULTI/EXEC`**: lifting cross-shard transactions **+3.06×** (`58.5K → 179.2K tx/s`) by replacing 8 shard locks with 1,024 key stripes and per-shard Dekker counters.
+2. **1,024-Stripe Key-Level VLL Locks + Pipelined Transaction Squashing (`MULTI/EXEC`)**: lifting cross-shard transactions to **`696.3K tx/s` (`P=4`, `3.22×` Dragonfly)** and **`1.19M tx/s` (`P=16`, `4.61×` Dragonfly)** by combining 1,024 key stripes with single-RTT pipelined transaction squashing.
 3. **Why Regression Gates Pay for Themselves**: how our pre-promotion E2E run caught a 100%-reproducible cross-shard pipelined `MSET` torn-read bug (and a parallel `EXEC` ACL bypass) before nightly promotion.
 
 ---
@@ -48,19 +48,28 @@ Our initial 3-way run already beat Valkey by ~93× on Scale-Out (`0.270 s` vs. `
 We also verified Rudis with **full master-replica replication active on all 8 nodes** (`M0..M3` + `R0..R3`):
 - **HA Scale-Out (`3M3R → 4M4R`):** `M3 + R3` join & sync in `0.40 s`, 4,096 slots migrate & replicate live in **`0.353 s` (`69.1 MB/s`, `82.0%` retention, `p99 6.41 ms`)**, **`0` missing on `M3` and `0` missing on `R3`**, 4M+4R steady throughput **`1,100,140 ops/s`**.
 - **HA Scale-In (`4M4R → 3M3R`):** 4,096 slots drain back to `M0/M1/M2` & `R0/R1/R2` in **`0.248 s` (`98.1 MB/s`, `max 26.00 ms`)**, **`0` missing on masters and `0` missing on replicas**.
+- **Multi-Core Nodes (`3M×4T → 4M×4T → 3M×4T`, 12 → 16 cores):** Parallel 4-shard ASM streaming pushes Scale-Out down to **`0.166 s` (`146.5 MB/s`, `150K keys/s`, `p99 7.51 ms`)** and Scale-In to **`0.159 s` (`152.7 MB/s`, `156K keys/s`, `p99 6.40 ms`)**, with `0` missing keys and `1.64M ops/s` steady-state cluster throughput.
 
 ---
 
-## 2. 1,024-Stripe Key-Level VLL Locks for Cross-Shard `MULTI/EXEC` (+3.06×)
+## 2. Cross-Shard `MULTI/EXEC` at 1.19M tx/s (3.22×–4.61× Faster Than Dragonfly)
 
-In `22debe8`, switching `MULTI/EXEC` from mailbox-RPC locks to lock-free `ShardTxLock` + parallel `EXEC` batching lifted cross-shard transactions from `58,487` to `112,886 tx/s`. Linux `perf` immediately revealed why it plateaued: **65% of CPU time was idle in `IoUringDriver::inner_park`** because 8 shard-level locks mathematically cap concurrency at **4 simultaneous 2-shard transactions** (`4 / 35 µs ≈ 114K tx/s`).
+In `22debe8`, switching `MULTI/EXEC` from mailbox-RPC locks to lock-free `ShardTxLock` + parallel `EXEC` batching lifted cross-shard transactions, and adding **1,024-stripe key-level non-blocking VLL locks (`KeyTxLocksGuard`)** + per-shard cache-padded Dekker counters (`KEY_TX_ACTIVE[64]` ↔ `SHARD_TX_ACTIVE`) eliminated 8-shard convoy contention.
 
-**The fix (`src/router.rs` & `src/connection/tx.rs`):**
-- Added a **1,024-stripe key-level non-blocking VLL lock table (`KeyTxLocksGuard`)**. Disjoint cross-shard transactions on the same shards acquire distinct stripes in ascending order (~5 ns uncontended) and execute concurrently across all 8 cores.
-- Coordinated with shard-level locks (cross-shard Lua, `pause_cross_shard_writes`, slot rebalance) via **per-shard cache-padded Dekker counters** (`KEY_TX_ACTIVE[64]` ↔ `SHARD_TX_ACTIVE`), eliminating cross-core cache-line bouncing on the hot path.
-- Guarded `unwatch_keys` with `if HAS_WATCHED_KEYS.load(Ordering::Relaxed)` so unwatched transactions skip the global watch map completely.
+Yet `perf` on pipelined `MULTI/EXEC` (`P=4` and `P=16`) still showed **60% of CPU idle in `IoUringDriver::inner_park`**: each `[MULTI, SET, SET, EXEC]` transaction in a pipeline was still awaiting its own cross-shard RTT sequentially!
 
-**Outcome:** Cross-shard `MULTI/EXEC` jumped from `58,487 tx/s` → `112,886 tx/s` → **`179,192 tx/s` (+3.06×)** with full `unit/multi` TCL compatibility.
+**The fix (`src/connection/tx.rs` & `src/connection/client_loop.rs`):**
+- Added strictly-serializable **`try_execute_tx_pipeline_squashed()`**: for a clean pipeline of `>= 2` complete `[MULTI, <GET/SET/INCRBY>, EXEC]` transactions, Rudis acquires the **union of all key-stripe VLL locks once** (in ascending order, deadlock-free) and holds `XShardKeyWriteGuard`, then dispatches all remote shard commands across all `K` transactions in **ONE single cross-shard RTT** (preserving exact per-shard FIFO order for same-key read-your-own-write semantics).
+- Fixed `can_parallel` and `try_execute_tx_pipeline_squashed` to bail only when `router.over_maxmemory()` is true (not merely when `maxmemory` is configured).
+
+**Outcome (8 physical cores `[8-15]`, 2 disjoint cross-shard keys/tx, `unit/multi` TCL + atomicity E2E passing):**
+
+| Concurrency / Pipeline | Dragonfly (8 cores) | **Rudis 0.1.0 (8 cores)** | Speedup vs. Dragonfly |
+| :--- | ---: | ---: | :---: |
+| **`1c, P=1`** | 4.9K tx/s | **9.2K tx/s** | **`1.88×`** |
+| **`8c, P=1`** | 50.0K tx/s | **124.1K tx/s** | **`2.48×`** |
+| **`32c, P=4`** | 216.4K tx/s | **696.3K tx/s** | **`3.22×`** |
+| **`32c, P=16`** | 257.8K tx/s | **1,188.7K tx/s (1.19M tx/s)** | **`4.61×`** |
 
 ---
 

@@ -15793,3 +15793,131 @@ fn test_monitor_shows_script_calls_with_their_arguments_e2e() {
     drop(c);
     shutdown_and_wait(port, &mut srv);
 }
+
+/// Verifies `try_execute_tx_pipeline_squashed`:
+/// 1. Same-pipeline read-your-own-write FIFO ordering across multiple cross-shard
+///    `[MULTI, ..., EXEC]` transactions sent in one TCP write.
+/// 2. Zero torn reads when a concurrent `MGET` reads cross-shard keys updated by
+///    pipelined `MULTI/EXEC` transactions.
+/// 3. Clean fallback when a pipelined transaction contains an unsupported command (`LPUSH`).
+#[test]
+fn test_squashed_tx_pipeline_semantics_and_atomicity_e2e() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let port = 29891;
+    start_test_server(port, 4);
+    let connect = || {
+        let c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c
+    };
+
+    // 1. Same-pipeline read-your-own-write across 3 chained cross-shard transactions:
+    let mut c = connect();
+    let pipe = concat!(
+        "*1\r\n$5\r\nMULTI\r\n",
+        "*3\r\n$3\r\nSET\r\n$4\r\nsq:a\r\n$2\r\n10\r\n",
+        "*3\r\n$3\r\nSET\r\n$4\r\nsq:b\r\n$2\r\n20\r\n",
+        "*1\r\n$4\r\nEXEC\r\n",
+        "*1\r\n$5\r\nMULTI\r\n",
+        "*2\r\n$4\r\nINCR\r\n$4\r\nsq:a\r\n",
+        "*2\r\n$4\r\nINCR\r\n$4\r\nsq:b\r\n",
+        "*1\r\n$4\r\nEXEC\r\n",
+        "*1\r\n$5\r\nMULTI\r\n",
+        "*2\r\n$3\r\nGET\r\n$4\r\nsq:a\r\n",
+        "*2\r\n$3\r\nGET\r\n$4\r\nsq:b\r\n",
+        "*1\r\n$4\r\nEXEC\r\n",
+    );
+    let expected = concat!(
+        "+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n+OK\r\n+OK\r\n",
+        "+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n:11\r\n:21\r\n",
+        "+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n$2\r\n11\r\n$2\r\n21\r\n",
+    );
+    let got = send_and_read_reply_n(&mut c, pipe.as_bytes(), 12);
+    assert_eq!(got, expected, "squashed TX pipeline RYOW mismatch");
+
+    // 2. Fallback path: pipelined MULTI/EXEC containing LPUSH must fall back cleanly.
+    let fallback_pipe = concat!(
+        "*1\r\n$5\r\nMULTI\r\n",
+        "*3\r\n$3\r\nSET\r\n$4\r\nsq:c\r\n$2\r\nok\r\n",
+        "*1\r\n$4\r\nEXEC\r\n",
+        "*1\r\n$5\r\nMULTI\r\n",
+        "*3\r\n$5\r\nLPUSH\r\n$4\r\nsq:l\r\n$1\r\nx\r\n",
+        "*1\r\n$4\r\nEXEC\r\n",
+    );
+    let fb_expected = concat!(
+        "+OK\r\n+QUEUED\r\n*1\r\n+OK\r\n",
+        "+OK\r\n+QUEUED\r\n*1\r\n:1\r\n",
+    );
+    let fb_got = send_and_read_reply_n(&mut c, fallback_pipe.as_bytes(), 6);
+    assert_eq!(fb_got, fb_expected, "fallback TX pipeline mismatch");
+
+    // 3. Concurrent MGET atomicity against pipelined 4x cross-shard MULTI/EXEC writers.
+    let keys: Vec<String> = (0..6).map(|i| format!("sqatom:{i}")).collect();
+    let shards: std::collections::HashSet<usize> =
+        keys.iter().map(|k| target_shard(k.as_bytes(), 4)).collect();
+    assert!(shards.len() > 1, "keys must span multiple shards");
+    let mut init = vec!["MSET".to_string()];
+    for k in &keys {
+        init.push(k.clone());
+        init.push("0".to_string());
+    }
+    let init_refs: Vec<&str> = init.iter().map(String::as_str).collect();
+    assert_eq!(resp_cmd_full(&mut c, &init_refs), "+OK\r\n");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (stop, keys) = (stop.clone(), keys.clone());
+        thread::spawn(move || {
+            let mut w = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            w.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut v = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let mut batch = Vec::new();
+                for _ in 0..4 {
+                    v += 1;
+                    let vs = v.to_string();
+                    batch.extend_from_slice(b"*1\r\n$5\r\nMULTI\r\n");
+                    for k in &keys {
+                        batch.extend_from_slice(
+                            format!(
+                                "*3\r\n$3\r\nSET\r\n${}\r\n{}\r\n${}\r\n{}\r\n",
+                                k.len(),
+                                k,
+                                vs.len(),
+                                vs
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    batch.extend_from_slice(b"*1\r\n$4\r\nEXEC\r\n");
+                }
+                let r = send_and_read_reply_n(&mut w, &batch, 4 * (keys.len() + 2));
+                assert!(r.ends_with("+OK\r\n"), "{r}");
+            }
+        })
+    };
+    let mget: Vec<&str> = std::iter::once("MGET")
+        .chain(keys.iter().map(String::as_str))
+        .collect();
+    let mut reader = connect();
+    let mut reads = 0usize;
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while std::time::Instant::now() < deadline {
+        let reply = resp_cmd_full(&mut reader, &mget);
+        let vals: Vec<&str> = reply
+            .split("\r\n")
+            .skip(1)
+            .filter(|l| !l.starts_with('$') && !l.is_empty())
+            .collect();
+        assert_eq!(vals.len(), keys.len(), "{reply}");
+        assert!(
+            vals.windows(2).all(|w| w[0] == w[1]),
+            "torn read against squashed TX pipeline: {vals:?}"
+        );
+        reads += 1;
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    assert!(reads > 50, "expected >50 reads, got {reads}");
+}
