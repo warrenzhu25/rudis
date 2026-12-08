@@ -1,0 +1,50 @@
+[
+  {
+    "engine": "rudis_dual_on",
+    "keys": 400000,
+    "val_size": 256,
+    "sync_ms": 534.5,
+    "master_base_pss_mb": 145.88,
+    "master_peak_delta_pss_mb": 45.33,
+    "master_peak_repl_buf_mb": 4.45,
+    "master_peak_slave_buf_mb": 0.0,
+    "foreground_write_qps": 844696.1,
+    "foreground_write_p99_ms": 0.991
+  },
+  {
+    "engine": "rudis_dual_off",
+    "keys": 400000,
+    "val_size": 256,
+    "sync_ms": 253.6,
+    "master_base_pss_mb": 147.2,
+    "master_peak_delta_pss_mb": 68.81,
+    "master_peak_repl_buf_mb": 14.06,
+    "master_peak_slave_buf_mb": 0.0,
+    "foreground_write_qps": 795235.2,
+    "foreground_write_p99_ms": 1.103
+  },
+  {
+    "engine": "valkey",
+    "keys": 400000,
+    "val_size": 256,
+    "sync_ms": 6992.3,
+    "master_base_pss_mb": 152.01,
+    "master_peak_delta_pss_mb": 260.61,
+    "master_peak_repl_buf_mb": 214.84,
+    "master_peak_slave_buf_mb": 204.84,
+    "foreground_write_qps": 555843.9,
+    "foreground_write_p99_ms": 1.031
+  },
+  {
+    "engine": "dragonfly",
+    "keys": 400000,
+    "val_size": 256,
+    "sync_ms": 617.8,
+    "master_base_pss_mb": 146.31,
+    "master_peak_delta_pss_mb": 23.92,
+    "master_peak_repl_buf_mb": 0.0,
+    "master_peak_slave_buf_mb": 0.0,
+    "foreground_write_qps": 702603.0,
+    "foreground_write_p99_ms": 0.823
+  }
+]
