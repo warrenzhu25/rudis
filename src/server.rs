@@ -598,6 +598,20 @@ pub fn run_shard_worker(
             Vec::new()
         };
 
+        let kafka_port = crate::kafka::get_kafka_port(base_port);
+        let kafka_listeners: Vec<monoio::net::TcpListener> = if let Some(kp) = kafka_port {
+            crate::netsec::bind_all_on_cpu(&bind_addrs, kp, tcp_backlog, incoming_cpu)
+                .unwrap_or_else(|e| panic!("[Shard {}] Kafka: {}", shard_id, e))
+                .into_iter()
+                .map(|(_, l)| {
+                    monoio::net::TcpListener::from_std(l)
+                        .expect("Failed to convert Kafka socket into Monoio TcpListener")
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         // 2. Pure thread-local Shard DB (no Mutex, no Arc)
         let local_db = Rc::new(RefCell::new(ShardDb::new(port).with_shard(shard_id)));
 
@@ -1089,6 +1103,40 @@ pub fn run_shard_worker(
                         crate::connection::CURRENT_DB.set(db);
                         cross_shard_db.borrow_mut().select_db(db);
                         let _ = responder.send(cross_shard_router.del_if_unchanged_local(key, &payload));
+                    }
+                    ShardMessage::KafkaProduce {
+                        key,
+                        records,
+                        responder,
+                    } => {
+                        crate::connection::CURRENT_DB.set(0);
+                        let res = crate::kafka::produce_and_seal_async(
+                            &cross_shard_db,
+                            &key,
+                            records,
+                            base_port,
+                        )
+                        .await;
+                        let _ = responder.send(res);
+                    }
+                    ShardMessage::KafkaFetch {
+                        key,
+                        fetch_offset,
+                        max_bytes,
+                        responder,
+                    } => {
+                        crate::connection::CURRENT_DB.set(0);
+                        let mut sdb = cross_shard_db.borrow_mut();
+                        sdb.select_db(0);
+                        let res = crate::kafka::fetch_on_shard(&mut sdb, &key, fetch_offset, max_bytes);
+                        let _ = responder.send(res);
+                    }
+                    ShardMessage::KafkaListOffsets { key, responder } => {
+                        crate::connection::CURRENT_DB.set(0);
+                        let mut sdb = cross_shard_db.borrow_mut();
+                        sdb.select_db(0);
+                        let res = crate::kafka::list_offsets_on_shard(&mut sdb, &key);
+                        let _ = responder.send(res);
                     }
                     ShardMessage::DelKeys { db, keys, responder } => {
                         crate::connection::CURRENT_DB.set(db);
@@ -2975,6 +3023,43 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                     }
                 }
             });
+            }
+        }
+
+        // 4.95 Spawn Kafka wire-protocol accept loop if `--kafka-port` is enabled
+        if !kafka_listeners.is_empty()
+            && let Some(kp) = kafka_port
+        {
+            for kafka_listener in kafka_listeners {
+                let r = router.clone();
+                monoio::spawn(async move {
+                    let _listening = crate::shutdown::ListeningSocket::register(
+                        std::os::unix::io::AsRawFd::as_raw_fd(&kafka_listener),
+                    );
+                    loop {
+                        match kafka_listener.accept().await {
+                            Ok((stream, client_addr)) => {
+                                let router_clone = r.clone();
+                                monoio::spawn(async move {
+                                    crate::kafka::handle_kafka_connection(
+                                        stream,
+                                        router_clone,
+                                        client_addr,
+                                        kp,
+                                    )
+                                    .await;
+                                });
+                            }
+                            Err(e) => {
+                                crate::log_warning!(
+                                    "[Shard {}] Kafka accept error: {}",
+                                    shard_id,
+                                    e
+                                );
+                            }
+                        }
+                    }
+                });
             }
         }
 

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub const SAVE_RETRY_DELAY_SECS: u64 = 5;
 
 pub struct SnapshotState {
+    port: u16,
     last_save_unix: AtomicU64,
     last_attempt_unix: AtomicU64,
     dirty_at_last_save: AtomicU64,
@@ -93,6 +94,7 @@ pub fn state(port: u16) -> Arc<SnapshotState> {
         .or_insert_with(|| {
             let now = unix_now();
             Arc::new(SnapshotState {
+                port,
                 last_save_unix: AtomicU64::new(now),
                 last_attempt_unix: AtomicU64::new(now),
                 dirty_at_last_save: AtomicU64::new(dirty_now()),
@@ -134,6 +136,11 @@ impl SnapshotState {
             _ => {}
         }
         self.in_progress.store(false, Ordering::SeqCst);
+        if ok && crate::s3::get_s3_config(self.port).is_some() {
+            let rdb_path =
+                crate::config::data_dir(self.port).join(crate::config::dbfilename(self.port));
+            crate::s3::upload_rdb_async(self.port, rdb_path);
+        }
     }
 
     /// Call when a save is abandoned on purpose (FLUSHALL aborts a BGSAVE,

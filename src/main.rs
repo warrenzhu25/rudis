@@ -85,6 +85,14 @@ struct Args {
     #[arg(long)]
     tls_port: Option<u16>,
 
+    /// Optional Kafka wire-protocol gateway port (e.g. --kafka-port 9092)
+    #[arg(long)]
+    kafka_port: Option<u16>,
+
+    /// Optional S3 URI for RDB backup/restore & cold Kafka/Stream chunk archival (e.g. s3://bucket/prefix)
+    #[arg(long)]
+    s3_snapshot_uri: Option<String>,
+
     /// Path to TLS certificate PEM file
     #[arg(long)]
     tls_cert_file: Option<std::path::PathBuf>,
@@ -145,6 +153,8 @@ const RUDIS_FLAGS: &[(&str, bool)] = &[
     ("autotune-mode", true),
     ("idle-poll-us", true),
     ("tls-port", true),
+    ("kafka-port", true),
+    ("s3-snapshot-uri", true),
     ("tls-cert-file", true),
     ("tls-key-file", true),
     ("cluster-enabled", true),
@@ -220,6 +230,16 @@ fn get_process_affinity_cores() -> Vec<usize> {
 }
 
 fn main() {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if let Some(sub) = raw_args.get(1).map(|s| s.as_str()) {
+        if sub == "doctor" {
+            std::process::exit(rudis::doctor::run_doctor(&raw_args[2..]));
+        }
+        if sub == "support-bundle" {
+            std::process::exit(rudis::doctor::run_support_bundle(&raw_args[2..]));
+        }
+    }
+
     #[cfg(target_os = "linux")]
     // SAFETY: prctl(PR_SET_THP_DISABLE, ...) takes only integer arguments and
     // touches none of our memory; it runs before any other thread is spawned.
@@ -295,6 +315,12 @@ fn main() {
         std::process::exit(1);
     }
 
+    if let Some(kp) = args.kafka_port {
+        server_config.kafka_port = if kp == 0 { None } else { Some(kp) };
+    }
+    if let Some(uri) = args.s3_snapshot_uri {
+        server_config.s3_snapshot_uri = if uri.is_empty() { None } else { Some(uri) };
+    }
     if let Some(b) = args.bind {
         server_config.bind = b;
     }
@@ -437,6 +463,7 @@ fn main() {
         vec![port]
     };
     listen_ports.extend(server_config.tls_port);
+    listen_ports.extend(server_config.kafka_port);
     if cluster_enabled {
         listen_ports.push(port + 10000);
     }
@@ -712,6 +739,28 @@ fn main() {
             rudis::connection::io_uring_unavailable_reason()
         );
     }
+    rudis::config::set_data_dir(port, server_config.dir.clone());
+    if let Some(ref s3_uri) = server_config.s3_snapshot_uri {
+        match rudis::s3::S3Config::from_uri(s3_uri) {
+            Ok(cfg) => {
+                let local_rdb = server_config.dir.join(rudis::config::dbfilename(port));
+                match rudis::s3::restore_rdb_if_missing(&cfg, &local_rdb) {
+                    Ok(true) => {
+                        log_notice!("  S3 Restore:   downloaded {} -> {:?}", s3_uri, local_rdb)
+                    }
+                    Ok(false) => {}
+                    Err(e) => log_warning!("S3 cold-start restore warning: {}", e),
+                }
+                rudis::s3::set_s3_config(port, Some(cfg));
+                log_notice!("  S3 Storage:   {}", s3_uri);
+            }
+            Err(e) => {
+                log_fatal!("FATAL CONFIG: invalid --s3-snapshot-uri: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+    rudis::kafka::set_kafka_port(port, server_config.kafka_port);
     log_notice!("  Listening:    port {} (bind {})", port, bind_display);
     if let Some(ref tls_cfg) = tls_config {
         log_notice!(
@@ -719,6 +768,9 @@ fn main() {
             tls_cfg.tls_port,
             bind_display
         );
+    }
+    if let Some(kp) = server_config.kafka_port {
+        log_notice!("  Kafka Port:   {} (bind {})", kp, bind_display);
     }
     log_notice!("  Shards:       {} worker threads ({})", num_shards, pinned);
     if let Some(plan) = rudis::autoconfig::startup_plan() {

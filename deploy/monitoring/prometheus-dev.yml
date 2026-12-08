@@ -1,0 +1,7 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: "rudis"
+    static_configs:
+      - targets: ["rudis:9121"]

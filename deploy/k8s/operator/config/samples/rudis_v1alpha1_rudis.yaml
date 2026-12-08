@@ -1,0 +1,22 @@
+apiVersion: rudis.io/v1alpha1
+kind: Rudis
+metadata:
+  name: rudis-sample
+  namespace: default
+spec:
+  image: ghcr.io/warrenzhu25/rudis:latest
+  replicas: 3
+  threads: 4
+  maxmemory: 2gb
+  kafkaPort: 9092
+  s3SnapshotUri: s3://rudis-backups/prod
+  s3Endpoint: http://minio.default.svc.cluster.local:9000
+  s3SecretName: rudis-s3-creds
+  seccompProfile: Unconfined
+  resources:
+    requests:
+      cpu: "2"
+      memory: 2Gi
+    limits:
+      cpu: "4"
+      memory: 3Gi

@@ -493,6 +493,21 @@ pub enum ShardMessage {
         keys: Vec<Bytes>,
         responder: flume::Sender<usize>,
     },
+    KafkaProduce {
+        key: Bytes,
+        records: Vec<crate::kafka::protocol::KafkaRecord>,
+        responder: flume::Sender<Result<crate::kafka::KafkaProduceOutcome, String>>,
+    },
+    KafkaFetch {
+        key: Bytes,
+        fetch_offset: u64,
+        max_bytes: usize,
+        responder: flume::Sender<Result<crate::kafka::KafkaFetchOutcome, String>>,
+    },
+    KafkaListOffsets {
+        key: Bytes,
+        responder: flume::Sender<Result<crate::kafka::KafkaOffsetsOutcome, String>>,
+    },
     ActiveDefrag {
         responder: flume::Sender<usize>,
     },
@@ -1608,6 +1623,13 @@ impl ShardDb {
 
     #[inline(always)]
     pub fn del(&mut self, key: &[u8]) -> bool {
+        if let Some(ref tm) = self.tier_manager
+            && let Ok(Some(stream)) = self.table.get_stream(key)
+        {
+            for chunk in &stream.sealed_chunks {
+                tm.on_key_deleted(chunk.ptr);
+            }
+        }
         let deleted = self.table.del(key);
         if deleted {
             self.sticky_keys.remove(key);
@@ -3464,7 +3486,50 @@ impl ShardDb {
         end: &str,
         count: Option<usize>,
     ) -> Result<Vec<(crate::table::StreamId, Vec<(Bytes, Bytes)>)>, &'static str> {
-        self.table.xrange(key, start, end, count)
+        let has_sealed =
+            matches!(self.table.get_stream(key), Ok(Some(s)) if !s.sealed_chunks.is_empty());
+        if !has_sealed {
+            return self.table.xrange(key, start, end, count);
+        }
+        let tm = self.tier_manager.clone();
+        let mut combined = Vec::new();
+        if let Some(ref tm) = tm
+            && let Ok(Some(stream)) = self.table.get_stream(key)
+        {
+            let chunks = stream.sealed_chunks.clone();
+            for chunk in &chunks {
+                if let Ok((_, payload)) = tm.read_ptr_sync(chunk.ptr)
+                    && let Ok(entries) = crate::table::decode_stream_chunk(&payload)
+                {
+                    for (id, fields) in entries {
+                        if start != "-"
+                            && let Ok(sid) = crate::table::StreamId::parse_exact(start)
+                            && id < sid
+                        {
+                            continue;
+                        }
+                        if end != "+"
+                            && let Ok(eid) = crate::table::StreamId::parse_exact(end)
+                            && id > eid
+                        {
+                            continue;
+                        }
+                        combined.push((id, fields));
+                        if let Some(lim) = count
+                            && combined.len() >= lim
+                        {
+                            return Ok(combined);
+                        }
+                    }
+                }
+            }
+        }
+        let remaining = count.map(|c| c.saturating_sub(combined.len()));
+        if remaining != Some(0) {
+            let mem = self.table.xrange(key, start, end, remaining)?;
+            combined.extend(mem);
+        }
+        Ok(combined)
     }
 
     #[inline]

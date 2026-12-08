@@ -444,6 +444,67 @@ impl RudisTable {
         Ok(StreamAddResult::Added(final_id))
     }
 
+    pub fn get_stream(&mut self, key: &[u8]) -> Result<Option<&RudisStream>, &'static str> {
+        let h = hash_key(key);
+        let Some(idx) = self.table.find(key, h) else {
+            return Ok(None);
+        };
+        if let Some(entry) = self.table.get_slot(idx) {
+            if entry
+                .expire_at()
+                .is_some_and(|exp| exp <= crate::clock::now())
+            {
+                return Ok(None);
+            }
+            match &entry.val {
+                RudisValue::Stream(stream) => Ok(Some(stream)),
+                _ => Err(errors::WRONGTYPE),
+            }
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn get_or_create_stream_mut(
+        &mut self,
+        key: &Bytes,
+    ) -> Result<&mut RudisStream, &'static str> {
+        let h = hash_key(key);
+        if let Some(idx) = self.table.find(key, h) {
+            if self.check_expired_slot(idx) {
+                let entry = RudisEntry::new(
+                    CompactKey::new(key),
+                    RudisValue::Stream(Box::default()),
+                    Expiry::from(None),
+                );
+                self.table.insert(entry);
+            } else if let Some(entry) = self.table.get_slot_mut(idx)
+                && !matches!(entry.val, RudisValue::Stream(_))
+            {
+                return Err(errors::WRONGTYPE);
+            }
+        } else {
+            let entry = RudisEntry::new(
+                CompactKey::new(key),
+                RudisValue::Stream(Box::default()),
+                Expiry::from(None),
+            );
+            self.table.insert(entry);
+        }
+        let idx = self
+            .table
+            .find(key, h)
+            .ok_or("failed to locate inserted stream")?;
+        let entry = self
+            .table
+            .get_slot_mut(idx)
+            .ok_or("failed to access stream slot")?;
+        match &mut entry.val {
+            RudisValue::Stream(stream) => Ok(stream),
+            _ => Err(errors::WRONGTYPE),
+        }
+    }
+
     pub fn xlen(&mut self, key: &[u8]) -> Result<usize, &'static str> {
         let h = hash_key(key);
         if let Some(idx) = self.table.find(key, h) {

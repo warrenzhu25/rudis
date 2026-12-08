@@ -49,6 +49,11 @@ pub struct RudisConfig {
     pub dir: PathBuf,
     pub requirepass: Option<String>,
     pub tls_port: Option<u16>,
+    /// Optional Kafka wire-protocol gateway port (e.g. `kafka-port 9092`). Off by default.
+    pub kafka_port: Option<u16>,
+    /// Optional S3 URI for RDB snapshot backup/restore and cold Stream/Kafka chunk archival
+    /// (e.g. `s3-snapshot-uri s3://my-bucket/rudis`). Off by default.
+    pub s3_snapshot_uri: Option<String>,
     pub tls_cert_file: Option<PathBuf>,
     pub tls_key_file: Option<PathBuf>,
     pub tls_ca_cert_file: Option<PathBuf>,
@@ -112,6 +117,8 @@ impl Default for RudisConfig {
             dir: PathBuf::from("."),
             requirepass: None,
             tls_port: None,
+            kafka_port: None,
+            s3_snapshot_uri: None,
             tls_cert_file: None,
             tls_key_file: None,
             tls_ca_cert_file: None,
@@ -505,6 +512,22 @@ pub fn dbfilename(port: u16) -> String {
         .unwrap_or_else(|| DEFAULT_DBFILENAME.to_string())
 }
 
+static DATA_DIRS: parking_lot::Mutex<Option<std::collections::HashMap<u16, PathBuf>>> =
+    parking_lot::Mutex::new(None);
+
+pub fn set_data_dir(port: u16, dir: PathBuf) {
+    let mut map = DATA_DIRS.lock();
+    map.get_or_insert_with(std::collections::HashMap::new)
+        .insert(port, dir);
+}
+
+pub fn data_dir(port: u16) -> PathBuf {
+    let map = DATA_DIRS.lock();
+    map.as_ref()
+        .and_then(|m| m.get(&port).cloned())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 static NUM_DATABASES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(16);
 
 #[inline(always)]
@@ -771,6 +794,16 @@ impl RudisConfig {
                         .parse::<u16>()
                         .map_err(|e| format!("Invalid tls-port at line {}: {}", line_num + 1, e))?;
                     config.tls_port = Some(p);
+                }
+                "kafka-port" => {
+                    let p = rest[0].parse::<u16>().map_err(|e| {
+                        format!("Invalid kafka-port at line {}: {}", line_num + 1, e)
+                    })?;
+                    config.kafka_port = if p == 0 { None } else { Some(p) };
+                }
+                "s3-snapshot-uri" => {
+                    let uri = rest[0].trim().trim_matches('"').to_string();
+                    config.s3_snapshot_uri = if uri.is_empty() { None } else { Some(uri) };
                 }
                 "unixsocket" => {
                     let joined = rest.join(" ");

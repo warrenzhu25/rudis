@@ -1130,6 +1130,90 @@ pub struct StreamGroupSnapshot {
     pub pel: Vec<(StreamId, StreamPelEntry)>,
 }
 
+/// Tiered storage `val_type` tag for sealed immutable Stream / Kafka chunks.
+pub const TIER_TYPE_STREAM_CHUNK: u8 = 9;
+
+/// Metadata for an immutable Stream / Kafka log chunk offloaded to NVMe
+/// (and optionally backed up to S3 object storage).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedStreamChunk {
+    pub first_id: StreamId,
+    pub last_id: StreamId,
+    pub first_offset: u64,
+    pub count: usize,
+    pub raw_bytes: usize,
+    pub ptr: TieredPointer,
+    /// Optional S3 object key once asynchronously uploaded to S3.
+    pub s3_key: Option<String>,
+}
+
+/// Encodes a slice of stream entries into a compact immutable chunk payload.
+pub fn encode_stream_chunk(entries: &[(StreamId, Vec<(Bytes, Bytes)>)]) -> Vec<u8> {
+    let mut cap = 4usize;
+    for (_, fields) in entries {
+        cap += 20;
+        for (k, v) in fields {
+            cap += 8 + k.len() + v.len();
+        }
+    }
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (id, fields) in entries {
+        out.extend_from_slice(&id.ms.to_le_bytes());
+        out.extend_from_slice(&id.seq.to_le_bytes());
+        out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+        for (k, v) in fields {
+            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            out.extend_from_slice(k);
+            out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            out.extend_from_slice(v);
+        }
+    }
+    out
+}
+
+/// Decodes a sealed immutable stream chunk payload back into `(StreamId, fields)` pairs.
+pub fn decode_stream_chunk(data: &[u8]) -> Result<Vec<(StreamId, Vec<(Bytes, Bytes)>)>, String> {
+    if data.len() < 4 {
+        return Err("truncated stream chunk header".to_string());
+    }
+    let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+    let mut pos = 4usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos + 20 > data.len() {
+            return Err("truncated stream chunk entry header".to_string());
+        }
+        let ms = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+        let seq = u64::from_le_bytes(data[pos + 8..pos + 16].try_into().unwrap());
+        let num_fields = u32::from_le_bytes(data[pos + 16..pos + 20].try_into().unwrap()) as usize;
+        pos += 20;
+        let mut fields = Vec::with_capacity(num_fields);
+        for _ in 0..num_fields {
+            if pos + 4 > data.len() {
+                return Err("truncated stream chunk field key len".to_string());
+            }
+            let klen = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + klen + 4 > data.len() {
+                return Err("truncated stream chunk field key/val len".to_string());
+            }
+            let k = Bytes::copy_from_slice(&data[pos..pos + klen]);
+            pos += klen;
+            let vlen = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + vlen > data.len() {
+                return Err("truncated stream chunk field val".to_string());
+            }
+            let v = Bytes::copy_from_slice(&data[pos..pos + vlen]);
+            pos += vlen;
+            fields.push((k, v));
+        }
+        out.push((StreamId { ms, seq }, fields));
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RudisStream {
     pub entries: std::collections::BTreeMap<StreamId, Vec<(Bytes, Bytes)>>,
@@ -1143,6 +1227,12 @@ pub struct RudisStream {
     pub iids_added: u64,
     pub iids_duplicates: u64,
     pub nodes: std::collections::VecDeque<Vec<StreamId>>,
+    /// Immutable cold chunks offloaded to NVMe tiered storage (and optionally S3).
+    pub sealed_chunks: Vec<SealedStreamChunk>,
+    /// Total entries stored across `sealed_chunks`.
+    pub sealed_entries_count: usize,
+    /// Approximate in-memory byte size of active `entries` (triggers chunk sealing).
+    pub active_bytes: usize,
 }
 
 impl Default for RudisStream {
@@ -1165,6 +1255,9 @@ impl RudisStream {
             iids_added: 0,
             iids_duplicates: 0,
             nodes: std::collections::VecDeque::new(),
+            sealed_chunks: Vec::new(),
+            sealed_entries_count: 0,
+            active_bytes: 0,
         }
     }
 
@@ -1360,12 +1453,12 @@ impl RudisStream {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.sealed_entries_count
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.sealed_entries_count == 0
     }
 }
 
@@ -7226,6 +7319,9 @@ impl RudisTable {
                     iids_added,
                     iids_duplicates,
                     nodes: std::collections::VecDeque::new(),
+                    sealed_chunks: Vec::new(),
+                    sealed_entries_count: 0,
+                    active_bytes: 0,
                 };
                 s.rebuild_nodes();
                 RudisValue::Stream(Box::new(s))

@@ -1,0 +1,100 @@
+# One-command local dev stack for Rudis (Linux & macOS Docker Desktop / OrbStack):
+#   docker compose -f docker-compose.dev.yml up --build
+#
+# Services:
+#   - Rudis:      localhost:6379 (Redis RESP), localhost:9092 (Kafka), localhost:9121 (/metrics, /healthz)
+#   - MinIO (S3): localhost:9000 (S3 API), localhost:9001 (Web UI: minioadmin / minioadmin)
+#   - Prometheus: localhost:9090
+#   - Grafana:    localhost:3000 (admin / admin)
+
+services:
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 minioadmin minioadmin;
+      mc mb -p local/rudis || true;
+      exit 0;
+      "
+
+  rudis:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    security_opt:
+      - seccomp:./deploy/seccomp/rudis-io-uring.json
+    environment:
+      AWS_ENDPOINT_URL: http://minio:9000
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+    command:
+      - "--port"
+      - "6379"
+      - "--kafka-port"
+      - "9092"
+      - "--s3-snapshot-uri"
+      - "s3://rudis/dev"
+      - "--aof"
+      - "true"
+      - "--aof-dir"
+      - "/var/lib/rudis"
+      - "--protected-mode"
+      - "no"
+      - "--metrics-port"
+      - "9121"
+      - "--metrics-bind"
+      - "0.0.0.0"
+    ports:
+      - "6379:6379"
+      - "9092:9092"
+      - "9121:9121"
+    volumes:
+      - rudis_data:/var/lib/rudis
+
+  prometheus:
+    image: prom/prometheus:latest
+    depends_on:
+      - rudis
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/monitoring/prometheus-dev.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    image: grafana/grafana:latest
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./deploy/monitoring/grafana-dashboard.json:/var/lib/grafana/dashboards/rudis.json:ro
+
+volumes:
+  rudis_data:

@@ -1,0 +1,464 @@
+//! End-to-end tests for the Rudis Kafka wire-protocol gateway (`--kafka-port`).
+
+#[macro_use]
+mod common;
+use common::*;
+
+use bytes::Bytes;
+use rudis::kafka::protocol::{
+    API_API_VERSIONS, API_CREATE_TOPICS, API_DELETE_TOPICS, API_FETCH, API_LIST_OFFSETS,
+    API_METADATA, API_PRODUCE, ERR_NONE, KafkaReader, KafkaRecord, KafkaWriter,
+    decode_record_batches, encode_record_batch,
+};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn kafka_roundtrip(stream: &mut TcpStream, req: Vec<u8>) -> Vec<u8> {
+    stream.write_all(&req).expect("kafka write failed");
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .expect("kafka read length failed");
+    let len = i32::from_be_bytes(len_buf) as usize;
+    let mut body = vec![0u8; len];
+    stream
+        .read_exact(&mut body)
+        .expect("kafka read body failed");
+    body
+}
+
+fn write_req_header(w: &mut KafkaWriter, api_key: i16, api_version: i16, corr_id: i32, flex: bool) {
+    w.write_i16(api_key);
+    w.write_i16(api_version);
+    w.write_i32(corr_id);
+    w.write_nullable_string(Some("rudis-e2e"), false);
+    if flex {
+        w.write_empty_tagged_fields(true);
+    }
+}
+
+fn build_produce_v9(
+    corr_id: i32,
+    acks: i16,
+    topic: &str,
+    partition: i32,
+    records: &[KafkaRecord],
+) -> Vec<u8> {
+    let batch = encode_record_batch(records);
+    let mut w = KafkaWriter::with_capacity(256);
+    write_req_header(&mut w, API_PRODUCE, 9, corr_id, true);
+    w.write_nullable_string(None, true); // transactional_id
+    w.write_i16(acks);
+    w.write_i32(5000); // timeout_ms
+    w.write_array_len(1, true); // topics
+    w.write_string(topic, true);
+    w.write_array_len(1, true); // partitions
+    w.write_i32(partition);
+    w.write_nullable_bytes(Some(&batch), true);
+    w.write_empty_tagged_fields(true); // partition tags
+    w.write_empty_tagged_fields(true); // topic tags
+    w.write_empty_tagged_fields(true); // request tags
+    w.into_framed()
+}
+
+fn build_fetch_v12(
+    corr_id: i32,
+    max_wait_ms: i32,
+    topic: &str,
+    partition: i32,
+    fetch_offset: i64,
+) -> Vec<u8> {
+    let mut w = KafkaWriter::with_capacity(256);
+    write_req_header(&mut w, API_FETCH, 12, corr_id, true);
+    w.write_i32(-1); // replica_id
+    w.write_i32(max_wait_ms);
+    w.write_i32(1); // min_bytes
+    w.write_i32(1024 * 1024); // max_bytes
+    w.write_i8(0); // isolation_level
+    w.write_i32(0); // session_id
+    w.write_i32(-1); // session_epoch
+    w.write_array_len(1, true); // topics
+    w.write_string(topic, true);
+    w.write_array_len(1, true); // partitions
+    w.write_i32(partition);
+    w.write_i32(-1); // current_leader_epoch
+    w.write_i64(fetch_offset);
+    w.write_i32(-1); // last_fetched_epoch
+    w.write_i64(-1); // log_start_offset
+    w.write_i32(1024 * 1024); // partition_max_bytes
+    w.write_empty_tagged_fields(true); // part tags
+    w.write_empty_tagged_fields(true); // topic tags
+    w.write_array_len(0, true); // forgotten_topics
+    w.write_string("", true); // rack_id
+    w.write_empty_tagged_fields(true); // req tags
+    w.into_framed()
+}
+
+#[test]
+fn test_kafka_gateway_produce_fetch_blocking_and_redis_interop() {
+    let redis_port = 16901;
+    let kafka_port = 19092;
+    rudis::kafka::set_kafka_port(redis_port, Some(kafka_port));
+    start_test_server(redis_port, 4);
+
+    // Wait briefly for Kafka listener on all shards.
+    let mut kstream = None;
+    for _ in 0..40 {
+        if let Ok(s) = TcpStream::connect(format!("127.0.0.1:{}", kafka_port)) {
+            kstream = Some(s);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let mut kstream = kstream.expect("failed to connect to Rudis Kafka port");
+    kstream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // 1. ApiVersions v3 (flexible body, v0 response header!)
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_API_VERSIONS, 3, 1, true);
+        w.write_string("rudis-e2e", true); // client_software_name
+        w.write_string("0.1.0", true); // client_software_version
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 1); // correlation_id (v0 header!)
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let api_count = r.read_array_len(true).unwrap().unwrap();
+        assert!(
+            api_count >= 7,
+            "expected >= 7 supported APIs, got {}",
+            api_count
+        );
+    }
+
+    // 2. CreateTopics v5: create "orders" with 4 partitions (spread across 4 shards!)
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_CREATE_TOPICS, 5, 2, true);
+        w.write_array_len(1, true);
+        w.write_string("orders", true);
+        w.write_i32(4); // num_partitions
+        w.write_i16(1); // replication_factor
+        w.write_array_len(0, true); // assignments
+        w.write_array_len(0, true); // configs
+        w.write_empty_tagged_fields(true);
+        w.write_i32(5000); // timeout_ms
+        w.write_bool(false); // validate_only
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 2);
+        r.skip_tagged_fields().unwrap();
+        assert_eq!(r.read_i32().unwrap(), 0); // throttle_time_ms
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), "orders");
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+    }
+
+    // 3. Metadata v9: verify broker port and 4 partitions
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_METADATA, 9, 3, true);
+        w.write_array_len(1, true);
+        w.write_string("orders", true);
+        w.write_empty_tagged_fields(true);
+        w.write_bool(true); // allow_auto_topic_creation
+        w.write_bool(false); // include_cluster_auth
+        w.write_bool(false); // include_topic_auth
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 3);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1); // 1 broker
+        assert_eq!(r.read_i32().unwrap(), 0); // node_id
+        let _host = r.read_string(true).unwrap();
+        assert_eq!(r.read_i32().unwrap(), kafka_port as i32);
+        let _rack = r.read_nullable_string(true).unwrap();
+        r.skip_tagged_fields().unwrap();
+        assert_eq!(
+            r.read_nullable_string(true).unwrap().as_deref(),
+            Some("rudis-kafka")
+        );
+        assert_eq!(r.read_i32().unwrap(), 0); // controller_id
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1); // 1 topic
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        assert_eq!(r.read_string(true).unwrap(), "orders");
+        assert!(!r.read_bool().unwrap()); // is_internal
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 4); // 4 partitions
+    }
+
+    // 4. Produce v9: send 2 records to partition 0
+    let batch1 = vec![
+        KafkaRecord {
+            offset: 0,
+            timestamp_ms: 1_700_000_000_001,
+            key: Some(Bytes::from_static(b"order-1")),
+            value: Some(Bytes::from_static(b"{\"item\":\"laptop\"}")),
+        },
+        KafkaRecord {
+            offset: 1,
+            timestamp_ms: 1_700_000_000_002,
+            key: Some(Bytes::from_static(b"order-2")),
+            value: Some(Bytes::from_static(b"{\"item\":\"mouse\"}")),
+        },
+    ];
+    {
+        let resp = kafka_roundtrip(&mut kstream, build_produce_v9(4, 1, "orders", 0, &batch1));
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 4);
+        r.skip_tagged_fields().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), "orders");
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), 0); // partition 0
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        assert_eq!(r.read_i64().unwrap(), 0); // base_offset = 0
+    }
+
+    // 5. Fetch v12 from offset 0: verify exact RecordBatch v2 + CRC32C
+    {
+        let resp = kafka_roundtrip(&mut kstream, build_fetch_v12(5, 0, "orders", 0, 0));
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 5);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let _session_id = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), "orders");
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), 0); // partition 0
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        assert_eq!(r.read_i64().unwrap(), 2); // high_watermark = 2
+        let _lso = r.read_i64().unwrap();
+        assert_eq!(r.read_i64().unwrap(), 0); // log_start_offset = 0
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 0); // aborted_tx
+        let _pref_replica = r.read_i32().unwrap();
+        let raw_batch = r.read_nullable_bytes(true).unwrap().unwrap();
+        let decoded = decode_record_batches(raw_batch).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].offset, 0);
+        assert_eq!(decoded[0].key.as_deref(), Some(b"order-1".as_slice()));
+        assert_eq!(
+            decoded[0].value.as_deref(),
+            Some(b"{\"item\":\"laptop\"}".as_slice())
+        );
+        assert_eq!(decoded[1].offset, 1);
+        assert_eq!(decoded[1].key.as_deref(), Some(b"order-2".as_slice()));
+    }
+
+    // 6. Blocking long-poll Fetch at offset 2 (max_wait_ms = 2000), woken early by Produce!
+    let producer_handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(120));
+        let mut pstream = TcpStream::connect(format!("127.0.0.1:{}", kafka_port)).unwrap();
+        let batch2 = vec![KafkaRecord {
+            offset: 0,
+            timestamp_ms: 1_700_000_000_003,
+            key: Some(Bytes::from_static(b"order-3")),
+            value: Some(Bytes::from_static(b"woken-up")),
+        }];
+        let _ = kafka_roundtrip(&mut pstream, build_produce_v9(99, 1, "orders", 0, &batch2));
+    });
+
+    let t0 = Instant::now();
+    let resp = kafka_roundtrip(&mut kstream, build_fetch_v12(6, 2000, "orders", 0, 2));
+    let elapsed = t0.elapsed();
+    producer_handle.join().unwrap();
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "long-poll Fetch should wake immediately on Produce, took {:?}",
+        elapsed
+    );
+    {
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 6);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let _session_id = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        let _topic = r.read_string(true).unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        let _part = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        assert_eq!(r.read_i64().unwrap(), 3); // high_watermark = 3
+        let _lso = r.read_i64().unwrap();
+        let _log_start = r.read_i64().unwrap();
+        let _aborted = r.read_array_len(true).unwrap().unwrap();
+        let _pref = r.read_i32().unwrap();
+        let raw_batch = r.read_nullable_bytes(true).unwrap().unwrap();
+        let decoded = decode_record_batches(raw_batch).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].offset, 2);
+        assert_eq!(decoded[0].value.as_deref(), Some(b"woken-up".as_slice()));
+    }
+
+    // 7. ListOffsets v7 (latest = -1 -> 3, earliest = -2 -> 0)
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_LIST_OFFSETS, 7, 7, true);
+        w.write_i32(-1); // replica_id
+        w.write_i8(0); // isolation_level
+        w.write_array_len(1, true);
+        w.write_string("orders", true);
+        w.write_array_len(1, true);
+        w.write_i32(0); // partition 0
+        w.write_i32(-1); // current_leader_epoch
+        w.write_i64(-1); // latest
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 7);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), "orders");
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), 0);
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let _ts = r.read_i64().unwrap();
+        assert_eq!(r.read_i64().unwrap(), 3); // latest offset = 3
+    }
+
+    // 8. Unified Redis + Kafka interop: read the exact Kafka records via Redis XLEN & XRANGE!
+    let mut rstream = TcpStream::connect(format!("127.0.0.1:{}", redis_port)).unwrap();
+    let xlen = send_and_read(&mut rstream, b"XLEN __kafka:orders:0\r\n");
+    assert_eq!(xlen, ":3\r\n");
+    let xrange = send_and_read(&mut rstream, b"XRANGE __kafka:orders:0 - +\r\n");
+    assert!(xrange.contains("order-1"));
+    assert!(xrange.contains("laptop"));
+    assert!(xrange.contains("woken-up"));
+
+    // 9. DeleteTopics v4: verify cleanup
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_DELETE_TOPICS, 4, 8, true);
+        w.write_array_len(1, true);
+        w.write_string("orders", true);
+        w.write_i32(5000);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 8);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), "orders");
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+    }
+    let xlen_after = send_and_read(&mut rstream, b"XLEN __kafka:orders:0\r\n");
+    assert_eq!(xlen_after, ":0\r\n");
+}
+
+#[test]
+fn test_kafka_chunked_nvme_tiering_cold_read_and_redis_xrange() {
+    let redis_port = 16902;
+    let kafka_port = 19093;
+    rudis::kafka::set_kafka_port(redis_port, Some(kafka_port));
+    // Low 4 KB chunk seal threshold so 60 x 512 B records seal multiple NVMe chunks.
+    rudis::kafka::set_stream_chunk_bytes(redis_port, 4096);
+    start_test_server(redis_port, 2);
+
+    let mut kstream = None;
+    for _ in 0..40 {
+        if let Ok(s) = TcpStream::connect(format!("127.0.0.1:{}", kafka_port)) {
+            kstream = Some(s);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let mut kstream = kstream.expect("failed to connect to Kafka port");
+    kstream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // Produce 6 batches of 10 x 512B records = 60 records (~30 KB).
+    let pad = "X".repeat(480);
+    for batch_idx in 0..6 {
+        let mut recs = Vec::with_capacity(10);
+        for j in 0..10 {
+            let seq = batch_idx * 10 + j;
+            recs.push(KafkaRecord {
+                offset: j as i64,
+                timestamp_ms: 1_700_000_000_000 + seq as i64,
+                key: Some(Bytes::from(format!("k-{:03}", seq))),
+                value: Some(Bytes::from(format!("msg-{:03}-{}", seq, pad))),
+            });
+        }
+        let resp = kafka_roundtrip(
+            &mut kstream,
+            build_produce_v9(100 + batch_idx, 1, "tiered_logs", 0, &recs),
+        );
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 100 + batch_idx);
+        r.skip_tagged_fields().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        let _t = r.read_string(true).unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        let _p = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        assert_eq!(r.read_i64().unwrap(), (batch_idx * 10) as i64);
+    }
+
+    // Verify NVMe tiering actually stashed immutable stream chunks to disk.
+    let stashes = rudis::tiering::get_tier_stats(redis_port)
+        .total_stashes
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        stashes >= 2,
+        "expected >= 2 sealed stream chunks stashed to NVMe, got {}",
+        stashes
+    );
+
+    // Fetch ALL 60 records starting from offset 0 (spans cold NVMe chunks + hot RAM tail).
+    let resp = kafka_roundtrip(&mut kstream, build_fetch_v12(200, 0, "tiered_logs", 0, 0));
+    let mut r = KafkaReader::new(&resp);
+    assert_eq!(r.read_i32().unwrap(), 200);
+    r.skip_tagged_fields().unwrap();
+    let _throttle = r.read_i32().unwrap();
+    assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+    let _session = r.read_i32().unwrap();
+    assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+    let _t = r.read_string(true).unwrap();
+    assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+    let _p = r.read_i32().unwrap();
+    assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+    assert_eq!(r.read_i64().unwrap(), 60); // high_watermark
+    let _lso = r.read_i64().unwrap();
+    assert_eq!(r.read_i64().unwrap(), 0); // log_start_offset
+    let _aborted = r.read_array_len(true).unwrap().unwrap();
+    let _pref = r.read_i32().unwrap();
+    let raw_batch = r.read_nullable_bytes(true).unwrap().unwrap();
+    let decoded = decode_record_batches(raw_batch).unwrap();
+    assert_eq!(decoded.len(), 60);
+    for (i, rec) in decoded.iter().enumerate() {
+        assert_eq!(rec.offset, i as i64);
+        assert_eq!(rec.key.as_deref(), Some(format!("k-{:03}", i).as_bytes()));
+        assert!(
+            rec.value
+                .as_deref()
+                .unwrap()
+                .starts_with(format!("msg-{:03}-", i).as_bytes())
+        );
+    }
+
+    // Verify Redis XLEN & XRANGE seamlessly span cold NVMe chunks + hot RAM tail!
+    let mut rstream = TcpStream::connect(format!("127.0.0.1:{}", redis_port)).unwrap();
+    let xlen = send_and_read(&mut rstream, b"XLEN __kafka:tiered_logs:0\r\n");
+    assert_eq!(xlen, ":60\r\n");
+    let xrange = send_and_read(
+        &mut rstream,
+        b"XRANGE __kafka:tiered_logs:0 - + COUNT 2\r\n",
+    );
+    assert!(xrange.contains("k-000"));
+    assert!(xrange.contains("k-001"));
+}

@@ -1,0 +1,658 @@
+//! Kafka binary wire protocol codec and RecordBatch v2 encoder/decoder.
+//!
+//! Supports the core Kafka client subset needed by `kcat`, `franz-go`,
+//! `rdkafka`, `kafka-python`, `aiokafka`, and `kafka-console-*`:
+//! - `ApiVersions (18)` v0..=v3
+//! - `Metadata (3)` v0..=v9
+//! - `Produce (0)` v0..=v9
+//! - `Fetch (1)` v4..=v12
+//! - `ListOffsets (2)` v1..=v7
+//! - `CreateTopics (19)` v0..=v5
+//! - `DeleteTopics (20)` v0..=v4
+
+use bytes::Bytes;
+
+// ---------------------------------------------------------------------------
+// API keys & error codes
+// ---------------------------------------------------------------------------
+
+pub const API_PRODUCE: i16 = 0;
+pub const API_FETCH: i16 = 1;
+pub const API_LIST_OFFSETS: i16 = 2;
+pub const API_METADATA: i16 = 3;
+pub const API_API_VERSIONS: i16 = 18;
+pub const API_CREATE_TOPICS: i16 = 19;
+pub const API_DELETE_TOPICS: i16 = 20;
+
+pub const ERR_NONE: i16 = 0;
+pub const ERR_OFFSET_OUT_OF_RANGE: i16 = 1;
+pub const ERR_CORRUPT_MESSAGE: i16 = 2;
+pub const ERR_UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
+pub const ERR_INVALID_REQUEST: i16 = 42;
+pub const ERR_UNSUPPORTED_VERSION: i16 = 35;
+pub const ERR_TOPIC_ALREADY_EXISTS: i16 = 36;
+pub const ERR_INVALID_PARTITIONS: i16 = 37;
+pub const ERR_UNSUPPORTED_COMPRESSION_TYPE: i16 = 76;
+
+pub const SUPPORTED_APIS: &[(i16, i16, i16)] = &[
+    (API_PRODUCE, 0, 9),
+    (API_FETCH, 4, 12),
+    (API_LIST_OFFSETS, 1, 7),
+    (API_METADATA, 0, 9),
+    (API_API_VERSIONS, 0, 3),
+    (API_CREATE_TOPICS, 0, 5),
+    (API_DELETE_TOPICS, 0, 4),
+];
+
+/// Returns true if `(api_key, api_version)` uses Kafka flexible encoding
+/// (Request Header v2, compact strings/arrays, tagged fields).
+pub fn is_flexible(api_key: i16, api_version: i16) -> bool {
+    match api_key {
+        API_PRODUCE => api_version >= 9,
+        API_FETCH => api_version >= 12,
+        API_LIST_OFFSETS => api_version >= 6,
+        API_METADATA => api_version >= 9,
+        API_API_VERSIONS => api_version >= 3,
+        API_CREATE_TOPICS => api_version >= 5,
+        API_DELETE_TOPICS => api_version >= 4,
+        _ => false,
+    }
+}
+
+/// `ApiVersions` always uses Response Header v0 (no trailing tagged_fields in
+/// the header) even when the body is flexible (v3).
+pub fn response_header_is_flexible(api_key: i16, api_version: i16) -> bool {
+    api_key != API_API_VERSIONS && is_flexible(api_key, api_version)
+}
+
+// ---------------------------------------------------------------------------
+// CRC32C (Castagnoli, polynomial 0x82F63B78) for Kafka RecordBatch v2
+// ---------------------------------------------------------------------------
+
+const fn make_crc32c_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0x82F6_3B78;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+static CRC32C_TABLE: [u32; 256] = make_crc32c_table();
+
+pub fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc = CRC32C_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+// ---------------------------------------------------------------------------
+// Binary Reader / Writer
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct KafkaReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> KafkaReader<'a> {
+    pub fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    pub fn read_bytes_exact(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.pos + n > self.buf.len() {
+            return Err(format!(
+                "unexpected EOF: need {} bytes, have {}",
+                n,
+                self.remaining()
+            ));
+        }
+        let s = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+
+    pub fn read_i8(&mut self) -> Result<i8, String> {
+        Ok(self.read_bytes_exact(1)?[0] as i8)
+    }
+
+    pub fn read_bool(&mut self) -> Result<bool, String> {
+        Ok(self.read_bytes_exact(1)?[0] != 0)
+    }
+
+    pub fn read_i16(&mut self) -> Result<i16, String> {
+        let b = self.read_bytes_exact(2)?;
+        Ok(i16::from_be_bytes([b[0], b[1]]))
+    }
+
+    pub fn read_i32(&mut self) -> Result<i32, String> {
+        let b = self.read_bytes_exact(4)?;
+        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub fn read_u32(&mut self) -> Result<u32, String> {
+        let b = self.read_bytes_exact(4)?;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub fn read_i64(&mut self) -> Result<i64, String> {
+        let b = self.read_bytes_exact(8)?;
+        Ok(i64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    /// Unsigned LEB128 varint (used by Kafka flexible versions).
+    pub fn read_uvarint(&mut self) -> Result<u64, String> {
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = self.read_bytes_exact(1)?[0];
+            val |= ((b & 0x7F) as u64) << shift;
+            if b & 0x80 == 0 {
+                return Ok(val);
+            }
+            shift += 7;
+            if shift >= 64 {
+                return Err("uvarint overflow".to_string());
+            }
+        }
+    }
+
+    /// Signed zigzag varint (used inside Kafka RecordBatch v2).
+    pub fn read_varint(&mut self) -> Result<i64, String> {
+        let u = self.read_uvarint()?;
+        Ok(((u >> 1) as i64) ^ -((u & 1) as i64))
+    }
+
+    pub fn read_string(&mut self, flexible: bool) -> Result<String, String> {
+        if flexible {
+            let len_plus_1 = self.read_uvarint()? as usize;
+            if len_plus_1 == 0 {
+                return Err("unexpected null compact string".to_string());
+            }
+            let bytes = self.read_bytes_exact(len_plus_1 - 1)?;
+            String::from_utf8(bytes.to_vec()).map_err(|e| format!("invalid utf8: {}", e))
+        } else {
+            let len = self.read_i16()?;
+            if len < 0 {
+                return Err("unexpected null string".to_string());
+            }
+            let bytes = self.read_bytes_exact(len as usize)?;
+            String::from_utf8(bytes.to_vec()).map_err(|e| format!("invalid utf8: {}", e))
+        }
+    }
+
+    pub fn read_nullable_string(&mut self, flexible: bool) -> Result<Option<String>, String> {
+        if flexible {
+            let len_plus_1 = self.read_uvarint()? as usize;
+            if len_plus_1 == 0 {
+                return Ok(None);
+            }
+            let bytes = self.read_bytes_exact(len_plus_1 - 1)?;
+            let s =
+                String::from_utf8(bytes.to_vec()).map_err(|e| format!("invalid utf8: {}", e))?;
+            Ok(Some(s))
+        } else {
+            let len = self.read_i16()?;
+            if len < 0 {
+                return Ok(None);
+            }
+            let bytes = self.read_bytes_exact(len as usize)?;
+            let s =
+                String::from_utf8(bytes.to_vec()).map_err(|e| format!("invalid utf8: {}", e))?;
+            Ok(Some(s))
+        }
+    }
+
+    pub fn read_nullable_bytes(&mut self, flexible: bool) -> Result<Option<&'a [u8]>, String> {
+        if flexible {
+            let len_plus_1 = self.read_uvarint()? as usize;
+            if len_plus_1 == 0 {
+                return Ok(None);
+            }
+            Ok(Some(self.read_bytes_exact(len_plus_1 - 1)?))
+        } else {
+            let len = self.read_i32()?;
+            if len < 0 {
+                return Ok(None);
+            }
+            Ok(Some(self.read_bytes_exact(len as usize)?))
+        }
+    }
+
+    /// Reads an array length (`None` for null array).
+    pub fn read_array_len(&mut self, flexible: bool) -> Result<Option<usize>, String> {
+        if flexible {
+            let n = self.read_uvarint()? as usize;
+            if n == 0 { Ok(None) } else { Ok(Some(n - 1)) }
+        } else {
+            let n = self.read_i32()?;
+            if n < 0 {
+                Ok(None)
+            } else {
+                Ok(Some(n as usize))
+            }
+        }
+    }
+
+    pub fn skip_tagged_fields(&mut self) -> Result<(), String> {
+        let count = self.read_uvarint()?;
+        for _ in 0..count {
+            let _tag = self.read_uvarint()?;
+            let len = self.read_uvarint()? as usize;
+            let _ = self.read_bytes_exact(len)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct KafkaWriter {
+    pub buf: Vec<u8>,
+}
+
+impl KafkaWriter {
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    pub fn write_i8(&mut self, v: i8) {
+        self.buf.push(v as u8);
+    }
+
+    pub fn write_bool(&mut self, v: bool) {
+        self.buf.push(if v { 1 } else { 0 });
+    }
+
+    pub fn write_i16(&mut self, v: i16) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    pub fn write_i32(&mut self, v: i32) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    pub fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    pub fn write_i64(&mut self, v: i64) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    pub fn write_uvarint(&mut self, mut v: u64) {
+        while v >= 0x80 {
+            self.buf.push(((v as u8) & 0x7F) | 0x80);
+            v >>= 7;
+        }
+        self.buf.push(v as u8);
+    }
+
+    pub fn write_varint(&mut self, v: i64) {
+        let zigzag = ((v << 1) ^ (v >> 63)) as u64;
+        self.write_uvarint(zigzag);
+    }
+
+    pub fn write_string(&mut self, s: &str, flexible: bool) {
+        if flexible {
+            self.write_uvarint((s.len() + 1) as u64);
+        } else {
+            self.write_i16(s.len() as i16);
+        }
+        self.buf.extend_from_slice(s.as_bytes());
+    }
+
+    pub fn write_nullable_string(&mut self, s: Option<&str>, flexible: bool) {
+        match s {
+            Some(s) => self.write_string(s, flexible),
+            None => {
+                if flexible {
+                    self.write_uvarint(0);
+                } else {
+                    self.write_i16(-1);
+                }
+            }
+        }
+    }
+
+    pub fn write_nullable_bytes(&mut self, b: Option<&[u8]>, flexible: bool) {
+        match b {
+            Some(data) => {
+                if flexible {
+                    self.write_uvarint((data.len() + 1) as u64);
+                } else {
+                    self.write_i32(data.len() as i32);
+                }
+                self.buf.extend_from_slice(data);
+            }
+            None => {
+                if flexible {
+                    self.write_uvarint(0);
+                } else {
+                    self.write_i32(-1);
+                }
+            }
+        }
+    }
+
+    pub fn write_array_len(&mut self, len: usize, flexible: bool) {
+        if flexible {
+            self.write_uvarint((len + 1) as u64);
+        } else {
+            self.write_i32(len as i32);
+        }
+    }
+
+    pub fn write_empty_tagged_fields(&mut self, flexible: bool) {
+        if flexible {
+            self.buf.push(0);
+        }
+    }
+
+    /// Wraps the current buffer with a 4-byte big-endian length prefix.
+    pub fn into_framed(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + self.buf.len());
+        out.extend_from_slice(&(self.buf.len() as i32).to_be_bytes());
+        out.extend_from_slice(&self.buf);
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request Header
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct RequestHeader {
+    pub api_key: i16,
+    pub api_version: i16,
+    pub correlation_id: i32,
+    pub client_id: Option<String>,
+}
+
+impl RequestHeader {
+    pub fn decode(r: &mut KafkaReader<'_>) -> Result<Self, String> {
+        let api_key = r.read_i16()?;
+        let api_version = r.read_i16()?;
+        let correlation_id = r.read_i32()?;
+        // Even in Request Header v2, client_id uses legacy i16 nullable string!
+        let client_id = r.read_nullable_string(false)?;
+        if is_flexible(api_key, api_version) {
+            r.skip_tagged_fields()?;
+        }
+        Ok(Self {
+            api_key,
+            api_version,
+            correlation_id,
+            client_id,
+        })
+    }
+}
+
+pub fn write_response_header(w: &mut KafkaWriter, api_key: i16, api_version: i16, corr_id: i32) {
+    w.write_i32(corr_id);
+    if response_header_is_flexible(api_key, api_version) {
+        w.write_empty_tagged_fields(true);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RecordBatch v2
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KafkaRecord {
+    pub offset: i64,
+    pub timestamp_ms: i64,
+    pub key: Option<Bytes>,
+    pub value: Option<Bytes>,
+}
+
+/// Decodes one or more concatenated Kafka RecordBatch v2 blobs into records.
+pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<KafkaRecord>, i16> {
+    let mut r = KafkaReader::new(raw);
+    let mut out = Vec::new();
+    while r.remaining() > 0 {
+        if r.remaining() < 61 {
+            return Err(ERR_CORRUPT_MESSAGE);
+        }
+        let base_offset = r.read_i64().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+        let batch_length = r.read_i32().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+        if batch_length < 49 || (batch_length as usize) > r.remaining() {
+            return Err(ERR_CORRUPT_MESSAGE);
+        }
+        let batch_slice = r
+            .read_bytes_exact(batch_length as usize)
+            .map_err(|_| ERR_CORRUPT_MESSAGE)?;
+        let mut br = KafkaReader::new(batch_slice);
+        let _leader_epoch = br.read_i32().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+        let magic = br.read_i8().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+        if magic != 2 {
+            return Err(ERR_INVALID_REQUEST);
+        }
+        let expected_crc = br.read_u32().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+        let crc_start = br.pos;
+        let actual_crc = crc32c(&batch_slice[crc_start..]);
+        if actual_crc != expected_crc {
+            return Err(ERR_CORRUPT_MESSAGE);
+        }
+        let attributes = br.read_i16().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+        let compression = attributes & 0x07;
+        if compression != 0 {
+            return Err(ERR_UNSUPPORTED_COMPRESSION_TYPE);
+        }
+        let _last_offset_delta = br.read_i32().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+        let base_timestamp = br.read_i64().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+        let _max_timestamp = br.read_i64().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+        let _producer_id = br.read_i64().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+        let _producer_epoch = br.read_i16().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+        let _base_sequence = br.read_i32().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+        let records_count = br.read_i32().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+        if records_count < 0 {
+            return Err(ERR_CORRUPT_MESSAGE);
+        }
+
+        out.reserve(records_count as usize);
+        for _ in 0..records_count {
+            let rec_len = br.read_varint().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+            if rec_len < 0 || (rec_len as usize) > br.remaining() {
+                return Err(ERR_CORRUPT_MESSAGE);
+            }
+            let rec_slice = br
+                .read_bytes_exact(rec_len as usize)
+                .map_err(|_| ERR_CORRUPT_MESSAGE)?;
+            let mut rr = KafkaReader::new(rec_slice);
+            let _rec_attr = rr.read_i8().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+            let ts_delta = rr.read_varint().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+            let off_delta = rr.read_varint().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+
+            let key_len = rr.read_varint().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+            let key = if key_len < 0 {
+                None
+            } else {
+                let kb = rr
+                    .read_bytes_exact(key_len as usize)
+                    .map_err(|_| ERR_CORRUPT_MESSAGE)?;
+                Some(Bytes::copy_from_slice(kb))
+            };
+
+            let val_len = rr.read_varint().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+            let value = if val_len < 0 {
+                None
+            } else {
+                let vb = rr
+                    .read_bytes_exact(val_len as usize)
+                    .map_err(|_| ERR_CORRUPT_MESSAGE)?;
+                Some(Bytes::copy_from_slice(vb))
+            };
+
+            let headers_count = rr.read_varint().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+            if headers_count > 0 {
+                for _ in 0..headers_count {
+                    let hk_len = rr.read_varint().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+                    if hk_len > 0 {
+                        let _ = rr
+                            .read_bytes_exact(hk_len as usize)
+                            .map_err(|_| ERR_CORRUPT_MESSAGE)?;
+                    }
+                    let hv_len = rr.read_varint().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+                    if hv_len > 0 {
+                        let _ = rr
+                            .read_bytes_exact(hv_len as usize)
+                            .map_err(|_| ERR_CORRUPT_MESSAGE)?;
+                    }
+                }
+            }
+
+            out.push(KafkaRecord {
+                offset: base_offset + off_delta,
+                timestamp_ms: base_timestamp + ts_delta,
+                key,
+                value,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Encodes a non-empty slice of records into a valid Kafka RecordBatch v2 blob.
+pub fn encode_record_batch(records: &[KafkaRecord]) -> Vec<u8> {
+    if records.is_empty() {
+        return Vec::new();
+    }
+    let base_offset = records[0].offset;
+    let last_offset_delta = (records[records.len() - 1].offset - base_offset) as i32;
+    let base_timestamp = records[0].timestamp_ms;
+    let max_timestamp = records
+        .iter()
+        .map(|r| r.timestamp_ms)
+        .max()
+        .unwrap_or(base_timestamp);
+
+    // Encode CRC-covered body first (from attributes to end).
+    let mut body = KafkaWriter::with_capacity(64 + records.len() * 32);
+    body.write_i16(0); // attributes: uncompressed, CreateTime
+    body.write_i32(last_offset_delta);
+    body.write_i64(base_timestamp);
+    body.write_i64(max_timestamp);
+    body.write_i64(-1); // producer_id
+    body.write_i16(-1); // producer_epoch
+    body.write_i32(-1); // base_sequence
+    body.write_i32(records.len() as i32);
+
+    let mut rec_buf = KafkaWriter::with_capacity(64);
+    for rec in records {
+        rec_buf.buf.clear();
+        rec_buf.write_i8(0); // attributes
+        rec_buf.write_varint(rec.timestamp_ms - base_timestamp);
+        rec_buf.write_varint(rec.offset - base_offset);
+        match &rec.key {
+            Some(k) => {
+                rec_buf.write_varint(k.len() as i64);
+                rec_buf.buf.extend_from_slice(k);
+            }
+            None => rec_buf.write_varint(-1),
+        }
+        match &rec.value {
+            Some(v) => {
+                rec_buf.write_varint(v.len() as i64);
+                rec_buf.buf.extend_from_slice(v);
+            }
+            None => rec_buf.write_varint(-1),
+        }
+        rec_buf.write_varint(0); // headers_count = 0
+
+        body.write_varint(rec_buf.buf.len() as i64);
+        body.buf.extend_from_slice(&rec_buf.buf);
+    }
+
+    let crc = crc32c(&body.buf);
+    // batch_length = leader_epoch(4) + magic(1) + crc(4) + body.len()
+    let batch_length = (9 + body.buf.len()) as i32;
+
+    let mut batch = KafkaWriter::with_capacity(12 + batch_length as usize);
+    batch.write_i64(base_offset);
+    batch.write_i32(batch_length);
+    batch.write_i32(0); // partition_leader_epoch
+    batch.write_i8(2); // magic = 2
+    batch.write_u32(crc);
+    batch.buf.extend_from_slice(&body.buf);
+    batch.buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_crc32c_standard_vector() {
+        // RFC 3720 / Castagnoli check value for "123456789" is 0xE3069283.
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    }
+
+    #[test]
+    fn test_varint_zigzag_roundtrip() {
+        for v in [
+            0i64,
+            1,
+            -1,
+            2,
+            -2,
+            127,
+            -128,
+            16384,
+            -16385,
+            i64::MAX / 2,
+            i64::MIN / 2,
+        ] {
+            let mut w = KafkaWriter::default();
+            w.write_varint(v);
+            let mut r = KafkaReader::new(&w.buf);
+            assert_eq!(r.read_varint().unwrap(), v);
+            assert_eq!(r.remaining(), 0);
+        }
+    }
+
+    #[test]
+    fn test_record_batch_v2_roundtrip() {
+        let records = vec![
+            KafkaRecord {
+                offset: 10,
+                timestamp_ms: 1_700_000_000_000,
+                key: Some(Bytes::from_static(b"k1")),
+                value: Some(Bytes::from_static(b"hello")),
+            },
+            KafkaRecord {
+                offset: 11,
+                timestamp_ms: 1_700_000_000_050,
+                key: None,
+                value: Some(Bytes::from_static(b"world")),
+            },
+        ];
+        let encoded = encode_record_batch(&records);
+        let decoded = decode_record_batches(&encoded).unwrap();
+        assert_eq!(decoded, records);
+    }
+}

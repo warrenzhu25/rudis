@@ -52,8 +52,8 @@ VOLUME ["/var/lib/rudis"]
 WORKDIR /var/lib/rudis
 USER 1000:1000
 
-# Expose default Redis (6379), TLS (6380), and Prometheus/health (9121) ports
-EXPOSE 6379 6380 9121
+# Expose default Redis (6379), TLS (6380), Kafka (9092), and Prometheus/health (9121) ports
+EXPOSE 6379 6380 9092 9121
 
 # Prefer native /healthz HTTP probe on localhost:9121 (works with requirepass and
 # during RDB/AOF loading); fall back to RESP PING if --metrics-port is disabled.

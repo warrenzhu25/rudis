@@ -1427,6 +1427,87 @@ impl Router {
         }
     }
 
+    pub fn base_port(&self) -> u16 {
+        self.base_port
+    }
+
+    pub async fn kafka_produce(
+        &self,
+        key: Bytes,
+        records: Vec<crate::kafka::protocol::KafkaRecord>,
+    ) -> Result<crate::kafka::KafkaProduceOutcome, String> {
+        let target = self.target_shard(&key);
+        if target == self.shard_id {
+            crate::connection::CURRENT_DB.set(0);
+            crate::kafka::produce_and_seal_async(&self.local_db, &key, records, self.base_port)
+                .await
+        } else {
+            let (tx, rx) = flume::bounded(1);
+            let msg = ShardMessage::KafkaProduce {
+                key,
+                records,
+                responder: tx,
+            };
+            self.senders[target]
+                .send(msg)
+                .map_err(|_| "shard channel closed".to_string())?;
+            rx.recv_async()
+                .await
+                .map_err(|_| "shard response channel closed".to_string())?
+        }
+    }
+
+    pub async fn kafka_fetch(
+        &self,
+        key: Bytes,
+        fetch_offset: u64,
+        max_bytes: usize,
+    ) -> Result<crate::kafka::KafkaFetchOutcome, String> {
+        let target = self.target_shard(&key);
+        if target == self.shard_id {
+            crate::connection::CURRENT_DB.set(0);
+            let mut db = self.local_db.borrow_mut();
+            db.select_db(0);
+            crate::kafka::fetch_on_shard(&mut db, &key, fetch_offset, max_bytes)
+        } else {
+            let (tx, rx) = flume::bounded(1);
+            let msg = ShardMessage::KafkaFetch {
+                key,
+                fetch_offset,
+                max_bytes,
+                responder: tx,
+            };
+            self.senders[target]
+                .send(msg)
+                .map_err(|_| "shard channel closed".to_string())?;
+            rx.recv_async()
+                .await
+                .map_err(|_| "shard response channel closed".to_string())?
+        }
+    }
+
+    pub async fn kafka_list_offsets(
+        &self,
+        key: Bytes,
+    ) -> Result<crate::kafka::KafkaOffsetsOutcome, String> {
+        let target = self.target_shard(&key);
+        if target == self.shard_id {
+            crate::connection::CURRENT_DB.set(0);
+            let mut db = self.local_db.borrow_mut();
+            db.select_db(0);
+            crate::kafka::list_offsets_on_shard(&mut db, &key)
+        } else {
+            let (tx, rx) = flume::bounded(1);
+            let msg = ShardMessage::KafkaListOffsets { key, responder: tx };
+            self.senders[target]
+                .send(msg)
+                .map_err(|_| "shard channel closed".to_string())?;
+            rx.recv_async()
+                .await
+                .map_err(|_| "shard response channel closed".to_string())?
+        }
+    }
+
     pub fn set_base_port(&mut self, base_port: u16) {
         self.base_port = base_port;
         self.is_saving = crate::snapshot::is_saving(base_port);
