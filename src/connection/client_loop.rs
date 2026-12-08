@@ -278,6 +278,7 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
     const MAX_ADAPTIVE_READ_BUF: usize = 4 * 1024 * 1024 + MIN_READ_SPARE + 4096;
     let mut last_big_frame: usize = 0;
     let mut big_frame_streak: u8 = 0;
+    let mut qbuf_dirty = false;
     loop {
         if buf.is_empty() && big_frame_streak >= 2 && last_big_frame > 0 {
             if buf.capacity() < last_big_frame {
@@ -419,14 +420,14 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
                                 }
                             }
                             // Incomplete frame: check if remaining bytes just arrived in kernel buffer.
-                            // Stop draining once the batch is full; the partial frame stays in `buf`
-                            // and the next `read` completes it after this batch has run.
-                            // Keep draining while `commands` is empty so a single >1 MB command
-                            // completes without bouncing back through io_uring every 1 MB.
+                            // Skip the non-blocking recv syscall when `buf` is already empty and we
+                            // parsed at least one complete command (the common P=1 case, where the
+                            // client is waiting for our reply and recv would always return EAGAIN).
                             let batch_full = commands.len() >= MAX_DRAIN_BATCH_CMDS
                                 || (!commands.is_empty()
                                     && batch_in_bytes >= MAX_DRAIN_BATCH_BYTES);
-                            let drain_n = if batch_full {
+                            let drain_n = if batch_full || (buf.is_empty() && !commands.is_empty())
+                            {
                                 0
                             } else {
                                 transport.read_ready(&mut buf)
@@ -455,10 +456,13 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
                                 );
                                 continue;
                             }
-                            if let Some(c) = client_registry.borrow_mut().get_mut(&client_id) {
+                            if !buf.is_empty()
+                                && let Some(c) = client_registry.borrow_mut().get_mut(&client_id)
+                            {
                                 c.last_active = Instant::now();
                                 c.qbuf_len = buf.len() - pending_big_arg_start(&buf).unwrap_or(0);
                                 c.qbuf_cap = c.qbuf_cap.max(estimate_incomplete_qbuf_cap(&buf));
+                                qbuf_dirty = c.qbuf_len > 0;
                                 // Fresh for maxmemory-clients (CONFIG SET
                                 // evicts from these readings at once).
                                 c.stats.tot_mem.store(
@@ -1031,10 +1035,11 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
                     commands.clear();
                 }
                 if buf.is_empty() {
-                    if let Some(c) = client_registry.borrow_mut().get_mut(&client_id)
-                        && c.qbuf_len > 0
-                    {
-                        c.qbuf_len = 0;
+                    if qbuf_dirty {
+                        qbuf_dirty = false;
+                        if let Some(c) = client_registry.borrow_mut().get_mut(&client_id) {
+                            c.qbuf_len = 0;
+                        }
                     }
                     let _ = buf.try_reclaim(READ_BUFFER_SIZE);
                 }
