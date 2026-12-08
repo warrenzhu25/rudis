@@ -20,6 +20,13 @@ pub const API_PRODUCE: i16 = 0;
 pub const API_FETCH: i16 = 1;
 pub const API_LIST_OFFSETS: i16 = 2;
 pub const API_METADATA: i16 = 3;
+pub const API_OFFSET_COMMIT: i16 = 8;
+pub const API_OFFSET_FETCH: i16 = 9;
+pub const API_FIND_COORDINATOR: i16 = 10;
+pub const API_JOIN_GROUP: i16 = 11;
+pub const API_HEARTBEAT: i16 = 12;
+pub const API_LEAVE_GROUP: i16 = 13;
+pub const API_SYNC_GROUP: i16 = 14;
 pub const API_API_VERSIONS: i16 = 18;
 pub const API_CREATE_TOPICS: i16 = 19;
 pub const API_DELETE_TOPICS: i16 = 20;
@@ -28,6 +35,8 @@ pub const ERR_NONE: i16 = 0;
 pub const ERR_OFFSET_OUT_OF_RANGE: i16 = 1;
 pub const ERR_CORRUPT_MESSAGE: i16 = 2;
 pub const ERR_UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
+pub const ERR_ILLEGAL_GENERATION: i16 = 22;
+pub const ERR_UNKNOWN_MEMBER_ID: i16 = 25;
 pub const ERR_INVALID_REQUEST: i16 = 42;
 pub const ERR_UNSUPPORTED_VERSION: i16 = 35;
 pub const ERR_TOPIC_ALREADY_EXISTS: i16 = 36;
@@ -39,6 +48,13 @@ pub const SUPPORTED_APIS: &[(i16, i16, i16)] = &[
     (API_FETCH, 4, 12),
     (API_LIST_OFFSETS, 1, 7),
     (API_METADATA, 0, 9),
+    (API_OFFSET_COMMIT, 0, 8),
+    (API_OFFSET_FETCH, 0, 7),
+    (API_FIND_COORDINATOR, 0, 3),
+    (API_JOIN_GROUP, 0, 7),
+    (API_HEARTBEAT, 0, 4),
+    (API_LEAVE_GROUP, 0, 4),
+    (API_SYNC_GROUP, 0, 5),
     (API_API_VERSIONS, 0, 3),
     (API_CREATE_TOPICS, 0, 5),
     (API_DELETE_TOPICS, 0, 4),
@@ -52,6 +68,13 @@ pub fn is_flexible(api_key: i16, api_version: i16) -> bool {
         API_FETCH => api_version >= 12,
         API_LIST_OFFSETS => api_version >= 6,
         API_METADATA => api_version >= 9,
+        API_OFFSET_COMMIT => api_version >= 8,
+        API_OFFSET_FETCH => api_version >= 6,
+        API_FIND_COORDINATOR => api_version >= 3,
+        API_JOIN_GROUP => api_version >= 6,
+        API_HEARTBEAT => api_version >= 4,
+        API_LEAVE_GROUP => api_version >= 4,
+        API_SYNC_GROUP => api_version >= 4,
         API_API_VERSIONS => api_version >= 3,
         API_CREATE_TOPICS => api_version >= 5,
         API_DELETE_TOPICS => api_version >= 4,

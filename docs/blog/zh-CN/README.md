@@ -42,3 +42,5 @@ Rudis 在 [`docs/internal/`](../../internal/) 下有 21 篇源码级规格文档
     8 场景实时集群混沌工程套件（36 秒全绿、0 丢 `WAIT 1` 写、高 RTT 抖动网络代理）、三大零配置云上灰故障保护（慢 Replica 自动保主、单核 CPU Steal 动态核避让、慢磁盘/AOF `fsync` 自动降级），以及从 Valkey/Dragonfly 上游 commit 和 CI 中挖出的真实生产缺陷复盘。
 14. **[第 14 篇：集合数据结构、位压缩小字符串与极致内存紧缩实战](14-collection-data-structures-and-memory-packing.md)**
     `CompactStr` 多字母表位压缩（30 B 十六进制零堆内联、64 B ASCII 117.9 B/k 打平 Valkey 9.2、64 B hex 102.5 B/k 领先 Valkey 14.2 B/k）、`RawSegment::grow_arena` jemalloc 档位对齐、`SmallHash`/`PackedHash`（零分配 `HGETALL` 与 `HEXPIRE`）、`PackedList`（较 Dragonfly v2.1 省 7.0%）、`PackedSet`、`PackedZSet`（直降 −28.5%）与单拷贝 `ZIndex`、跨分片 `BlockHub` 与 `SORT`，以及全量 ΔPSS 对比与取舍剖析。
+15. **[第 15 篇：单引擎统一 Redis + Kafka — `io_uring` 分块 NVMe/S3 分层、零依赖 S3 客户端与极简 K8s Operator](15-unified-redis-kafka-chunked-nvme-s3-tiering.md)**
+    原生 Kafka 二进制网关（`--kafka-port 9092`、RecordBatch v2 + CRC32C、Consumer Group、`BlockHub` 零轮询唤醒与 Redis Stream 互通）、借鉴 Apache Iggy 的不可变分块 NVMe 分层（4 分片 **661.9K msgs/s Produce** / **640.1K msgs/s Fetch**、48.83 MB 负载仅增 **6.99 MB ΔRSS / −85.7% 内存**）、零依赖 AWS SigV4 S3 RDB 恢复与冷分块归档、`rudis doctor` / `support-bundle` / Docker 全家桶，以及极简 Rudis K8s Operator。

@@ -8,7 +8,7 @@ read end-to-end if you just want to understand **how Rudis actually works**, **h
 Valkey and Dragonfly**, **what the real benchmark numbers look like**, and **what bugs and
 bottlenecks we hit along the way**.
 
-This 14-part series tells the full engineering story in plain English, grounded in measured numbers
+This 15-part series tells the full engineering story in plain English, grounded in measured numbers
 and real commits from the repository.
 
 ---
@@ -84,3 +84,9 @@ and real commits from the repository.
     size-class snapping, `SmallHash`/`PackedHash` (zero-alloc `HGETALL`, `HEXPIRE`), `PackedList`
     (−7.0% vs. Dragonfly v2.1), `PackedSet`, `PackedZSet` (−28.5%) / single-copy `ZIndex`,
     cross-shard `BlockHub` & `SORT`, plus full ΔPSS comparison vs. Valkey 9.2 & Dragonfly v2.1.
+15. **[Part 15: Unified Redis + Kafka on One `io_uring` Engine — Chunked NVMe/S3 Tiering & K8s Operator](15-unified-redis-kafka-chunked-nvme-s3-tiering.md)**
+    Native Kafka wire-protocol gateway (`--kafka-port 9092`, RecordBatch v2 + CRC32C, Consumer
+    Groups, zero-spin `BlockHub` long-poll, live Redis Stream interop), Apache Iggy-style immutable
+    chunked NVMe tiering (**661.9K msgs/s Produce**, **640.1K msgs/s Fetch**, **−85.7% RAM** on
+    48.83 MB raw payload), zero-dependency AWS SigV4 S3 backup/archival, `rudis doctor` /
+    `support-bundle` / Docker dev stack, and a minimalist Rudis K8s Operator.

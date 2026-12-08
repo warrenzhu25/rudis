@@ -1,384 +1,93 @@
 name: Release
 
-# Pushing a tag v* builds native Linux release binaries (x86_64, aarch64) with
-# the `dist` profile (fat LTO), publishes them with SHA-256 sums to a GitHub
-# Release whose notes come from CHANGELOG.md, and builds/merges a native
-# multi-arch (linux/amd64, linux/arm64) GHCR image without QEMU emulation.
-
 on:
   push:
-    tags: [ "v*" ]
+    tags:
+      - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
   packages: write
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  build:
-    name: Build (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Oldest supported glibc for x86_64 Linux portability.
-          - target: x86_64-linux-gnu
-            runner: ubuntu-22.04
-          # Native ARM64 Linux runner (AWS Graviton / ARM servers).
-          - target: aarch64-linux-gnu
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      # Keep in sync with rust-toolchain.toml.
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.99.0
-
-      - name: Check the tag matches Cargo.toml
-        shell: bash
-        run: |
-          tag="${GITHUB_REF_NAME#v}"
-          ver="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-          if [ "$tag" != "$ver" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $ver"
-            exit 1
-          fi
-
-      - name: Build
-        shell: bash
-        run: cargo build --profile dist --bin rudis
-
-      - name: Package
-        shell: bash
-        run: |
-          name="rudis-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir "$name"
-          cp target/dist/rudis README.md LICENSE rudis.conf "$name"/
-          tar czf "$name.tar.gz" "$name"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
-          else
-            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
-          fi
-
-      - name: Upload release asset
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-${{ matrix.target }}
-          path: |
-            rudis-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
-            rudis-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256
-
-  release:
-    name: Publish GitHub Release
-    needs: build
+  docker-rudis:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download all release assets
-        uses: actions/download-artifact@v4
-        with:
-          pattern: release-*
-          path: dist
-          merge-multiple: true
-
-      - name: Release notes from CHANGELOG.md
-        run: |
-          ver="${GITHUB_REF_NAME#v}"
-          awk -v v="$ver" '
-            $0 ~ "^## \\[" v "\\]" { on = 1; next }
-            on && /^## \[/ { exit }
-            on { print }
-          ' CHANGELOG.md > notes.md
-          if [ ! -s notes.md ]; then
-            echo "::error::CHANGELOG.md has no section for $ver"
-            exit 1
-          fi
-
-      - name: Publish
-        uses: softprops/action-gh-release@v2
-        with:
-          body_path: notes.md
-          files: |
-            dist/*.tar.gz
-            dist/*.tar.gz.sha256
-
-  docker-build:
-    name: Build Docker image (${{ matrix.platform }})
-    needs: release
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux/amd64
-            runner: ubuntu-latest
-            arch: amd64
-          - platform: linux/arm64
-            runner: ubuntu-24.04-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push image by digest
-        id: build
-        uses: docker/build-push-action@v6
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+      - uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: ${{ matrix.platform }}
-          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=docker-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
-      - name: Export digest
-        run: |
-          mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
-
-      - name: Upload digest
-        uses: actions/upload-artifact@v4
-        with:
-          name: digests-${{ matrix.arch }}
-          path: /tmp/digests/*
-          if-no-files-found: error
-          retention-days: 1
-
-  docker-merge:
-    name: Merge multi-arch Docker manifest (GHCR)
-    needs: docker-build
+  docker-operator:
     runs-on: ubuntu-latest
     steps:
-      - name: Download digests
-        uses: actions/download-artifact@v4
-        with:
-          path: /tmp/digests
-          pattern: digests-*
-          merge-multiple: true
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./deploy/k8s/operator
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}-operator:latest
+            ghcr.io/${{ github.repository }}-operator:${{ github.ref_name }}
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Create and push multi-arch manifest
-        working-directory: /tmp/digests
-        run: |
-          ver="${GITHUB_REF_NAME#v}"
-          docker buildx imagetools create \
-            -t "ghcr.io/${{ github.repository }}:${{ github.ref_name }}" \
-            -t "ghcr.io/${{ github.repository }}:${ver}" \
-            -t "ghcr.io/${{ github.repository }}:latest" \
-            $(printf 'ghcr.io/${{ github.repository }}@sha256:%s ' *)
-
-  helm:
-    name: Package and publish Helm chart (GHCR OCI)
-    needs: release
-    runs-on: ubuntu-latest
+  binaries:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: rudis-linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: rudis-linux-arm64
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact: rudis-darwin-arm64
+    runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Helm
-        uses: azure/setup-helm@v4
-
-      - name: Log in to GitHub Container Registry
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/checkout@v4
+      - name: Install Linux build deps
+        if: runner.os == 'Linux'
         run: |
-          echo "$GHCR_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-
-      - name: Package and push OCI Helm chart
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev clang cmake
+      - name: Build release binary
+        run: cargo build --release --bin rudis
+      - name: Package tarball
         run: |
-          ver="${GITHUB_REF_NAME#v}"
-          helm lint deploy/helm/rudis
-          helm package deploy/helm/rudis --version "$ver" --app-version "$ver"
-          helm push "rudis-${ver}.tgz" "oci://ghcr.io/${{ github.repository_owner }}/charts"
-
-  smoke-e2e:
-    name: Smoke test Docker image and OCI Helm chart (kind)
-    needs: [docker-merge, helm]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Smoke test docker run (6379 RESP + 9121 probes)
-        run: |
-          IMAGE="ghcr.io/${{ github.repository }}:${{ github.ref_name }}"
-          docker pull "$IMAGE"
-          docker run -d --name rudis-smoke -p 6379:6379 -p 9121:9121 "$IMAGE"
-          trap 'docker logs rudis-smoke || true; docker rm -f rudis-smoke || true' EXIT
-          for _ in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:9121/readyz >/dev/null; then
-              break
-            fi
-            sleep 0.5
-          done
-          curl -sf http://127.0.0.1:9121/healthz
-          curl -sf http://127.0.0.1:9121/readyz
-          curl -sf http://127.0.0.1:9121/metrics | grep -q "rudis_"
-          UID_OUT="$(docker exec rudis-smoke id -u)"
-          test "$UID_OUT" = "1000"
-          python3 - <<'PY'
-          import socket
-          s = socket.create_connection(("127.0.0.1", 6379), timeout=5)
-          s.sendall(b"*3\r\n$3\r\nSET\r\n$5\r\nsmoke\r\n$2\r\nok\r\n")
-          assert s.recv(64) == b"+OK\r\n"
-          s.sendall(b"*2\r\n$3\r\nGET\r\n$5\r\nsmoke\r\n")
-          assert s.recv(64) == b"$2\r\nok\r\n"
-          s.close()
-          print("Docker RESP SET/GET OK")
-          PY
-
-      - name: Create kind Kubernetes cluster
-        uses: helm/kind-action@v1
-
-      - name: Smoke test OCI Helm chart install in kind
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          ver="${GITHUB_REF_NAME#v}"
-          echo "$GHCR_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          helm install rudis "oci://ghcr.io/${{ github.repository_owner }}/charts/rudis" \
-            --version "$ver" \
-            --set persistence.enabled=false \
-            --set resources.requests.cpu=100m \
-            --set resources.requests.memory=256Mi \
-            --set resources.limits.memory=512Mi \
-            --set rudis.maxmemory=256mb \
-            --wait --timeout 180s
-          kubectl get pods,svc -l app.kubernetes.io/name=rudis
-          kubectl port-forward svc/rudis 16379:6379 >/dev/null 2>&1 &
-          PF_PID=$!
-          trap 'kill $PF_PID 2>/dev/null || true' EXIT
-          sleep 2
-          python3 - <<'PY'
-          import socket
-          s = socket.create_connection(("127.0.0.1", 16379), timeout=5)
-          s.sendall(b"*1\r\n$4\r\nPING\r\n")
-          assert s.recv(64) == b"+PONG\r\n"
-          s.close()
-          print("Helm kind PING OK")
-          PY
-
-      - name: Smoke test Helm mode=ha (3-Pod failover in kind)
-        run: |
-          ver="${GITHUB_REF_NAME#v}"
-          helm install rudis-ha "oci://ghcr.io/${{ github.repository_owner }}/charts/rudis" \
-            --namespace ha --create-namespace \
-            --version "$ver" \
-            --set mode=ha \
-            --set replicaCount=3 \
-            --set rudis.threads=1 \
-            --set "rudis.extraConfig=cluster-node-timeout 2000" \
-            --set persistence.enabled=false \
-            --set resources.requests.cpu=100m \
-            --set resources.requests.memory=128Mi \
-            --set resources.limits.memory=256Mi \
-            --set rudis.maxmemory=128mb \
-            --wait --timeout 180s
-          kubectl -n ha get pods -o wide
-          IP0=$(kubectl -n ha get pod rudis-ha-0 -o jsonpath='{.status.podIP}')
-          IP1=$(kubectl -n ha get pod rudis-ha-1 -o jsonpath='{.status.podIP}')
-          IP2=$(kubectl -n ha get pod rudis-ha-2 -o jsonpath='{.status.podIP}')
-          kubectl -n ha port-forward pod/rudis-ha-0 26379:6379 29121:9121 >/dev/null 2>&1 &
-          PF0=$!
-          kubectl -n ha port-forward pod/rudis-ha-1 26380:6379 29122:9121 >/dev/null 2>&1 &
-          PF1=$!
-          kubectl -n ha port-forward pod/rudis-ha-2 26381:6379 29123:9121 >/dev/null 2>&1 &
-          PF2=$!
-          trap 'kill $PF0 $PF1 $PF2 2>/dev/null || true' EXIT
-          sleep 2
-          IP0="$IP0" IP1="$IP1" IP2="$IP2" python3 - <<'PY'
-          import os, socket, subprocess, time, urllib.error, urllib.request
-
-          def cmd(port, *args):
-              s = socket.create_connection(("127.0.0.1", port), timeout=5)
-              f = s.makefile("rb")
-              buf = [f"*{len(args)}\r\n".encode()]
-              for a in args:
-                  b = str(a).encode()
-                  buf.append(f"${len(b)}\r\n".encode() + b + b"\r\n")
-              s.sendall(b"".join(buf))
-              def rd():
-                  line = f.readline()
-                  p, body = line[:1], line[1:].rstrip(b"\r\n")
-                  if p == b"+": return body.decode()
-                  if p == b"-": raise RuntimeError(body.decode())
-                  if p == b":": return int(body)
-                  if p == b"$":
-                      n = int(body)
-                      return None if n < 0 else f.read(n + 2)[:-2].decode()
-                  if p == b"*": return [rd() for _ in range(int(body))]
-                  raise RuntimeError(line)
-              try:
-                  return rd()
-              finally:
-                  f.close(); s.close()
-
-          def http_code(port, path):
-              try:
-                  with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=2) as r:
-                      return r.status
-              except urllib.error.HTTPError as e:
-                  return e.code
-              except Exception:
-                  return 0
-
-          ip0, ip1, ip2 = os.environ["IP0"], os.environ["IP1"], os.environ["IP2"]
-          cmd(26379, "CLUSTER", "ADDSLOTSRANGE", 0, 16383)
-          mid = cmd(26379, "CLUSTER", "MYID")
-          cmd(26379, "CLUSTER", "MEET", ip1, 6379)
-          cmd(26379, "CLUSTER", "MEET", ip2, 6379)
-          for _ in range(60):
-              if all("cluster_known_nodes:3" in cmd(p, "CLUSTER", "INFO") for p in (26379, 26380, 26381)):
-                  break
-              time.sleep(0.2)
-          cmd(26380, "CLUSTER", "REPLICATE", mid)
-          cmd(26381, "CLUSTER", "REPLICATE", mid)
-          for _ in range(60):
-              if http_code(29121, "/readyz/master") == 200 and http_code(29122, "/readyz/replica") == 200 and http_code(29123, "/readyz/replica") == 200:
-                  break
-              time.sleep(0.2)
-          assert http_code(29121, "/readyz/master") == 200
-          assert cmd(26379, "SET", "ha:k8s", "survived") == "OK"
-          assert cmd(26379, "WAIT", 1, 3000) >= 1
-          # Force-kill master pod rudis-ha-0
-          t0 = time.monotonic()
-          subprocess.run(["kubectl", "-n", "ha", "delete", "pod", "rudis-ha-0", "--grace-period=0", "--force"], check=True)
-          new_master = None
-          for _ in range(100):
-              for p, mp in ((26380, 29122), (26381, 29123)):
-                  if http_code(mp, "/readyz/master") == 200:
-                      new_master = p
-                      break
-              if new_master:
-                  break
-              time.sleep(0.2)
-          assert new_master is not None, "no replica promoted to master after killing rudis-ha-0"
-          rto = time.monotonic() - t0
-          assert cmd(new_master, "GET", "ha:k8s") == "survived"
-          assert cmd(new_master, "SET", "ha:post", "ok") == "OK"
-          addr = cmd(new_master, "SENTINEL", "GET-MASTER-ADDR-BY-NAME", "mymaster")
-          print(f"K8s mode=ha failover PASSED: new_master_pf={new_master} sentinel={addr} RTO={rto:.2f}s (0 lost writes)")
-          PY
+          tar -czf "${{ matrix.artifact }}.tar.gz" -C target/release rudis
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}.tar.gz

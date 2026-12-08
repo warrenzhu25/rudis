@@ -6,9 +6,11 @@ use common::*;
 
 use bytes::Bytes;
 use rudis::kafka::protocol::{
-    API_API_VERSIONS, API_CREATE_TOPICS, API_DELETE_TOPICS, API_FETCH, API_LIST_OFFSETS,
-    API_METADATA, API_PRODUCE, ERR_NONE, KafkaReader, KafkaRecord, KafkaWriter,
-    decode_record_batches, encode_record_batch,
+    API_API_VERSIONS, API_CREATE_TOPICS, API_DELETE_TOPICS, API_FETCH, API_FIND_COORDINATOR,
+    API_HEARTBEAT, API_JOIN_GROUP, API_LEAVE_GROUP, API_LIST_OFFSETS, API_METADATA,
+    API_OFFSET_COMMIT, API_OFFSET_FETCH, API_PRODUCE, API_SYNC_GROUP, ERR_NONE,
+    ERR_UNKNOWN_MEMBER_ID, KafkaReader, KafkaRecord, KafkaWriter, decode_record_batches,
+    encode_record_batch,
 };
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -461,4 +463,211 @@ fn test_kafka_chunked_nvme_tiering_cold_read_and_redis_xrange() {
     );
     assert!(xrange.contains("k-000"));
     assert!(xrange.contains("k-001"));
+}
+
+#[test]
+fn test_kafka_consumer_group_lifecycle_and_persistent_offsets() {
+    let redis_port = 16903;
+    let kafka_port = 19094;
+    rudis::kafka::set_kafka_port(redis_port, Some(kafka_port));
+    start_test_server(redis_port, 2);
+
+    let mut kstream = None;
+    for _ in 0..40 {
+        if let Ok(s) = TcpStream::connect(format!("127.0.0.1:{}", kafka_port)) {
+            kstream = Some(s);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let mut kstream = kstream.expect("failed to connect to Kafka port");
+    kstream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // 1. FindCoordinator v3
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_FIND_COORDINATOR, 3, 1, true);
+        w.write_string("cg-orders", true);
+        w.write_i8(0);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 1);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let _err_msg = r.read_nullable_string(true).unwrap();
+        assert_eq!(r.read_i32().unwrap(), 0);
+        let _host = r.read_string(true).unwrap();
+        assert_eq!(r.read_i32().unwrap(), kafka_port as i32);
+    }
+
+    // 2. JoinGroup v7
+    let (generation_id, member_id) = {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_JOIN_GROUP, 7, 2, true);
+        w.write_string("cg-orders", true);
+        w.write_i32(30_000);
+        w.write_i32(60_000);
+        w.write_string("", true);
+        w.write_nullable_string(None, true);
+        w.write_string("consumer", true);
+        w.write_array_len(1, true);
+        w.write_string("range", true);
+        w.write_nullable_bytes(Some(b"sub-meta"), true);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 2);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let gen_id = r.read_i32().unwrap();
+        let _ptype = r.read_nullable_string(true).unwrap();
+        assert_eq!(r.read_string(true).unwrap(), "range");
+        let leader = r.read_string(true).unwrap();
+        let mid = r.read_string(true).unwrap();
+        assert_eq!(leader, mid);
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        (gen_id, mid)
+    };
+
+    // 3. SyncGroup v5
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_SYNC_GROUP, 5, 3, true);
+        w.write_string("cg-orders", true);
+        w.write_i32(generation_id);
+        w.write_string(&member_id, true);
+        w.write_nullable_string(None, true);
+        w.write_nullable_string(Some("consumer"), true);
+        w.write_nullable_string(Some("range"), true);
+        w.write_array_len(1, true);
+        w.write_string(&member_id, true);
+        w.write_nullable_bytes(Some(b"assigned-p0"), true);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 3);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let _ptype = r.read_nullable_string(true).unwrap();
+        let _pname = r.read_nullable_string(true).unwrap();
+        assert_eq!(
+            r.read_nullable_bytes(true).unwrap(),
+            Some(b"assigned-p0".as_slice())
+        );
+    }
+
+    // 4. Heartbeat v4 -> ERR_NONE
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_HEARTBEAT, 4, 4, true);
+        w.write_string("cg-orders", true);
+        w.write_i32(generation_id);
+        w.write_string(&member_id, true);
+        w.write_nullable_string(None, true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 4);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+    }
+
+    // 5. OffsetCommit v8 -> commit offset 42
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_OFFSET_COMMIT, 8, 5, true);
+        w.write_string("cg-orders", true);
+        w.write_i32(generation_id);
+        w.write_string(&member_id, true);
+        w.write_nullable_string(None, true);
+        w.write_array_len(1, true);
+        w.write_string("orders", true);
+        w.write_array_len(1, true);
+        w.write_i32(0);
+        w.write_i64(42);
+        w.write_i32(0);
+        w.write_nullable_string(None, true);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 5);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), "orders");
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), 0);
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+    }
+
+    // 6. OffsetFetch v7 -> verify 42 + verify Redis KV persistence!
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_OFFSET_FETCH, 7, 6, true);
+        w.write_string("cg-orders", true);
+        w.write_array_len(1, true);
+        w.write_string("orders", true);
+        w.write_array_len(1, true);
+        w.write_i32(0);
+        w.write_empty_tagged_fields(true);
+        w.write_bool(false);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 6);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), "orders");
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), 0);
+        assert_eq!(r.read_i64().unwrap(), 42);
+    }
+    let mut rstream = TcpStream::connect(format!("127.0.0.1:{}", redis_port)).unwrap();
+    let kv = send_and_read(&mut rstream, b"GET __kafka_offset:cg-orders:orders:0\r\n");
+    assert_eq!(kv, "$2\r\n42\r\n");
+
+    // 7. LeaveGroup v4 -> subsequent Heartbeat fails with ERR_UNKNOWN_MEMBER_ID
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_LEAVE_GROUP, 4, 7, true);
+        w.write_string("cg-orders", true);
+        w.write_array_len(1, true);
+        w.write_string(&member_id, true);
+        w.write_nullable_string(None, true);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 7);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+    }
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_HEARTBEAT, 4, 8, true);
+        w.write_string("cg-orders", true);
+        w.write_i32(generation_id);
+        w.write_string(&member_id, true);
+        w.write_nullable_string(None, true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 8);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_UNKNOWN_MEMBER_ID);
+    }
 }

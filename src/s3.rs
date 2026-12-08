@@ -83,7 +83,12 @@ impl S3Config {
 
 struct PortS3State {
     config: S3Config,
-    uploader: flume::Sender<(String, Vec<u8>)>,
+    uploader: flume::Sender<S3BackgroundOp>,
+}
+
+enum S3BackgroundOp {
+    Put(String, Vec<u8>),
+    Delete(String),
 }
 
 static PORT_S3: OnceLock<RwLock<HashMap<u16, Arc<PortS3State>>>> = OnceLock::new();
@@ -101,15 +106,24 @@ pub fn set_s3_config(base_port: u16, cfg: Option<S3Config>) {
         return;
     };
 
-    let (tx, rx) = flume::bounded::<(String, Vec<u8>)>(512);
+    let (tx, rx) = flume::bounded::<S3BackgroundOp>(512);
     let worker_cfg = config.clone();
     let _ = std::thread::Builder::new()
         .name(format!("rudis-s3-{}", base_port))
         .spawn(move || {
             let client = S3Client::new(worker_cfg);
-            while let Ok((key, data)) = rx.recv() {
-                if let Err(e) = client.put_object(&key, &data) {
-                    crate::log_warning!("S3 background upload failed for '{}': {}", key, e);
+            while let Ok(op) = rx.recv() {
+                match op {
+                    S3BackgroundOp::Put(key, data) => {
+                        if let Err(e) = client.put_object(&key, &data) {
+                            crate::log_warning!("S3 background upload failed for '{}': {}", key, e);
+                        }
+                    }
+                    S3BackgroundOp::Delete(key) => {
+                        if let Err(e) = client.delete_object(&key) {
+                            crate::log_warning!("S3 background delete failed for '{}': {}", key, e);
+                        }
+                    }
                 }
             }
         });
@@ -141,10 +155,21 @@ pub fn enqueue_chunk_upload(
         first_offset
     );
     let full = state.config.full_key(&rel);
-    if state.uploader.try_send((full.clone(), payload)).is_ok() {
+    if state
+        .uploader
+        .try_send(S3BackgroundOp::Put(full.clone(), payload))
+        .is_ok()
+    {
         Some(full)
     } else {
         None
+    }
+}
+
+/// Non-blocking enqueue of an expired Stream/Kafka chunk for background S3 deletion.
+pub fn enqueue_chunk_delete(base_port: u16, s3_key: String) {
+    if let Some(state) = registry().read().get(&base_port).cloned() {
+        let _ = state.uploader.try_send(S3BackgroundOp::Delete(s3_key));
     }
 }
 
@@ -435,11 +460,77 @@ fn parse_endpoint(endpoint: &str) -> Result<(bool, String, String), String> {
     }
 }
 
+fn load_system_root_certs() -> rustls::RootCertStore {
+    let mut store = rustls::RootCertStore::empty();
+    let candidates = [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/ca-bundle.pem",
+    ];
+    for path in candidates {
+        if let Ok(pem) = std::fs::read_to_string(path) {
+            for der in parse_pem_certificates(&pem) {
+                let _ = store.add(rustls_pki_types::CertificateDer::from(der));
+            }
+            if !store.is_empty() {
+                break;
+            }
+        }
+    }
+    store
+}
+
+fn parse_pem_certificates(pem: &str) -> Vec<Vec<u8>> {
+    let mut certs = Vec::new();
+    let mut in_cert = false;
+    let mut b64 = String::new();
+    for line in pem.lines() {
+        let t = line.trim();
+        if t == "-----BEGIN CERTIFICATE-----" {
+            in_cert = true;
+            b64.clear();
+        } else if t == "-----END CERTIFICATE-----" {
+            in_cert = false;
+            if let Some(der) = base64_decode(&b64) {
+                certs.push(der);
+            }
+        } else if in_cert {
+            b64.push_str(t);
+        }
+    }
+    certs
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in s.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
 fn send_https(tcp: TcpStream, host: &str, req: &[u8]) -> Result<Vec<u8>, String> {
     let server_name_str = host.split(':').next().unwrap_or(host).to_string();
     let server_name = rustls_pki_types::ServerName::try_from(server_name_str)
         .map_err(|e| format!("invalid TLS server name: {}", e))?;
-    let root_store = rustls::RootCertStore::empty();
+    let root_store = load_system_root_certs();
     let config = Arc::new(
         rustls::ClientConfig::builder()
             .with_root_certificates(root_store)
