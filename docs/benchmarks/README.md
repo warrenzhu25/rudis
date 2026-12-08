@@ -7,6 +7,13 @@ hardware, and — where one exists — the raw result file it was checked agains
 correct numbers from earlier revisions once fresher data became available; read each report's own data
 provenance note before quoting a figure from it.
 
+> **Dragonfly version caveat:** the headline 16-core comparison
+> ([`../benchmark_multicore_results.md`](../benchmark_multicore_results.md)) was rerun against
+> **Dragonfly v2.1** after we found that v1.39 answers pipelined `GET`s of values over ~64 bytes about 5×
+> slower than v2.1. Every report below that names **Dragonfly v1.39 / v1.39.0** was run against that older
+> release, so its Dragonfly figures — read-heavy and pipelined workloads in particular — may understate
+> current Dragonfly. Treat Rudis-vs-Dragonfly ratios in those reports as provisional until rerun on v2.1.
+
 ---
 
 ## Benchmark Index

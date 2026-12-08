@@ -1,7 +1,7 @@
 # Third-party test suite: licensing notice
 
-The files in this directory (`tests/redis-tests/`) are copied, with small
-modifications, from the test suites of [Redis](https://github.com/redis/redis)
+The files in this directory (`tests/redis-tests/`) are copied from the
+test suites of [Redis](https://github.com/redis/redis)
 and [Valkey](https://github.com/valkey-io/valkey). Rudis uses them only to
 check compatibility with Redis and Valkey; they are not compiled into, linked
 with, or shipped in the `rudis` binary, Docker image, or release archives.
