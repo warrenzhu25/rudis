@@ -27,7 +27,7 @@
 | **200K Strings** (9 B key + 1 KB val = 197.0 MB) | 218.4 MB (1.11×, 1,145.2 B/k) | 254.4 MB (1.29×, 1,333.9 B/k) | **190.3 MB** (0.97×, **997.9 B/k**)\* | **Dragonfly\*** (Rudis **−14.2%** vs Valkey) |
 | **100K Hashes × 10 fields** (39.0 MB) | 53.7 MB (1.38×, 563.0 B/k) | **46.9 MB** (1.20×, **491.7 B/k**) | 47.3 MB (1.21×, 496.3 B/k) | **Valkey 9.2.0** (Rudis +14.5%) |
 | **50K ZSets × 20 members** (23.3 MB) | 34.1 MB (1.46×, 715.2 B/k) | **23.4 MB** (1.00×, **490.4 B/k**) | 33.0 MB (1.41×, 691.5 B/k) | **Valkey 9.2.0** (Rudis **−29.0%** after `#20` `PackedZSet`, +3.3% vs Dragonfly) |
-| **50K Lists × 20 items** (30.9 MB) | 49.7 MB (1.61×, 1,042.0 B/k) | **38.8 MB** (1.25×, **813.6 B/k**) | 49.2 MB (1.59×, 1,031.0 B/k) | **Valkey 9.2.0** (Rudis ≈ Dragonfly, +28.1% vs Valkey) |
+| **50K Lists × 20 items** (30.9 MB) | 47.7 MB (1.54×, 1,000.9 B/k) | **38.8 MB** (1.25×, **813.6 B/k**) | 49.2 MB (1.59×, 1,031.0 B/k) | **Valkey 9.2.0** (Rudis **−3.0%** vs Dragonfly after `#22`, +22.9% vs Valkey) |
 
 > \* **Transparency note on `200K Strings (1 KB)`:** The benchmark populates a constant-byte 1 KB value (`"v" * 1024`). Dragonfly's `CompactObj` applies inline compression to highly repetitive strings, which is why its ΔPSS (`190.2 MB`, `0.97×`) is smaller than the raw uncompressed payload. On incompressible (random/encrypted) 1 KB values, Dragonfly's footprint rises above 1.0× while Rudis stays flat at `1.11×` (13.8% leaner than Valkey's `1.29×`, where `jemalloc` rounds `1024 B + SDS header` into the 1280 B size class).
 
@@ -43,9 +43,8 @@ Measuring exact PSS exposes exactly where Rudis is competitive and where it stil
 2. **Small Strings (`1M Strings × 64 B`: `138.6 B/key` vs `115–117 B/key`, +22 B/key):**
    - **Root cause:** Per-entry metadata (TTL/LRU/LFU fields + key/value heap headers + `Entry` enum discriminant/alignment padding) adds ~22 bytes per key compared to Valkey's `embstr` and Dragonfly's `CompactObj`.
    - **Optimization plan:** Pack `Entry` metadata (move optional TTL out-of-line into a separate expiry map or compact `Option<NonZeroU32>` relative timestamp), inline small keys/values (≤ 23 bytes via `CompactString`/`SmallBytes`), and shrink the `Value` enum by boxing cold/large variants (`Stream`, `Hnsw`, `VectorSet`).
-3. **Small Lists (`50K Lists × 20 items`: `1.59×` vs Valkey `1.26×`):**
-   - **Root cause:** Per-element `Bytes` heap allocations vs Valkey's `quicklist` (packed `listpack` nodes).
-   - **Optimization plan:** Pack small list nodes into contiguous chunk buffers (`ListpackNode`), matching Valkey's `quicklist` density while keeping O(1) head/tail push/pop.
+3. **Small Lists (`50K Lists × 20 items`: improved from `49.7 MB / 1.61×` → `47.7 MB / 1.54×` in `#22`):**
+   - **What changed:** `PackedList::reserve_for_back` / `reserve_for_front` now pre-allocates the exact `VecDeque` slot count and exact first packed chunk byte length, saving 2.0 MB (−41 B/list) and beating Dragonfly (`49.2 MB / 1.59×`). The remaining gap vs Valkey (`38.8 MB / 1.25×`) is the 8-shard open-addressed hash table + `Box<PackedList>` wrapper.
 
 ---
 

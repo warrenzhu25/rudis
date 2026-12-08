@@ -156,6 +156,16 @@ impl Packed {
         Self::with_buf(Vec::with_capacity(HDR), HDR, 0)
     }
 
+    /// Exact-fit chunk pre-sized for a known back-push batch.
+    fn with_capacity_for_back(bytes: usize) -> Self {
+        Self::with_buf(Vec::with_capacity(HDR + bytes), HDR, 0)
+    }
+
+    /// Exact-fit chunk pre-sized for a known front-push batch.
+    fn with_capacity_for_front(bytes: usize) -> Self {
+        Self::with_buf(vec![0; HDR + bytes], HDR + bytes, 0)
+    }
+
     /// A full-size chunk to be filled by back pushes.
     fn full_for_back() -> Self {
         Self::with_buf(Vec::with_capacity(HDR + CHUNK_MAX), HDR, 0)
@@ -391,6 +401,23 @@ impl PackedList {
     /// enough packed chunks for the short ones), so a bulk push does not
     /// leave the chunk queue doubled past what it holds.
     pub fn reserve_for(&mut self, values: &[Bytes]) {
+        self.reserve_for_dir(values, None);
+    }
+
+    /// Like [`Self::reserve_for`], and when the list is empty and all `values`
+    /// fit into a single packed chunk, pre-allocates that chunk to the exact
+    /// byte length needed for back pushes (saving both `VecDeque` slack and
+    /// incremental chunk growth).
+    pub fn reserve_for_back(&mut self, values: &[Bytes]) {
+        self.reserve_for_dir(values, Some(false));
+    }
+
+    /// Like [`Self::reserve_for_back`], pre-sizing the front gap for `LPUSH`.
+    pub fn reserve_for_front(&mut self, values: &[Bytes]) {
+        self.reserve_for_dir(values, Some(true));
+    }
+
+    fn reserve_for_dir(&mut self, values: &[Bytes], prealloc_front: Option<bool>) {
         let (mut big, mut packed_bytes) = (0usize, 0usize);
         for v in values {
             if v.len() > PACK_MAX {
@@ -399,10 +426,24 @@ impl PackedList {
                 packed_bytes += entry_size(v.len());
             }
         }
-        let needed = big + packed_bytes.div_ceil(CHUNK_MAX) + 1;
+        let extra = usize::from(!self.chunks.is_empty());
+        let needed = big + packed_bytes.div_ceil(CHUNK_MAX) + extra;
         let free = self.chunks.capacity() - self.chunks.len();
         if needed > free {
             self.chunks.reserve_exact(needed - free);
+        }
+        if let Some(is_front) = prealloc_front
+            && self.chunks.is_empty()
+            && big == 0
+            && packed_bytes > 0
+            && packed_bytes <= CHUNK_MAX
+        {
+            let p = if is_front {
+                Packed::with_capacity_for_front(packed_bytes)
+            } else {
+                Packed::with_capacity_for_back(packed_bytes)
+            };
+            self.chunks.push_back(Chunk::Packed(p));
         }
     }
 

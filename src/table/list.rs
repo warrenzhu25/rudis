@@ -70,7 +70,7 @@ impl RudisTable {
 
         let (_, insert_idx) = self.table.find_or_prepare_insert(key, h);
         let mut deque = self.arena.acquire_list(values.len());
-        deque.reserve_for(values);
+        deque.reserve_for_front(values);
         if values.len() == 1 {
             deque.push_front(&values[0]);
         } else {
@@ -159,7 +159,7 @@ impl RudisTable {
 
         let (_, insert_idx) = self.table.find_or_prepare_insert(key, h);
         let mut deque = self.arena.acquire_list(values.len());
-        deque.reserve_for(values);
+        deque.reserve_for_back(values);
         if values.len() == 1 {
             deque.push_back(&values[0]);
         } else {
