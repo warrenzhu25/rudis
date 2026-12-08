@@ -42,6 +42,6 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Logs and INFO
-      description: The server's log around the problem, and `INFO` output if relevant.
+      label: Logs and diagnostics
+      description: Paste the output of `./scripts/collect_diag.sh -p 6379` (plus any relevant server log lines).
       render: text

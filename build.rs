@@ -12,6 +12,18 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "linux" {
+        panic!(
+            "\n\n============================================================\n\
+             Rudis requires Linux (uses Linux io_uring/epoll and /proc).\n\
+             Building natively on `{target_os}` is not supported.\n\n\
+             To run Rudis on macOS or Windows, use the multi-arch Docker image:\n\
+               docker run --rm -p 127.0.0.1:6379:6379 ghcr.io/warrenzhu25/rudis:v0.1.0\n\
+             ============================================================\n"
+        );
+    }
+
     let sha = git(&["rev-parse", "--short=8", "HEAD"])
         .filter(|s| s.len() == 8)
         .unwrap_or_else(|| "00000000".to_string());

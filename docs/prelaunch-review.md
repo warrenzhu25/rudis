@@ -1,8 +1,10 @@
 # 推广前审阅：邀请更多人评测前建议完成的事项
 
-> 2026-12-07 审阅 `main`（`3e28131`）时的结论。已经直接修掉的文档问题不在此列，见同日的
-> `docs(bench): flag Dragonfly v1.39 runs…` 和 `docs(launch,blog): describe cutover timing…` 两个 commit。
-> 标注“待确认”的条目我没有在代码里核实到底，需要你判断。
+> 2026-12-07 审阅 `main`（`3e28131`）时的结论，并于 **2026-12-08** 完成大部分整改（详见下方状态标注）。
+>
+> ### 整改完成状态（2026-12-08）
+> - **已完成**：#1（`scripts/tcl_skips/unit/lazyfree.txt`）、#2（全部 Docker 示例改为 `127.0.0.1` 绑定）、#4（全部 4 份新基准已用 **Dragonfly v2.1** 与 Valkey 9.2.0 重跑并刷新）、#5（消除 `P=1` 空 `buf` 无效 `recv` 系统调用与重复 `client_registry` 查找，8 核 `P=1` +15.7% / p99 −27%，YCSB A +12.4% / p99 −25%）、#6（`INFO multiplexing_api` 真实驱动上报 + `deploy/seccomp/rudis-io-uring.json`）、#8（默认单机模式已支持跨分片 VLL Lua；Cluster / `--cross-shard-strict` 行为已在 README 首屏说明）、#9（新增 6 大框架模式 E2E 验证脚本 `scripts/test_framework_patterns.py` 并更新 `docs/client_compat.md`）、#10（新增自动识别核数的 `scripts/quick_compare.sh`）、#11（`build.rs` 非 Linux 友好报错并指引 Docker）、#12（中英文 README 补齐持久化默认值说明）、#13（新增一键诊断脚本 `scripts/collect_diag.sh` 并接入 Bug Report 模板）、#14（实验性命令默认关闭 `enable-experimental-commands = no`）、#15（`PackedZSet` 补齐 `SMALL_ZSET_MAX_VALUE = 64` 成员大小上限）。
+> - **待你拍板 / 下一版本**：#3（当前版本号保持 `0.1.0`，review 完毕后即可打 `v0.1.1` tag 切 Release 镜像）；#5/#7 更底层的 `monoio` 调度改造与小 Key 内存进一步压缩留待后续迭代。
 
 ## 优先级总览
 
