@@ -3065,14 +3065,85 @@ pub fn set_max_memory_policy(policy: &str) {
     crate::tiering::bump_maxmemory_epoch();
 }
 
-/// The I/O driver the shards actually run on. monoio falls back to epoll
-/// when io_uring is unavailable or `MONOIO_FORCE_LEGACY_DRIVER` is set, so
-/// this must not be hard-coded.
+thread_local! {
+    /// Set on a shard thread whose own io_uring ring could not be created
+    /// (typically ENOMEM from RLIMIT_MEMLOCK) after the process-wide probe
+    /// succeeded, so that shard serves on epoll.
+    static SHARD_ON_EPOLL_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Shards that fell back to epoll after the process-wide io_uring probe
+/// succeeded. Non-zero means `INFO` and the banner must not claim io_uring
+/// for every shard.
+static EPOLL_FALLBACK_SHARDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Records that the calling shard thread runs on the epoll driver because its
+/// io_uring ring could not be set up.
+pub fn mark_shard_epoll_fallback() {
+    SHARD_ON_EPOLL_FALLBACK.with(|f| f.set(true));
+    EPOLL_FALLBACK_SHARDS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Number of shards running on epoll although io_uring is available.
+pub fn epoll_fallback_shards() -> usize {
+    EPOLL_FALLBACK_SHARDS.load(Ordering::Relaxed)
+}
+
+/// The I/O driver the calling thread actually runs on. monoio falls back to
+/// epoll when io_uring is unavailable or `MONOIO_FORCE_LEGACY_DRIVER` is set,
+/// and a single shard falls back when its own ring cannot be created, so this
+/// must not be hard-coded. Called on a shard thread (e.g. from `INFO`), it
+/// reports that shard's driver.
 pub fn io_driver_name() -> &'static str {
-    if monoio::utils::detect_uring() {
+    if monoio::utils::detect_uring() && !SHARD_ON_EPOLL_FALLBACK.with(|f| f.get()) {
         "io_uring"
     } else {
         "epoll"
+    }
+}
+
+/// Why the process-wide io_uring probe failed, with the usual fix, for the
+/// startup warning. Only meaningful when `monoio::utils::detect_uring()` is
+/// false.
+pub fn io_uring_unavailable_reason() -> String {
+    if let Ok(v) = std::env::var("MONOIO_FORCE_LEGACY_DRIVER")
+        && matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    {
+        return "MONOIO_FORCE_LEGACY_DRIVER is set".to_string();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let sysctl = std::fs::read_to_string("/proc/sys/kernel/io_uring_disabled")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        match io_uring::IoUring::new(2) {
+            Ok(_) => "the kernel lacks io_uring operations rudis needs (kernel too old)".to_string(),
+            Err(e) => match e.raw_os_error() {
+                Some(libc::EPERM) if sysctl == "2" || sysctl == "1" => format!(
+                    "io_uring_setup returned EPERM and sysctl kernel.io_uring_disabled={sysctl} \
+                     disables io_uring for this process; set it to 0 on the host"
+                ),
+                Some(libc::EPERM) => "io_uring_setup returned EPERM: a seccomp profile blocks it \
+                     (Docker's and containerd's default profiles do). In Docker, run with \
+                     --security-opt seccomp=deploy/seccomp/rudis-io-uring.json --ulimit memlock=-1; \
+                     in Kubernetes, use a Localhost seccomp profile that allows io_uring_setup, \
+                     io_uring_enter and io_uring_register"
+                    .to_string(),
+                Some(libc::ENOSYS) => "io_uring_setup returned ENOSYS: the kernel has no io_uring \
+                     (too old or built without it) or a sandbox such as gVisor does not \
+                     implement it"
+                    .to_string(),
+                Some(libc::ENOMEM) => "io_uring_setup returned ENOMEM: the locked-memory limit is \
+                     too low (ulimit -l / systemd LimitMEMLOCK=infinity / docker --ulimit memlock=-1)"
+                    .to_string(),
+                _ => format!("io_uring_setup failed: {e}"),
+            },
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "io_uring exists only on Linux".to_string()
     }
 }
 

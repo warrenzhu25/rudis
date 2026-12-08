@@ -703,8 +703,8 @@ fn main() {
     } else {
         log_notice!("  I/O Backend:  epoll (Monoio legacy driver)");
         log_warning!(
-            "io_uring is unavailable (kernel too old, disabled, or blocked by a seccomp profile \
-             such as Docker's default) or MONOIO_FORCE_LEGACY_DRIVER is set: running on epoll"
+            "WARNING: running on epoll, not io_uring, which is slower: {}",
+            rudis::connection::io_uring_unavailable_reason()
         );
     }
     log_notice!("  Listening:    port {} (bind {})", port, bind_display);

@@ -4753,3 +4753,35 @@ fn test_cmd_samples_cover_every_variant() {
         missing.len()
     );
 }
+
+/// A shard whose own ring could not be created runs on epoll even when the
+/// process-wide probe found io_uring, and `io_driver_name()` (which feeds
+/// INFO `multiplexing_api`) must say so on that shard only.
+#[test]
+fn test_io_driver_name_reports_per_shard_epoll_fallback() {
+    let probe = if monoio::utils::detect_uring() {
+        "io_uring"
+    } else {
+        "epoll"
+    };
+    assert_eq!(io_driver_name(), probe);
+    let before = epoll_fallback_shards();
+    let on_fallback_shard = std::thread::spawn(|| {
+        mark_shard_epoll_fallback();
+        io_driver_name()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(on_fallback_shard, "epoll");
+    assert!(epoll_fallback_shards() > before);
+    // Other threads keep reporting what they actually run on.
+    assert_eq!(io_driver_name(), probe);
+}
+
+/// The startup warning names a cause instead of guessing.
+#[test]
+fn test_io_uring_unavailable_reason_is_specific() {
+    let reason = io_uring_unavailable_reason();
+    assert!(!reason.is_empty());
+    assert!(!reason.contains("or MONOIO_FORCE_LEGACY_DRIVER is set"));
+}

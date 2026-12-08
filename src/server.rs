@@ -538,6 +538,7 @@ pub fn run_shard_worker(
         // set up, typically ENOMEM from RLIMIT_MEMLOCK. Serving on epoll is
         // slower but beats a shard thread that never starts.
         Err(e) => {
+            crate::connection::mark_shard_epoll_fallback();
             crate::log_warning!(
                 "WARNING: shard {} could not set up io_uring ({}); falling back to the epoll driver, \
                  which is slower. Raise the locked-memory limit (ulimit -l / systemd \
