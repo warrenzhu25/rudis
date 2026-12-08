@@ -71,6 +71,8 @@ pub struct ClientStats {
     /// The connection became a replica's replication link (PSYNC, SYNC or
     /// a DFLY FLOW): CLIENT LIST flag `S`, CLIENT KILL TYPE replica.
     pub is_replica: std::sync::atomic::AtomicBool,
+    /// The connection is a dual-channel RDB-transfer link: CLIENT LIST flag `SC`.
+    pub is_rdb_channel: std::sync::atomic::AtomicBool,
     /// Commands queued in its MULTI (CLIENT LIST `multi`), -1 outside one.
     pub multi_count: std::sync::atomic::AtomicI64,
     /// Bytes of those commands (CLIENT LIST `multi-mem`).
@@ -96,6 +98,7 @@ impl ClientStats {
             pipeline_len_cnt: std::sync::atomic::AtomicU64::new(0),
             killed: std::sync::atomic::AtomicBool::new(false),
             is_replica: std::sync::atomic::AtomicBool::new(false),
+            is_rdb_channel: std::sync::atomic::AtomicBool::new(false),
             multi_count: std::sync::atomic::AtomicI64::new(-1),
             multi_mem: std::sync::atomic::AtomicUsize::new(0),
             no_evict: std::sync::atomic::AtomicBool::new(false),
@@ -435,6 +438,7 @@ pub fn filter_client_list_type(list: String, ty: Option<&str>) -> String {
             .to_string()
     };
     let mut out = String::with_capacity(list.len());
+    let mut rdb_channel_lines = String::new();
     for line in list.split_inclusive('\n') {
         let flags = field(line, "flags=");
         let class = if flags.contains('M') {
@@ -448,9 +452,14 @@ pub fn filter_client_list_type(list: String, ty: Option<&str>) -> String {
         };
         let wanted = if ty == "slave" { "replica" } else { ty };
         if class == wanted {
-            out.push_str(line);
+            if wanted == "replica" && flags.contains('C') {
+                rdb_channel_lines.push_str(line);
+            } else {
+                out.push_str(line);
+            }
         }
     }
+    out.push_str(&rdb_channel_lines);
     out
 }
 
@@ -1151,6 +1160,9 @@ pub(crate) fn format_client_line(
         flags.push('O');
     } else if c.stats.is_replica.load(Relaxed) {
         flags.push('S');
+        if c.stats.is_rdb_channel.load(Relaxed) {
+            flags.push('C');
+        }
     }
     if sub + psub + ssub > 0 {
         flags.push('P');

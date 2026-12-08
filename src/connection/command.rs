@@ -2609,6 +2609,17 @@ pub(super) async fn execute_command_inner(
         }
         Command::Debug(ref args) => {
             if let Some(sub) = args.first() {
+                if sub.eq_ignore_ascii_case(b"repl-pause") {
+                    if args
+                        .get(1)
+                        .is_some_and(|a| a.eq_ignore_ascii_case(b"before-rdb-channel"))
+                    {
+                        crate::replication::DEBUG_REPL_PAUSE_BEFORE_RDB_CHANNEL
+                            .store(true, atomic::Ordering::Relaxed);
+                    }
+                    out.extend_from_slice(b"+OK\r\n");
+                    return false;
+                }
                 if sub.eq_ignore_ascii_case(b"rebalance-slot") {
                     if args.len() != 3 {
                         out.extend_from_slice(

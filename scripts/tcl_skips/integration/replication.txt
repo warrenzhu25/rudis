@@ -1,12 +1,5 @@
 # integration/replication tests skipped for rudis.
 #
-# Expect repl-rdb-channel on, Redis 8's default: rudis takes the name (for
-# its dual-channel-replication-enabled) but keeps it off by default until
-# its RDB channel matches Redis's in the handshake state a replica waiting
-# out repl-diskless-sync-delay reports, async loading and the cached master
-# (these tests failed with it on).
-Slave enters wait_bgsave
-#
 # Timing: the replica drops its 4M keys before loading (answering -LOADING
 # meanwhile), but its shards drop them in parallel in ~45 ms, between two of
 # the test's 100 ms polls; Redis takes a second or more on one thread.

@@ -3003,7 +3003,9 @@ impl StreamingRdbDemuxer {
                             let consumed = r.position();
                             let sid = crate::router::target_shard(&key, num_shards);
                             let dst = &mut out_chunks[sid];
-                            if self.shard_db[sid] != self.current_db {
+                            if (dst.is_empty() && self.current_db != 0)
+                                || self.shard_db[sid] != self.current_db
+                            {
                                 write_selectdb(dst, self.current_db);
                                 self.shard_db[sid] = self.current_db;
                             }

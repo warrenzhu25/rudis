@@ -675,6 +675,11 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
                         // timeout).
                         batch_guard.take();
                         stats.is_replica.store(true, Ordering::Relaxed);
+                        if crate::replication::get_replication_hub(router.base_port)
+                            .is_rdb_channel(client_id)
+                        {
+                            stats.is_rdb_channel.store(true, Ordering::Relaxed);
+                        }
                         if let Some(c) = client_registry.borrow_mut().get_mut(&client_id) {
                             c.last_cmd = get_cmd_name(&switch_cmd);
                         }

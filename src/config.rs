@@ -33,7 +33,7 @@ pub struct RudisConfig {
     /// error (see `connection::cross_shard_strict`).
     pub cross_shard_strict: bool,
     /// `dual-channel-replication-enabled`, or `repl-rdb-channel` (see
-    /// `replication::dual_channel_replication`). Default no.
+    /// `replication::dual_channel_replication`). Default yes (matching Redis 8).
     pub dual_channel_replication: bool,
     /// `repl-diskless-sync` (see `replication::REPL_DISKLESS_SYNC`).
     pub repl_diskless_sync: bool,
@@ -103,7 +103,7 @@ impl Default for RudisConfig {
             idle_poll_us: 50,
             enable_experimental_commands: false,
             cross_shard_strict: false,
-            dual_channel_replication: false,
+            dual_channel_replication: true,
             repl_diskless_sync: true,
             aof_load_truncated: true,
             aof_multipart: false,
@@ -1441,7 +1441,7 @@ mod tests {
 
     #[test]
     fn test_parse_dual_channel_replication() {
-        assert!(!RudisConfig::parse_str("").unwrap().dual_channel_replication);
+        assert!(RudisConfig::parse_str("").unwrap().dual_channel_replication);
         assert!(
             RudisConfig::parse_str("dual-channel-replication-enabled yes")
                 .unwrap()

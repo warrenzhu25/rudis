@@ -93,6 +93,12 @@ pub struct ConnectedReplica {
     /// Set while the replica's full-sync snapshot is being sent (see
     /// [`SnapshotSending`]).
     sending_snapshot: AtomicBool,
+    /// Set when this replica's snapshot is being streamed over an RDB channel
+    /// (INFO reports `state=send_bulk_and_stream` while `sending_snapshot` is set).
+    pub is_rdb_channel: AtomicBool,
+    /// Set while waiting for the replica to open its RDB channel after
+    /// `+DUALCHANNELSYNC` (INFO reports `state=wait_bgsave`).
+    waiting_dual_channel: AtomicBool,
     /// Stream bytes not yet taken by the writer task, appended in offset
     /// order under the backlog lock.
     pending: Mutex<Vec<u8>>,
@@ -231,12 +237,21 @@ impl ConnectedReplica {
         })
     }
 
-    /// The replica's state for INFO: `wait_bgsave` until its full-sync
-    /// snapshot has been taken and sent, as for a Redis replica that gets a
-    /// diskless sync (it is in `wait_bgsave` for the whole transfer).
+    /// The replica's state for INFO:
+    /// - `wait_bgsave` while waiting for `repl-diskless-sync-delay`, waiting
+    ///   for a dual-channel replica to open its RDB channel, or sending a
+    ///   single-channel diskless snapshot;
+    /// - `send_bulk_and_stream` while streaming the RDB over an RDB channel;
+    /// - `online` once the full-sync snapshot has been taken and sent.
     pub fn state_name(&self) -> &'static str {
-        if self.is_online() && !self.sending_snapshot.load(Ordering::Relaxed) {
+        if self.waiting_dual_channel.load(Ordering::Relaxed) {
+            "wait_bgsave"
+        } else if self.is_online() && !self.sending_snapshot.load(Ordering::Relaxed) {
             "online"
+        } else if self.is_rdb_channel.load(Ordering::Relaxed)
+            && self.sending_snapshot.load(Ordering::Relaxed)
+        {
+            "send_bulk_and_stream"
         } else {
             "wait_bgsave"
         }
@@ -1262,7 +1277,10 @@ struct PendingPeer {
 /// under heavy writes). Both sides must have it on, and the master
 /// `repl-diskless-sync` too. Off by default, unlike Redis 8's (see
 /// docs/differences.md).
-static DUAL_CHANNEL: AtomicBool = AtomicBool::new(false);
+static DUAL_CHANNEL: AtomicBool = AtomicBool::new(true);
+/// Armed by `DEBUG REPL-PAUSE before-rdb-channel` (Redis 8 test hook):
+/// pauses this replica with `SIGSTOP` right before opening the RDB channel.
+pub static DEBUG_REPL_PAUSE_BEFORE_RDB_CHANNEL: AtomicBool = AtomicBool::new(false);
 static REPL_PARALLEL_FLOWS: AtomicBool = AtomicBool::new(false);
 
 /// `repl-diskless-sync` (default yes). Rudis always streams a full sync to
@@ -2056,6 +2074,8 @@ impl ReplicationHub {
             announced_ip: RwLock::new(peer.announced_ip),
             full_sync,
             sending_snapshot: AtomicBool::new(false),
+            is_rdb_channel: AtomicBool::new(false),
+            waiting_dual_channel: AtomicBool::new(false),
             pending: Mutex::new(Vec::new()),
             wake_queued: AtomicBool::new(false),
             inflight: std::sync::atomic::AtomicUsize::new(0),
@@ -2185,6 +2205,75 @@ impl ReplicationHub {
     /// shard then calls `arm_full_sync` right after serializing. None when
     /// we are a replica whose own master link is down (Redis's
     /// -NOMASTERLINK): we have nothing consistent to send.
+    /// Registers a replica in `wait_bgsave` while it waits out
+    /// `repl-diskless-sync-delay` or connects its RDB channel after
+    /// `+DUALCHANNELSYNC`. Keeps `pending_peers[id]` intact so a single-channel
+    /// replica still sees its negotiated capabilities (`capa_eof`, etc.) after
+    /// the delay finishes.
+    pub fn register_waiting_dual_replica(
+        &self,
+        id: u64,
+        sender: flume::Sender<Vec<u8>>,
+    ) -> Option<Arc<ConnectedReplica>> {
+        let _backlog = self.backlog.write();
+        if !self.can_serve_replicas() {
+            return None;
+        }
+        let peer = self
+            .pending_peers
+            .lock()
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+        let rep = Arc::new(Self::new_connected_replica(id, sender, peer, None));
+        rep.waiting_dual_channel.store(true, Ordering::Relaxed);
+        self.replicas.write().insert(id, rep.clone());
+        self.no_replicas_since.store(0, Ordering::Relaxed);
+        self.has_replicas.store(true, Ordering::Release);
+        self.backlog_active.store(true, Ordering::Release);
+        self.replication_active.store(true, Ordering::Release);
+        HAS_ACTIVE_REPLICATION.store(true, Ordering::Release);
+        Some(rep)
+    }
+
+    /// Unregisters `id` if it is still a `waiting_dual_channel` placeholder.
+    pub fn unregister_waiting_dual_replica(&self, id: u64) {
+        let mut reps = self.replicas.write();
+        if reps
+            .get(&id)
+            .is_some_and(|r| r.waiting_dual_channel.load(Ordering::Relaxed))
+        {
+            reps.remove(&id);
+            if reps.is_empty() {
+                self.has_replicas.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Removes any `waiting_dual_channel` placeholder matching the same
+    /// listening port (and IP, when known) as `peer_id` before registering
+    /// the real RDB-channel replica entry.
+    pub fn clear_waiting_dual_replica(&self, peer_id: u64) {
+        let peer_port = self
+            .pending_peers
+            .lock()
+            .get(&peer_id)
+            .map(|p| p.port as u64)
+            .unwrap_or(0);
+        let mut reps = self.replicas.write();
+        let to_remove: Vec<u64> = reps
+            .iter()
+            .filter(|(_, r)| {
+                r.waiting_dual_channel.load(Ordering::Relaxed)
+                    && (peer_port == 0 || r.listening_port.load(Ordering::Relaxed) == peer_port)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in to_remove {
+            reps.remove(&id);
+        }
+    }
+
     pub fn register_full_sync_replica(
         &self,
         id: u64,
@@ -3084,6 +3173,7 @@ impl ReplicationHub {
                      slave_repl_offset:{}\r\n\
                      slave_priority:{}\r\n\
                      slave_read_only:{}\r\n\
+                     replica_full_sync_buffer_size:0\r\n\
                      connected_slaves:{}\r\n\
                      {}\
                      master_failover_state:{}\r\n\
@@ -5531,9 +5621,7 @@ impl SideReader {
 const DUAL_CHANNEL_YIELD_BYTES: usize = 1 << 20;
 
 /// A dual-channel full sync's result (see [`dual_channel_sync`]).
-struct DualChannelSync {
-    /// The connection the stream after the snapshot comes over.
-    main: monoio::net::TcpStream,
+struct DualChannelSync<'a> {
     /// What of that stream arrived while the RDB did.
     buffered: bytes::BytesMut,
     rdb: bytes::Bytes,
@@ -5541,6 +5629,8 @@ struct DualChannelSync {
     rdb_crc_verified: bool,
     replid: String,
     offset: u64,
+    async_loading: Option<AsyncLoadingGuard<'a>>,
+    receiving: Option<LoadingGuard<'a>>,
 }
 
 /// A full sync over two connections, after our master answered our PSYNC
@@ -5548,13 +5638,20 @@ struct DualChannelSync {
 /// channel gets the snapshot (`$ENDOFF:` tells where the stream continues),
 /// and a new main connection takes the stream from there at once, which we
 /// buffer while the RDB arrives, so our master doesn't hold it.
-async fn dual_channel_sync(
-    hub: &ReplicationHub,
+async fn dual_channel_sync<'a>(
+    hub: &'a ReplicationHub,
     router: &crate::router::Router,
     host: &str,
     port: u16,
     my_port: u16,
-) -> Result<DualChannelSync, String> {
+    initial_main: monoio::net::TcpStream,
+) -> Result<(monoio::net::TcpStream, DualChannelSync<'a>), String> {
+    if DEBUG_REPL_PAUSE_BEFORE_RDB_CHANNEL.swap(false, Ordering::Relaxed) {
+        // SAFETY: `SIGSTOP` pauses this process until the test harness sends `SIGCONT`.
+        unsafe {
+            libc::raise(libc::SIGSTOP);
+        }
+    }
     let (mut rdb, mut rdb_buf) = open_master_channel(
         hub,
         host,
@@ -5566,18 +5663,33 @@ async fn dual_channel_sync(
     .map_err(|e| format!("RDB channel: {e}"))?;
     let line = master_command_line(&mut rdb, &mut rdb_buf, resp_array(&[b"PSYNC", b"?", b"-1"]))
         .await
-        .map_err(|e| format!("RDB channel: {e}"))?;
+        .map_err(|e| {
+            let low = e.to_ascii_lowercase();
+            if low.contains("timed out") || low.contains("timeout") {
+                crate::log_warning!("Timeout connecting to the MASTER...");
+            }
+            format!("RDB channel: {e}")
+        })?;
     let (offset, replid, rdb_id) = parse_endoff(&line).ok_or_else(|| {
         format!(
             "RDB channel: unexpected reply to PSYNC: {}",
             String::from_utf8_lossy(&line).trim_end()
         )
     })?;
+    hub.link_phase.store(LINK_SYNC, Ordering::Relaxed);
+    let async_loading =
+        async_load_wanted(&hub.replid(), &replid).then(|| AsyncLoadingGuard::new(hub));
+    let receiving =
+        (async_loading.is_none() && loading_while_receiving()).then(|| LoadingGuard::new(hub));
     crate::log_notice!(
         "MASTER <-> REPLICA sync: RDB channel started the snapshot at {}:{}",
         replid,
         offset
     );
+    // Close the initial handshake connection before opening the stream-claiming
+    // main connection so `CLIENT LIST TYPE replica` has exactly 2 connections
+    // (main + RDB channel) both during `wait_bgsave` and `send_bulk_and_stream`.
+    drop(initial_main);
     let id_s = rdb_id.to_string();
     let (mut main, mut buffered) = open_master_channel(
         hub,
@@ -5666,15 +5778,19 @@ async fn dual_channel_sync(
     let (rdb_bytes, rdb_len, rdb_crc_verified) =
         received.map_err(|e| format!("RDB channel: {e}"))?;
     stream_res.map_err(|e| format!("main channel: {e}"))?;
-    Ok(DualChannelSync {
+    Ok((
         main,
-        buffered,
-        rdb: rdb_bytes,
-        rdb_len,
-        rdb_crc_verified,
-        replid,
-        offset,
-    })
+        DualChannelSync {
+            buffered,
+            rdb: rdb_bytes,
+            rdb_len,
+            rdb_crc_verified,
+            replid,
+            offset,
+            async_loading,
+            receiving,
+        },
+    ))
 }
 
 async fn read_crlf_line_from_stream(
@@ -6792,14 +6908,26 @@ async fn run_replica_worker(
         let line = send_and_expect_line!(psync_payload);
         // Our master sends the full sync over two connections.
         let mut dual = None;
+        let mut stream = Some(stream);
         if !failing_over && line.starts_with(b"+DUALCHANNELSYNC") {
             crate::log_notice!(
                 "Full resync from master over two connections (dual-channel replication)"
             );
-            hub.link_phase.store(LINK_SYNC, Ordering::Relaxed);
-            hub.cached_master.store(false, Ordering::Relaxed);
-            match dual_channel_sync(&hub, &router, &master_host, master_port, my_port).await {
-                Ok(d) => dual = Some(d),
+            let initial_main = stream.take().unwrap();
+            match dual_channel_sync(
+                &hub,
+                &router,
+                &master_host,
+                master_port,
+                my_port,
+                initial_main,
+            )
+            .await
+            {
+                Ok((new_main, d)) => {
+                    stream = Some(new_main);
+                    dual = Some(d);
+                }
                 Err(e) => {
                     crate::log_warning!("Dual-channel full sync with MASTER failed: {}", e);
                     if let ReplicationRole::Slave {
@@ -6817,6 +6945,7 @@ async fn run_replica_worker(
                 }
             }
         }
+        let mut stream = stream.expect("replication stream present");
         let parsed = match &dual {
             Some(d) => Some((false, d.replid.clone(), d.offset)),
             None => parse_psync_reply(&line, &cached_replid, cached_offset),
@@ -6875,8 +7004,11 @@ async fn run_replica_worker(
             hub.link_phase.store(LINK_SYNC, Ordering::Relaxed);
             // Our dataset is an earlier point of the master's history: it
             // keeps being served until the new one is loaded.
-            let mut async_loading =
-                async_load_wanted(&hub.replid(), &new_replid).then(|| AsyncLoadingGuard::new(&hub));
+            let mut async_loading = if dual.is_some() {
+                None
+            } else {
+                async_load_wanted(&hub.replid(), &new_replid).then(|| AsyncLoadingGuard::new(&hub))
+            };
             // Our own history stays usable until the new dataset loads
             // (`attach_to_new_master`): a transfer that breaks off leaves
             // it to the next attempt, which may continue it with a master
@@ -6885,9 +7017,10 @@ async fn run_replica_worker(
             // The main connection's stream from the snapshot on is read
             // while the RDB loads (dual-channel), not left to our master.
             let mut dual_stream = false;
-            let mut receiving = None;
+            let receiving;
             let (rdb_bytes, rdb_len, rdb_crc_verified) = if let Some(d) = dual.take() {
-                stream = d.main;
+                async_loading = d.async_loading;
+                receiving = d.receiving;
                 *hub.sync_conn.lock() = Some(std::os::unix::io::AsRawFd::as_raw_fd(&stream));
                 buf = d.buffered;
                 dual_stream = true;
@@ -7066,7 +7199,10 @@ async fn run_replica_worker(
                             master_port,
                             e
                         );
-                        if async_loading.is_some() {
+                        if async_loading.is_some()
+                            || REPL_DISKLESS_LOAD.load(Ordering::Relaxed)
+                                == REPL_DISKLESS_LOAD_SWAPDB
+                        {
                             crate::log_notice!(
                                 "MASTER <-> REPLICA sync: Discarding the half-loaded data and keeping the old dataset"
                             );

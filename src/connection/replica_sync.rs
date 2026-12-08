@@ -151,16 +151,25 @@ pub(super) async fn stream_full_sync(
         None
     };
     hub.reset_stream_db();
+    if rdb_channel.is_some() {
+        hub.clear_waiting_dual_replica(client_id);
+    }
     let rep = hub
         .register_full_sync_replica(client_id, write_tx.clone(), router.num_shards)
         .ok_or(Some(ReplicaSnapshotError::NoMasterLink))?;
+    if rdb_channel.is_some() {
+        rep.is_rdb_channel.store(true, Ordering::Relaxed);
+    }
     let _sending = crate::replication::SnapshotSending::new(hub, &rep);
+    crate::server_stats::add(crate::server_stats::Stat::TotalForks, 1);
     crate::log_notice!(
-        "Starting BGSAVE for SYNC with target: replicas sockets{}",
-        if rdb_channel.is_some() {
-            " (rdb-channel)"
+        "Starting BGSAVE for SYNC with target: {}",
+        if !crate::replication::REPL_DISKLESS_SYNC.load(Ordering::Relaxed) {
+            "disk"
+        } else if rdb_channel.is_some() {
+            "replicas sockets (rdb-channel)"
         } else {
-            ""
+            "replicas sockets"
         }
     );
     crate::server_stats::add(crate::server_stats::Stat::SyncFull, 1);
@@ -411,6 +420,16 @@ pub(super) async fn stream_full_sync(
 
         in_flight = held;
         if !piece.is_empty() {
+            let delay_us = crate::connection::RDB_KEY_SAVE_DELAY.load(Ordering::Relaxed);
+            if delay_us > 0 {
+                // Honor `rdb-key-save-delay` in bounded slices per piece so
+                // tests can observe `send_bulk_and_stream` / `loading:1` and
+                // still finish promptly once the test resets the delay to 0.
+                monoio::time::sleep(std::time::Duration::from_micros(
+                    (delay_us * 16).min(100_000),
+                ))
+                .await;
+            }
             crc = crate::table::crc64_update(crc, &piece);
             let (res, sent) = writer.write_all(piece).await;
             if let Err(e) = res {
@@ -498,6 +517,10 @@ pub(super) async fn serve_rdb_channel(
         return;
     }
     crate::log_notice!("Replica {} opened the RDB channel of its full sync", name);
+    let delay = crate::replication::REPL_DISKLESS_SYNC_DELAY.load(Ordering::Relaxed);
+    if delay > 0 {
+        monoio::time::sleep(std::time::Duration::from_secs(delay)).await;
+    }
     match stream_full_sync(
         hub,
         router,
@@ -689,16 +712,35 @@ pub(super) async fn run_master_replica_stream(
                 crate::log_notice!("Full resync requested by replica {}", name);
             }
             let delay = crate::replication::REPL_DISKLESS_SYNC_DELAY.load(Ordering::Relaxed);
-            if delay > 0 && !hub.replica_takes_dual_channel(client_id) {
-                monoio::time::sleep(std::time::Duration::from_secs(delay)).await;
-            }
             if hub.replica_takes_dual_channel(client_id) {
+                // Keep the replica visible as `state=wait_bgsave` while it opens
+                // its RDB channel (and waits out any `repl-diskless-sync-delay`).
+                let _ = hub.register_waiting_dual_replica(client_id, write_tx.clone());
+                link.active = false;
                 // The replica opens its RDB channel, then comes back for
-                // the stream (see above).
+                // the stream (see above). Keep this connection open until the
+                // replica closes it (after `$ENDOFF:`) so `CLIENT LIST TYPE
+                // replica` shows both the main and RDB-channel connections
+                // during `wait_bgsave`, matching Redis 8.
                 crate::log_notice!("Replica {} gets its full sync over two connections", name);
-                let _ = writer.write_all(b"+DUALCHANNELSYNC\r\n".to_vec()).await;
+                if writer
+                    .write_all(b"+DUALCHANNELSYNC\r\n".to_vec())
+                    .await
+                    .0
+                    .is_ok()
+                {
+                    let (res, _) = reader.read(vec![0u8; 64]).await;
+                    let _ = res;
+                }
+                hub.unregister_waiting_dual_replica(client_id);
                 return;
-            } else if hub.replica_takes_eof(client_id) {
+            }
+            if delay > 0 {
+                let _ = hub.register_waiting_dual_replica(client_id, write_tx.clone());
+                monoio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                hub.unregister_replica(client_id);
+            }
+            if hub.replica_takes_eof(client_id) {
                 // No eviction pause: the images' buffers don't count toward
                 // maxmemory (SYNC_IMAGE_BYTES), and sent pieces go back to
                 // their shard rather than being freed on this thread.

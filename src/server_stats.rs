@@ -46,9 +46,11 @@ pub enum Stat {
     AclAccessDeniedKey,
     /// Commands rejected due to ACL Pub/Sub channel permissions.
     AclAccessDeniedChannel,
+    /// Background save / full-sync snapshot operations started (INFO `total_forks`).
+    TotalForks,
 }
 
-const NUM_STATS: usize = 17;
+const NUM_STATS: usize = 18;
 
 #[repr(align(128))]
 struct Slot {
@@ -133,6 +135,7 @@ const ALL: [Stat; NUM_STATS] = [
     Stat::AclAccessDeniedCmd,
     Stat::AclAccessDeniedKey,
     Stat::AclAccessDeniedChannel,
+    Stat::TotalForks,
 ];
 
 /// Restarts every counter from zero (CONFIG RESETSTAT).
