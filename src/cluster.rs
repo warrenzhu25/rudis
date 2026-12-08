@@ -466,11 +466,13 @@ impl InboundLink {
     }
 
     pub fn close(&self) {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            if let Some(fd) = self.fd.lock().take() {
-                unsafe {
-                    libc::shutdown(fd, libc::SHUT_RDWR);
-                }
+        if !self.closed.swap(true, Ordering::AcqRel)
+            && let Some(fd) = self.fd.lock().take()
+        {
+            // SAFETY: `fd` belongs to the live `BusConn` owned by this inbound
+            // link's reader thread; `shutdown(SHUT_RDWR)` unblocks any read.
+            unsafe {
+                libc::shutdown(fd, libc::SHUT_RDWR);
             }
         }
     }
@@ -482,11 +484,11 @@ pub struct ClusterLinkFlushGuard(Option<Arc<ClusterHub>>);
 
 impl Drop for ClusterLinkFlushGuard {
     fn drop(&mut self) {
-        if let Some(hub) = self.0.take() {
-            if hub.defer_link_flush.fetch_sub(1, Ordering::AcqRel) == 1 {
-                for link in hub.outbound_links.read().values() {
-                    link.cond.notify_one();
-                }
+        if let Some(hub) = self.0.take()
+            && hub.defer_link_flush.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            for link in hub.outbound_links.read().values() {
+                link.cond.notify_one();
             }
         }
     }
@@ -2865,11 +2867,11 @@ impl ClusterHub {
                 link.close();
                 return true;
             }
-        } else if direction.eq_ignore_ascii_case("from") {
-            if let Some(link) = self.inbound_links.write().remove(peer_id) {
-                link.close();
-                return true;
-            }
+        } else if direction.eq_ignore_ascii_case("from")
+            && let Some(link) = self.inbound_links.write().remove(peer_id)
+        {
+            link.close();
+            return true;
         }
         false
     }
@@ -2944,13 +2946,12 @@ impl ClusterHub {
         {
             let links = self.outbound_links.read();
             for id in &target_ids {
-                if let Some(link) = links.get(id) {
-                    if link.enqueue(frame.clone())
-                        && limit > 0
-                        && link.send_buf_used.load(Ordering::Relaxed) >= limit
-                    {
-                        exceeded.push(id.clone());
-                    }
+                if let Some(link) = links.get(id)
+                    && link.enqueue(frame.clone())
+                    && limit > 0
+                    && link.send_buf_used.load(Ordering::Relaxed) >= limit
+                {
+                    exceeded.push(id.clone());
                 }
             }
         }
@@ -4358,16 +4359,16 @@ fn ensure_outbound_links(hub: &Arc<ClusterHub>, cancel_rx: &flume::Receiver<()>)
                     let used = frame.len();
                     let alloc = frame.capacity();
                     let res = conn.write_all(&frame);
-                    let _ = link_w
-                        .send_buf_used
-                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                            Some(cur.saturating_sub(used))
-                        });
-                    let _ = link_w
-                        .send_buf_alloc
-                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                            Some(cur.saturating_sub(alloc))
-                        });
+                    let _ = link_w.send_buf_used.try_update(
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |cur| Some(cur.saturating_sub(used)),
+                    );
+                    let _ = link_w.send_buf_alloc.try_update(
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |cur| Some(cur.saturating_sub(alloc)),
+                    );
                     if res.is_err() {
                         break;
                     }
@@ -4380,7 +4381,10 @@ fn ensure_outbound_links(hub: &Arc<ClusterHub>, cancel_rx: &flume::Receiver<()>)
             }
             link_w.close();
             let mut links = hub_w.outbound_links.write();
-            if links.get(&peer_id).is_some_and(|cur| Arc::ptr_eq(cur, &link_w)) {
+            if links
+                .get(&peer_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &link_w))
+            {
                 links.remove(&peer_id);
             }
         });

@@ -522,8 +522,8 @@ fn try_pack6_into_buf(s: &[u8], enc: &[u8; 256], out: &mut [u8]) -> Option<usize
         return None;
     }
     let mut j = 0;
-    let mut chunks = s.chunks_exact(4);
-    for c in &mut chunks {
+    let (chunks, rem) = s.as_chunks::<4>();
+    for c in chunks {
         let c0 = enc[c[0] as usize];
         let c1 = enc[c[1] as usize];
         let c2 = enc[c[2] as usize];
@@ -536,7 +536,6 @@ fn try_pack6_into_buf(s: &[u8], enc: &[u8; 256], out: &mut [u8]) -> Option<usize
         out[j..j + 3].copy_from_slice(&b[..3]);
         j += 3;
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut v = 0u32;
         for (i, &b) in rem.iter().enumerate() {
@@ -590,8 +589,8 @@ fn try_pack5_into_buf(s: &[u8], enc: &[u8; 256], out: &mut [u8]) -> Option<usize
         return None;
     }
     let mut j = 0;
-    let mut chunks = s.chunks_exact(8);
-    for c in &mut chunks {
+    let (chunks, rem) = s.as_chunks::<8>();
+    for c in chunks {
         let c0 = enc[c[0] as usize];
         let c1 = enc[c[1] as usize];
         let c2 = enc[c[2] as usize];
@@ -614,7 +613,6 @@ fn try_pack5_into_buf(s: &[u8], enc: &[u8; 256], out: &mut [u8]) -> Option<usize
         out[j..j + 5].copy_from_slice(&v.to_le_bytes()[..5]);
         j += 5;
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut v = 0u64;
         for (i, &b) in rem.iter().enumerate() {
@@ -1281,18 +1279,19 @@ impl CompactStr {
     #[inline(always)]
     fn packed_slice(&self) -> &[u8] {
         match self {
-            // SAFETY: each `HeapPacked*` variant owns its exact packed length
-            // of initialized bytes at `ptr` (leaked from a `Box<[u8]>`) until
-            // dropped, which needs `&mut self`; the slice borrows `self`.
+            // SAFETY: `HeapPacked` owns `packed_len(len)` initialized bytes at `ptr` until `Drop`.
             CompactStr::HeapPacked { len, ptr } => unsafe {
                 std::slice::from_raw_parts(ptr.as_ptr(), packed_len(*len as usize))
             },
+            // SAFETY: `HeapPacked6A/B` owns `packed6_len(len)` initialized bytes at `ptr` until `Drop`.
             CompactStr::HeapPacked6A { len, ptr } | CompactStr::HeapPacked6B { len, ptr } => unsafe {
                 std::slice::from_raw_parts(ptr.as_ptr(), packed6_len(*len as usize))
             },
+            // SAFETY: `HeapPacked5A/B` owns `packed5_len(len)` initialized bytes at `ptr` until `Drop`.
             CompactStr::HeapPacked5A { len, ptr } | CompactStr::HeapPacked5B { len, ptr } => unsafe {
                 std::slice::from_raw_parts(ptr.as_ptr(), packed5_len(*len as usize))
             },
+            // SAFETY: `HeapPacked4` owns `packed4_len(len)` initialized bytes at `ptr` until `Drop`.
             CompactStr::HeapPacked4 { len, ptr } => unsafe {
                 std::slice::from_raw_parts(ptr.as_ptr(), packed4_len(*len as usize))
             },
@@ -1695,24 +1694,28 @@ impl Drop for CompactStr {
             CompactStr::HeapPacked { len, ptr } => {
                 let raw =
                     std::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), packed_len(len as usize));
+                // SAFETY: `raw` is the exact pointer/len leaked from `pack7_heap`; freed once in `Drop`.
                 drop(unsafe { Box::from_raw(raw) });
                 return;
             }
             CompactStr::HeapPacked6A { len, ptr } | CompactStr::HeapPacked6B { len, ptr } => {
                 let raw =
                     std::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), packed6_len(len as usize));
+                // SAFETY: `raw` is the exact pointer/len leaked from `try_pack6_heap`; freed once in `Drop`.
                 drop(unsafe { Box::from_raw(raw) });
                 return;
             }
             CompactStr::HeapPacked5A { len, ptr } | CompactStr::HeapPacked5B { len, ptr } => {
                 let raw =
                     std::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), packed5_len(len as usize));
+                // SAFETY: `raw` is the exact pointer/len leaked from `try_pack5_heap`; freed once in `Drop`.
                 drop(unsafe { Box::from_raw(raw) });
                 return;
             }
             CompactStr::HeapPacked4 { len, ptr } => {
                 let raw =
                     std::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), packed4_len(len as usize));
+                // SAFETY: `raw` is the exact pointer/len leaked from `try_pack4_heap`; freed once in `Drop`.
                 drop(unsafe { Box::from_raw(raw) });
                 return;
             }
@@ -1889,6 +1892,7 @@ impl CompactStr {
                 let Some(n) = try_pack6_into_buf(s, &ENCODE_6A, &mut buf) else {
                     return false;
                 };
+                // SAFETY: `HeapPacked6A` uniquely owns `n == packed6_len(len)` writable bytes at `ptr`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr.as_ptr(), n);
                 }
@@ -1899,6 +1903,7 @@ impl CompactStr {
                 let Some(n) = try_pack6_into_buf(s, &ENCODE_6B, &mut buf) else {
                     return false;
                 };
+                // SAFETY: `HeapPacked6B` uniquely owns `n == packed6_len(len)` writable bytes at `ptr`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr.as_ptr(), n);
                 }
@@ -1909,6 +1914,7 @@ impl CompactStr {
                 let Some(n) = try_pack5_into_buf(s, &ENCODE_5A, &mut buf) else {
                     return false;
                 };
+                // SAFETY: `HeapPacked5A` uniquely owns `n == packed5_len(len)` writable bytes at `ptr`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr.as_ptr(), n);
                 }
@@ -1919,6 +1925,7 @@ impl CompactStr {
                 let Some(n) = try_pack5_into_buf(s, &ENCODE_5B, &mut buf) else {
                     return false;
                 };
+                // SAFETY: `HeapPacked5B` uniquely owns `n == packed5_len(len)` writable bytes at `ptr`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr.as_ptr(), n);
                 }
@@ -1929,6 +1936,7 @@ impl CompactStr {
                 let Some(n) = try_pack4_into_buf(s, &mut buf) else {
                     return false;
                 };
+                // SAFETY: `HeapPacked4` uniquely owns `n == packed4_len(len)` writable bytes at `ptr`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr.as_ptr(), n);
                 }
