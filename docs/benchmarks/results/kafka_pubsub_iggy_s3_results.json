@@ -7,14 +7,15 @@
   "kafka_vs_apache_iggy_0_10_0": {
     "workload": "4 partitions/streams, 200,000 x 256 B messages (48.83 MiB raw), 100 msgs/batch",
     "rudis_kafka_nvme": {
-      "produce_msgs_sec": 966590.8,
-      "produce_mb_sec": 235.98,
-      "produce_p50_ms": 0.262,
-      "produce_p99_ms": 0.908,
-      "fetch_msgs_sec": 772947.6,
-      "fetch_mb_sec": 188.71,
-      "fetch_p50_ms": 4.548,
-      "fetch_p99_ms": 9.272,
+      "client": "native Rust examples/kafka_bench (same 4 partitions x 500 batches x 100 msgs x 256 B as iggy-bench)",
+      "produce_msgs_sec": 1330145.9,
+      "produce_mb_sec": 324.74,
+      "produce_p50_ms": 0.142,
+      "produce_p99_ms": 0.592,
+      "fetch_msgs_sec": 1548256.6,
+      "fetch_mb_sec": 377.99,
+      "fetch_p50_ms": 0.166,
+      "fetch_p99_ms": 0.879,
       "rss_before_mb": 22.0,
       "rss_after_mb": 29.48,
       "delta_rss_mb": 6.49

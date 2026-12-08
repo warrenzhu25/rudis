@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""
+Builds a Kindle-optimized EPUB 3.0 book from the Rudis engineering blog series
+(`docs/blog/` or `docs/blog/zh-CN/`) with embedded Latin monospace + CJK fonts,
+solving mixed CJK/English alignment and broken GitHub web-clipping on Kindle.
+
+Zero external dependencies (pure Python stdlib).
+
+Usage:
+  python3 scripts/build_blog_epub.py --lang zh-CN -o docs/blog/rudis-blog-zh-CN.epub
+  python3 scripts/build_blog_epub.py --lang en    -o docs/blog/rudis-blog-en.epub
+"""
+
+import argparse
+import glob
+import html
+import os
+import re
+import uuid
+import zipfile
+
+EPUB_CSS_BASE = """
+__MONO_FONT_FACE__
+__CJK_FONT_FACE__
+body {
+  font-family: "RudisCJK", "Songti SC", "Noto Serif CJK SC", Georgia, serif;
+  line-height: 1.65;
+  margin: 0;
+  padding: 0 0.4em;
+  color: #111;
+}
+h1 { font-size: 1.45em; line-height: 1.3; margin: 1.2em 0 0.6em; border-bottom: 1px solid #ccc; padding-bottom: 0.25em; }
+h2 { font-size: 1.2em; line-height: 1.35; margin: 1.1em 0 0.45em; }
+h3 { font-size: 1.05em; margin: 0.9em 0 0.35em; }
+p { margin: 0.55em 0; text-align: left; }
+ul, ol { margin: 0.5em 0 0.5em 1.3em; padding: 0; }
+li { margin: 0.25em 0; }
+blockquote {
+  margin: 0.7em 0;
+  padding: 0.4em 0.8em;
+  border-left: 3px solid #666;
+  background: #f5f5f5;
+  font-size: 0.94em;
+}
+code {
+  font-family: "RudisMono", "RudisCJK", monospace;
+  font-size: 0.86em;
+  background: #f0f0f0;
+  padding: 0.05em 0.22em;
+}
+pre {
+  font-family: "RudisMono", "RudisCJK", monospace;
+  font-size: 0.76em;
+  line-height: 1.42;
+  background: #f4f4f4;
+  border: 1px solid #ddd;
+  padding: 0.55em;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  margin: 0.7em 0;
+}
+pre code { background: none; padding: 0; font-size: 1em; }
+table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0.8em 0;
+  font-size: 0.82em;
+  line-height: 1.35;
+}
+th, td {
+  border: 1px solid #bbb;
+  padding: 0.3em 0.4em;
+  text-align: left;
+  vertical-align: top;
+  word-break: break-word;
+}
+th { background: #eaeaea; font-weight: bold; }
+hr { border: none; border-top: 1px solid #ccc; margin: 1.2em 0; }
+.diagram-box {
+  border: 1px solid #aaa;
+  background: #fafafa;
+  padding: 0.5em 0.7em;
+  margin: 0.7em 0;
+  font-size: 0.88em;
+}
+"""
+
+MONO_FONT_CANDIDATES = [
+    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+]
+
+CJK_FONT_CANDIDATES = [
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+]
+
+
+def find_font(candidates: list[str]) -> str | None:
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+# Pangu spacing: add subtle space between CJK and Latin/digits (outside code/tags).
+_CJK = r"\u4e00-\u9fff\u3400-\u4dbf"
+_RE_CJK_LATIN = re.compile(rf"([{_CJK}])([A-Za-z0-9`])")
+_RE_LATIN_CJK = re.compile(rf"([A-Za-z0-9`])([{_CJK}])")
+
+
+def pangu_space(text: str) -> str:
+    text = _RE_CJK_LATIN.sub(r"\1 \2", text)
+    text = _RE_LATIN_CJK.sub(r"\1 \2", text)
+    return text
+
+
+def format_inline(text: str, add_cjk_space: bool) -> str:
+    parts = re.split(r"(`[^`]+`)", text)
+    out = []
+    for p in parts:
+        if p.startswith("`") and p.endswith("`") and len(p) >= 2:
+            out.append(f"<code>{html.escape(p[1:-1])}</code>")
+            continue
+        if add_cjk_space:
+            p = pangu_space(p)
+        s = html.escape(p)
+        s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", s)
+        s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
+        s = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", s)
+        out.append(s)
+    return "".join(out)
+
+
+def render_mermaid_readable(lines: list[str]) -> str:
+    items = []
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith(("flowchart", "graph", "sequenceDiagram", "%%")):
+            continue
+        s = re.sub(r"<br\s*/?>", " / ", s)
+        s = re.sub(r'\[?"([^"]+)"\]?', r"\1", s)
+        s = s.replace("-->", " → ").replace("<-->", " ↔ ")
+        items.append(f"<li>{html.escape(s)}</li>")
+    if not items:
+        return ""
+    return '<div class="diagram-box"><strong>Diagram Flow:</strong><ul>' + "".join(items) + "</ul></div>"
+
+
+def markdown_to_xhtml(md: str, add_cjk_space: bool) -> tuple[str, str]:
+    lines = md.splitlines()
+    title = "Rudis Engineering Blog"
+    out = []
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+
+        if i < 3 and (stripped.startswith("> **Language:") or stripped.startswith("> **语言：")):
+            i += 1
+            continue
+
+        if stripped.startswith("```"):
+            lang = stripped[3:].strip().lower()
+            i += 1
+            code_lines = []
+            while i < n and not lines[i].strip().startswith("```"):
+                code_lines.append(lines[i])
+                i += 1
+            i += 1
+            if lang == "mermaid":
+                out.append(render_mermaid_readable(code_lines))
+            else:
+                out.append("<pre><code>" + html.escape("\n".join(code_lines)) + "</code></pre>")
+            continue
+
+        if stripped in ("---", "***", "___"):
+            out.append("<hr/>")
+            i += 1
+            continue
+
+        m = re.match(r"^(#{1,4})\s+(.*)$", stripped)
+        if m:
+            lvl = len(m.group(1))
+            raw_h = m.group(2).strip()
+            if lvl == 1 and title == "Rudis Engineering Blog":
+                title = raw_h
+            out.append(f"<h{lvl}>{format_inline(raw_h, add_cjk_space)}</h{lvl}>")
+            i += 1
+            continue
+
+        if stripped.startswith("|") and i + 1 < n and re.match(r"^\|[\s:\-|]+\|$", lines[i + 1].strip()):
+            header_cells = [c.strip() for c in stripped.strip("|").split("|")]
+            i += 2
+            rows = []
+            while i < n and lines[i].strip().startswith("|"):
+                rows.append([c.strip() for c in lines[i].strip().strip("|").split("|")])
+                i += 1
+            tbl = ["<table><thead><tr>"]
+            for hc in header_cells:
+                tbl.append(f"<th>{format_inline(hc, add_cjk_space)}</th>")
+            tbl.append("</tr></thead><tbody>")
+            for row in rows:
+                tbl.append("<tr>")
+                for cell in row:
+                    tbl.append(f"<td>{format_inline(cell, add_cjk_space)}</td>")
+                tbl.append("</tr>")
+            tbl.append("</tbody></table>")
+            out.append("".join(tbl))
+            continue
+
+        if stripped.startswith(">"):
+            bq = []
+            while i < n and lines[i].strip().startswith(">"):
+                bq.append(lines[i].strip().lstrip(">").strip())
+                i += 1
+            out.append(f"<blockquote><p>{format_inline(' '.join(bq), add_cjk_space)}</p></blockquote>")
+            continue
+
+        if re.match(r"^[-*]\s+", stripped):
+            items = []
+            while i < n and re.match(r"^[-*]\s+", lines[i].strip()):
+                items.append(re.sub(r"^[-*]\s+", "", lines[i].strip()))
+                i += 1
+            out.append(
+                "<ul>"
+                + "".join(f"<li>{format_inline(it, add_cjk_space)}</li>" for it in items)
+                + "</ul>"
+            )
+            continue
+
+        if re.match(r"^\d+\.\s+", stripped):
+            items = []
+            while i < n and re.match(r"^\d+\.\s+", lines[i].strip()):
+                items.append(re.sub(r"^\d+\.\s+", "", lines[i].strip()))
+                i += 1
+            out.append(
+                "<ol>"
+                + "".join(f"<li>{format_inline(it, add_cjk_space)}</li>" for it in items)
+                + "</ol>"
+            )
+            continue
+
+        if not stripped:
+            i += 1
+            continue
+
+        para = [stripped]
+        i += 1
+        while (
+            i < n
+            and lines[i].strip()
+            and not lines[i].strip().startswith(("#", "```", "|", ">", "---", "- ", "* "))
+            and not re.match(r"^\d+\.\s+", lines[i].strip())
+        ):
+            para.append(lines[i].strip())
+            i += 1
+        out.append(f"<p>{format_inline(' '.join(para), add_cjk_space)}</p>")
+
+    return title, "\n".join(out)
+
+
+def build_epub(lang: str, output_path: str):
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    blog_dir = (
+        os.path.join(repo_root, "docs", "blog", "zh-CN")
+        if lang == "zh-CN"
+        else os.path.join(repo_root, "docs", "blog")
+    )
+    files = sorted(glob.glob(os.path.join(blog_dir, "[0-9][0-9]-*.md")))
+    if not files:
+        raise RuntimeError(f"No numbered blog files found in {blog_dir}")
+
+    book_title = (
+        "Rudis 内部原理 — 工程技术博客全集"
+        if lang == "zh-CN"
+        else "How Rudis Works Internally — Complete Blog Series"
+    )
+    book_lang = "zh-CN" if lang == "zh-CN" else "en"
+    book_id = f"urn:uuid:{uuid.uuid4()}"
+    add_cjk_space = lang == "zh-CN"
+
+    chapters = []
+    for idx, path in enumerate(files, start=1):
+        with open(path, encoding="utf-8") as f:
+            md = f.read()
+        ch_title, body_html = markdown_to_xhtml(md, add_cjk_space)
+        fname = f"ch{idx:02d}.xhtml"
+        xhtml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE html>\n'
+            f'<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="{book_lang}">\n'
+            f'<head><title>{html.escape(ch_title)}</title>'
+            '<link rel="stylesheet" type="text/css" href="style.css"/></head>\n'
+            f"<body>{body_html}</body></html>\n"
+        )
+        chapters.append((f"ch{idx:02d}", fname, ch_title, xhtml))
+
+    nav_items = "\n".join(
+        f'      <li><a href="{fname}">{html.escape(ch_title)}</a></li>'
+        for _, fname, ch_title, _ in chapters
+    )
+    nav_xhtml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE html>\n'
+        f'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="{book_lang}">\n'
+        f"<head><title>{html.escape(book_title)}</title></head>\n"
+        f'<body><nav epub:type="toc" id="toc"><h1>{html.escape(book_title)}</h1><ol>\n'
+        f"{nav_items}\n"
+        "</ol></nav></body></html>\n"
+    )
+
+    embedded_fonts: list[tuple[str, str, str]] = []
+    mono_css = ""
+    mono_path = find_font(MONO_FONT_CANDIDATES)
+    if mono_path:
+        embedded_fonts.append(("font_mono", "fonts/NotoSansMono-Regular.ttf", mono_path))
+        mono_css = (
+            '@font-face {\n'
+            '  font-family: "RudisMono";\n'
+            '  src: url("fonts/NotoSansMono-Regular.ttf") format("truetype");\n'
+            '  font-weight: normal;\n'
+            '  font-style: normal;\n'
+            '}\n'
+        )
+    cjk_css = ""
+    if lang == "zh-CN":
+        cjk_path = find_font(CJK_FONT_CANDIDATES)
+        if cjk_path:
+            embedded_fonts.append(("font_cjk", "fonts/DroidSansFallbackFull.ttf", cjk_path))
+            cjk_css = (
+                '@font-face {\n'
+                '  font-family: "RudisCJK";\n'
+                '  src: url("fonts/DroidSansFallbackFull.ttf") format("truetype");\n'
+                '  font-weight: normal;\n'
+                '  font-style: normal;\n'
+                '}\n'
+            )
+
+    css_text = (
+        EPUB_CSS_BASE.replace("__MONO_FONT_FACE__", mono_css).replace("__CJK_FONT_FACE__", cjk_css)
+    )
+    font_manifest = "\n".join(
+        f'    <item id="{fid}" href="{href}" media-type="font/ttf"/>'
+        for fid, href, _ in embedded_fonts
+    )
+    manifest_items = "\n".join(
+        f'    <item id="{cid}" href="{fname}" media-type="application/xhtml+xml"/>'
+        for cid, fname, _, _ in chapters
+    )
+    spine_items = "\n".join(f'    <itemref idref="{cid}"/>' for cid, _, _, _ in chapters)
+
+    content_opf = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<package xmlns="http://www.idpf.org/opf" version="3.0" unique-identifier="uid">\n'
+        '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">\n'
+        f'    <dc:identifier id="uid">{book_id}</dc:identifier>\n'
+        f"    <dc:title>{html.escape(book_title)}</dc:title>\n"
+        f"    <dc:language>{book_lang}</dc:language>\n"
+        "    <dc:creator>Warren Zhu</dc:creator>\n"
+        "  </metadata>\n"
+        "  <manifest>\n"
+        '    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>\n'
+        '    <item id="css" href="style.css" media-type="text/css"/>\n'
+        f"{font_manifest}\n"
+        f"{manifest_items}\n"
+        "  </manifest>\n"
+        "  <spine>\n"
+        '    <itemref idref="nav"/>\n'
+        f"{spine_items}\n"
+        "  </spine>\n"
+        "</package>\n"
+    )
+
+    container_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">\n'
+        "  <rootfiles>\n"
+        '    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>\n'
+        "  </rootfiles>\n"
+        "</container>\n"
+    )
+
+    with zipfile.ZipFile(output_path, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        zf.writestr("META-INF/container.xml", container_xml, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/style.css", css_text, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/nav.xhtml", nav_xhtml, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/content.opf", content_opf, compress_type=zipfile.ZIP_DEFLATED)
+        for _, href, fs_path in embedded_fonts:
+            zf.write(fs_path, f"OEBPS/{href}", compress_type=zipfile.ZIP_DEFLATED)
+        for _, fname, _, xhtml in chapters:
+            zf.writestr(f"OEBPS/{fname}", xhtml, compress_type=zipfile.ZIP_DEFLATED)
+
+    print(
+        f"Built {output_path} ({len(chapters)} chapters, {len(embedded_fonts)} embedded font(s), "
+        f"{os.path.getsize(output_path) / (1024 * 1024):.2f} MB)"
+    )
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Build Kindle-friendly EPUB from Rudis blog")
+    ap.add_argument("--lang", choices=["en", "zh-CN"], default="zh-CN")
+    ap.add_argument("-o", "--output", default="")
+    args = ap.parse_args()
+    out = args.output or f"docs/blog/rudis-blog-{args.lang}.epub"
+    build_epub(args.lang, out)
+
+
+if __name__ == "__main__":
+    main()

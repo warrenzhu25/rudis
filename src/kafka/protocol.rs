@@ -115,11 +115,40 @@ const fn make_crc32c_table() -> [u32; 256] {
 static CRC32C_TABLE: [u32; 256] = make_crc32c_table();
 
 pub fn crc32c(data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: CPU feature `sse4.2` was just verified at runtime.
+            return unsafe { crc32c_sse42(data) };
+        }
+    }
+    crc32c_sw(data)
+}
+
+#[inline]
+fn crc32c_sw(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in data {
         crc = CRC32C_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+    let mut crc: u64 = !0u32 as u64;
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        crc = _mm_crc32_u64(crc, word);
+    }
+    let mut crc32 = crc as u32;
+    for &b in remainder {
+        crc32 = _mm_crc32_u8(crc32, b);
+    }
+    !crc32
 }
 
 // ---------------------------------------------------------------------------
@@ -301,6 +330,21 @@ impl KafkaWriter {
         }
     }
 
+    /// Creates a writer with a pre-reserved 4-byte length prefix at `buf[0..4]`
+    /// so `finish_framed()` patches the length in-place with zero extra allocation/memcpy.
+    pub fn new_framed(cap: usize) -> Self {
+        let mut buf = Vec::with_capacity(4 + cap);
+        buf.extend_from_slice(&[0u8; 4]);
+        Self { buf }
+    }
+
+    /// Patches the 4-byte big-endian length prefix in-place and returns the framed buffer.
+    pub fn finish_framed(mut self) -> Vec<u8> {
+        let payload_len = (self.buf.len() - 4) as i32;
+        self.buf[0..4].copy_from_slice(&payload_len.to_be_bytes());
+        self.buf
+    }
+
     pub fn write_i8(&mut self, v: i8) {
         self.buf.push(v as u8);
     }
@@ -454,7 +498,12 @@ pub struct KafkaRecord {
 }
 
 /// Decodes one or more concatenated Kafka RecordBatch v2 blobs into records.
-pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<KafkaRecord>, i16> {
+/// When `backing` is `Some(frame)`, keys and values are zero-copy `Bytes::slice_ref`
+/// slices into `frame` (zero per-record heap allocations!).
+pub fn decode_record_batches_zero_copy(
+    raw: &[u8],
+    backing: Option<&Bytes>,
+) -> Result<Vec<KafkaRecord>, i16> {
     let mut r = KafkaReader::new(raw);
     let mut out = Vec::new();
     while r.remaining() > 0 {
@@ -495,12 +544,12 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<KafkaRecord>, i16> {
         }
 
         let decompressed_buf: Vec<u8>;
-        let records_slice: &[u8] = match compression {
-            0 => &batch_slice[br.pos..],
+        let (records_slice, zero_copy_parent): (&[u8], Option<&Bytes>) = match compression {
+            0 => (&batch_slice[br.pos..], backing),
             3 => {
                 decompressed_buf = lz4_frame_decompress(&batch_slice[br.pos..])
                     .map_err(|_| ERR_CORRUPT_MESSAGE)?;
-                &decompressed_buf
+                (&decompressed_buf, None)
             }
             _ => return Err(ERR_UNSUPPORTED_COMPRESSION_TYPE),
         };
@@ -527,7 +576,10 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<KafkaRecord>, i16> {
                 let kb = rr
                     .read_bytes_exact(key_len as usize)
                     .map_err(|_| ERR_CORRUPT_MESSAGE)?;
-                Some(Bytes::copy_from_slice(kb))
+                Some(match zero_copy_parent {
+                    Some(parent) => parent.slice_ref(kb),
+                    None => Bytes::copy_from_slice(kb),
+                })
             };
 
             let val_len = rr.read_varint().map_err(|_| ERR_CORRUPT_MESSAGE)?;
@@ -537,7 +589,10 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<KafkaRecord>, i16> {
                 let vb = rr
                     .read_bytes_exact(val_len as usize)
                     .map_err(|_| ERR_CORRUPT_MESSAGE)?;
-                Some(Bytes::copy_from_slice(vb))
+                Some(match zero_copy_parent {
+                    Some(parent) => parent.slice_ref(vb),
+                    None => Bytes::copy_from_slice(vb),
+                })
             };
 
             let headers_count = rr.read_varint().map_err(|_| ERR_CORRUPT_MESSAGE)?;
@@ -567,6 +622,11 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<KafkaRecord>, i16> {
         }
     }
     Ok(out)
+}
+
+/// Decodes one or more concatenated Kafka RecordBatch v2 blobs into records.
+pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<KafkaRecord>, i16> {
+    decode_record_batches_zero_copy(raw, None)
 }
 
 /// Encodes a non-empty slice of records into a valid Kafka RecordBatch v2 blob.

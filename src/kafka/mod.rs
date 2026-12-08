@@ -31,7 +31,7 @@ use protocol::{
     ERR_ILLEGAL_GENERATION, ERR_INVALID_PARTITIONS, ERR_INVALID_REQUEST, ERR_NONE,
     ERR_TOPIC_ALREADY_EXISTS, ERR_UNKNOWN_MEMBER_ID, ERR_UNKNOWN_TOPIC_OR_PARTITION,
     ERR_UNSUPPORTED_VERSION, KafkaReader, KafkaRecord, KafkaWriter, RequestHeader, SUPPORTED_APIS,
-    decode_record_batches, encode_record_batch, is_flexible, write_response_header,
+    decode_record_batches_zero_copy, encode_record_batch, is_flexible, write_response_header,
 };
 
 const MAX_KAFKA_FRAME_SIZE: usize = 64 * 1024 * 1024;
@@ -737,9 +737,10 @@ pub async fn handle_kafka_connection(
         SocketAddr::V6(_) => "::1".to_string(),
     };
 
+    let mut len_buf = vec![0u8; 4];
     loop {
-        let len_buf = vec![0u8; 4];
-        let (res, len_buf) = stream.read_exact(len_buf).await;
+        let (res, lb) = stream.read_exact(len_buf).await;
+        len_buf = lb;
         if res.is_err() {
             break;
         }
@@ -753,8 +754,9 @@ pub async fn handle_kafka_connection(
         if res.is_err() {
             break;
         }
+        let frame_bytes = Bytes::from(payload);
 
-        match dispatch_frame(&payload, &router, &advertise_host, kafka_port).await {
+        match dispatch_frame(&frame_bytes, &router, &advertise_host, kafka_port).await {
             Ok(Some(resp)) => {
                 let (wres, _) = stream.write_all(resp).await;
                 if wres.is_err() {
@@ -772,7 +774,7 @@ pub async fn handle_kafka_connection(
 }
 
 async fn dispatch_frame(
-    frame: &[u8],
+    frame: &Bytes,
     router: &Router,
     advertise_host: &str,
     kafka_port: u16,
@@ -788,7 +790,7 @@ async fn dispatch_frame(
             advertise_host,
             kafka_port,
         )?)),
-        API_PRODUCE => handle_produce(&hdr, &mut r, router).await,
+        API_PRODUCE => handle_produce(&hdr, &mut r, frame, router).await,
         API_FETCH => Ok(Some(handle_fetch(&hdr, &mut r, router).await?)),
         API_LIST_OFFSETS => Ok(Some(handle_list_offsets(&hdr, &mut r, router).await?)),
         API_FIND_COORDINATOR => Ok(Some(handle_find_coordinator(
@@ -987,6 +989,7 @@ fn handle_metadata(
 async fn handle_produce(
     hdr: &RequestHeader,
     r: &mut KafkaReader<'_>,
+    frame: &Bytes,
     router: &Router,
 ) -> Result<Option<Vec<u8>>, String> {
     let v = hdr.api_version;
@@ -1028,7 +1031,7 @@ async fn handle_produce(
                 continue;
             };
 
-            match decode_record_batches(raw) {
+            match decode_record_batches_zero_copy(raw, Some(frame)) {
                 Ok(records) => {
                     let key = kafka_stream_key(&topic_name, partition);
                     match router.kafka_produce(key, records).await {
@@ -1064,7 +1067,7 @@ async fn handle_produce(
         return Ok(None);
     }
 
-    let mut w = KafkaWriter::with_capacity(256);
+    let mut w = KafkaWriter::new_framed(256);
     write_response_header(&mut w, API_PRODUCE, v, hdr.correlation_id);
     w.write_array_len(topic_responses.len(), flex);
     for (topic_name, parts) in topic_responses {
@@ -1092,7 +1095,7 @@ async fn handle_produce(
         w.write_i32(0); // throttle_time_ms
     }
     w.write_empty_tagged_fields(flex);
-    Ok(Some(w.into_framed()))
+    Ok(Some(w.finish_framed()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1239,8 +1242,14 @@ async fn handle_fetch(
         }
     }
 
-    // Encode FetchResponse.
-    let mut w = KafkaWriter::with_capacity(256);
+    // Encode FetchResponse directly into a length-prefixed buffer (zero extra copy).
+    let est_size: usize = 128
+        + results
+            .iter()
+            .flat_map(|(_, ps)| ps.iter())
+            .map(|(_, _, _, _, b)| b.len() + 64)
+            .sum::<usize>();
+    let mut w = KafkaWriter::new_framed(est_size);
     write_response_header(&mut w, API_FETCH, v, hdr.correlation_id);
     if v >= 1 {
         w.write_i32(0); // throttle_time_ms
@@ -1279,7 +1288,7 @@ async fn handle_fetch(
         w.write_empty_tagged_fields(flex);
     }
     w.write_empty_tagged_fields(flex);
-    Ok(w.into_framed())
+    Ok(w.finish_framed())
 }
 
 type FetchPartResult = (i32, i16, i64, i64, Vec<u8>);

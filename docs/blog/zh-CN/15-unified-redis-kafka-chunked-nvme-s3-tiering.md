@@ -54,17 +54,17 @@ flowchart LR
 
 以下全部数据均在同一台 32 物理核 Linux VM 上实测（服务端绑 4 核、客户端绑独立核，原始 JSON 见 `docs/benchmarks/results/kafka_pubsub_iggy_s3_results.json`）。
 
-### 3.1 Rudis Kafka（`9092`）vs 官方 Apache Iggy `v0.10.0`（4 核、4 分区、20 万 × 256 B、100 条/批）
+### 3.1 Rudis Kafka（`9092`）vs 官方 Apache Iggy `v0.10.0`（4 核、4 分区、20 万 × 256 B、100 条/批，原生 Rust 客户端同条件）
 
-| 指标 | **Rudis 0.1.0**（Kafka `9092` + 分块 NVMe） | **Apache Iggy `v0.10.0`**（原生 Rust SDK） |
-|---|---:|---:|
-| **Produce 吞吐** | **966,591 msgs/s**（**236.0 MB/s**） | **1,168,772 msgs/s**（**299.2 MB/s**） |
-| **Produce 批次 P50 / P99** | **0.262 ms** / **0.908 ms** | **0.260 ms** / **0.750 ms** |
-| **Fetch / Consume 吞吐** | **772,948 msgs/s**（**188.7 MB/s**） | **949,298 msgs/s**（**243.0 MB/s**） |
-| **进程 RSS（空载 → 活跃）** | **22.0 MB → 29.5 MB**（**ΔRSS = 6.5 MB**） | **137.8 MB → 149.5 MB**（Consume 后 **247.5 MB**） |
-| **总内存对比** | **总 RSS 省 5.1×–8.4×** | 预分配 4 GB 内存池 |
+| 指标 | **Rudis 0.1.0**（Kafka `9092` + 分块 NVMe） | **Apache Iggy `v0.10.0`**（原生 Rust SDK） | 对比 |
+|---|---:|---:|---:|
+| **Produce 吞吐** | **1,330,146 msgs/s**（**324.7 MB/s**） | 1,168,772 msgs/s（299.2 MB/s） | **1.14×（+13.8%）** |
+| **Produce 批次 P50 / P99** | **0.142 ms** / **0.592 ms** | 0.260 ms / 0.750 ms | **P50 −45.4% / P99 −21.1%** |
+| **Fetch / Consume 吞吐** | **1,548,257 msgs/s**（**378.0 MB/s**） | 949,298 msgs/s（243.0 MB/s） | **1.63×（+63.1%）** |
+| **Fetch / Consume P50 / P99** | **0.166 ms** / **0.879 ms** | 0.390 ms / 0.920 ms | **P50 −57.4% / P99 −4.5%** |
+| **进程 RSS（空载 → 活跃）** | **22.0 MB → 29.5 MB**（**ΔRSS = 6.5 MB**） | 137.8 MB → 149.5 MB（Consume 后 **247.5 MB**） | **总 RSS 省 5.1×–8.4×** |
 
-即使由纯 Python Kafka 客户端驱动、每批执行完整 RecordBatch v2 CRC32C 校验，Rudis 依然跑出专用原生 Rust 引擎 Apache Iggy 的 **82.7% Produce 吞吐**（P50 几乎打平：`0.262 ms` vs `0.260 ms`）与 **81.4% Consume 吞吐**，且总内存占用低 **5.1×–8.4×**、原生兼容标准 Kafka 与 Redis 双生态。
+在原生 Rust 客户端（`examples/kafka_bench.rs`）同条件驱动下，配合 **SSE4.2 硬件 CRC32C**、**零拷贝 `Bytes::slice_ref` 记录解码** 与 **原地 `KafkaWriter::finish_framed` 帧长度回填**，Rudis 在 **Produce（+13.8%、P50 −45.4%）与 Fetch（+63.1%、P50 −57.4%）全面反超专用引擎 Apache Iggy `v0.10.0`**，同时总内存占用低 **5.1×–8.4×**、原生兼容标准 Kafka 与 Redis 双生态。
 
 ### 3.2 内存 Pub/Sub 与持久化流：Rudis vs Valkey `9.2` vs Dragonfly `v2.1`（4 核、64 频道/流、128 B）
 
@@ -92,6 +92,7 @@ Rudis Durable `PUBLISH` 在 6 秒内落盘 **387 万条消息**仅增 **20.15 MB
 |---|---:|---:|---:|
 | **批次时间戳缓存**（`kafka/mod.rs`）— Kafka Produce | `661.9K msgs/s`（p99 `3.69 ms`） | **`966.6K msgs/s`**（p99 **`0.91 ms`**） | **+46.0% / p99 −75.4%** |
 | **缓存 `pread` fd + 4 槽冷块 LRU**（`tiering.rs`、`kafka/mod.rs`）— 冷块 Fetch | `604.1K msgs/s`（p50 `5.51 ms`） | **`772.9K msgs/s`**（p50 **`4.55 ms`**） | **+28.0% / p50 −17.4%** |
+| **硬件 SSE4.2 CRC32C + 零拷贝 `Bytes::slice_ref` + 原地帧回填**（`protocol.rs`、`kafka/mod.rs`）— Produce / Fetch | `966.4K` / `956.1K msgs/s` | **`1,330.1K`** / **`1,548.3K msgs/s`** | **Produce +37.6% / Fetch +61.9%** |
 | **跨核并行 fanout**（`squash.rs`）— Durable `PUBLISH` | `435.3K ops/s`（p99 `8.38 ms`） | **`645.0K ops/s`**（p99 **`4.51 ms`**） | **+48.2% / p99 −46.2%** |
 | **4 并发 S3 上传线程池**（`s3.rs`）— NVMe + S3 归档（424 块 / 62.4 MB） | `ΔRSS 26.32 MB`（p99 `2.92 ms`） | **`ΔRSS 8.91 MB`**（p99 **`2.27 ms`**） | **内存 −66.1% / p99 −22.4%** |
 

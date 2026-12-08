@@ -55,17 +55,17 @@ Standard whole-key tiering works poorly for append-only streams: either the enti
 
 All numbers below were measured on the same 32-physical-core Linux VM with server threads pinned to 4 physical cores and clients on disjoint cores (`docs/benchmarks/results/kafka_pubsub_iggy_s3_results.json`).
 
-### 3.1 Rudis Kafka (`9092`) vs. Official Apache Iggy `v0.10.0` (4 Cores, 4 Partitions, 200K × 256 B, 100 msgs/batch)
+### 3.1 Rudis Kafka (`9092`) vs. Official Apache Iggy `v0.10.0` (4 Cores, 4 Partitions, 200K × 256 B, 100 msgs/batch, Native Rust Clients)
 
-| Metric | **Rudis 0.1.0** (Kafka `9092` + Chunked NVMe) | **Apache Iggy `v0.10.0`** (Native Rust SDK) |
-|---|---:|---:|
-| **Produce Throughput** | **966,591 msgs/s** (**236.0 MB/s**) | **1,168,772 msgs/s** (**299.2 MB/s**) |
-| **Produce Batch P50 / P99** | **0.262 ms** / **0.908 ms** | **0.260 ms** / **0.750 ms** |
-| **Fetch / Consume Throughput** | **772,948 msgs/s** (**188.7 MB/s**) | **949,298 msgs/s** (**243.0 MB/s**) |
-| **Server RSS (Idle → Active)** | **22.0 MB → 29.5 MB** (**ΔRSS = 6.5 MB**) | **137.8 MB → 149.5 MB** (**247.5 MB** after consume) |
-| **Memory Efficiency** | **5.1×–8.4× less total RSS** | Pre-allocated 4 GB memory pool |
+| Metric | **Rudis 0.1.0** (Kafka `9092` + Chunked NVMe) | **Apache Iggy `v0.10.0`** (Native Rust SDK) | Advantage |
+|---|---:|---:|---:|
+| **Produce Throughput** | **1,330,146 msgs/s** (**324.7 MB/s**) | 1,168,772 msgs/s (299.2 MB/s) | **1.14× (+13.8%)** |
+| **Produce Batch P50 / P99** | **0.142 ms** / **0.592 ms** | 0.260 ms / 0.750 ms | **−45.4% P50 / −21.1% P99** |
+| **Fetch / Consume Throughput** | **1,548,257 msgs/s** (**378.0 MB/s**) | 949,298 msgs/s (243.0 MB/s) | **1.63× (+63.1%)** |
+| **Fetch / Consume P50 / P99** | **0.166 ms** / **0.879 ms** | 0.390 ms / 0.920 ms | **−57.4% P50 / −4.5% P99** |
+| **Server RSS (Idle → Active)** | **22.0 MB → 29.5 MB** (**ΔRSS = 6.5 MB**) | 137.8 MB → 149.5 MB (**247.5 MB** after consume) | **5.1×–8.4× less RSS** |
 
-Driven by pure-Python Kafka clients with full RecordBatch v2 CRC32C verification on every batch, Rudis reaches **82.7% of dedicated native-Rust Apache Iggy on Produce** (with virtually identical **0.26 ms P50**) and **81.4% on Consume** — while using **5.1×–8.4× less RAM** and speaking standard Kafka + Redis protocols.
+Using a native Rust Kafka client (`examples/kafka_bench.rs`) matching `iggy-bench`, with **SSE4.2 hardware CRC32C**, **zero-copy `Bytes::slice_ref` record decoding**, and **in-place `KafkaWriter::finish_framed`**, Rudis outperforms dedicated Apache Iggy `v0.10.0` on **both Produce (+13.8%, −45.4% P50) and Fetch (+63.1%, −57.4% P50)** while consuming **5.1×–8.4× less RAM** and speaking standard Kafka + Redis protocols.
 
 ### 3.2 In-Memory Pub/Sub & Durable Streams: Rudis vs. Valkey `9.2` vs. Dragonfly `v2.1` (4 Cores, 64 Channels/Streams, 128 B)
 
@@ -93,6 +93,7 @@ Benchmarking immediately caught one real bug (pipelined `PUBLISH` in `src/connec
 |---|---:|---:|---:|
 | **Batch timestamp caching** (`src/kafka/mod.rs`) — Kafka Produce | `661.9K msgs/s` (p99 `3.69 ms`) | **`966.6K msgs/s`** (p99 **`0.91 ms`**) | **+46.0% / −75.4% p99** |
 | **Cached `pread` fd + 4-entry chunk LRU** (`tiering.rs`, `kafka/mod.rs`) — Cold Fetch | `604.1K msgs/s` (p50 `5.51 ms`) | **`772.9K msgs/s`** (p50 **`4.55 ms`**) | **+28.0% / −17.4% p50** |
+| **Hardware SSE4.2 CRC32C + zero-copy `Bytes::slice_ref` + in-place framing** (`protocol.rs`, `kafka/mod.rs`) — Produce / Fetch | `966.4K` / `956.1K msgs/s` | **`1,330.1K`** / **`1,548.3K msgs/s`** | **+37.6% Produce / +61.9% Fetch** |
 | **Parallel cross-shard fanout** (`squash.rs`) — Durable `PUBLISH` | `435.3K ops/s` (p99 `8.38 ms`) | **`645.0K ops/s`** (p99 **`4.51 ms`**) | **+48.2% / −46.2% p99** |
 | **4-worker parallel S3 uploader pool** (`s3.rs`) — NVMe + S3 Archival (424 chunks / 62.4 MB) | `ΔRSS 26.32 MB` (p99 `2.92 ms`) | **`ΔRSS 8.91 MB`** (p99 **`2.27 ms`**) | **−66.1% RAM / −22.4% p99** |
 
