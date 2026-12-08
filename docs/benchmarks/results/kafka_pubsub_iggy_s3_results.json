@@ -1,0 +1,94 @@
+{
+  "meta": {
+    "hardware": "32-physical-core Linux VM",
+    "server_cores": 4,
+    "date": "2026-12-08"
+  },
+  "kafka_vs_apache_iggy_0_10_0": {
+    "workload": "4 partitions/streams, 200,000 x 256 B messages (48.83 MiB raw), 100 msgs/batch",
+    "rudis_kafka_nvme": {
+      "produce_msgs_sec": 966590.8,
+      "produce_mb_sec": 235.98,
+      "produce_p50_ms": 0.262,
+      "produce_p99_ms": 0.908,
+      "fetch_msgs_sec": 772947.6,
+      "fetch_mb_sec": 188.71,
+      "fetch_p50_ms": 4.548,
+      "fetch_p99_ms": 9.272,
+      "rss_before_mb": 22.0,
+      "rss_after_mb": 29.48,
+      "delta_rss_mb": 6.49
+    },
+    "apache_iggy_0_10_0": {
+      "produce_msgs_sec": 1168772.0,
+      "produce_mb_sec": 299.2,
+      "produce_p50_ms": 0.26,
+      "produce_p99_ms": 0.75,
+      "consume_msgs_sec": 949298.0,
+      "consume_mb_sec": 243.02,
+      "consume_p50_ms": 0.39,
+      "consume_p99_ms": 0.92,
+      "rss_before_mb": 137.75,
+      "rss_after_produce_mb": 149.52,
+      "rss_after_consume_mb": 247.47,
+      "delta_rss_mb": 11.77
+    }
+  },
+  "pubsub_and_streams_4_cores": {
+    "workload": "memtier_benchmark -t 4 -c 16 --pipeline=16 -d 128 --test-time=6, 64 channels/keys",
+    "rudis": {
+      "publish_inmem_ops_sec": 1879278.85,
+      "publish_inmem_p50_ms": 0.487,
+      "publish_inmem_p99_ms": 1.151,
+      "publish_durable_nvme_ops_sec": 644978.79,
+      "publish_durable_nvme_p50_ms": 1.343,
+      "publish_durable_nvme_p99_ms": 4.511,
+      "publish_durable_nvme_delta_rss_mb": 20.15,
+      "stream_xadd_ops_sec": 983177.41,
+      "stream_xadd_delta_rss_mb": 2295.89
+    },
+    "valkey_9_2": {
+      "publish_inmem_ops_sec": 1201845.25,
+      "publish_inmem_p50_ms": 0.831,
+      "publish_inmem_p99_ms": 2.127,
+      "stream_xadd_ops_sec": 487961.78,
+      "stream_xadd_delta_rss_mb": 433.68
+    },
+    "dragonfly_v2_1": {
+      "publish_inmem_ops_sec": 1724392.72,
+      "publish_inmem_p50_ms": 0.559,
+      "publish_inmem_p99_ms": 1.335,
+      "stream_xadd_ops_sec": 943443.21,
+      "stream_xadd_delta_rss_mb": 830.05
+    }
+  },
+  "s3_chunk_archival": {
+    "nvme_only": {
+      "produce_msgs_sec": 966590.8,
+      "produce_p50_ms": 0.262,
+      "produce_p99_ms": 0.908,
+      "delta_rss_mb": 6.49
+    },
+    "nvme_plus_s3_4_workers": {
+      "produce_msgs_sec": 439457.6,
+      "produce_p50_ms": 0.66,
+      "produce_p99_ms": 2.267,
+      "delta_rss_mb": 8.91,
+      "s3_chunks_uploaded": 424,
+      "s3_uploaded_mb": 62.43
+    }
+  },
+  "nvme_tiered_vs_dragonfly_v2_1": {
+    "workload": "4 cores, 1024 MB maxmemory, 350,000 x 4 KB keys (1.43 GB)",
+    "rudis": {
+      "set_ops_sec": 352335,
+      "get_ops_sec": 354298,
+      "mix_ops_sec": 413549
+    },
+    "dragonfly_v2_1": {
+      "set_ops_sec": 216510,
+      "get_ops_sec": 158331,
+      "mix_ops_sec": 146227
+    }
+  }
+}

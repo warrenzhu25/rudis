@@ -57,8 +57,9 @@ table on the request path, and no `fork()` for snapshots.
 - **Unified Kafka gateway + Chunked NVMe/S3 Tiering.** Native Kafka wire-protocol gateway
   (`--kafka-port 9092`, RecordBatch v2 + CRC32C + LZ4, Consumer Groups, zero-spin `BlockHub`
   long-poll, live Redis Stream & Durable Pub/Sub interop) with immutable chunked `O_DIRECT` NVMe
-  tiering (**661.9K msgs/s Produce**, **640.1K msgs/s Fetch**, **−85.7% RAM** on 48.83 MB payload)
-  and zero-dependency AWS SigV4 S3 backup/archival (`--s3-snapshot-uri`).
+  tiering (**966.6K msgs/s Produce** / **772.9K msgs/s Fetch** on 4 cores — **82.7%** of native
+  Apache Iggy `v0.10.0` at **5.1×–8.4× less RSS**; **1.63×–2.83×** vs. Dragonfly `v2.1` on NVMe
+  tiered KV) and zero-dependency AWS SigV4 S3 backup/archival (`--s3-snapshot-uri`).
 - **One-command DX & K8s Operator.** Built-in `rudis doctor` / `rudis support-bundle`, one-command
   `docker compose -f docker-compose.dev.yml up` (Rudis + Kafka + MinIO S3 + Prometheus + Grafana),
   Homebrew formula (`deploy/homebrew/rudis.rb`), and a minimalist single-CRD Kubernetes Operator

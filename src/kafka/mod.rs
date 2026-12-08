@@ -37,6 +37,55 @@ use protocol::{
 const MAX_KAFKA_FRAME_SIZE: usize = 64 * 1024 * 1024;
 static NEXT_KAFKA_WAITER_ID: AtomicU64 = AtomicU64::new(1 << 60);
 
+type DecodedChunkEntries = Vec<(StreamId, Vec<(Bytes, Bytes)>)>;
+
+thread_local! {
+    /// Per-shard 4-entry LRU cache of decoded cold NVMe stream chunks.
+    /// Eliminates redundant NVMe pread + decode when sequential Kafka `Fetch`
+    /// calls walk across offsets inside the same 256 KB sealed chunk.
+    static CHUNK_READ_CACHE: RefCell<Vec<(crate::table::TieredPointer, Rc<DecodedChunkEntries>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn load_chunk_cached(
+    tm: Option<&Rc<crate::tiering::ShardTierManager>>,
+    port: u16,
+    chunk: &SealedStreamChunk,
+) -> Option<Rc<DecodedChunkEntries>> {
+    let cached = CHUNK_READ_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(p, _)| *p == chunk.ptr) {
+            let entry = cache.remove(pos);
+            let val = entry.1.clone();
+            cache.push(entry);
+            Some(val)
+        } else {
+            None
+        }
+    });
+    if cached.is_some() {
+        return cached;
+    }
+
+    let chunk_bytes = tm
+        .and_then(|t| t.read_ptr_sync(chunk.ptr).ok().map(|(_, p)| p))
+        .or_else(|| {
+            chunk
+                .s3_key
+                .as_deref()
+                .and_then(|k| crate::s3::get_chunk_from_s3(port, k).ok().flatten())
+        })?;
+    let decoded = Rc::new(decode_stream_chunk(&chunk_bytes).ok()?);
+    CHUNK_READ_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push((chunk.ptr, decoded.clone()));
+    });
+    Some(decoded)
+}
+
 // ---------------------------------------------------------------------------
 // Per-port topic metadata registry
 // ---------------------------------------------------------------------------
@@ -87,7 +136,11 @@ pub fn durable_pubsub_stream_key(base_port: u16, channel: &[u8]) -> Option<Bytes
     let guard = DURABLE_PUBSUB_PREFIX.get()?.read();
     let prefix = guard.get(&base_port)?;
     if ch_str.starts_with(prefix.as_str()) {
-        Some(kafka_stream_key(&format!("pubsub_{}", ch_str), 0))
+        let mut buf = Vec::with_capacity(17 + ch_str.len());
+        buf.extend_from_slice(b"__kafka:pubsub_");
+        buf.extend_from_slice(ch_str.as_bytes());
+        buf.extend_from_slice(b":0");
+        Some(Bytes::from(buf))
     } else {
         None
     }
@@ -327,6 +380,8 @@ pub fn produce_on_shard(
         .unwrap_or(base_offset);
 
     let mut added_bytes = 0usize;
+    let default_ts_bytes = Bytes::from(append_ts.to_string());
+    let mut cached_ts: (i64, Bytes) = (append_ts, default_ts_bytes);
     for (i, rec) in records.into_iter().enumerate() {
         let offset = (base_offset + i as i64) as u64;
         let id = if stream.last_id.ms == 0 {
@@ -345,6 +400,13 @@ pub fn produce_on_shard(
         } else {
             append_ts
         };
+        let ts_bytes = if ts == cached_ts.0 {
+            cached_ts.1.clone()
+        } else {
+            let b = Bytes::from(ts.to_string());
+            cached_ts = (ts, b.clone());
+            b
+        };
         let mut fields = Vec::with_capacity(3);
         if let Some(k) = rec.key {
             added_bytes += 3 + k.len();
@@ -354,7 +416,6 @@ pub fn produce_on_shard(
             added_bytes += 5 + v.len();
             fields.push((Bytes::from_static(b"value"), v));
         }
-        let ts_bytes = Bytes::from(ts.to_string());
         added_bytes += 2 + ts_bytes.len();
         fields.push((Bytes::from_static(b"ts"), ts_bytes));
 
@@ -553,19 +614,8 @@ pub fn fetch_on_shard(
             .sealed_chunks
             .partition_point(|c| c.first_offset + c.count as u64 <= fetch_offset);
         for chunk in &stream.sealed_chunks[start_chunk..] {
-            let chunk_bytes = tm
-                .as_ref()
-                .and_then(|t| t.read_ptr_sync(chunk.ptr).ok().map(|(_, p)| p))
-                .or_else(|| {
-                    chunk
-                        .s3_key
-                        .as_deref()
-                        .and_then(|k| crate::s3::get_chunk_from_s3(db.port, k).ok().flatten())
-                });
-            if let Some(payload) = chunk_bytes
-                && let Ok(entries) = decode_stream_chunk(&payload)
-            {
-                for (i, (id, fields)) in entries.into_iter().enumerate() {
+            if let Some(entries) = load_chunk_cached(tm.as_ref(), db.port, chunk) {
+                for (i, (id, fields)) in entries.iter().enumerate() {
                     let offset = if id.ms == 0 {
                         id.seq.saturating_sub(1)
                     } else {
@@ -574,7 +624,7 @@ pub fn fetch_on_shard(
                     if offset < fetch_offset {
                         continue;
                     }
-                    let rec = entry_fields_to_record(offset as i64, id, &fields);
+                    let rec = entry_fields_to_record(offset as i64, *id, fields);
                     let rec_size = 32
                         + rec.key.as_ref().map(|k| k.len()).unwrap_or(0)
                         + rec.value.as_ref().map(|v| v.len()).unwrap_or(0);

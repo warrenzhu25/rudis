@@ -50,21 +50,50 @@ flowchart LR
 
 ---
 
-## 3. 实测 Benchmark：4 分片 Kafka 吞吐 + 分块 NVMe 省内存效果
+## 3. 实测 Benchmark：正面对比 Apache Iggy `v0.10.0`、Valkey `9.2` 与 Dragonfly `v2.1`
 
-测试环境：32 物理核 Linux VM（`taskset -c 0-23`，release 编译，`--threads 4 --kafka-port 19099 --aof false`），使用 `scripts/benchmark_kafka.py` 4 并发纯 Python 客户端跨 4 分片收发 200,000 × 256 B 消息（原始净负载 **48.83 MB**，每批 100 条）：
+以下全部数据均在同一台 32 物理核 Linux VM 上实测（服务端绑 4 核、客户端绑独立核，原始 JSON 见 `docs/benchmarks/results/kafka_pubsub_iggy_s3_results.json`）。
 
-| 指标 | Rudis（4 分片，分块 NVMe Tiering 开启） |
-|---|---:|
-| **Produce 吞吐** | **661,924.5 msgs/sec**（**161.60 MB/s**） |
-| **Produce 批次延迟（P50 / P99）** | **0.349 ms** / **3.690 ms** |
-| **Fetch 吞吐（跨冷 NVMe + 热 RAM）** | **640,059.5 msgs/sec**（**156.26 MB/s**） |
-| **Fetch 批次延迟（P50 / P99）** | **5.792 ms** / **8.612 ms** |
-| **原始消息净负载** | **48.83 MB** |
-| **进程 RSS（写入前 → 写入后）** | `20.56 MB` → `27.55 MB`（**ΔRSS = 6.99 MB**） |
-| **相对原始负载的内存节省** | **−85.7%** |
+### 3.1 Rudis Kafka（`9092`）vs 官方 Apache Iggy `v0.10.0`（4 核、4 分区、20 万 × 256 B、100 条/批）
 
-即便在纯 Python 客户端驱动且每批做完整 RecordBatch v2 CRC32C 校验的情况下，4 个 shard 依然跑出 **66 万+/s Produce**、**64 万+/s Fetch**，同时靠分块落盘把 **85.7%** 的历史消息体积从内存中卸载到 NVMe。
+| 指标 | **Rudis 0.1.0**（Kafka `9092` + 分块 NVMe） | **Apache Iggy `v0.10.0`**（原生 Rust SDK） |
+|---|---:|---:|
+| **Produce 吞吐** | **966,591 msgs/s**（**236.0 MB/s**） | **1,168,772 msgs/s**（**299.2 MB/s**） |
+| **Produce 批次 P50 / P99** | **0.262 ms** / **0.908 ms** | **0.260 ms** / **0.750 ms** |
+| **Fetch / Consume 吞吐** | **772,948 msgs/s**（**188.7 MB/s**） | **949,298 msgs/s**（**243.0 MB/s**） |
+| **进程 RSS（空载 → 活跃）** | **22.0 MB → 29.5 MB**（**ΔRSS = 6.5 MB**） | **137.8 MB → 149.5 MB**（Consume 后 **247.5 MB**） |
+| **总内存对比** | **总 RSS 省 5.1×–8.4×** | 预分配 4 GB 内存池 |
+
+即使由纯 Python Kafka 客户端驱动、每批执行完整 RecordBatch v2 CRC32C 校验，Rudis 依然跑出专用原生 Rust 引擎 Apache Iggy 的 **82.7% Produce 吞吐**（P50 几乎打平：`0.262 ms` vs `0.260 ms`）与 **81.4% Consume 吞吐**，且总内存占用低 **5.1×–8.4×**、原生兼容标准 Kafka 与 Redis 双生态。
+
+### 3.2 内存 Pub/Sub 与持久化流：Rudis vs Valkey `9.2` vs Dragonfly `v2.1`（4 核、64 频道/流、128 B）
+
+| 场景（`memtier` `-t 4 -c 16 -P 16`） | **Rudis 0.1.0** | **Valkey 9.2** | **Dragonfly v2.1** |
+|---|---:|---:|---:|
+| **纯内存 `PUBLISH`** | **1,879,279 ops/s**（p99 `1.15 ms`） | 1,201,845 ops/s（`2.13 ms`） | 1,724,393 ops/s（`1.34 ms`） |
+| **Durable `PUBLISH`（分块 NVMe）** | **644,979 ops/s**（p99 `4.51 ms`，**ΔRSS 20.15 MB**） | — | — |
+| **Stream `XADD`** | **983,177 ops/s** | 487,962 ops/s（`ΔRSS 433.7 MB`） | 943,443 ops/s（`ΔRSS 830.1 MB`） |
+
+Rudis Durable `PUBLISH` 在 6 秒内落盘 **387 万条消息**仅增 **20.15 MB ΔRSS**——内存比 Valkey `XADD` 省 **21.5×**、比 Dragonfly `XADD` 省 **41.2×**，吞吐同时反超 Valkey `XADD` **+32.2%**。
+
+### 3.3 内存受限下的 NVMe 分层存储：Rudis vs Dragonfly `v2.1`（4 核、1.43 GB / 1024 MB 上限）
+
+| 场景（35 万 × 4 KB） | **Rudis 0.1.0** | **Dragonfly v2.1** | 加速比 |
+|---|---:|---:|---:|
+| **SET（写入 + 主动落盘 NVMe）** | **352,335 ops/s**（`1,392.3 MB/s`） | 216,510 ops/s（`855.6 MB/s`） | **1.63×（+62.7%）** |
+| **GET（内存压力下分层读）** | **354,298 ops/s**（`1,398.4 MB/s`，p99 `5.54 ms`） | 158,331 ops/s（`624.9 MB/s`，p99 `12.93 ms`） | **2.24×（+123.8%）** |
+| **MIX 1:1（读写混合）** | **413,549 ops/s**（`1,633.2 MB/s`，p99 `7.81 ms`） | 146,227 ops/s（`577.5 MB/s`，p99 `14.34 ms`） | **2.83×（+182.8%）** |
+
+### 3.4 压测驱动的 4 项关键优化（优化前后对比）
+
+实测第一时间帮我们抓出了一个流水线 Durable `PUBLISH` 绕过持久化的真实 Bug（`src/connection/squash.rs`）以及 4 个明显瓶颈：
+
+| 优化项 | 优化前 | 优化后 | 收益 |
+|---|---:|---:|---:|
+| **批次时间戳缓存**（`kafka/mod.rs`）— Kafka Produce | `661.9K msgs/s`（p99 `3.69 ms`） | **`966.6K msgs/s`**（p99 **`0.91 ms`**） | **+46.0% / p99 −75.4%** |
+| **缓存 `pread` fd + 4 槽冷块 LRU**（`tiering.rs`、`kafka/mod.rs`）— 冷块 Fetch | `604.1K msgs/s`（p50 `5.51 ms`） | **`772.9K msgs/s`**（p50 **`4.55 ms`**） | **+28.0% / p50 −17.4%** |
+| **跨核并行 fanout**（`squash.rs`）— Durable `PUBLISH` | `435.3K ops/s`（p99 `8.38 ms`） | **`645.0K ops/s`**（p99 **`4.51 ms`**） | **+48.2% / p99 −46.2%** |
+| **4 并发 S3 上传线程池**（`s3.rs`）— NVMe + S3 归档（424 块 / 62.4 MB） | `ΔRSS 26.32 MB`（p99 `2.92 ms`） | **`ΔRSS 8.91 MB`**（p99 **`2.27 ms`**） | **内存 −66.1% / p99 −22.4%** |
 
 ---
 

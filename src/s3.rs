@@ -106,27 +106,38 @@ pub fn set_s3_config(base_port: u16, cfg: Option<S3Config>) {
         return;
     };
 
-    let (tx, rx) = flume::bounded::<S3BackgroundOp>(512);
-    let worker_cfg = config.clone();
-    let _ = std::thread::Builder::new()
-        .name(format!("rudis-s3-{}", base_port))
-        .spawn(move || {
-            let client = S3Client::new(worker_cfg);
-            while let Ok(op) = rx.recv() {
-                match op {
-                    S3BackgroundOp::Put(key, data) => {
-                        if let Err(e) = client.put_object(&key, &data) {
-                            crate::log_warning!("S3 background upload failed for '{}': {}", key, e);
+    let (tx, rx) = flume::bounded::<S3BackgroundOp>(2048);
+    for worker_idx in 0..4 {
+        let worker_cfg = config.clone();
+        let worker_rx = rx.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("rudis-s3-{}-{}", base_port, worker_idx))
+            .spawn(move || {
+                let client = S3Client::new(worker_cfg);
+                while let Ok(op) = worker_rx.recv() {
+                    match op {
+                        S3BackgroundOp::Put(key, data) => {
+                            if let Err(e) = client.put_object(&key, &data) {
+                                crate::log_warning!(
+                                    "S3 background upload failed for '{}': {}",
+                                    key,
+                                    e
+                                );
+                            }
                         }
-                    }
-                    S3BackgroundOp::Delete(key) => {
-                        if let Err(e) = client.delete_object(&key) {
-                            crate::log_warning!("S3 background delete failed for '{}': {}", key, e);
+                        S3BackgroundOp::Delete(key) => {
+                            if let Err(e) = client.delete_object(&key) {
+                                crate::log_warning!(
+                                    "S3 background delete failed for '{}': {}",
+                                    key,
+                                    e
+                                );
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+    }
 
     guard.insert(
         base_port,

@@ -708,6 +708,8 @@ pub struct ShardTierManager {
     pub is_direct_io: bool,
     pub free_pages: RefCell<Vec<u64>>,
     pub free_extents: RefCell<Vec<(u64, u64)>>,
+    /// Cached read-only fd for `read_ptr_sync` (avoids per-read `open`/`close` syscalls).
+    pub sync_read_file: std::fs::File,
 }
 
 /// Takes the tier file for this process and empties it. Nothing outlives
@@ -762,6 +764,7 @@ impl ShardTierManager {
             (open_std(false)?, false)
         };
         claim_tier_file(&std_file, &path)?;
+        let sync_read_file = std::fs::File::open(&path)?;
         let file = monoio::fs::File::from_std(std_file)?;
         let stats = get_tier_stats(port);
         Ok(Self {
@@ -777,6 +780,7 @@ impl ShardTierManager {
             is_direct_io: is_direct,
             free_pages: RefCell::new(Vec::new()),
             free_extents: RefCell::new(Vec::new()),
+            sync_read_file,
         })
     }
 
@@ -1087,13 +1091,16 @@ impl ShardTierManager {
     }
 
     pub fn read_ptr_sync(&self, ptr: TieredPointer) -> io::Result<(Bytes, Vec<u8>)> {
+        use std::os::unix::fs::FileExt;
         if let Ok(sb) = self.small_bins.try_borrow()
             && let Some(data) = sb.bytes_in_memory(ptr)
         {
             return decode_tiered_record(&data, ptr.value_type);
         }
 
-        read_tiered_record_sync(&self.path, ptr)
+        let mut buf = vec![0u8; ptr.length as usize];
+        self.sync_read_file.read_exact_at(&mut buf, ptr.offset)?;
+        decode_tiered_record(&buf, ptr.value_type)
     }
 }
 

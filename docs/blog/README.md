@@ -85,8 +85,10 @@ and real commits from the repository.
     (−7.0% vs. Dragonfly v2.1), `PackedSet`, `PackedZSet` (−28.5%) / single-copy `ZIndex`,
     cross-shard `BlockHub` & `SORT`, plus full ΔPSS comparison vs. Valkey 9.2 & Dragonfly v2.1.
 15. **[Part 15: Unified Redis + Kafka on One `io_uring` Engine — Chunked NVMe/S3 Tiering & K8s Operator](15-unified-redis-kafka-chunked-nvme-s3-tiering.md)**
-    Native Kafka wire-protocol gateway (`--kafka-port 9092`, RecordBatch v2 + CRC32C, Consumer
-    Groups, zero-spin `BlockHub` long-poll, live Redis Stream interop), Apache Iggy-style immutable
-    chunked NVMe tiering (**661.9K msgs/s Produce**, **640.1K msgs/s Fetch**, **−85.7% RAM** on
-    48.83 MB raw payload), zero-dependency AWS SigV4 S3 backup/archival, `rudis doctor` /
-    `support-bundle` / Docker dev stack, and a minimalist Rudis K8s Operator.
+    Native Kafka wire-protocol gateway (`--kafka-port 9092`, RecordBatch v2 + CRC32C + LZ4, Consumer
+    Groups, zero-spin `BlockHub` long-poll, live Redis Stream & Durable Pub/Sub interop), Apache
+    Iggy-style immutable chunked NVMe tiering (**966.6K msgs/s Produce**, **772.9K msgs/s Fetch** —
+    **82.7%** of official Apache Iggy `v0.10.0` at **5.1×–8.4× less RSS**; **1.63×–2.83×** vs.
+    Dragonfly `v2.1` on NVMe tiered KV; Durable `PUBLISH` **645.0K ops/s** at **20.2 MB ΔRSS**),
+    zero-dependency AWS SigV4 S3 backup/archival, `rudis doctor` / `support-bundle` / Docker dev
+    stack, and a minimalist Rudis K8s Operator.

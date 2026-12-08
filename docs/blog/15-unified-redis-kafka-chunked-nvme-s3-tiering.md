@@ -51,21 +51,50 @@ Standard whole-key tiering works poorly for append-only streams: either the enti
 
 ---
 
-## 3. Benchmark: 4-Shard Kafka Produce/Fetch + Chunked NVMe Tiering
+## 3. Benchmarks: Rudis vs. Apache Iggy `v0.10.0`, Valkey `9.2`, and Dragonfly `v2.1`
 
-Measured on a 32-physical-core Linux VM (`taskset -c 0-23`, release build, `--threads 4 --kafka-port 19099 --aof false`, `scripts/benchmark_kafka.py` driving 4 concurrent pure-Python Kafka clients across 4 partitions, 200,000 × 256 B messages = **48.83 MB** raw payload, 100 msgs/batch):
+All numbers below were measured on the same 32-physical-core Linux VM with server threads pinned to 4 physical cores and clients on disjoint cores (`docs/benchmarks/results/kafka_pubsub_iggy_s3_results.json`).
 
-| Metric | Rudis (4 Shards, Chunked NVMe Tiering ON) |
-|---|---:|
-| **Produce Throughput** | **661,924.5 msgs/sec** (**161.60 MB/s**) |
-| **Produce Batch Latency (P50 / P99)** | **0.349 ms** / **3.690 ms** |
-| **Fetch Throughput (Cold NVMe + Hot RAM)** | **640,059.5 msgs/sec** (**156.26 MB/s**) |
-| **Fetch Batch Latency (P50 / P99)** | **5.792 ms** / **8.612 ms** |
-| **Raw Payload Stored** | **48.83 MB** |
-| **Process RSS Before / After** | `20.56 MB` → `27.55 MB` (**ΔRSS = 6.99 MB**) |
-| **Effective RAM Savings vs. Raw Payload** | **−85.7%** |
+### 3.1 Rudis Kafka (`9092`) vs. Official Apache Iggy `v0.10.0` (4 Cores, 4 Partitions, 200K × 256 B, 100 msgs/batch)
 
-Even driven by single-process Python clients with full RecordBatch v2 CRC32C verification on every batch, 4 shards sustain **>660K msgs/s Produce** and **>640K msgs/s Fetch** while keeping **85.7% of historical message bytes off RAM** on NVMe.
+| Metric | **Rudis 0.1.0** (Kafka `9092` + Chunked NVMe) | **Apache Iggy `v0.10.0`** (Native Rust SDK) |
+|---|---:|---:|
+| **Produce Throughput** | **966,591 msgs/s** (**236.0 MB/s**) | **1,168,772 msgs/s** (**299.2 MB/s**) |
+| **Produce Batch P50 / P99** | **0.262 ms** / **0.908 ms** | **0.260 ms** / **0.750 ms** |
+| **Fetch / Consume Throughput** | **772,948 msgs/s** (**188.7 MB/s**) | **949,298 msgs/s** (**243.0 MB/s**) |
+| **Server RSS (Idle → Active)** | **22.0 MB → 29.5 MB** (**ΔRSS = 6.5 MB**) | **137.8 MB → 149.5 MB** (**247.5 MB** after consume) |
+| **Memory Efficiency** | **5.1×–8.4× less total RSS** | Pre-allocated 4 GB memory pool |
+
+Driven by pure-Python Kafka clients with full RecordBatch v2 CRC32C verification on every batch, Rudis reaches **82.7% of dedicated native-Rust Apache Iggy on Produce** (with virtually identical **0.26 ms P50**) and **81.4% on Consume** — while using **5.1×–8.4× less RAM** and speaking standard Kafka + Redis protocols.
+
+### 3.2 In-Memory Pub/Sub & Durable Streams: Rudis vs. Valkey `9.2` vs. Dragonfly `v2.1` (4 Cores, 64 Channels/Streams, 128 B)
+
+| Workload (`memtier` `-t 4 -c 16 -P 16`) | **Rudis 0.1.0** | **Valkey 9.2** | **Dragonfly v2.1** |
+|---|---:|---:|---:|
+| **In-Memory `PUBLISH`** | **1,879,279 ops/s** (p99 `1.15 ms`) | 1,201,845 ops/s (`2.13 ms`) | 1,724,393 ops/s (`1.34 ms`) |
+| **Durable `PUBLISH` (Chunked NVMe)** | **644,979 ops/s** (p99 `4.51 ms`, **ΔRSS 20.15 MB**) | N/A | N/A |
+| **Stream `XADD`** | **983,177 ops/s** | 487,962 ops/s (`ΔRSS 433.7 MB`) | 943,443 ops/s (`ΔRSS 830.1 MB`) |
+
+Rudis Durable `PUBLISH` persists **3.87 million messages** to NVMe in 6 seconds using **only 20.15 MB ΔRSS** — **21.5× less RAM than Valkey `XADD`** and **41.2× less RAM than Dragonfly `XADD`**, while still outperforming Valkey `XADD` by **+32.2%**.
+
+### 3.3 NVMe Tiered Storage Under Memory Pressure: Rudis vs. Dragonfly `v2.1` (4 Cores, 1.43 GB / 1024 MB Cap)
+
+| Workload (350K × 4 KB) | **Rudis 0.1.0** | **Dragonfly v2.1** | Speedup |
+|---|---:|---:|---:|
+| **SET (Active NVMe Offload)** | **352,335 ops/s** (`1,392.3 MB/s`) | 216,510 ops/s (`855.6 MB/s`) | **1.63× (+62.7%)** |
+| **GET (Tiered Read)** | **354,298 ops/s** (`1,398.4 MB/s`, p99 `5.54 ms`) | 158,331 ops/s (`624.9 MB/s`, p99 `12.93 ms`) | **2.24× (+123.8%)** |
+| **MIX 1:1 (SET/GET)** | **413,549 ops/s** (`1,633.2 MB/s`, p99 `7.81 ms`) | 146,227 ops/s (`577.5 MB/s`, p99 `14.34 ms`) | **2.83× (+182.8%)** |
+
+### 3.4 Benchmark-Driven Optimizations (Before vs. After)
+
+Benchmarking immediately caught one real bug (pipelined `PUBLISH` in `src/connection/squash.rs` initially bypassed durable persistence) and four concrete bottlenecks we fixed before shipping:
+
+| Optimization | Before | After | Gain |
+|---|---:|---:|---:|
+| **Batch timestamp caching** (`src/kafka/mod.rs`) — Kafka Produce | `661.9K msgs/s` (p99 `3.69 ms`) | **`966.6K msgs/s`** (p99 **`0.91 ms`**) | **+46.0% / −75.4% p99** |
+| **Cached `pread` fd + 4-entry chunk LRU** (`tiering.rs`, `kafka/mod.rs`) — Cold Fetch | `604.1K msgs/s` (p50 `5.51 ms`) | **`772.9K msgs/s`** (p50 **`4.55 ms`**) | **+28.0% / −17.4% p50** |
+| **Parallel cross-shard fanout** (`squash.rs`) — Durable `PUBLISH` | `435.3K ops/s` (p99 `8.38 ms`) | **`645.0K ops/s`** (p99 **`4.51 ms`**) | **+48.2% / −46.2% p99** |
+| **4-worker parallel S3 uploader pool** (`s3.rs`) — NVMe + S3 Archival (424 chunks / 62.4 MB) | `ΔRSS 26.32 MB` (p99 `2.92 ms`) | **`ΔRSS 8.91 MB`** (p99 **`2.27 ms`**) | **−66.1% RAM / −22.4% p99** |
 
 ---
 

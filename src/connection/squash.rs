@@ -345,6 +345,10 @@ pub(crate) async fn execute_commands_squashed_inner(
     // MGETs and multi-key DEL/EXISTS are folded into the per-shard batches: (pipeline idx, first slot, keys).
     let mut folded_mgets: Vec<(usize, usize, usize)> = Vec::new();
     let mut folded_int_sums: Vec<(usize, usize, usize)> = Vec::new();
+    let mut durable_pub_batches: std::collections::HashMap<
+        Bytes,
+        Vec<crate::kafka::protocol::KafkaRecord>,
+    > = std::collections::HashMap::new();
     let mut inflight_msets: Vec<(
         usize,
         crate::router::MsetInFlight,
@@ -1106,6 +1110,18 @@ pub(crate) async fn execute_commands_squashed_inner(
             }
         } else if let Command::Publish { channel, message } = cmd {
             stat_run.note("PUBLISH");
+            if let Some(stream_key) =
+                crate::kafka::durable_pubsub_stream_key(router.base_port(), &channel)
+            {
+                durable_pub_batches.entry(stream_key).or_default().push(
+                    crate::kafka::protocol::KafkaRecord {
+                        offset: 0,
+                        timestamp_ms: 0,
+                        key: Some(channel.clone()),
+                        value: Some(message.clone()),
+                    },
+                );
+            }
             propagate_publish(b"PUBLISH", &channel, &message);
             let local_count = router.pubsub.borrow().publish(&channel, &message);
             let mut has_remote = false;
@@ -1574,6 +1590,39 @@ pub(crate) async fn execute_commands_squashed_inner(
                     before_gen,
                 );
             }
+        }
+    }
+
+    if !durable_pub_batches.is_empty() {
+        let mut remote_rxs = Vec::new();
+        let mut local_batches = Vec::new();
+        for (stream_key, records) in durable_pub_batches {
+            let target = router.target_shard(&stream_key);
+            if target == router.shard_id {
+                local_batches.push((stream_key, records));
+            } else {
+                let (tx, rx) = flume::bounded(1);
+                let msg = crate::shard::ShardMessage::KafkaProduce {
+                    key: stream_key,
+                    records,
+                    responder: tx,
+                };
+                if router.senders[target].send(msg).is_ok() {
+                    remote_rxs.push(rx);
+                }
+            }
+        }
+        for (stream_key, records) in local_batches {
+            let _ = crate::kafka::produce_and_seal_async(
+                &router.local_db,
+                &stream_key,
+                records,
+                router.base_port(),
+            )
+            .await;
+        }
+        for rx in remote_rxs {
+            let _ = rx.recv_async().await;
         }
     }
 
