@@ -8,7 +8,7 @@ read end-to-end if you just want to understand **how Rudis actually works**, **h
 Valkey and Dragonfly**, **what the real benchmark numbers look like**, and **what bugs and
 bottlenecks we hit along the way**.
 
-This 13-part series tells the full engineering story in plain English, grounded in measured numbers
+This 14-part series tells the full engineering story in plain English, grounded in measured numbers
 and real commits from the repository.
 
 ---
@@ -78,3 +78,9 @@ and real commits from the repository.
     zero-config gray-failure safeguards (slow-replica protect-master, per-core CPU steal core
     avoidance, slow-disk AOF `fsync`/IO PSI degradation), and real bugs caught via Valkey/Dragonfly
     commit mining and CI.
+14. **[Part 14: Collection Data Structures, Bit-Packed Strings, and Memory Packing](14-collection-data-structures-and-memory-packing.md)**
+    Multi-alphabet `CompactStr` bit-packing (inline up to 30 B hex, 64 B ASCII 117.9 B/k tying
+    Valkey 9.2, 64 B hex 102.5 B/k beating Valkey by 14.2 B/k), `RawSegment::grow_arena` jemalloc
+    size-class snapping, `SmallHash`/`PackedHash` (zero-alloc `HGETALL`, `HEXPIRE`), `PackedList`
+    (−7.0% vs. Dragonfly v2.1), `PackedSet`, `PackedZSet` (−28.5%) / single-copy `ZIndex`,
+    cross-shard `BlockHub` & `SORT`, plus full ΔPSS comparison vs. Valkey 9.2 & Dragonfly v2.1.
