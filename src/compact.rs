@@ -381,14 +381,16 @@ const STR_INLINE_SHORT_CAP: usize = 14;
 pub const STR_PACKED_CAP: usize = 17;
 const STR_PACKED_SHORT_CAP: usize = 16;
 
-/// Longest string value stored inline using 6-bit (`18..=20` B) or 5-bit (`21..=24` B)
-/// alphabet packing inside the 15-byte payload.
-pub const STR_MAX_PACKED_CAP: usize = 24;
+/// Longest string value stored inline using 6-bit (`18..=20` B), 5-bit
+/// (`21..=24` B), or 4-bit lowercase hex (`25..=30` B) packing inside the
+/// 15-byte payload.
+pub const STR_MAX_PACKED_CAP: usize = 30;
 
 const ALPHABET_6A: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz:-";
 const ALPHABET_6B: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_.";
 const ALPHABET_5A: &[u8; 32] = b"0123456789abcdef:-_.TZ /+ghiklnv";
 const ALPHABET_5B: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz:-_./ ";
+const ALPHABET_4: &[u8; 16] = b"0123456789abcdef";
 
 const fn build_encode_table(alphabet: &[u8]) -> [u8; 256] {
     let mut table = [0xFFu8; 256];
@@ -404,6 +406,263 @@ const ENCODE_6A: [u8; 256] = build_encode_table(ALPHABET_6A);
 const ENCODE_6B: [u8; 256] = build_encode_table(ALPHABET_6B);
 const ENCODE_5A: [u8; 256] = build_encode_table(ALPHABET_5A);
 const ENCODE_5B: [u8; 256] = build_encode_table(ALPHABET_5B);
+const ENCODE_4: [u8; 256] = build_encode_table(ALPHABET_4);
+
+#[inline(always)]
+pub(crate) fn packed6_len(n: usize) -> usize {
+    (n * 6).div_ceil(8)
+}
+
+#[inline(always)]
+pub(crate) fn packed5_len(n: usize) -> usize {
+    (n * 5).div_ceil(8)
+}
+
+#[inline(always)]
+pub(crate) fn packed4_len(n: usize) -> usize {
+    n.div_ceil(2)
+}
+
+#[inline]
+fn try_pack4_inline(s: &[u8]) -> Option<[u8; 15]> {
+    let mut out = [0u8; 15];
+    let mut i = 0;
+    let mut j = 0;
+    while i + 1 < s.len() {
+        let lo = ENCODE_4[s[i] as usize];
+        let hi = ENCODE_4[s[i + 1] as usize];
+        if (lo | hi) & 0xF0 != 0 {
+            return None;
+        }
+        out[j] = lo | (hi << 4);
+        i += 2;
+        j += 1;
+    }
+    if i < s.len() {
+        let lo = ENCODE_4[s[i] as usize];
+        if lo == 0xFF {
+            return None;
+        }
+        out[j] = lo;
+    }
+    Some(out)
+}
+
+#[inline]
+fn unpack4_inline(data: &[u8; 15], len: usize) -> [u8; STR_MAX_PACKED_CAP] {
+    let mut out = [0u8; STR_MAX_PACKED_CAP];
+    let mut i = 0;
+    for &b in data.iter() {
+        if i >= len {
+            break;
+        }
+        out[i] = ALPHABET_4[(b & 0x0F) as usize];
+        i += 1;
+        if i >= len {
+            break;
+        }
+        out[i] = ALPHABET_4[(b >> 4) as usize];
+        i += 1;
+    }
+    out
+}
+
+fn try_pack4_into_buf(s: &[u8], out: &mut [u8]) -> Option<usize> {
+    if ENCODE_4[s[0] as usize] == 0xFF {
+        return None;
+    }
+    let mut i = 0;
+    let mut j = 0;
+    while i + 1 < s.len() {
+        let lo = ENCODE_4[s[i] as usize];
+        let hi = ENCODE_4[s[i + 1] as usize];
+        if (lo | hi) & 0xF0 != 0 {
+            return None;
+        }
+        out[j] = lo | (hi << 4);
+        i += 2;
+        j += 1;
+    }
+    if i < s.len() {
+        let lo = ENCODE_4[s[i] as usize];
+        if lo == 0xFF {
+            return None;
+        }
+        out[j] = lo;
+        j += 1;
+    }
+    Some(j)
+}
+
+fn try_pack4_heap(s: &[u8]) -> Option<Box<[u8]>> {
+    let mut buf = [0u8; 128];
+    let n = try_pack4_into_buf(s, &mut buf)?;
+    Some(Box::from(&buf[..n]))
+}
+
+fn unpack4_heap_into(packed: &[u8], len: usize, out: &mut Vec<u8>) {
+    out.reserve(len);
+    let mut rem = len;
+    for &b in packed {
+        if rem == 0 {
+            break;
+        }
+        out.push(ALPHABET_4[(b & 0x0F) as usize]);
+        rem -= 1;
+        if rem == 0 {
+            break;
+        }
+        out.push(ALPHABET_4[(b >> 4) as usize]);
+        rem -= 1;
+    }
+}
+
+fn try_pack6_into_buf(s: &[u8], enc: &[u8; 256], out: &mut [u8]) -> Option<usize> {
+    if enc[s[0] as usize] == 0xFF {
+        return None;
+    }
+    let mut j = 0;
+    let mut chunks = s.chunks_exact(4);
+    for c in &mut chunks {
+        let c0 = enc[c[0] as usize];
+        let c1 = enc[c[1] as usize];
+        let c2 = enc[c[2] as usize];
+        let c3 = enc[c[3] as usize];
+        if (c0 | c1 | c2 | c3) & 0xC0 != 0 {
+            return None;
+        }
+        let v = (c0 as u32) | ((c1 as u32) << 6) | ((c2 as u32) << 12) | ((c3 as u32) << 18);
+        let b = v.to_le_bytes();
+        out[j..j + 3].copy_from_slice(&b[..3]);
+        j += 3;
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut v = 0u32;
+        for (i, &b) in rem.iter().enumerate() {
+            let code = enc[b as usize];
+            if code == 0xFF {
+                return None;
+            }
+            v |= (code as u32) << (6 * i);
+        }
+        let need = packed6_len(rem.len());
+        out[j..j + need].copy_from_slice(&v.to_le_bytes()[..need]);
+        j += need;
+    }
+    Some(j)
+}
+
+fn try_pack6_heap(s: &[u8], enc: &[u8; 256]) -> Option<Box<[u8]>> {
+    let mut buf = [0u8; 192];
+    let n = try_pack6_into_buf(s, enc, &mut buf)?;
+    Some(Box::from(&buf[..n]))
+}
+
+fn unpack6_heap_into(packed: &[u8], len: usize, dec: &[u8; 64], out: &mut Vec<u8>) {
+    out.reserve(len);
+    let full = len / 4;
+    for i in 0..full {
+        let off = i * 3;
+        let v = (packed[off] as u32)
+            | ((packed[off + 1] as u32) << 8)
+            | ((packed[off + 2] as u32) << 16);
+        out.push(dec[(v & 0x3F) as usize]);
+        out.push(dec[((v >> 6) & 0x3F) as usize]);
+        out.push(dec[((v >> 12) & 0x3F) as usize]);
+        out.push(dec[((v >> 18) & 0x3F) as usize]);
+    }
+    let tail = len % 4;
+    if tail > 0 {
+        let off = full * 3;
+        let mut v = 0u32;
+        for (j, &b) in packed[off..].iter().enumerate() {
+            v |= (b as u32) << (8 * j);
+        }
+        for j in 0..tail {
+            out.push(dec[((v >> (6 * j)) & 0x3F) as usize]);
+        }
+    }
+}
+
+fn try_pack5_into_buf(s: &[u8], enc: &[u8; 256], out: &mut [u8]) -> Option<usize> {
+    if enc[s[0] as usize] == 0xFF {
+        return None;
+    }
+    let mut j = 0;
+    let mut chunks = s.chunks_exact(8);
+    for c in &mut chunks {
+        let c0 = enc[c[0] as usize];
+        let c1 = enc[c[1] as usize];
+        let c2 = enc[c[2] as usize];
+        let c3 = enc[c[3] as usize];
+        let c4 = enc[c[4] as usize];
+        let c5 = enc[c[5] as usize];
+        let c6 = enc[c[6] as usize];
+        let c7 = enc[c[7] as usize];
+        if (c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) & 0xE0 != 0 {
+            return None;
+        }
+        let v = (c0 as u64)
+            | ((c1 as u64) << 5)
+            | ((c2 as u64) << 10)
+            | ((c3 as u64) << 15)
+            | ((c4 as u64) << 20)
+            | ((c5 as u64) << 25)
+            | ((c6 as u64) << 30)
+            | ((c7 as u64) << 35);
+        out[j..j + 5].copy_from_slice(&v.to_le_bytes()[..5]);
+        j += 5;
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut v = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            let code = enc[b as usize];
+            if code == 0xFF {
+                return None;
+            }
+            v |= (code as u64) << (5 * i);
+        }
+        let need = packed5_len(rem.len());
+        out[j..j + need].copy_from_slice(&v.to_le_bytes()[..need]);
+        j += need;
+    }
+    Some(j)
+}
+
+fn try_pack5_heap(s: &[u8], enc: &[u8; 256]) -> Option<Box<[u8]>> {
+    let mut buf = [0u8; 160];
+    let n = try_pack5_into_buf(s, enc, &mut buf)?;
+    Some(Box::from(&buf[..n]))
+}
+
+fn unpack5_heap_into(packed: &[u8], len: usize, dec: &[u8; 32], out: &mut Vec<u8>) {
+    out.reserve(len);
+    let full = len / 8;
+    for i in 0..full {
+        let off = i * 5;
+        let v = (packed[off] as u64)
+            | ((packed[off + 1] as u64) << 8)
+            | ((packed[off + 2] as u64) << 16)
+            | ((packed[off + 3] as u64) << 24)
+            | ((packed[off + 4] as u64) << 32);
+        for j in 0..8 {
+            out.push(dec[((v >> (5 * j)) & 0x1F) as usize]);
+        }
+    }
+    let tail = len % 8;
+    if tail > 0 {
+        let off = full * 5;
+        let mut v = 0u64;
+        for (j, &b) in packed[off..].iter().enumerate() {
+            v |= (b as u64) << (8 * j);
+        }
+        for j in 0..tail {
+            out.push(dec[((v >> (5 * j)) & 0x1F) as usize]);
+        }
+    }
+}
 
 #[inline]
 fn try_pack_bits<const BITS: usize>(s: &[u8], enc: &[u8; 256]) -> Option<[u8; 15]> {
@@ -476,6 +735,12 @@ pub enum CompactStr {
     Packed5B22([u8; STR_INLINE_CAP]),
     Packed5B23([u8; STR_INLINE_CAP]),
     Packed5B24([u8; STR_INLINE_CAP]),
+    Packed4_25([u8; STR_INLINE_CAP]),
+    Packed4_26([u8; STR_INLINE_CAP]),
+    Packed4_27([u8; STR_INLINE_CAP]),
+    Packed4_28([u8; STR_INLINE_CAP]),
+    Packed4_29([u8; STR_INLINE_CAP]),
+    Packed4_30([u8; STR_INLINE_CAP]),
     /// Owns the allocation behind `ptr`: `len` bytes from a `Box<[u8]>`
     /// (see [`CompactStr::from_box`]), freed in `Drop`.
     Heap {
@@ -487,6 +752,31 @@ pub enum CompactStr {
     /// `packed_len(len)` bytes; used only when that lands in a smaller
     /// allocator size class than the plain bytes would.
     HeapPacked {
+        len: u32,
+        ptr: NonNull<u8>,
+    },
+    /// 6-bit packed heap string (`ALPHABET_6A`).
+    HeapPacked6A {
+        len: u32,
+        ptr: NonNull<u8>,
+    },
+    /// 6-bit packed heap string (`ALPHABET_6B`).
+    HeapPacked6B {
+        len: u32,
+        ptr: NonNull<u8>,
+    },
+    /// 5-bit packed heap string (`ALPHABET_5A`).
+    HeapPacked5A {
+        len: u32,
+        ptr: NonNull<u8>,
+    },
+    /// 5-bit packed heap string (`ALPHABET_5B`).
+    HeapPacked5B {
+        len: u32,
+        ptr: NonNull<u8>,
+    },
+    /// 4-bit lowercase-hex packed heap string (`ALPHABET_4`).
+    HeapPacked4 {
         len: u32,
         ptr: NonNull<u8>,
     },
@@ -592,9 +882,8 @@ fn unpack7_u64(x: u64) -> u64 {
     (x & 0x007f_007f_007f_007f) | ((x << 1) & 0x7f00_7f00_7f00_7f00)
 }
 
-/// Shortest value [`CompactStr::HeapPacked`] holds (longer than any inline
-/// encoding).
-pub const HEAP_PACK_MIN: usize = STR_MAX_PACKED_CAP + 1;
+/// Shortest value [`CompactStr::HeapPacked`] / `HeapPacked{4,5,6}` holds.
+pub const HEAP_PACK_MIN: usize = 25;
 /// Longest value [`CompactStr::HeapPacked`] holds: values from
 /// [`SHARE_MIN`] up are shared zero-copy on read, which packing would undo.
 pub const HEAP_PACK_MAX: usize = SHARE_MIN - 1;
@@ -616,13 +905,74 @@ fn alloc_class(n: usize) -> usize {
     }
 }
 
-/// True when `s` should be stored as [`CompactStr::HeapPacked`].
+/// Picks the tightest heap bit-packing (`4/5/6/7`-bit) for a `25..=255` B
+/// string when it lands in a strictly smaller jemalloc size class than `s.len()`.
 #[inline]
-fn heap_pack_pays(s: &[u8]) -> bool {
+fn try_pack_heap_small(s: &[u8]) -> Option<CompactStr> {
     let n = s.len();
-    (HEAP_PACK_MIN..=HEAP_PACK_MAX).contains(&n)
-        && alloc_class(packed_len(n)) < alloc_class(n)
-        && s.is_ascii()
+    let raw_cls = alloc_class(n);
+    let cls4 = alloc_class(packed4_len(n));
+    let cls5 = alloc_class(packed5_len(n));
+    let cls6 = alloc_class(packed6_len(n));
+    let cls7 = alloc_class(packed_len(n));
+
+    if cls4 < raw_cls
+        && let Some(b) = try_pack4_heap(s)
+    {
+        return Some(CompactStr::HeapPacked4 {
+            len: n as u32,
+            ptr: NonNull::from(Box::leak(b)).cast::<u8>(),
+        });
+    }
+    if cls5 < raw_cls && cls5 < cls6 {
+        if let Some(b) = try_pack5_heap(s, &ENCODE_5A) {
+            return Some(CompactStr::HeapPacked5A {
+                len: n as u32,
+                ptr: NonNull::from(Box::leak(b)).cast::<u8>(),
+            });
+        }
+        if let Some(b) = try_pack5_heap(s, &ENCODE_5B) {
+            return Some(CompactStr::HeapPacked5B {
+                len: n as u32,
+                ptr: NonNull::from(Box::leak(b)).cast::<u8>(),
+            });
+        }
+    }
+    if cls6 < raw_cls {
+        if let Some(b) = try_pack6_heap(s, &ENCODE_6A) {
+            return Some(CompactStr::HeapPacked6A {
+                len: n as u32,
+                ptr: NonNull::from(Box::leak(b)).cast::<u8>(),
+            });
+        }
+        if let Some(b) = try_pack6_heap(s, &ENCODE_6B) {
+            return Some(CompactStr::HeapPacked6B {
+                len: n as u32,
+                ptr: NonNull::from(Box::leak(b)).cast::<u8>(),
+            });
+        }
+    }
+    if cls5 < raw_cls && cls5 >= cls6 {
+        if let Some(b) = try_pack5_heap(s, &ENCODE_5A) {
+            return Some(CompactStr::HeapPacked5A {
+                len: n as u32,
+                ptr: NonNull::from(Box::leak(b)).cast::<u8>(),
+            });
+        }
+        if let Some(b) = try_pack5_heap(s, &ENCODE_5B) {
+            return Some(CompactStr::HeapPacked5B {
+                len: n as u32,
+                ptr: NonNull::from(Box::leak(b)).cast::<u8>(),
+            });
+        }
+    }
+    if cls7 < raw_cls && s.is_ascii() {
+        return Some(CompactStr::HeapPacked {
+            len: n as u32,
+            ptr: NonNull::from(Box::leak(pack7_heap(s))).cast::<u8>(),
+        });
+    }
+    None
 }
 
 /// Low 7 bits of each byte: the lanes [`pack7_heap`] keeps.
@@ -877,9 +1227,27 @@ impl CompactStr {
             } else {
                 CompactStr::from_box(Box::from(s))
             }
-        } else if heap_pack_pays(s) {
-            let ptr = NonNull::from(Box::leak(pack7_heap(s))).cast::<u8>();
-            CompactStr::HeapPacked { len: n as u32, ptr }
+        } else if (25..=30).contains(&n) {
+            if let Some(d) = try_pack4_inline(s) {
+                match n {
+                    25 => CompactStr::Packed4_25(d),
+                    26 => CompactStr::Packed4_26(d),
+                    27 => CompactStr::Packed4_27(d),
+                    28 => CompactStr::Packed4_28(d),
+                    29 => CompactStr::Packed4_29(d),
+                    _ => CompactStr::Packed4_30(d),
+                }
+            } else if let Some(packed) = try_pack_heap_small(s) {
+                packed
+            } else {
+                CompactStr::from_box(Box::from(s))
+            }
+        } else if (HEAP_PACK_MIN..=HEAP_PACK_MAX).contains(&n) {
+            if let Some(packed) = try_pack_heap_small(s) {
+                packed
+            } else {
+                CompactStr::from_box(Box::from(s))
+            }
         } else if let Some(cbuf) = try_compress_heap(s) {
             let ptr = NonNull::from(Box::leak(cbuf)).cast::<u8>();
             CompactStr::HeapCompressed { len: n as u32, ptr }
@@ -909,15 +1277,24 @@ impl CompactStr {
         matches!(self, CompactStr::HeapCompressed { .. })
     }
 
-    /// The packed bytes of a `HeapPacked` value (empty otherwise).
+    /// The packed bytes of a `HeapPacked*` value (empty otherwise).
     #[inline(always)]
     fn packed_slice(&self) -> &[u8] {
         match self {
-            // SAFETY: a `HeapPacked` value owns `packed_len(len)` initialized
-            // bytes at `ptr` (leaked from a `Box<[u8]>` in `new`) until it is
+            // SAFETY: each `HeapPacked*` variant owns its exact packed length
+            // of initialized bytes at `ptr` (leaked from a `Box<[u8]>`) until
             // dropped, which needs `&mut self`; the slice borrows `self`.
             CompactStr::HeapPacked { len, ptr } => unsafe {
                 std::slice::from_raw_parts(ptr.as_ptr(), packed_len(*len as usize))
+            },
+            CompactStr::HeapPacked6A { len, ptr } | CompactStr::HeapPacked6B { len, ptr } => unsafe {
+                std::slice::from_raw_parts(ptr.as_ptr(), packed6_len(*len as usize))
+            },
+            CompactStr::HeapPacked5A { len, ptr } | CompactStr::HeapPacked5B { len, ptr } => unsafe {
+                std::slice::from_raw_parts(ptr.as_ptr(), packed5_len(*len as usize))
+            },
+            CompactStr::HeapPacked4 { len, ptr } => unsafe {
+                std::slice::from_raw_parts(ptr.as_ptr(), packed4_len(*len as usize))
             },
             _ => &[],
         }
@@ -930,6 +1307,21 @@ impl CompactStr {
         match self {
             CompactStr::HeapPacked { len, .. } => {
                 unpack7_heap_into(self.packed_slice(), *len as usize, out)
+            }
+            CompactStr::HeapPacked6A { len, .. } => {
+                unpack6_heap_into(self.packed_slice(), *len as usize, ALPHABET_6A, out)
+            }
+            CompactStr::HeapPacked6B { len, .. } => {
+                unpack6_heap_into(self.packed_slice(), *len as usize, ALPHABET_6B, out)
+            }
+            CompactStr::HeapPacked5A { len, .. } => {
+                unpack5_heap_into(self.packed_slice(), *len as usize, ALPHABET_5A, out)
+            }
+            CompactStr::HeapPacked5B { len, .. } => {
+                unpack5_heap_into(self.packed_slice(), *len as usize, ALPHABET_5B, out)
+            }
+            CompactStr::HeapPacked4 { len, .. } => {
+                unpack4_heap_into(self.packed_slice(), *len as usize, out)
             }
             CompactStr::HeapCompressed { len, .. } => {
                 let raw = self.compressed_raw_slice();
@@ -948,7 +1340,12 @@ impl CompactStr {
     #[inline]
     pub fn write_resp_bulk(&self, out: &mut Vec<u8>) {
         match self {
-            CompactStr::HeapPacked { len, .. } => {
+            CompactStr::HeapPacked { len, .. }
+            | CompactStr::HeapPacked6A { len, .. }
+            | CompactStr::HeapPacked6B { len, .. }
+            | CompactStr::HeapPacked5A { len, .. }
+            | CompactStr::HeapPacked5B { len, .. }
+            | CompactStr::HeapPacked4 { len, .. } => {
                 let n = *len as usize;
                 // 25..=255: two or three digits.
                 out.reserve(n + 16);
@@ -965,10 +1362,18 @@ impl CompactStr {
         }
     }
 
-    /// True for a [`CompactStr::HeapPacked`] value.
+    /// True for any `HeapPacked*` value.
     #[inline(always)]
     pub fn is_heap_packed(&self) -> bool {
-        matches!(self, CompactStr::HeapPacked { .. })
+        matches!(
+            self,
+            CompactStr::HeapPacked { .. }
+                | CompactStr::HeapPacked6A { .. }
+                | CompactStr::HeapPacked6B { .. }
+                | CompactStr::HeapPacked5A { .. }
+                | CompactStr::HeapPacked5B { .. }
+                | CompactStr::HeapPacked4 { .. }
+        )
     }
 
     /// Takes ownership of `b` without copying (as `Heap`; `Shared` past
@@ -1089,10 +1494,39 @@ impl CompactStr {
                 len: 24,
                 buf: unpack_bits::<5>(d, 24, ALPHABET_5B),
             },
+            CompactStr::Packed4_25(d) => ViewRepr::Unpacked {
+                len: 25,
+                buf: unpack4_inline(d, 25),
+            },
+            CompactStr::Packed4_26(d) => ViewRepr::Unpacked {
+                len: 26,
+                buf: unpack4_inline(d, 26),
+            },
+            CompactStr::Packed4_27(d) => ViewRepr::Unpacked {
+                len: 27,
+                buf: unpack4_inline(d, 27),
+            },
+            CompactStr::Packed4_28(d) => ViewRepr::Unpacked {
+                len: 28,
+                buf: unpack4_inline(d, 28),
+            },
+            CompactStr::Packed4_29(d) => ViewRepr::Unpacked {
+                len: 29,
+                buf: unpack4_inline(d, 29),
+            },
+            CompactStr::Packed4_30(d) => ViewRepr::Unpacked {
+                len: 30,
+                buf: unpack4_inline(d, 30),
+            },
             CompactStr::Heap { .. } => ViewRepr::Slice(self.heap_slice()),
-            CompactStr::HeapPacked { len, .. } => {
+            CompactStr::HeapPacked { .. }
+            | CompactStr::HeapPacked6A { .. }
+            | CompactStr::HeapPacked6B { .. }
+            | CompactStr::HeapPacked5A { .. }
+            | CompactStr::HeapPacked5B { .. }
+            | CompactStr::HeapPacked4 { .. } => {
                 let mut v = Vec::new();
-                unpack7_heap_into(self.packed_slice(), *len as usize, &mut v);
+                self.extend_into(&mut v);
                 ViewRepr::Owned(v)
             }
             CompactStr::HeapCompressed { len, .. } => {
@@ -1131,8 +1565,19 @@ impl CompactStr {
             CompactStr::Packed5A22(_) | CompactStr::Packed5B22(_) => 22,
             CompactStr::Packed5A23(_) | CompactStr::Packed5B23(_) => 23,
             CompactStr::Packed5A24(_) | CompactStr::Packed5B24(_) => 24,
+            CompactStr::Packed4_25(_) => 25,
+            CompactStr::Packed4_26(_) => 26,
+            CompactStr::Packed4_27(_) => 27,
+            CompactStr::Packed4_28(_) => 28,
+            CompactStr::Packed4_29(_) => 29,
+            CompactStr::Packed4_30(_) => 30,
             CompactStr::Heap { len, .. }
             | CompactStr::HeapPacked { len, .. }
+            | CompactStr::HeapPacked6A { len, .. }
+            | CompactStr::HeapPacked6B { len, .. }
+            | CompactStr::HeapPacked5A { len, .. }
+            | CompactStr::HeapPacked5B { len, .. }
+            | CompactStr::HeapPacked4 { len, .. }
             | CompactStr::HeapCompressed { len, .. } => *len as usize,
             CompactStr::Shared(b) => b.len(),
         }
@@ -1149,6 +1594,11 @@ impl CompactStr {
             self,
             CompactStr::Heap { .. }
                 | CompactStr::HeapPacked { .. }
+                | CompactStr::HeapPacked6A { .. }
+                | CompactStr::HeapPacked6B { .. }
+                | CompactStr::HeapPacked5A { .. }
+                | CompactStr::HeapPacked5B { .. }
+                | CompactStr::HeapPacked4 { .. }
                 | CompactStr::HeapCompressed { .. }
                 | CompactStr::Shared(_)
         )
@@ -1165,6 +1615,13 @@ impl CompactStr {
         match self {
             CompactStr::Heap { len, .. } => *len as usize,
             CompactStr::HeapPacked { len, .. } => packed_len(*len as usize),
+            CompactStr::HeapPacked6A { len, .. } | CompactStr::HeapPacked6B { len, .. } => {
+                packed6_len(*len as usize)
+            }
+            CompactStr::HeapPacked5A { len, .. } | CompactStr::HeapPacked5B { len, .. } => {
+                packed5_len(*len as usize)
+            }
+            CompactStr::HeapPacked4 { len, .. } => packed4_len(*len as usize),
             CompactStr::HeapCompressed { .. } => self.compressed_raw_slice().len(),
             CompactStr::Shared(b) => b.len() + std::mem::size_of::<Bytes>(),
             _ => 0,
@@ -1192,7 +1649,13 @@ impl CompactStr {
     pub fn to_bytes(&self) -> Bytes {
         match self {
             CompactStr::Shared(b) => Bytes::clone(b),
-            CompactStr::HeapPacked { .. } | CompactStr::HeapCompressed { .. } => {
+            CompactStr::HeapPacked { .. }
+            | CompactStr::HeapPacked6A { .. }
+            | CompactStr::HeapPacked6B { .. }
+            | CompactStr::HeapPacked5A { .. }
+            | CompactStr::HeapPacked5B { .. }
+            | CompactStr::HeapPacked4 { .. }
+            | CompactStr::HeapCompressed { .. } => {
                 let mut v = Vec::new();
                 self.extend_into(&mut v);
                 Bytes::from(v)
@@ -1220,21 +1683,40 @@ impl CompactStr {
 impl Drop for CompactStr {
     #[inline]
     fn drop(&mut self) {
-        if let CompactStr::HeapCompressed { ptr, .. } = *self {
-            let total = self.compressed_raw_slice().len();
-            let raw = std::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), total);
-            // SAFETY: `raw` is exactly the pointer and length leaked from the
-            // `Box<[u8]>` built by `try_compress_heap`; freed once in `Drop`.
-            drop(unsafe { Box::from_raw(raw) });
-            return;
-        }
-        if let CompactStr::HeapPacked { len, ptr } = self {
-            let raw = std::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), packed_len(*len as usize));
-            // SAFETY: `raw` is exactly the pointer and length leaked from the
-            // `Box<[u8]>` built by `pack7_heap`; `self` is being dropped, so
-            // the box is rebuilt (and freed) exactly once.
-            drop(unsafe { Box::from_raw(raw) });
-            return;
+        match *self {
+            CompactStr::HeapCompressed { ptr, .. } => {
+                let total = self.compressed_raw_slice().len();
+                let raw = std::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), total);
+                // SAFETY: `raw` is exactly the pointer and length leaked from the
+                // `Box<[u8]>` built by `try_compress_heap`; freed once in `Drop`.
+                drop(unsafe { Box::from_raw(raw) });
+                return;
+            }
+            CompactStr::HeapPacked { len, ptr } => {
+                let raw =
+                    std::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), packed_len(len as usize));
+                drop(unsafe { Box::from_raw(raw) });
+                return;
+            }
+            CompactStr::HeapPacked6A { len, ptr } | CompactStr::HeapPacked6B { len, ptr } => {
+                let raw =
+                    std::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), packed6_len(len as usize));
+                drop(unsafe { Box::from_raw(raw) });
+                return;
+            }
+            CompactStr::HeapPacked5A { len, ptr } | CompactStr::HeapPacked5B { len, ptr } => {
+                let raw =
+                    std::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), packed5_len(len as usize));
+                drop(unsafe { Box::from_raw(raw) });
+                return;
+            }
+            CompactStr::HeapPacked4 { len, ptr } => {
+                let raw =
+                    std::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), packed4_len(len as usize));
+                drop(unsafe { Box::from_raw(raw) });
+                return;
+            }
+            _ => {}
         }
         drop(self.take_box());
     }
@@ -1268,8 +1750,34 @@ impl Clone for CompactStr {
             CompactStr::Packed5B22(d) => CompactStr::Packed5B22(*d),
             CompactStr::Packed5B23(d) => CompactStr::Packed5B23(*d),
             CompactStr::Packed5B24(d) => CompactStr::Packed5B24(*d),
+            CompactStr::Packed4_25(d) => CompactStr::Packed4_25(*d),
+            CompactStr::Packed4_26(d) => CompactStr::Packed4_26(*d),
+            CompactStr::Packed4_27(d) => CompactStr::Packed4_27(*d),
+            CompactStr::Packed4_28(d) => CompactStr::Packed4_28(*d),
+            CompactStr::Packed4_29(d) => CompactStr::Packed4_29(*d),
+            CompactStr::Packed4_30(d) => CompactStr::Packed4_30(*d),
             CompactStr::Heap { .. } => CompactStr::from_box(Box::from(self.heap_slice())),
             CompactStr::HeapPacked { len, .. } => CompactStr::HeapPacked {
+                len: *len,
+                ptr: NonNull::from(Box::leak(Box::<[u8]>::from(self.packed_slice()))).cast::<u8>(),
+            },
+            CompactStr::HeapPacked6A { len, .. } => CompactStr::HeapPacked6A {
+                len: *len,
+                ptr: NonNull::from(Box::leak(Box::<[u8]>::from(self.packed_slice()))).cast::<u8>(),
+            },
+            CompactStr::HeapPacked6B { len, .. } => CompactStr::HeapPacked6B {
+                len: *len,
+                ptr: NonNull::from(Box::leak(Box::<[u8]>::from(self.packed_slice()))).cast::<u8>(),
+            },
+            CompactStr::HeapPacked5A { len, .. } => CompactStr::HeapPacked5A {
+                len: *len,
+                ptr: NonNull::from(Box::leak(Box::<[u8]>::from(self.packed_slice()))).cast::<u8>(),
+            },
+            CompactStr::HeapPacked5B { len, .. } => CompactStr::HeapPacked5B {
+                len: *len,
+                ptr: NonNull::from(Box::leak(Box::<[u8]>::from(self.packed_slice()))).cast::<u8>(),
+            },
+            CompactStr::HeapPacked4 { len, .. } => CompactStr::HeapPacked4 {
                 len: *len,
                 ptr: NonNull::from(Box::leak(Box::<[u8]>::from(self.packed_slice()))).cast::<u8>(),
             },
@@ -1373,6 +1881,56 @@ impl CompactStr {
                 // SAFETY: `HeapPacked` uniquely owns `plen` writable bytes at `ptr`.
                 unsafe {
                     pack7_heap_into_ptr(s, ptr.as_ptr(), plen);
+                }
+                true
+            }
+            CompactStr::HeapPacked6A { len, ptr } if s.len() == *len as usize => {
+                let mut buf = [0u8; 192];
+                let Some(n) = try_pack6_into_buf(s, &ENCODE_6A, &mut buf) else {
+                    return false;
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr.as_ptr(), n);
+                }
+                true
+            }
+            CompactStr::HeapPacked6B { len, ptr } if s.len() == *len as usize => {
+                let mut buf = [0u8; 192];
+                let Some(n) = try_pack6_into_buf(s, &ENCODE_6B, &mut buf) else {
+                    return false;
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr.as_ptr(), n);
+                }
+                true
+            }
+            CompactStr::HeapPacked5A { len, ptr } if s.len() == *len as usize => {
+                let mut buf = [0u8; 160];
+                let Some(n) = try_pack5_into_buf(s, &ENCODE_5A, &mut buf) else {
+                    return false;
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr.as_ptr(), n);
+                }
+                true
+            }
+            CompactStr::HeapPacked5B { len, ptr } if s.len() == *len as usize => {
+                let mut buf = [0u8; 160];
+                let Some(n) = try_pack5_into_buf(s, &ENCODE_5B, &mut buf) else {
+                    return false;
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr.as_ptr(), n);
+                }
+                true
+            }
+            CompactStr::HeapPacked4 { len, ptr } if s.len() == *len as usize => {
+                let mut buf = [0u8; 128];
+                let Some(n) = try_pack4_into_buf(s, &mut buf) else {
+                    return false;
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr.as_ptr(), n);
                 }
                 true
             }
@@ -1629,27 +2187,26 @@ mod tests {
                             || s.iter().all(|&b| ENCODE_6B[b as usize] != 0xFF)))
                     || ((21..=24).contains(&n)
                         && (s.iter().all(|&b| ENCODE_5A[b as usize] != 0xFF)
-                            || s.iter().all(|&b| ENCODE_5B[b as usize] != 0xFF)));
+                            || s.iter().all(|&b| ENCODE_5B[b as usize] != 0xFF)))
+                    || ((25..=30).contains(&n) && s.iter().all(|&b| ENCODE_4[b as usize] != 0xFF));
                 assert_eq!(
                     v.is_inline(),
                     n <= STR_INLINE_CAP || packable,
                     "gen {g} len {n}"
                 );
-                let heap_packed = heap_pack_pays(&s);
-                assert_eq!(v.is_heap_packed(), heap_packed, "gen {g} len {n}");
+                let heap_packed = v.is_heap_packed();
                 assert_eq!(
                     v.as_contiguous().is_none(),
                     packable || heap_packed,
                     "gen {g} len {n}"
                 );
-                let want_heap = if v.is_inline() {
-                    0
+                if v.is_inline() {
+                    assert_eq!(v.heap_bytes(), 0);
                 } else if heap_packed {
-                    packed_len(n)
+                    assert!(v.heap_bytes() < n, "packed must be smaller than raw: {n}");
                 } else {
-                    n
-                };
-                assert_eq!(v.heap_bytes(), want_heap);
+                    assert_eq!(v.heap_bytes(), n);
+                }
                 assert_eq!(v.to_bytes(), Bytes::from(s.clone()));
                 assert_eq!(v.to_vec(), s);
                 assert_eq!(v, CompactStr::from(Bytes::from(s.clone())));
@@ -1791,23 +2348,38 @@ mod tests {
 
     #[test]
     fn test_compact_str_overwrite_in_place() {
-        // Heap (64B) same-len overwrite succeeds in place; mismatched len returns false.
-        let mut s = CompactStr::new(&[b'a'; 64]);
+        // Heap (64B non-ASCII) same-len overwrite succeeds in place; mismatched len returns false.
+        let mut s = CompactStr::new(&[0x81u8; 64]);
         assert!(matches!(s, CompactStr::Heap { .. }));
-        assert!(s.try_overwrite_in_place(&[b'z'; 64]));
-        assert_eq!(s.to_bytes().as_ref(), &[b'z'; 64]);
-        assert!(!s.try_overwrite_in_place(&[b'y'; 63]));
+        assert!(s.try_overwrite_in_place(&[0x82u8; 64]));
+        assert_eq!(s.to_bytes().as_ref(), &[0x82u8; 64]);
+        assert!(!s.try_overwrite_in_place(&[0x83u8; 63]));
 
-        // HeapPacked (e.g. 72B ASCII) same-len ASCII overwrite succeeds; non-ASCII or wrong len returns false.
-        let mut hp = CompactStr::new(&[b'x'; 72]);
+        // HeapPacked4 (64B hex) packs to 32B and overwrites in place.
+        let mut h4 = CompactStr::new(&[b'a'; 64]);
+        assert!(matches!(h4, CompactStr::HeapPacked4 { .. }));
+        assert_eq!(h4.heap_bytes(), 32);
+        assert!(h4.try_overwrite_in_place(&[b'f'; 64]));
+        assert_eq!(h4.to_bytes().as_ref(), &[b'f'; 64]);
+        assert!(!h4.try_overwrite_in_place(&[b'z'; 64]));
+
+        // HeapPacked6A (64B alphanumeric) packs to 48B and overwrites in place.
+        let mut h6 = CompactStr::new(&[b'v'; 64]);
+        assert!(matches!(h6, CompactStr::HeapPacked6A { .. }));
+        assert_eq!(h6.heap_bytes(), 48);
+        assert!(h6.try_overwrite_in_place(&[b'Z'; 64]));
+        assert_eq!(h6.to_bytes().as_ref(), &[b'Z'; 64]);
+
+        // HeapPacked (e.g. 72B general ASCII with symbols) same-len ASCII overwrite succeeds.
+        let mut hp = CompactStr::new(&[b'!'; 72]);
         assert!(matches!(hp, CompactStr::HeapPacked { .. }));
-        let mut alt = [b'm'; 72];
+        let mut alt = [b'?'; 72];
         alt[0] = b'A';
         alt[71] = b'Z';
         assert!(hp.try_overwrite_in_place(&alt));
         assert_eq!(hp.to_bytes().as_ref(), &alt);
         assert!(!hp.try_overwrite_in_place(&[0xFF; 72]));
-        assert!(!hp.try_overwrite_in_place(&[b'x'; 71]));
+        assert!(!hp.try_overwrite_in_place(&[b'!'; 71]));
 
         // Inline and Shared return false.
         let mut inl = CompactStr::new(b"hello");

@@ -713,7 +713,19 @@ fn test_used_memory_inline_entries_cost_only_overhead() {
     assert_eq!(table.data_bytes, (n + 1) * ENTRY_OVERHEAD + 40 + 100);
     assert!(table.del(&long_key));
     assert_eq!(table.data_bytes, n * ENTRY_OVERHEAD);
-    // A packed (7-bit ASCII) heap value is charged its packed length.
+    // A packed (7-bit ASCII) heap value is charged its 7-bit packed length.
+    table.set(
+        Bytes::from(long_key.clone()),
+        Bytes::from(vec![b'!'; 100]),
+        None,
+    );
+    assert_eq!(
+        table.data_bytes,
+        (n + 1) * ENTRY_OVERHEAD + 40 + crate::compact::packed_len(100)
+    );
+    assert!(table.del(&long_key));
+    assert_eq!(table.data_bytes, n * ENTRY_OVERHEAD);
+    // A 5-bit-packable ASCII heap value is charged its tighter 5-bit packed length.
     table.set(
         Bytes::from(long_key.clone()),
         Bytes::from(vec![b'v'; 100]),
@@ -721,7 +733,7 @@ fn test_used_memory_inline_entries_cost_only_overhead() {
     );
     assert_eq!(
         table.data_bytes,
-        (n + 1) * ENTRY_OVERHEAD + 40 + crate::compact::packed_len(100)
+        (n + 1) * ENTRY_OVERHEAD + 40 + crate::compact::packed5_len(100)
     );
     assert!(table.del(&long_key));
     assert_eq!(table.data_bytes, n * ENTRY_OVERHEAD);

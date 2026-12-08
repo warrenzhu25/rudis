@@ -2112,7 +2112,24 @@ impl RawSegment {
         let before = self.heap_bytes();
         let len = self.entries.len();
         let max = self.slot_idx.len();
-        let extra = (len / 16).max(16).min(max.saturating_sub(len)).max(1);
+        let min_target = (len + (len / 16).max(16)).min(max).max(len + 1);
+        // Snap the entry arena capacity up to fill jemalloc's size class for
+        // `RudisEntry` (40 B/entry), eliminating up to 8 KiB of internal
+        // rounding waste per segment and reducing reallocations during growth.
+        let bytes = min_target * std::mem::size_of::<RudisEntry>();
+        let class_bytes = if bytes <= 4096 {
+            bytes.div_ceil(512) * 512
+        } else if bytes <= 16384 {
+            bytes.div_ceil(2048) * 2048
+        } else if bytes <= 32768 {
+            bytes.div_ceil(4096) * 4096
+        } else {
+            bytes.div_ceil(8192) * 8192
+        };
+        let target = (class_bytes / std::mem::size_of::<RudisEntry>())
+            .max(min_target)
+            .min(max);
+        let extra = target.saturating_sub(len).max(1);
         self.entries.reserve_exact(extra);
         self.last_access.reserve_exact(extra);
         self.heap_bytes() - before
