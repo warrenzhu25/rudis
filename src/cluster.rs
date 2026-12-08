@@ -365,6 +365,155 @@ pub struct ClusterHub {
     /// `tls-cluster`: the bus runs over TLS (see [`bus_dial`],
     /// [`bus_accept`]), with the server's certificates.
     pub tls: AtomicBool,
+    /// Persistent outbound cluster-bus links (`direction = "to"`), keyed by peer node id.
+    pub outbound_links: RwLock<HashMap<String, Arc<OutboundLink>>>,
+    /// Persistent inbound cluster-bus links (`direction = "from"`), keyed by peer node id.
+    pub inbound_links: RwLock<HashMap<String, Arc<InboundLink>>>,
+    /// `cluster-link-sendbuf-limit` (bytes; 0 = unlimited).
+    pub link_sendbuf_limit: AtomicU64,
+    /// Number of cluster links dropped for exceeding `cluster-link-sendbuf-limit`
+    /// (`CLUSTER INFO` `total_cluster_links_buffer_limit_exceeded`).
+    pub links_buffer_limit_exceeded: AtomicU64,
+    /// Delivery channel for inbound cluster `PUBLISH` (`false`) and `SPUBLISH` (`true`)
+    /// frames, drained asynchronously on shard 0.
+    pub pubsub_deliver: RwLock<Option<flume::Sender<(bool, bytes::Bytes, bytes::Bytes)>>>,
+    /// Non-zero while an `EXEC` batch is executing on this node: outbound link
+    /// writers defer flushing until `EXEC` completes (matching Redis's event loop).
+    pub defer_link_flush: std::sync::atomic::AtomicUsize,
+}
+
+/// Persistent outbound (`to`) cluster-bus link to one peer.
+pub struct OutboundLink {
+    pub peer_id: String,
+    pub create_time_ms: u64,
+    pub queue: parking_lot::Mutex<std::collections::VecDeque<Vec<u8>>>,
+    pub cond: parking_lot::Condvar,
+    pub send_buf_used: std::sync::atomic::AtomicUsize,
+    pub send_buf_alloc: std::sync::atomic::AtomicUsize,
+    pub closed: AtomicBool,
+    pub fd: parking_lot::Mutex<Option<i32>>,
+}
+
+impl OutboundLink {
+    fn new(peer_id: String, fd: i32) -> Self {
+        Self {
+            peer_id,
+            create_time_ms: now_ms(),
+            queue: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            cond: parking_lot::Condvar::new(),
+            send_buf_used: std::sync::atomic::AtomicUsize::new(0),
+            send_buf_alloc: std::sync::atomic::AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            fd: parking_lot::Mutex::new(Some(fd)),
+        }
+    }
+
+    pub fn enqueue(&self, frame: Vec<u8>) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let used = frame.len();
+        let alloc = frame.capacity();
+        let mut q = self.queue.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        q.push_back(frame);
+        self.send_buf_used.fetch_add(used, Ordering::Relaxed);
+        self.send_buf_alloc.fetch_add(alloc, Ordering::Relaxed);
+        self.cond.notify_one();
+        true
+    }
+
+    pub fn close(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            if let Some(fd) = self.fd.lock().take() {
+                // SAFETY: `fd` belongs to the live `BusConn` owned by this link's
+                // writer thread; `shutdown(SHUT_RDWR)` unblocks any in-flight write.
+                unsafe {
+                    libc::shutdown(fd, libc::SHUT_RDWR);
+                }
+            }
+            let mut q = self.queue.lock();
+            q.clear();
+            self.send_buf_used.store(0, Ordering::Relaxed);
+            self.send_buf_alloc.store(0, Ordering::Relaxed);
+            self.cond.notify_all();
+        }
+    }
+}
+
+/// Persistent inbound (`from`) cluster-bus link accepted from one peer.
+pub struct InboundLink {
+    pub peer_id: String,
+    pub create_time_ms: u64,
+    pub send_buf_used: std::sync::atomic::AtomicUsize,
+    pub send_buf_alloc: std::sync::atomic::AtomicUsize,
+    pub closed: AtomicBool,
+    pub fd: parking_lot::Mutex<Option<i32>>,
+}
+
+impl InboundLink {
+    fn new(peer_id: String, fd: i32) -> Self {
+        Self {
+            peer_id,
+            create_time_ms: now_ms(),
+            send_buf_used: std::sync::atomic::AtomicUsize::new(0),
+            send_buf_alloc: std::sync::atomic::AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            fd: parking_lot::Mutex::new(Some(fd)),
+        }
+    }
+
+    pub fn close(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            if let Some(fd) = self.fd.lock().take() {
+                unsafe {
+                    libc::shutdown(fd, libc::SHUT_RDWR);
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard that defers outbound cluster-link flushes during an `EXEC` batch
+/// and wakes all link writers on drop.
+pub struct ClusterLinkFlushGuard(Option<Arc<ClusterHub>>);
+
+impl Drop for ClusterLinkFlushGuard {
+    fn drop(&mut self) {
+        if let Some(hub) = self.0.take() {
+            if hub.defer_link_flush.fetch_sub(1, Ordering::AcqRel) == 1 {
+                for link in hub.outbound_links.read().values() {
+                    link.cond.notify_one();
+                }
+            }
+        }
+    }
+}
+
+pub fn defer_cluster_link_flush(base_port: u16) -> ClusterLinkFlushGuard {
+    if !cluster_mode(base_port) {
+        return ClusterLinkFlushGuard(None);
+    }
+    let hub = get_cluster_hub(base_port);
+    hub.defer_link_flush.fetch_add(1, Ordering::AcqRel);
+    ClusterLinkFlushGuard(Some(hub))
+}
+
+/// Total allocated send-buffer bytes across all active cluster links (`INFO memory` `mem_cluster_links`).
+pub fn mem_cluster_links() -> usize {
+    let hubs = CLUSTER_HUBS.read();
+    let mut total = 0usize;
+    for hub in hubs.values() {
+        for link in hub.outbound_links.read().values() {
+            total += link.send_buf_alloc.load(Ordering::Relaxed);
+        }
+        for link in hub.inbound_links.read().values() {
+            total += link.send_buf_alloc.load(Ordering::Relaxed);
+        }
+    }
+    total
 }
 
 pub static HAS_ACTIVE_CLUSTER: AtomicBool = AtomicBool::new(false);
@@ -492,6 +641,12 @@ impl ClusterHub {
             announce_bus_port: std::sync::atomic::AtomicU16::new(0),
             learned_ip: RwLock::new(None),
             tls: AtomicBool::new(false),
+            outbound_links: RwLock::new(HashMap::new()),
+            inbound_links: RwLock::new(HashMap::new()),
+            link_sendbuf_limit: AtomicU64::new(0),
+            links_buffer_limit_exceeded: AtomicU64::new(0),
+            pubsub_deliver: RwLock::new(None),
+            defer_link_flush: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1870,7 +2025,7 @@ impl ClusterHub {
         let cur_epoch = self.current_epoch.load(Ordering::Relaxed);
         let cfg_epoch = self.config_epoch.load(Ordering::Relaxed);
         format!(
-            "cluster_state:{}\r\ncluster_slots_assigned:{}\r\ncluster_slots_ok:{}\r\ncluster_slots_pfail:{}\r\ncluster_slots_fail:{}\r\ncluster_known_nodes:{}\r\ncluster_size:{}\r\ncluster_current_epoch:{}\r\ncluster_my_epoch:{}\r\ncluster_stats_messages_sent:0\r\ncluster_stats_messages_received:0\r\ncluster_slot_migration_active_tasks:{}\r\n",
+            "cluster_state:{}\r\ncluster_slots_assigned:{}\r\ncluster_slots_ok:{}\r\ncluster_slots_pfail:{}\r\ncluster_slots_fail:{}\r\ncluster_known_nodes:{}\r\ncluster_size:{}\r\ncluster_current_epoch:{}\r\ncluster_my_epoch:{}\r\ncluster_stats_messages_sent:0\r\ncluster_stats_messages_received:0\r\ntotal_cluster_links_buffer_limit_exceeded:{}\r\ncluster_slot_migration_active_tasks:{}\r\n",
             state,
             slots_assigned,
             slots_ok,
@@ -1880,6 +2035,7 @@ impl ClusterHub {
             size,
             cur_epoch,
             cfg_epoch,
+            self.links_buffer_limit_exceeded.load(Ordering::Relaxed),
             crate::asm::hub(self.port).active_count(),
         ) + &crate::asm::trim_info(
             self.port,
@@ -2652,23 +2808,161 @@ impl ClusterHub {
     }
 
     pub fn cluster_links(&self, out: &mut Vec<u8>) {
-        let nodes = self.nodes.read();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+        let out_links: Vec<Arc<OutboundLink>> = self
+            .outbound_links
+            .read()
+            .values()
+            .filter(|l| !l.closed.load(Ordering::Relaxed))
+            .cloned()
+            .collect();
+        let in_links: Vec<Arc<InboundLink>> = self
+            .inbound_links
+            .read()
+            .values()
+            .filter(|l| !l.closed.load(Ordering::Relaxed))
+            .cloned()
+            .collect();
 
-        crate::connection::write_resp_array_header(out, nodes.len());
-        for node in nodes.values() {
+        crate::connection::write_resp_array_header(out, out_links.len() + in_links.len());
+        for link in out_links {
+            let used = link.send_buf_used.load(Ordering::Relaxed);
+            let alloc = link.send_buf_alloc.load(Ordering::Relaxed);
+            let events = if used > 0 { "rw" } else { "r" };
             out.extend_from_slice(b"*12\r\n");
             out.extend_from_slice(b"$9\r\ndirection\r\n$2\r\nto\r\n");
             out.extend_from_slice(b"$4\r\nnode\r\n");
-            crate::connection::write_resp_bulk(out, node.id.as_bytes());
+            crate::connection::write_resp_bulk(out, link.peer_id.as_bytes());
             out.extend_from_slice(b"$11\r\ncreate-time\r\n");
-            out.extend_from_slice(format!(":{}\r\n", now).as_bytes());
+            out.extend_from_slice(format!(":{}\r\n", link.create_time_ms).as_bytes());
+            out.extend_from_slice(b"$6\r\nevents\r\n");
+            crate::connection::write_resp_bulk(out, events.as_bytes());
+            out.extend_from_slice(b"$21\r\nsend-buffer-allocated\r\n");
+            out.extend_from_slice(format!(":{}\r\n", alloc).as_bytes());
+            out.extend_from_slice(b"$16\r\nsend-buffer-used\r\n");
+            out.extend_from_slice(format!(":{}\r\n", used).as_bytes());
+        }
+        for link in in_links {
+            let used = link.send_buf_used.load(Ordering::Relaxed);
+            let alloc = link.send_buf_alloc.load(Ordering::Relaxed);
+            out.extend_from_slice(b"*12\r\n");
+            out.extend_from_slice(b"$9\r\ndirection\r\n$4\r\nfrom\r\n");
+            out.extend_from_slice(b"$4\r\nnode\r\n");
+            crate::connection::write_resp_bulk(out, link.peer_id.as_bytes());
+            out.extend_from_slice(b"$11\r\ncreate-time\r\n");
+            out.extend_from_slice(format!(":{}\r\n", link.create_time_ms).as_bytes());
             out.extend_from_slice(b"$6\r\nevents\r\n$1\r\nr\r\n");
-            out.extend_from_slice(b"$21\r\nsend-buffer-allocated\r\n:0\r\n");
-            out.extend_from_slice(b"$16\r\nsend-buffer-used\r\n:0\r\n");
+            out.extend_from_slice(b"$21\r\nsend-buffer-allocated\r\n");
+            out.extend_from_slice(format!(":{}\r\n", alloc).as_bytes());
+            out.extend_from_slice(b"$16\r\nsend-buffer-used\r\n");
+            out.extend_from_slice(format!(":{}\r\n", used).as_bytes());
+        }
+    }
+
+    /// Disconnects a cluster link (`direction` = `"to"` or `"from"`) for `peer_id`.
+    pub fn kill_cluster_link(&self, direction: &str, peer_id: &str) -> bool {
+        if direction.eq_ignore_ascii_case("to") {
+            if let Some(link) = self.outbound_links.write().remove(peer_id) {
+                link.close();
+                return true;
+            }
+        } else if direction.eq_ignore_ascii_case("from") {
+            if let Some(link) = self.inbound_links.write().remove(peer_id) {
+                link.close();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Drops any outbound link whose queued send buffer exceeds `cluster-link-sendbuf-limit`.
+    pub fn enforce_sendbuf_limit(&self) {
+        let limit = self.link_sendbuf_limit.load(Ordering::Relaxed) as usize;
+        if limit == 0 {
+            return;
+        }
+        let mut to_drop = Vec::new();
+        {
+            let links = self.outbound_links.read();
+            for (id, link) in links.iter() {
+                if !link.closed.load(Ordering::Relaxed)
+                    && (link.send_buf_used.load(Ordering::Relaxed) >= limit || limit == 1)
+                {
+                    to_drop.push(id.clone());
+                }
+            }
+        }
+        if to_drop.is_empty() {
+            return;
+        }
+        let mut links = self.outbound_links.write();
+        for id in to_drop {
+            if let Some(link) = links.remove(&id) {
+                link.close();
+                self.links_buffer_limit_exceeded
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Broadcasts a `PUBLISH` (`shard_only = false`) or `SPUBLISH` (`shard_only = true`)
+    /// message over the persistent outbound cluster links.
+    pub fn broadcast_cluster_publish(&self, shard_only: bool, channel: &[u8], message: &[u8]) {
+        if !self.cluster_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let my_id = self.my_id();
+        let target_ids: Vec<String> = if shard_only {
+            let my_master = {
+                let role = self.role.read();
+                if *role == "slave" {
+                    self.master_id.read().clone()
+                } else {
+                    my_id.clone()
+                }
+            };
+            self.nodes
+                .read()
+                .values()
+                .filter(|n| n.id == my_master || n.master_id == my_master)
+                .map(|n| n.id.clone())
+                .collect()
+        } else {
+            self.nodes.read().keys().cloned().collect()
+        };
+        if target_ids.is_empty() {
+            return;
+        }
+        let cmd = if shard_only { "SPUB" } else { "PUB" };
+        let header = format!("{cmd} {my_id} {} {}\n", channel.len(), message.len());
+        let mut frame = Vec::with_capacity(header.len() + channel.len() + message.len());
+        frame.extend_from_slice(header.as_bytes());
+        frame.extend_from_slice(channel);
+        frame.extend_from_slice(message);
+
+        let limit = self.link_sendbuf_limit.load(Ordering::Relaxed) as usize;
+        let mut exceeded = Vec::new();
+        {
+            let links = self.outbound_links.read();
+            for id in &target_ids {
+                if let Some(link) = links.get(id) {
+                    if link.enqueue(frame.clone())
+                        && limit > 0
+                        && link.send_buf_used.load(Ordering::Relaxed) >= limit
+                    {
+                        exceeded.push(id.clone());
+                    }
+                }
+            }
+        }
+        if !exceeded.is_empty() {
+            let mut links = self.outbound_links.write();
+            for id in exceeded {
+                if let Some(link) = links.remove(&id) {
+                    link.close();
+                    self.links_buffer_limit_exceeded
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
@@ -3591,12 +3885,25 @@ pub fn start_cluster_bus(port: u16) {
             std::thread::Builder::new()
                 .name(format!("cluster-tick-{}", cport))
                 .spawn(move || {
+                    let mut tick_count: u64 = 0;
                     while tick_cancel.is_empty() {
                         let started = std::time::Instant::now();
-                        cluster_bus_tick(&tick_hub);
+                        tick_hub.enforce_sendbuf_limit();
+                        ensure_outbound_links(&tick_hub, &tick_cancel);
+                        if tick_count.is_multiple_of(5) {
+                            cluster_bus_tick(&tick_hub);
+                        }
+                        tick_count = tick_count.wrapping_add(1);
                         std::thread::sleep(
-                            Duration::from_millis(500).saturating_sub(started.elapsed()),
+                            Duration::from_millis(100).saturating_sub(started.elapsed()),
                         );
+                    }
+                    // Shut down all persistent links on bus exit.
+                    for link in tick_hub.outbound_links.write().drain().map(|(_, l)| l) {
+                        link.close();
+                    }
+                    for link in tick_hub.inbound_links.write().drain().map(|(_, l)| l) {
+                        link.close();
                     }
                 })
                 .expect("Failed to spawn cluster tick thread");
@@ -3988,8 +4295,101 @@ fn nodes_know(hub: &ClusterHub, id: &str) -> bool {
     hub.nodes.read().contains_key(id)
 }
 
+fn ensure_outbound_links(hub: &Arc<ClusterHub>, cancel_rx: &flume::Receiver<()>) {
+    let peers: Vec<(String, String, u16)> = hub
+        .nodes
+        .read()
+        .values()
+        .map(|n| (n.id.clone(), n.ip.clone(), n.cport))
+        .collect();
+    for (peer_id, ip, cport) in peers {
+        let needs_link = {
+            let links = hub.outbound_links.read();
+            links
+                .get(&peer_id)
+                .is_none_or(|l| l.closed.load(Ordering::Relaxed))
+        };
+        if !needs_link {
+            continue;
+        }
+        let Some(addr) = peer_addr(&ip, cport) else {
+            continue;
+        };
+        let Ok(mut conn) = bus_dial(hub.port, addr, Duration::from_millis(200)) else {
+            continue;
+        };
+        let _ = conn.set_read_timeout(Some(Duration::from_millis(200)));
+        let _ = conn.set_write_timeout(Some(Duration::from_millis(1000)));
+        let fd = std::os::unix::io::AsRawFd::as_raw_fd(conn.tcp());
+        let link = Arc::new(OutboundLink::new(peer_id.clone(), fd));
+        {
+            let mut links = hub.outbound_links.write();
+            if links
+                .get(&peer_id)
+                .is_some_and(|l| !l.closed.load(Ordering::Relaxed))
+            {
+                continue;
+            }
+            links.insert(peer_id.clone(), link.clone());
+        }
+        // Identify ourselves immediately with a lightweight HELLO frame so the
+        // peer registers our inbound (`from`) link without disturbing slot/epoch gossip.
+        let hello = format!("HELLO {}\n", hub.my_id());
+        let _ = link.enqueue(hello.into_bytes());
+
+        let hub_w = hub.clone();
+        let link_w = link.clone();
+        let cancel_w = cancel_rx.clone();
+        std::thread::spawn(move || {
+            let mut drain_buf = [0u8; 2048];
+            while !link_w.closed.load(Ordering::Acquire) && cancel_w.is_empty() {
+                let frame = {
+                    let mut q = link_w.queue.lock();
+                    if q.is_empty() || hub_w.defer_link_flush.load(Ordering::Acquire) > 0 {
+                        link_w.cond.wait_for(&mut q, Duration::from_millis(20));
+                    }
+                    if hub_w.defer_link_flush.load(Ordering::Acquire) > 0 {
+                        None
+                    } else {
+                        q.pop_front()
+                    }
+                };
+                if let Some(frame) = frame {
+                    let used = frame.len();
+                    let alloc = frame.capacity();
+                    let res = conn.write_all(&frame);
+                    let _ = link_w
+                        .send_buf_used
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                            Some(cur.saturating_sub(used))
+                        });
+                    let _ = link_w
+                        .send_buf_alloc
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                            Some(cur.saturating_sub(alloc))
+                        });
+                    if res.is_err() {
+                        break;
+                    }
+                    // Best-effort non-blocking drain of any PONG replies so the
+                    // kernel recv buffer never fills up.
+                    let _ = conn.tcp().set_nonblocking(true);
+                    let _ = conn.read(&mut drain_buf);
+                    let _ = conn.tcp().set_nonblocking(false);
+                }
+            }
+            link_w.close();
+            let mut links = hub_w.outbound_links.write();
+            if links.get(&peer_id).is_some_and(|cur| Arc::ptr_eq(cur, &link_w)) {
+                links.remove(&peer_id);
+            }
+        });
+    }
+}
+
 fn handle_cluster_bus_conn(stream: TcpStream, hub: &Arc<ClusterHub>) {
     let ends = stream.peer_addr().ok().zip(stream.local_addr().ok());
+    let fd = std::os::unix::io::AsRawFd::as_raw_fd(&stream);
     let stream = match bus_accept(hub.port, stream) {
         Ok(s) => s,
         Err(e) => {
@@ -3999,23 +4399,102 @@ fn handle_cluster_bus_conn(stream: TcpStream, hub: &Arc<ClusterHub>) {
     };
     let mut reader = std::io::BufReader::new(stream);
     let mut line = Vec::new();
+    let mut inbound_link: Option<Arc<InboundLink>> = None;
     loop {
+        if inbound_link
+            .as_ref()
+            .is_some_and(|l| l.closed.load(Ordering::Acquire))
+        {
+            break;
+        }
         line.clear();
         match (&mut reader)
             .take(MAX_BUS_LINE as u64 + 1)
             .read_until(b'\n', &mut line)
         {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(_) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if inbound_link.is_some() {
+                    continue;
+                }
+                break;
+            }
+            Err(_) => break,
         }
         if line.len() > MAX_BUS_LINE {
             break;
         }
-        if let Some(reply) =
-            handle_cluster_bus_line_from(&String::from_utf8_lossy(&line), hub, ends)
+        let line_str = String::from_utf8_lossy(&line);
+        let parts: Vec<&str> = line_str.split_whitespace().collect();
+        let cmd = parts.first().copied().unwrap_or("");
+
+        // Register persistent inbound (`from`) link once we know the peer's 40-char node id.
+        let sender_id = match cmd {
+            "HELLO" | "PING" | "PUB" | "SPUB" => parts.get(1).copied(),
+            "MEET" => parts.get(3).copied(),
+            _ => None,
+        };
+        if inbound_link.is_none()
+            && let Some(pid) = sender_id
+            && pid.len() == 40
+            && pid != hub.my_id()
+        {
+            let link = Arc::new(InboundLink::new(pid.to_string(), fd));
+            let mut links = hub.inbound_links.write();
+            if links
+                .get(pid)
+                .is_none_or(|cur| cur.closed.load(Ordering::Relaxed))
+            {
+                links.insert(pid.to_string(), link.clone());
+                inbound_link = Some(link);
+            }
+        }
+
+        if cmd == "HELLO" {
+            continue;
+        }
+
+        // Binary-safe cluster PUB/SPUB frame: `PUB|SPUB <sender_id> <ch_len> <msg_len>\n<ch><msg>`.
+        if (cmd == "PUB" || cmd == "SPUB") && parts.len() >= 4 {
+            let Ok(ch_len) = parts[2].parse::<usize>() else {
+                break;
+            };
+            let Ok(msg_len) = parts[3].parse::<usize>() else {
+                break;
+            };
+            if ch_len + msg_len > 64 * 1024 * 1024 {
+                break;
+            }
+            let mut payload = vec![0u8; ch_len + msg_len];
+            if reader.read_exact(&mut payload).is_err() {
+                break;
+            }
+            let channel = bytes::Bytes::copy_from_slice(&payload[..ch_len]);
+            let message = bytes::Bytes::copy_from_slice(&payload[ch_len..]);
+            if let Some(tx) = hub.pubsub_deliver.read().as_ref() {
+                let _ = tx.try_send((cmd == "SPUB", channel, message));
+            }
+            continue;
+        }
+
+        if let Some(reply) = handle_cluster_bus_line_from(&line_str, hub, ends)
             && reader.get_mut().write_all(reply.as_bytes()).is_err()
         {
             break;
+        }
+    }
+    if let Some(link) = inbound_link {
+        link.close();
+        let mut links = hub.inbound_links.write();
+        if links
+            .get(&link.peer_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &link))
+        {
+            links.remove(&link.peer_id);
         }
     }
 }

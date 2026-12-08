@@ -2273,13 +2273,23 @@ pub(super) async fn execute_command_inner(
         cmd @ Command::Sunsubscribe(..) => pubsub::exec_sunsubscribe(cmd, out).await,
         cmd @ Command::Punsubscribe(..) => pubsub::exec_punsubscribe(cmd, out).await,
         Command::Publish { channel, message } => {
-            propagate_publish(b"PUBLISH", &channel, &message);
+            if crate::cluster::cluster_mode(router.base_port) {
+                crate::cluster::get_cluster_hub(router.base_port)
+                    .broadcast_cluster_publish(false, &channel, &message);
+            } else {
+                propagate_publish(b"PUBLISH", &channel, &message);
+            }
             let count = router.publish(channel, message).await;
             out.extend_from_slice(format!(":{}\r\n", count).as_bytes());
             false
         }
         Command::Spublish { channel, message } => {
-            propagate_publish(b"SPUBLISH", &channel, &message);
+            if crate::cluster::cluster_mode(router.base_port) {
+                crate::cluster::get_cluster_hub(router.base_port)
+                    .broadcast_cluster_publish(true, &channel, &message);
+            } else {
+                propagate_publish(b"SPUBLISH", &channel, &message);
+            }
             let count = router.spublish(channel, message).await;
             out.extend_from_slice(format!(":{}\r\n", count).as_bytes());
             false
@@ -2609,6 +2619,21 @@ pub(super) async fn execute_command_inner(
         }
         Command::Debug(ref args) => {
             if let Some(sub) = args.first() {
+                if sub.eq_ignore_ascii_case(b"clusterlink") {
+                    // DEBUG CLUSTERLINK KILL TO|FROM <node-id>
+                    if args.len() >= 4 && args[1].eq_ignore_ascii_case(b"kill") {
+                        let dir = String::from_utf8_lossy(&args[2]);
+                        let node_id = String::from_utf8_lossy(&args[3]);
+                        crate::cluster::get_cluster_hub(router.base_port)
+                            .kill_cluster_link(&dir, &node_id);
+                        out.extend_from_slice(b"+OK\r\n");
+                    } else {
+                        out.extend_from_slice(
+                            b"-ERR syntax: DEBUG CLUSTERLINK KILL TO|FROM <node-id>\r\n",
+                        );
+                    }
+                    return false;
+                }
                 if sub.eq_ignore_ascii_case(b"repl-pause") {
                     if args
                         .get(1)

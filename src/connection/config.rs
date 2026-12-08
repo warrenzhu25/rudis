@@ -452,6 +452,14 @@ pub fn apply_config_value(
                 .require_full_coverage
                 .store(parse_config_bool(name, val_str)?, Ordering::Relaxed);
         }
+        "cluster-link-sendbuf-limit" => {
+            let limit = parse_config_bytes(name, val_str)?;
+            let hub = crate::cluster::get_cluster_hub(base_port);
+            hub.link_sendbuf_limit.store(limit, Ordering::Relaxed);
+            if limit > 0 {
+                hub.enforce_sendbuf_limit();
+            }
+        }
         "cluster-node-timeout" => {
             let ms: u64 = parse_config_num(name, val_str)?;
             if ms == 0 {
@@ -1235,6 +1243,15 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
     (
         "jemalloc-bg-thread",
         get_with!(|_r| yes_no(crate::allocator::background_thread_enabled())),
+    ),
+    (
+        "cluster-link-sendbuf-limit",
+        get_with!(|r| {
+            crate::cluster::get_cluster_hub(r.base_port)
+                .link_sendbuf_limit
+                .load(Ordering::Relaxed)
+                .to_string()
+        }),
     ),
 ];
 

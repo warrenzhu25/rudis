@@ -194,6 +194,8 @@ pub(crate) async fn execute_tx_step_inner(
                 false
             }
             Command::Exec => {
+                let _cluster_flush_guard =
+                    crate::cluster::defer_cluster_link_flush(router.base_port);
                 // Timed as a whole, as Redis does (its queued commands are
                 // also counted on their own); CLUSTER SLOT-STATS gives the
                 // transaction's slot the same time.

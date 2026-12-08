@@ -3021,6 +3021,18 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
 
         // 4. Background Cluster Bus & Gossip Engine (on Shard 0), cluster mode only.
         if shard_id == 0 && cluster_enabled {
+            let (pub_tx, pub_rx) = flume::bounded::<(bool, bytes::Bytes, bytes::Bytes)>(4096);
+            *crate::cluster::get_cluster_hub(port).pubsub_deliver.write() = Some(pub_tx);
+            let pub_router = router.clone();
+            monoio::spawn(async move {
+                while let Ok((is_shard, channel, message)) = pub_rx.recv_async().await {
+                    if is_shard {
+                        let _ = pub_router.spublish(channel, message).await;
+                    } else {
+                        let _ = pub_router.publish(channel, message).await;
+                    }
+                }
+            });
             crate::cluster::start_cluster_bus(port);
         }
 

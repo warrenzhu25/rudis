@@ -1564,6 +1564,8 @@ pub(crate) async fn run_pubsub_loop<T: crate::transport::ClientTransport>(
                     return false;
                 }
                 Command::Exec => {
+                    let _cluster_flush_guard =
+                        crate::cluster::defer_cluster_link_flush(router.base_port);
                     *in_multi = false;
                     let queue = std::mem::take(tx_queue);
                     let mut exec_results = Vec::new();
