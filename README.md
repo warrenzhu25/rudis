@@ -101,10 +101,10 @@ cargo build --release
 ./target/release/rudis --port 6379
 ```
 
-> **Notes:** Multi-key Lua scripts across shards return `CROSSSLOT` (use `{hash_tags}` or
-> `--threads 1`). On Linux, Rudis uses `io_uring` by default and falls back to `epoll` where
-> `io_uring` is unavailable; the startup log names the backend and why `io_uring` was not used,
-> and `INFO server` reports it as `multiplexing_api`.
+> **Notes:**
+> - **Durability defaults:** The native binary enables Redis's default RDB schedule (`save 3600 1 300 100 60 10000`) with `appendonly no` (pass `--aof true` for `appendfsync everysec`, up to ~1 s of writes at risk on hard crash). The Docker image sets `--aof true` (`appendfsync everysec`) by default.
+> - **Scripting & I/O:** Multi-key Lua scripts across shards return `CROSSSLOT` under Cluster mode or `--cross-shard-strict` (use `{hash_tags}` or `--threads 1`). On Linux, Rudis uses `io_uring` by default and falls back to `epoll` where `io_uring` is unavailable; `INFO server` reports the active backend as `multiplexing_api`.
+> - **Quick local benchmark:** Run `./scripts/quick_compare.sh` to auto-detect your CPU count and compare Rudis against any locally installed Redis/Valkey/Dragonfly using standard `memtier_benchmark`.
 
 ---
 

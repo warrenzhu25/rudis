@@ -163,6 +163,10 @@ pub enum ListDirection {
 }
 
 const SMALL_ZSET_LIMIT: usize = 128;
+/// Maximum byte length of a single member kept in `PackedZSet` (matches Redis/Valkey
+/// `zset-max-listpack-value = 64`). Larger members promote to `ZIndex` so updates
+/// never memmove large blobs across the packed buffer.
+const SMALL_ZSET_MAX_VALUE: usize = 64;
 
 #[derive(Clone, Debug)]
 pub enum RudisZSet {
@@ -207,6 +211,15 @@ impl RudisZSet {
     pub fn insert(&mut self, score: f64, member: Bytes) {
         match self {
             RudisZSet::Small(v) => {
+                if member.len() > SMALL_ZSET_MAX_VALUE {
+                    let mut z = crate::zindex::ZIndex::with_capacity(v.len() + 1);
+                    for (s, m) in v.iter() {
+                        z.insert(m, s.0);
+                    }
+                    z.insert(&member, score);
+                    *self = RudisZSet::Full(Box::new(z));
+                    return;
+                }
                 v.insert(score, &member);
                 if v.len() > SMALL_ZSET_LIMIT {
                     let mut z = crate::zindex::ZIndex::with_capacity(v.len());

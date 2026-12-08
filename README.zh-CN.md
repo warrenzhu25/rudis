@@ -94,9 +94,10 @@ cargo build --release
 ./target/release/rudis --port 6379
 ```
 
-> **提示**：跨分片的多 Key Lua 脚本会返回 `CROSSSLOT`（请使用 `{hash_tag}` 或 `--threads 1`）。
-> Linux 下默认启用 `io_uring`，不可用时回落至 `epoll`；启动日志会写明当前的 I/O 后端以及没用上 `io_uring` 的原因，
-> `INFO server` 中的 `multiplexing_api` 字段也会显示当前后端。
+> **提示**：
+> - **持久化默认值**：原生二进制默认开启与 Redis 相同的 RDB 定时快照（`save 3600 1 300 100 60 10000`）、关闭 AOF（传 `--aof true` 开启 `appendfsync everysec`，极端宕机最多丢失约 1 秒写入）；Docker 镜像默认开启 `--aof true`（`appendfsync everysec`）。
+> - **脚本与 I/O**：Cluster 模式或 `--cross-shard-strict` 下跨分片多 Key Lua 脚本会返回 `CROSSSLOT`（请使用 `{hash_tag}` 或 `--threads 1`）。Linux 下默认启用 `io_uring`，不可用时回落至 `epoll`，`INFO server` 中的 `multiplexing_api` 会显示实际后端。
+> - **一键本机跑分**：运行 `./scripts/quick_compare.sh` 可自动识别核数，使用标准 `memtier_benchmark` 与本机已安装的 Redis/Valkey/Dragonfly 公平对比。
 
 ---
 

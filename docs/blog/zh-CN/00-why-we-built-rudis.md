@@ -121,7 +121,7 @@
 
 ```bash
 # 1. 5 秒 Docker 体验
-docker run --rm -p 6379:6379 -p 9121:9121 ghcr.io/warrenzhu25/rudis:v0.1.0
+docker run --rm -p 127.0.0.1:6379:6379 -p 127.0.0.1:9121:9121 ghcr.io/warrenzhu25/rudis:v0.1.0
 redis-cli -p 6379 SET hello rudis
 
 # 2. 源码编译并亲自复现基准与混沌测试

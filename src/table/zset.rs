@@ -550,7 +550,11 @@ impl RudisTable {
         }
 
         let (_, insert_idx) = self.table.find_or_prepare_insert(key, h);
-        let mut zset = if elements.len() <= SMALL_ZSET_LIMIT {
+        let mut zset = if elements.len() <= SMALL_ZSET_LIMIT
+            && elements
+                .iter()
+                .all(|(_, m)| m.len() <= SMALL_ZSET_MAX_VALUE)
+        {
             let est = crate::packedzset::PackedZSet::estimate_bytes(elements);
             let v = self.arena.acquire_small_zset(est);
             RudisZSet::Small(v)

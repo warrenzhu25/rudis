@@ -163,7 +163,7 @@ toolchain pinned in `rust-toolchain.toml`) and a
 ```bash
 docker build -t rudis:latest .
 docker run -d --name rudis \
-  -p 6379:6379 \
+  -p 127.0.0.1:6379:6379 \
   -v rudis-data:/var/lib/rudis \
   rudis:latest
 ```
@@ -178,7 +178,7 @@ the same rule. To use a config file instead of flags, bind-mount it and pass `-c
 
 ```bash
 docker run -d --name rudis \
-  -p 6379:6379 -p 6380:6380 \
+  -p 127.0.0.1:6379:6379 -p 127.0.0.1:6380:6380 \
   -v rudis-data:/var/lib/rudis \
   -v $(pwd)/rudis.conf:/etc/rudis/rudis.conf:ro \
   rudis:latest -c /etc/rudis/rudis.conf

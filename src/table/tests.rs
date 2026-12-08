@@ -1748,7 +1748,7 @@ fn test_rudis_zset_compact_members_across_encodings() {
         vec![b'x'; 22],
         vec![b'y'; 23],
         vec![b'z'; 24],
-        vec![b'w'; 300],
+        vec![b'w'; 60],
         b"bin\0ary".to_vec(),
     ];
     for fill in [0usize, SMALL_ZSET_LIMIT + 10] {
@@ -1765,12 +1765,22 @@ fn test_rudis_zset_compact_members_across_encodings() {
             want.push((m, 1000.0));
         }
         // Updating a score moves the member.
-        z.insert(-5.0, Bytes::from(vec![b'w'; 300]));
+        z.insert(-5.0, Bytes::from(vec![b'w'; 60]));
         want.iter_mut()
-            .find(|(m, _)| m == &vec![b'w'; 300])
+            .find(|(m, _)| m == &vec![b'w'; 60])
             .unwrap()
             .1 = -5.0;
         assert_eq!(matches!(z, RudisZSet::Full(_)), fill > 0);
+        // Inserting a member exceeding SMALL_ZSET_MAX_VALUE promotes Small -> Full.
+        if fill == 0 {
+            let mut z_big = z.clone();
+            z_big.insert(42.0, Bytes::from(vec![b'q'; SMALL_ZSET_MAX_VALUE + 1]));
+            assert!(matches!(z_big, RudisZSet::Full(_)));
+            assert_eq!(
+                z_big.get_score(&[b'q'; SMALL_ZSET_MAX_VALUE + 1]),
+                Some(42.0)
+            );
+        }
         want.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap().then_with(|| a.0.cmp(&b.0)));
 
         let got: Vec<(Vec<u8>, f64)> = z
