@@ -156,7 +156,7 @@ const MAX_INCLUDE_DEPTH: usize = 16;
 /// from valkey/src/config.c, plus its deprecated names and a few Redis 7.4+
 /// additions). Used to tell directives rudis does not implement, which are
 /// ignored with a warning, from typos, which are fatal like in Redis.
-const REDIS_CONFIG_NAMES: &[&str] = &[
+pub const REDIS_CONFIG_NAMES: &[&str] = &[
     "aclfile",
     "acllog-max-len",
     "acl-pubsub-default",

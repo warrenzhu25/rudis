@@ -11,6 +11,9 @@ data:
     protected-mode {{ ternary "yes" "no" .Values.rudis.protectedMode }}
     dir /var/lib/rudis
     appendonly {{ ternary "yes" "no" .Values.rudis.appendonly }}
+    {{- if .Values.rudis.logFormat }}
+    log-format {{ .Values.rudis.logFormat }}
+    {{- end }}
     {{- if .Values.rudis.threads }}
     threads {{ .Values.rudis.threads }}
     {{- end }}

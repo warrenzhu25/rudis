@@ -263,8 +263,11 @@ manifests request 2 and limit 4 CPUs, which is Burstable QoS and does not get ex
   - `GET /healthz` — zero-fanout liveness probe (`200 OK` whenever the server is alive, including during RDB/AOF load).
   - `GET /readyz` — zero-fanout readiness probe (`200 OK` when serving, `503 Service Unavailable` during startup load or shutdown).
   The HTTP listener binds loopback by default because it has no authentication; use `--metrics-bind 0.0.0.0` / `metrics-bind` to expose it to a remote scraper behind a firewall. Other paths return 404. A metrics port that can't be bound stops startup. The exported metrics ([`src/telemetry.rs`](src/telemetry.rs)) cover connected clients, memory used/limit, expired/evicted keys, cached Lua scripts (`rudis_cached_scripts`), tiering hits and misses, per-command calls/latency histograms, persistence and replication state, per-shard keys and memory (`rudis_shard_keys`, `rudis_shard_used_memory_bytes`), process RSS, and cross-shard mailbox overflows.
-- There is no built-in log file rotation or structured JSON logging; redirect and rotate at the
-  process-manager level (systemd journal, your container runtime's log driver, or `logrotate`).
+- Rudis supports `log-format legacy|logfmt|json` (via `rudis.conf`, `CONFIG SET log-format json`,
+  `--log-format json`, or `LOG_FORMAT=json` env var) and `log-timestamp-format legacy|iso8601|milliseconds`.
+  There is no built-in log file rotation; redirect and rotate at the process-manager level (systemd
+  journal, your container runtime's log driver, or `logrotate` — Rudis reopens `logfile` on `SIGHUP`
+  or path rename).
 
 ### Persistence & Durability Posture
 

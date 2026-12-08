@@ -1,0 +1,62 @@
+{{- if and (eq .Values.mode "cluster") .Values.clusterInit.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "rudis.fullname" . }}-cluster-init
+  labels:
+    {{- include "rudis.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 5
+  template:
+    metadata:
+      labels:
+        {{- include "rudis.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: cluster-init
+    spec:
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cluster-init
+          image: {{ .Values.clusterInit.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              FULLNAME="{{ include "rudis.fullname" . }}"
+              SVC="${FULLNAME}-headless"
+              PORT="{{ .Values.service.port }}"
+              REPLICAS="{{ .Values.replicaCount }}"
+              NODES=""
+              i=0
+              while [ "$i" -lt "$REPLICAS" ]; do
+                HOST="${FULLNAME}-${i}.${SVC}"
+                echo "Waiting for ${HOST}:${PORT}..."
+                until valkey-cli -h "$HOST" -p "$PORT" PING | grep -q PONG; do
+                  sleep 2
+                done
+                IP=$(getent hosts "$HOST" | awk '{print $1; exit}')
+                NODES="${NODES} ${IP}:${PORT}"
+                i=$((i + 1))
+              done
+              # Idempotent: skip if cluster is already initialized
+              if valkey-cli -h "${FULLNAME}-0.${SVC}" -p "$PORT" CLUSTER INFO | grep -q "cluster_state:ok"; then
+                echo "Cluster already initialized; nothing to do."
+                exit 0
+              fi
+              echo "Bootstrapping Rudis cluster:${NODES}"
+              exec valkey-cli --cluster create ${NODES} \
+                --cluster-replicas {{ .Values.clusterInit.replicasPerMaster }} \
+                --cluster-yes
+{{- end }}

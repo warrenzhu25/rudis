@@ -53,6 +53,7 @@ pub enum ClusterSubcommand {
         port: u16,
     },
     MyId,
+    MyShardId,
     MigrateSlot {
         slot: u16,
         host: String,

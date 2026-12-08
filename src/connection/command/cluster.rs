@@ -104,6 +104,12 @@ pub(super) async fn exec_cluster(cmd: Command, router: &Router, out: &mut Vec<u8
             out.extend_from_slice(id.as_bytes());
             out.extend_from_slice(b"\r\n");
         }
+        ClusterSubcommand::MyShardId => {
+            let id = router.my_shard_id();
+            out.extend_from_slice(format!("${}\r\n", id.len()).as_bytes());
+            out.extend_from_slice(id.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
         ClusterSubcommand::Meet { ip, port } => match router.cluster_meet(ip, port) {
             Ok(_) => out.extend_from_slice(b"+OK\r\n"),
             Err(e) => {

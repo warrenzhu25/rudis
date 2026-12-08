@@ -150,6 +150,7 @@ pub(in crate::resp) fn parse_cluster(args: Vec<Bytes>) -> Result<Option<Command>
         "NODES" => Ok(Some(Command::Cluster(ClusterSubcommand::Nodes))),
         "INFO" => Ok(Some(Command::Cluster(ClusterSubcommand::Info))),
         "MYID" => Ok(Some(Command::Cluster(ClusterSubcommand::MyId))),
+        "MYSHARDID" => Ok(Some(Command::Cluster(ClusterSubcommand::MyShardId))),
         "REPLICAS" | "SLAVES" | "COUNT-FAILURE-REPORTS" => {
             if args.len() != 3 {
                 return Err(format!(

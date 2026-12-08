@@ -7516,6 +7516,10 @@ impl Router {
         crate::cluster::get_cluster_hub(self.base_port).my_id()
     }
 
+    pub fn my_shard_id(&self) -> String {
+        crate::cluster::get_cluster_hub(self.base_port).my_shard_id()
+    }
+
     pub fn cluster_meet(&self, ip: String, port: u16) -> Result<(), String> {
         crate::cluster::get_cluster_hub(self.base_port).cluster_meet(&ip, port)
     }

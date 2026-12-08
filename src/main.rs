@@ -235,6 +235,11 @@ fn main() {
     rudis::telemetry::init_telemetry();
     rudis::shutdown::install_signal_handlers();
     rudis::crash::install();
+    if let Ok(fmt) = std::env::var("LOG_FORMAT")
+        && !fmt.is_empty()
+    {
+        let _ = rudis::log::set_log_format(&fmt);
+    }
     let (clap_args, positional_config, extra_directives) =
         split_redis_server_args(std::env::args().collect());
     let mut args = Args::parse_from(clap_args);

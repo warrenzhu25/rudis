@@ -63,7 +63,7 @@ impl Level {
 
 /// `loglevel` values; the index is the minimum level logged (4: nothing).
 const LOGLEVEL_NAMES: [&str; 5] = ["debug", "verbose", "notice", "warning", "nothing"];
-const LOG_FORMAT_NAMES: [&str; 2] = ["legacy", "logfmt"];
+const LOG_FORMAT_NAMES: [&str; 3] = ["legacy", "logfmt", "json"];
 const LOG_TIMESTAMP_FORMAT_NAMES: [&str; 3] = ["legacy", "iso8601", "milliseconds"];
 
 /// Like Redis's LOG_MAX_LEN: longer messages are truncated.
@@ -302,7 +302,21 @@ pub fn format_line(
 ) -> String {
     let msg = truncate_msg(msg);
     let mut out = String::with_capacity(msg.len() + 64);
-    if format == 1 {
+    if format == 2 {
+        let mut ts = String::with_capacity(32);
+        // Default JSON logs to ISO-8601 when timestamp format is still legacy (0).
+        let json_ts_fmt = if ts_format == 0 { 1 } else { ts_format };
+        format_timestamp(&mut ts, t, json_ts_fmt);
+        let obj = serde_json::json!({
+            "pid": pid,
+            "role": if replica { "replica" } else { "primary" },
+            "timestamp": ts,
+            "level": level.logfmt_name(),
+            "message": msg,
+        });
+        out.push_str(&obj.to_string());
+        out.push('\n');
+    } else if format == 1 {
         let _ = write!(
             out,
             "pid={} role={} timestamp=\"",
@@ -743,7 +757,8 @@ mod tests {
         set_loglevel(prev).unwrap();
 
         assert!(validate_log_format("logfmt").is_ok());
-        assert!(validate_log_format("json").is_err());
+        assert!(validate_log_format("json").is_ok());
+        assert!(validate_log_format("xml").is_err());
         assert!(validate_log_timestamp_format("iso8601").is_ok());
         assert!(validate_log_timestamp_format("nope").is_err());
     }
@@ -809,5 +824,33 @@ mod tests {
         assert_eq!(panic_message(&*p), "boom 1");
         let p = std::panic::catch_unwind(|| std::panic::panic_any(5u8)).unwrap_err();
         assert_eq!(panic_message(&*p), "unknown panic");
+    }
+
+    #[test]
+    fn test_json_log_format_produces_valid_json() {
+        let t = LocalTime {
+            year: 2026,
+            month: 11,
+            day: 8,
+            hour: 8,
+            minute: 15,
+            second: 30,
+            millis: 123,
+            utc_offset: 0,
+            unix_ms: 1796717730123,
+        };
+        let line = format_line(Level::Notice, "Ready \"to\" serve", 42, false, &t, 2, 0);
+        assert!(line.ends_with('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(parsed["pid"], 42);
+        assert_eq!(parsed["role"], "primary");
+        assert_eq!(parsed["level"], "notice");
+        assert_eq!(parsed["message"], "Ready \"to\" serve");
+        assert!(
+            parsed["timestamp"]
+                .as_str()
+                .unwrap()
+                .starts_with("2026-12-08T")
+        );
     }
 }

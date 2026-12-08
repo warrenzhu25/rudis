@@ -569,9 +569,80 @@ pub fn apply_config_value(
             }
             crate::config::set_databases_count(n);
         }
-        _ => return Ok(false),
+        _ => {
+            if crate::config::REDIS_CONFIG_NAMES.contains(&name) {
+                EXTRA_COMPAT_CONFIG
+                    .write()
+                    .insert((base_port, name.to_string()), val_str.to_string());
+            }
+            return Ok(false);
+        }
     }
     Ok(true)
+}
+
+/// Shadow store for accepted Redis configuration names that Rudis does not act
+/// on at runtime, so `CONFIG SET` / `CONFIG GET` round-trip cleanly (Issue #1).
+static EXTRA_COMPAT_CONFIG: std::sync::LazyLock<
+    parking_lot::RwLock<std::collections::HashMap<(u16, String), String>>,
+> = std::sync::LazyLock::new(|| parking_lot::RwLock::new(std::collections::HashMap::new()));
+
+fn default_compat_config_value(name: &str) -> &'static str {
+    match name {
+        "hz" => "10",
+        "dynamic-hz" => "yes",
+        "tcp-backlog" => "511",
+        "tcp-keepalive" => "300",
+        "cluster-enabled" => "no",
+        "tls-port" => "0",
+        "zset-max-listpack-entries" | "zset-max-ziplist-entries" => "128",
+        "zset-max-listpack-value" | "zset-max-ziplist-value" => "64",
+        "set-max-intset-entries" => "512",
+        "set-max-listpack-entries" => "128",
+        "set-max-listpack-value" => "64",
+        "list-compress-depth" => "0",
+        "lazyfree-lazy-eviction"
+        | "lazyfree-lazy-expire"
+        | "lazyfree-lazy-server-del"
+        | "lazyfree-lazy-user-del"
+        | "lazyfree-lazy-user-flush"
+        | "activedefrag"
+        | "active-defrag-enabled"
+        | "aof-load-truncated"
+        | "rdb-del-sync-files" => "no",
+        "rdbcompression"
+        | "rdbchecksum"
+        | "aof-use-rdb-preamble"
+        | "activerehashing"
+        | "stop-writes-on-bgsave-error"
+        | "replica-serve-stale-data"
+        | "slave-serve-stale-data"
+        | "replica-read-only"
+        | "slave-read-only"
+        | "repl-diskless-sync" => "yes",
+        "replica-priority" | "slave-priority" => "100",
+        "repl-backlog-size" => "1048576",
+        "repl-backlog-ttl" => "3600",
+        "repl-timeout" => "60",
+        "repl-ping-replica-period" | "repl-ping-slave-period" => "10",
+        "hll-sparse-max-bytes" => "3000",
+        "stream-node-max-bytes" => "4096",
+        "cluster-migration-barrier" => "1",
+        "cluster-require-full-coverage" => "yes",
+        "cluster-replica-validity-factor" | "cluster-slave-validity-factor" => "10",
+        "lua-time-limit" => "5000",
+        _ => "",
+    }
+}
+
+fn get_compat_config_value(base_port: u16, name: &str) -> String {
+    if let Some(v) = EXTRA_COMPAT_CONFIG
+        .read()
+        .get(&(base_port, name.to_string()))
+    {
+        return v.clone();
+    }
+    default_compat_config_value(name).to_string()
 }
 
 /// Reads one config parameter for CONFIG GET.
@@ -1198,11 +1269,18 @@ fn replica_announce_port(r: &Router) -> String {
 /// The current value of config parameter `name` (lowercase), as CONFIG GET
 /// reports it, or `None` when CONFIG GET doesn't know it.
 pub(super) fn config_value_string(router: &Router, name: &str) -> Option<String> {
-    CONFIG_GETTERS
+    if let Some(v) = CONFIG_GETTERS
         .iter()
         .chain(HIDDEN_CONFIG_GETTERS)
         .find(|(n, _)| *n == name)
         .map(|(_, get)| get(router))
+    {
+        return Some(v);
+    }
+    if crate::config::REDIS_CONFIG_NAMES.contains(&name) {
+        return Some(get_compat_config_value(router.base_port, name));
+    }
+    None
 }
 
 #[inline(never)]
@@ -1226,6 +1304,14 @@ pub(super) fn write_config_get_reply(router: &Router, patterns: &[Bytes], out: &
                 if pat_str == name && seen.insert(name) {
                     matched.push((name, get(router)));
                 }
+            }
+        }
+        for &name in crate::config::REDIS_CONFIG_NAMES {
+            if ((is_exact && pat_str == name)
+                || (!is_exact && crate::pubsub::glob_match(pat_str.as_bytes(), name.as_bytes())))
+                && seen.insert(name)
+            {
+                matched.push((name, get_compat_config_value(router.base_port, name)));
             }
         }
     }

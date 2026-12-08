@@ -27,6 +27,8 @@ rudis:
   maxmemoryPolicy: "allkeys-lru"
   appendonly: true
   protectedMode: false
+  # Log format: "legacy", "logfmt", or "json" (recommended for K8s / Loki / ELK)
+  logFormat: "legacy"
   # Additional rudis.conf lines mounted into /etc/rudis/rudis.conf
   extraConfig: ""
   # Extra CLI arguments appended to the container args
@@ -52,6 +54,16 @@ persistence:
     - ReadWriteOnce
   size: 20Gi
 
+# Automated post-install Job to bootstrap a Redis Cluster (mode: "cluster").
+# Waits for all StatefulSet pods to be ready and runs `valkey-cli --cluster create`.
+clusterInit:
+  enabled: false
+  # Replicas per master (e.g. replicaCount=6 with replicasPerMaster=1 -> 3M+3R)
+  replicasPerMaster: 1
+  image: valkey/valkey:8-alpine
+
+# For Guaranteed QoS (exclusive CPU cores on nodes with kubelet static CPU manager),
+# set requests == limits in whole CPUs and match rudis.threads to that CPU count.
 resources:
   requests:
     cpu: "2"

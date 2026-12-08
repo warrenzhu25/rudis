@@ -1176,6 +1176,21 @@ impl ClusterHub {
         self.my_id.read().clone()
     }
 
+    /// Returns the 40-character shard ID for `CLUSTER MYSHARDID` (Redis 7.2+):
+    /// a master and all of its replicas share the master's 40-character ID.
+    pub fn my_shard_id(&self) -> String {
+        if self.role.read().as_str() == "master" {
+            self.my_id()
+        } else {
+            let mid = self.master_id.read().clone();
+            if mid.is_empty() || mid == "-" {
+                self.my_id()
+            } else {
+                mid
+            }
+        }
+    }
+
     /// Gives this node a new config epoch after its own slot set changed.
     ///
     /// Peers only accept a node's slot list if it carries an epoch at least
