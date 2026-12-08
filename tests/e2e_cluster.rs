@@ -668,8 +668,18 @@ fn test_cluster_bus_shards_and_automated_failover_e2e() {
         shards_resp
     );
 
-    // 6. Test CLUSTER LINKS telemetry
-    let links_resp = send_and_read(&mut c1, b"CLUSTER LINKS\r\n");
+    // 6. Test CLUSTER LINKS telemetry (wait briefly for persistent bus links to dial)
+    let mut links_resp = String::new();
+    for _ in 0..30 {
+        links_resp = send_and_read(&mut c1, b"CLUSTER LINKS\r\n");
+        if links_resp.contains("direction")
+            && (links_resp.contains("to") || links_resp.contains("from"))
+            && links_resp.contains("events")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert!(
         links_resp.contains("direction"),
         "Links output should contain 'direction'. Resp: {}",

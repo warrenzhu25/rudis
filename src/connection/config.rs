@@ -557,6 +557,14 @@ pub fn apply_config_value(
         "jemalloc-bg-thread" => {
             crate::allocator::set_background_thread(parse_config_bool(name, val_str)?);
         }
+        "activedefrag" => {
+            if parse_config_bool(name, val_str)? {
+                return Err(
+                    "Active defragmentation cannot be enabled: not supported in this build"
+                        .to_string(),
+                );
+            }
+        }
         "loglevel" => crate::log::set_loglevel(val_str)?,
         "log-format" => crate::log::set_log_format(val_str)?,
         "log-timestamp-format" => crate::log::set_log_timestamp_format(val_str)?,
