@@ -49,6 +49,15 @@ Rudis 原生兼容 RESP2、RESP3、Redis Cluster 与 Memcached 文本协议，�
 - **零配置云上灰故障自愈**：启动自动感知 SMT / NUMA / IRQ / cgroup，内建零热路径开销的 `AUTOTUNE`
   与 `TS.*` 自监控，自动应对慢 Replica 反压（精准保主）、单核物理机 CPU Steal（`sched_setaffinity`
   自动核避让）与慢盘 AOF `fsync` 抖动。
+- **原生 Kafka 网关 + 分块 NVMe/S3 分层存储**：内建 Kafka 二进制协议网关（`--kafka-port 9092`，支持
+  RecordBatch v2 / CRC32C / LZ4、Consumer Group、`BlockHub` 零轮询长轮询，并与 Redis Stream /
+  Durable Pub/Sub 实时互通）；不可变分块 `O_DIRECT` NVMe 分层实测 **661.9K msgs/s Produce**、
+  **640.1K msgs/s Fetch**、48.83 MB 负载仅增 **6.99 MB ΔRSS（−85.7% 内存）**，并内建零依赖 AWS
+  SigV4 S3 RDB 恢复与冷分块归档（`--s3-snapshot-uri`）。
+- **一键部署排障与 K8s Operator**：内置 `rudis doctor` / `rudis support-bundle`、一键全栈
+  `docker compose -f docker-compose.dev.yml up`（Rudis + Kafka + MinIO S3 + Prometheus + Grafana）、
+  Homebrew Formula（`deploy/homebrew/rudis.rb`），以及极简单 CRD 的 Rudis Kubernetes Operator
+  （`deploy/k8s/operator/`）。
 
 ---
 

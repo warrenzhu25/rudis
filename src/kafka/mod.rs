@@ -54,6 +54,44 @@ static STREAM_CHUNK_BYTES: std::sync::OnceLock<RwLock<HashMap<u16, usize>>> =
     std::sync::OnceLock::new();
 static STREAM_RETENTION_BYTES: std::sync::OnceLock<RwLock<HashMap<u16, usize>>> =
     std::sync::OnceLock::new();
+static DURABLE_PUBSUB_PREFIX: std::sync::OnceLock<RwLock<HashMap<u16, String>>> =
+    std::sync::OnceLock::new();
+static HAS_DURABLE_PUBSUB: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_durable_pubsub_prefix(base_port: u16, prefix: Option<String>) {
+    let map = DURABLE_PUBSUB_PREFIX.get_or_init(|| RwLock::new(HashMap::new()));
+    let mut guard = map.write();
+    match prefix {
+        Some(p) if !p.is_empty() => {
+            guard.insert(base_port, p);
+            HAS_DURABLE_PUBSUB.store(true, Ordering::Release);
+        }
+        _ => {
+            guard.remove(&base_port);
+            if guard.is_empty() {
+                HAS_DURABLE_PUBSUB.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Fast check (1 relaxed atomic load when disabled) for whether `channel` is a
+/// durable Pub/Sub channel that should also persist into chunked NVMe/S3 streams.
+#[inline]
+pub fn durable_pubsub_stream_key(base_port: u16, channel: &[u8]) -> Option<Bytes> {
+    if !HAS_DURABLE_PUBSUB.load(Ordering::Relaxed) {
+        return None;
+    }
+    let ch_str = std::str::from_utf8(channel).ok()?;
+    let guard = DURABLE_PUBSUB_PREFIX.get()?.read();
+    let prefix = guard.get(&base_port)?;
+    if ch_str.starts_with(prefix.as_str()) {
+        Some(kafka_stream_key(&format!("pubsub_{}", ch_str), 0))
+    } else {
+        None
+    }
+}
 
 /// Default threshold (256 KB) before sealing an immutable stream chunk to NVMe.
 pub const DEFAULT_STREAM_CHUNK_BYTES: usize = 256 * 1024;

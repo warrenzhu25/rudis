@@ -54,6 +54,15 @@ table on the request path, and no `fork()` for snapshots.
   zero-hot-path `AUTOTUNE` + `TS.*` self-monitoring protecting against slow replicas
   (protect-master), per-core hypervisor CPU steal (`sched_setaffinity` avoidance), and slow disk/AOF
   `fsync` jitter.
+- **Unified Kafka gateway + Chunked NVMe/S3 Tiering.** Native Kafka wire-protocol gateway
+  (`--kafka-port 9092`, RecordBatch v2 + CRC32C + LZ4, Consumer Groups, zero-spin `BlockHub`
+  long-poll, live Redis Stream & Durable Pub/Sub interop) with immutable chunked `O_DIRECT` NVMe
+  tiering (**661.9K msgs/s Produce**, **640.1K msgs/s Fetch**, **−85.7% RAM** on 48.83 MB payload)
+  and zero-dependency AWS SigV4 S3 backup/archival (`--s3-snapshot-uri`).
+- **One-command DX & K8s Operator.** Built-in `rudis doctor` / `rudis support-bundle`, one-command
+  `docker compose -f docker-compose.dev.yml up` (Rudis + Kafka + MinIO S3 + Prometheus + Grafana),
+  Homebrew formula (`deploy/homebrew/rudis.rb`), and a minimalist single-CRD Kubernetes Operator
+  (`deploy/k8s/operator/`).
 
 ---
 

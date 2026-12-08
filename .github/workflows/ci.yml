@@ -72,6 +72,9 @@ jobs:
       - name: Run Cross-Thread Integration Tests
         run: cargo test --test test_cross_thread
 
+      - name: Run Rudis Kubernetes Operator Go Tests
+        run: cd deploy/k8s/operator && go build ./... && go test -v ./...
+
       # TLS clients, adversarial parser input, cross-shard overload, and
       # RDB/DUMP compatibility with Valkey (skipped where it is not installed).
       - name: Run the other integration tests

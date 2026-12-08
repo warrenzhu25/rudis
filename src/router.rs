@@ -5358,6 +5358,16 @@ impl Router {
     }
 
     pub async fn publish(&self, channel: Bytes, message: Bytes) -> usize {
+        if let Some(stream_key) = crate::kafka::durable_pubsub_stream_key(self.base_port, &channel)
+        {
+            let rec = crate::kafka::protocol::KafkaRecord {
+                offset: 0,
+                timestamp_ms: 0,
+                key: Some(channel.clone()),
+                value: Some(message.clone()),
+            };
+            let _ = self.kafka_produce(stream_key, vec![rec]).await;
+        }
         let mut total = self.pubsub.borrow().publish(&channel, &message);
         let mut pending = Vec::new();
         for (sid, sender) in self.senders.iter().enumerate() {

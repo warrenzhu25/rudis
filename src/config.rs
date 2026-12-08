@@ -54,6 +54,9 @@ pub struct RudisConfig {
     /// Optional S3 URI for RDB snapshot backup/restore and cold Stream/Kafka chunk archival
     /// (e.g. `s3-snapshot-uri s3://my-bucket/rudis`). Off by default.
     pub s3_snapshot_uri: Option<String>,
+    /// Optional channel prefix for durable Pub/Sub replay via chunked NVMe/S3 streams
+    /// (e.g. `durable-pubsub-prefix durable:`). Off by default.
+    pub durable_pubsub_prefix: Option<String>,
     pub tls_cert_file: Option<PathBuf>,
     pub tls_key_file: Option<PathBuf>,
     pub tls_ca_cert_file: Option<PathBuf>,
@@ -119,6 +122,7 @@ impl Default for RudisConfig {
             tls_port: None,
             kafka_port: None,
             s3_snapshot_uri: None,
+            durable_pubsub_prefix: None,
             tls_cert_file: None,
             tls_key_file: None,
             tls_ca_cert_file: None,
@@ -804,6 +808,10 @@ impl RudisConfig {
                 "s3-snapshot-uri" => {
                     let uri = rest[0].trim().trim_matches('"').to_string();
                     config.s3_snapshot_uri = if uri.is_empty() { None } else { Some(uri) };
+                }
+                "durable-pubsub-prefix" => {
+                    let p = rest[0].trim().trim_matches('"').to_string();
+                    config.durable_pubsub_prefix = if p.is_empty() { None } else { Some(p) };
                 }
                 "unixsocket" => {
                     let joined = rest.join(" ");

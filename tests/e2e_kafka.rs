@@ -671,3 +671,59 @@ fn test_kafka_consumer_group_lifecycle_and_persistent_offsets() {
         assert_eq!(r.read_i16().unwrap(), ERR_UNKNOWN_MEMBER_ID);
     }
 }
+
+#[test]
+fn test_durable_pubsub_replay_and_kafka_interop() {
+    let redis_port = 16904;
+    let kafka_port = 19095;
+    rudis::kafka::set_kafka_port(redis_port, Some(kafka_port));
+    rudis::kafka::set_durable_pubsub_prefix(redis_port, Some("durable:".to_string()));
+    start_test_server(redis_port, 2);
+
+    let mut rstream = TcpStream::connect(format!("127.0.0.1:{}", redis_port)).unwrap();
+    let p1 = send_and_read(&mut rstream, b"PUBLISH durable:events hello-1\r\n");
+    assert_eq!(p1, ":0\r\n");
+    let p2 = send_and_read(&mut rstream, b"PUBLISH durable:events hello-2\r\n");
+    assert_eq!(p2, ":0\r\n");
+
+    // 1. Replay durable Pub/Sub channel via Redis Streams
+    let xlen = send_and_read(&mut rstream, b"XLEN __kafka:pubsub_durable:events:0\r\n");
+    assert_eq!(xlen, ":2\r\n");
+    let xrange = send_and_read(
+        &mut rstream,
+        b"XRANGE __kafka:pubsub_durable:events:0 - +\r\n",
+    );
+    assert!(xrange.contains("hello-1"));
+    assert!(xrange.contains("hello-2"));
+
+    // 2. Consume the exact same durable Pub/Sub channel over Kafka port 9092!
+    let mut kstream = TcpStream::connect(format!("127.0.0.1:{}", kafka_port)).unwrap();
+    kstream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let resp = kafka_roundtrip(
+        &mut kstream,
+        build_fetch_v12(1, 0, "pubsub_durable:events", 0, 0),
+    );
+    let mut r = KafkaReader::new(&resp);
+    assert_eq!(r.read_i32().unwrap(), 1);
+    r.skip_tagged_fields().unwrap();
+    let _throttle = r.read_i32().unwrap();
+    assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+    let _session = r.read_i32().unwrap();
+    assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+    let _topic = r.read_string(true).unwrap();
+    assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+    let _part = r.read_i32().unwrap();
+    assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+    assert_eq!(r.read_i64().unwrap(), 2); // high_watermark = 2
+    let _lso = r.read_i64().unwrap();
+    let _log_start = r.read_i64().unwrap();
+    let _aborted = r.read_array_len(true).unwrap().unwrap();
+    let _pref = r.read_i32().unwrap();
+    let raw_batch = r.read_nullable_bytes(true).unwrap().unwrap();
+    let decoded = decode_record_batches(raw_batch).unwrap();
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded[0].value.as_deref(), Some(b"hello-1".as_slice()));
+    assert_eq!(decoded[1].value.as_deref(), Some(b"hello-2".as_slice()));
+}

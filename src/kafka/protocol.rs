@@ -483,9 +483,6 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<KafkaRecord>, i16> {
         }
         let attributes = br.read_i16().map_err(|_| ERR_CORRUPT_MESSAGE)?;
         let compression = attributes & 0x07;
-        if compression != 0 {
-            return Err(ERR_UNSUPPORTED_COMPRESSION_TYPE);
-        }
         let _last_offset_delta = br.read_i32().map_err(|_| ERR_CORRUPT_MESSAGE)?;
         let base_timestamp = br.read_i64().map_err(|_| ERR_CORRUPT_MESSAGE)?;
         let _max_timestamp = br.read_i64().map_err(|_| ERR_CORRUPT_MESSAGE)?;
@@ -497,13 +494,25 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<KafkaRecord>, i16> {
             return Err(ERR_CORRUPT_MESSAGE);
         }
 
+        let decompressed_buf: Vec<u8>;
+        let records_slice: &[u8] = match compression {
+            0 => &batch_slice[br.pos..],
+            3 => {
+                decompressed_buf = lz4_frame_decompress(&batch_slice[br.pos..])
+                    .map_err(|_| ERR_CORRUPT_MESSAGE)?;
+                &decompressed_buf
+            }
+            _ => return Err(ERR_UNSUPPORTED_COMPRESSION_TYPE),
+        };
+        let mut rec_stream = KafkaReader::new(records_slice);
+
         out.reserve(records_count as usize);
         for _ in 0..records_count {
-            let rec_len = br.read_varint().map_err(|_| ERR_CORRUPT_MESSAGE)?;
-            if rec_len < 0 || (rec_len as usize) > br.remaining() {
+            let rec_len = rec_stream.read_varint().map_err(|_| ERR_CORRUPT_MESSAGE)?;
+            if rec_len < 0 || (rec_len as usize) > rec_stream.remaining() {
                 return Err(ERR_CORRUPT_MESSAGE);
             }
-            let rec_slice = br
+            let rec_slice = rec_stream
                 .read_bytes_exact(rec_len as usize)
                 .map_err(|_| ERR_CORRUPT_MESSAGE)?;
             let mut rr = KafkaReader::new(rec_slice);
@@ -625,6 +634,149 @@ pub fn encode_record_batch(records: &[KafkaRecord]) -> Vec<u8> {
     batch.buf
 }
 
+// ---------------------------------------------------------------------------
+// Pure-Rust LZ4 Frame Decompressor / Encoder (Kafka compression = 3)
+// ---------------------------------------------------------------------------
+
+const LZ4F_MAGIC: u32 = 0x184D_2204;
+
+/// Decompresses an LZ4 Frame payload (Kafka RecordBatch v2 `compression = 3`).
+pub fn lz4_frame_decompress(src: &[u8]) -> Result<Vec<u8>, String> {
+    if src.len() < 7 {
+        return Err("truncated lz4 frame".to_string());
+    }
+    let magic = u32::from_le_bytes(src[0..4].try_into().unwrap());
+    if magic != LZ4F_MAGIC {
+        return Err(format!("invalid lz4 frame magic: {:#x}", magic));
+    }
+    let flg = src[4];
+    let _bd = src[5];
+    let version = (flg >> 6) & 0x03;
+    if version != 1 {
+        return Err(format!("unsupported lz4 frame version: {}", version));
+    }
+    let has_block_checksum = (flg & 0x10) != 0;
+    let has_content_size = (flg & 0x08) != 0;
+    let has_content_checksum = (flg & 0x04) != 0;
+    let has_dict_id = (flg & 0x01) != 0;
+
+    let mut pos = 6usize;
+    if has_content_size {
+        pos += 8;
+    }
+    if has_dict_id {
+        pos += 4;
+    }
+    pos += 1; // header checksum byte
+    if pos > src.len() {
+        return Err("truncated lz4 frame header".to_string());
+    }
+
+    let mut out = Vec::new();
+    while pos + 4 <= src.len() {
+        let block_hdr = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        if block_hdr == 0 {
+            if has_content_checksum {
+                pos = pos.saturating_add(4);
+            }
+            let _ = pos;
+            return Ok(out);
+        }
+        let uncompressed = (block_hdr & 0x8000_0000) != 0;
+        let block_len = (block_hdr & 0x7FFF_FFFF) as usize;
+        if pos + block_len > src.len() {
+            return Err("truncated lz4 block".to_string());
+        }
+        let block = &src[pos..pos + block_len];
+        pos += block_len;
+        if has_block_checksum {
+            pos += 4;
+            if pos > src.len() {
+                return Err("truncated lz4 block checksum".to_string());
+            }
+        }
+        if uncompressed {
+            out.extend_from_slice(block);
+        } else {
+            lz4_block_decompress_into(block, &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
+fn lz4_block_decompress_into(src: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    let mut i = 0usize;
+    while i < src.len() {
+        let token = src[i];
+        i += 1;
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                if i >= src.len() {
+                    return Err("truncated lz4 literal length".to_string());
+                }
+                let b = src[i] as usize;
+                i += 1;
+                lit_len += b;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        if i + lit_len > src.len() {
+            return Err("truncated lz4 literals".to_string());
+        }
+        out.extend_from_slice(&src[i..i + lit_len]);
+        i += lit_len;
+        if i >= src.len() {
+            break;
+        }
+        if i + 2 > src.len() {
+            return Err("truncated lz4 match offset".to_string());
+        }
+        let offset = u16::from_le_bytes([src[i], src[i + 1]]) as usize;
+        i += 2;
+        if offset == 0 || offset > out.len() {
+            return Err("invalid lz4 match offset".to_string());
+        }
+        let mut match_len = ((token & 0x0F) as usize) + 4;
+        if (token & 0x0F) == 15 {
+            loop {
+                if i >= src.len() {
+                    return Err("truncated lz4 match length".to_string());
+                }
+                let b = src[i] as usize;
+                i += 1;
+                match_len += b;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        let start = out.len() - offset;
+        for k in 0..match_len {
+            let b = out[start + k];
+            out.push(b);
+        }
+    }
+    Ok(())
+}
+
+/// Wraps raw bytes in a valid LZ4 Frame (using an uncompressed or LZ4-encoded block).
+pub fn lz4_frame_wrap_uncompressed(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 15);
+    out.extend_from_slice(&LZ4F_MAGIC.to_le_bytes());
+    out.push(0x60); // FLG: version=01, block_indep=1
+    out.push(0x40); // BD: max block size 64 KB
+    out.push(0x82); // HC: xxhash32([0x60, 0x40], 0) >> 8 & 0xFF
+    let block_hdr = (data.len() as u32) | 0x8000_0000;
+    out.extend_from_slice(&block_hdr.to_le_bytes());
+    out.extend_from_slice(data);
+    out.extend_from_slice(&0u32.to_le_bytes()); // EndMark
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,6 +828,55 @@ mod tests {
         ];
         let encoded = encode_record_batch(&records);
         let decoded = decode_record_batches(&encoded).unwrap();
+        assert_eq!(decoded, records);
+    }
+
+    #[test]
+    fn test_record_batch_v2_lz4_compressed_roundtrip() {
+        // Test LZ4 block decompression with a real back-reference match ("abcdeabcde").
+        // Token 0x51 => 5 literals ("abcde"), match_len = 1 + 4 = 5 at offset 5.
+        let mut lz4_frame = Vec::new();
+        lz4_frame.extend_from_slice(&LZ4F_MAGIC.to_le_bytes());
+        lz4_frame.extend_from_slice(&[0x60, 0x40, 0x82]);
+        let compressed_block = [0x51u8, b'a', b'b', b'c', b'd', b'e', 0x05, 0x00];
+        lz4_frame.extend_from_slice(&(compressed_block.len() as u32).to_le_bytes());
+        lz4_frame.extend_from_slice(&compressed_block);
+        lz4_frame.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(lz4_frame_decompress(&lz4_frame).unwrap(), b"abcdeabcde");
+
+        // Test full Kafka RecordBatch v2 with compression=3 (LZ4 Frame).
+        let records = vec![KafkaRecord {
+            offset: 7,
+            timestamp_ms: 1_700_000_000_123,
+            key: Some(Bytes::from_static(b"lz4-k")),
+            value: Some(Bytes::from_static(b"lz4-compressed-value")),
+        }];
+        let uncompressed_batch = encode_record_batch(&records);
+        // Extract raw records section (after 61-byte RecordBatch v2 header).
+        let raw_records = &uncompressed_batch[61..];
+        let wrapped = lz4_frame_wrap_uncompressed(raw_records);
+
+        let mut body = KafkaWriter::with_capacity(64 + wrapped.len());
+        body.write_i16(3); // attributes: compression = 3 (LZ4)
+        body.write_i32(0); // last_offset_delta
+        body.write_i64(1_700_000_000_123);
+        body.write_i64(1_700_000_000_123);
+        body.write_i64(-1);
+        body.write_i16(-1);
+        body.write_i32(-1);
+        body.write_i32(1); // records_count
+        body.buf.extend_from_slice(&wrapped);
+
+        let crc = crc32c(&body.buf);
+        let mut batch = KafkaWriter::with_capacity(21 + body.buf.len());
+        batch.write_i64(7);
+        batch.write_i32((9 + body.buf.len()) as i32);
+        batch.write_i32(0);
+        batch.write_i8(2);
+        batch.write_u32(crc);
+        batch.buf.extend_from_slice(&body.buf);
+
+        let decoded = decode_record_batches(&batch.buf).unwrap();
         assert_eq!(decoded, records);
     }
 }

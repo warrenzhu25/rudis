@@ -93,6 +93,10 @@ struct Args {
     #[arg(long)]
     s3_snapshot_uri: Option<String>,
 
+    /// Optional Pub/Sub channel prefix for durable chunked NVMe/S3 replay (e.g. --durable-pubsub-prefix durable:)
+    #[arg(long)]
+    durable_pubsub_prefix: Option<String>,
+
     /// Path to TLS certificate PEM file
     #[arg(long)]
     tls_cert_file: Option<std::path::PathBuf>,
@@ -155,6 +159,7 @@ const RUDIS_FLAGS: &[(&str, bool)] = &[
     ("tls-port", true),
     ("kafka-port", true),
     ("s3-snapshot-uri", true),
+    ("durable-pubsub-prefix", true),
     ("tls-cert-file", true),
     ("tls-key-file", true),
     ("cluster-enabled", true),
@@ -320,6 +325,9 @@ fn main() {
     }
     if let Some(uri) = args.s3_snapshot_uri {
         server_config.s3_snapshot_uri = if uri.is_empty() { None } else { Some(uri) };
+    }
+    if let Some(dp) = args.durable_pubsub_prefix {
+        server_config.durable_pubsub_prefix = if dp.is_empty() { None } else { Some(dp) };
     }
     if let Some(b) = args.bind {
         server_config.bind = b;
@@ -761,6 +769,7 @@ fn main() {
         }
     }
     rudis::kafka::set_kafka_port(port, server_config.kafka_port);
+    rudis::kafka::set_durable_pubsub_prefix(port, server_config.durable_pubsub_prefix.clone());
     log_notice!("  Listening:    port {} (bind {})", port, bind_display);
     if let Some(ref tls_cfg) = tls_config {
         log_notice!(
