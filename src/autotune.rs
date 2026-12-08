@@ -831,8 +831,14 @@ fn ingest_and_evaluate(
     }
 
     // 7b. Memory pressure -> enable adaptive LZF string compression (at >=80%)
-    //     and step down NVMe offload threshold (at >=88% when tiering is active).
+    //     only when maxmemory-policy is NOT an `allkeys-*` cache eviction policy
+    //     (an allkeys-lru/lfu/random cache normally runs near 100% of maxmemory,
+    //     and silently turning on LZF compression burns ~25-30% CPU on every
+    //     >=256 B write and hurts p99; operators can still opt in explicitly via
+    //     `CONFIG SET string-compression yes`).
+    let policy_is_allkeys = crate::connection::get_max_memory_policy().starts_with("allkeys-");
     if sample.maxmemory_bytes > 0
+        && !policy_is_allkeys
         && sample.mem_pressure_permille >= 800
         && st.high_mem_streak >= 3
         && can_tune

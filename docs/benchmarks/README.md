@@ -43,6 +43,7 @@ provenance note before quoting a figure from it.
 | **[`memory_footprint.md`](memory_footprint.md)** | Static kernel PSS/RSS memory footprint across 5 core data-structure workloads (1M Strings, 100K Hashes, 50K ZSets, 50K Lists): Rudis vs. Valkey 9.2.0 vs. Dragonfly v2.1. | Rudis beats Valkey by **−14.8%** on 1 KB Strings (`1.10×` vs `1.29×`), beats Dragonfly v2.1 by **−7.0%** on Lists (`1.56×` vs `1.68×`), and matches Dragonfly v2.1 on small ZSets (`1.47×` vs `1.45×`, down **−28.5%** after `#20` `PackedZSet`); Valkey `listpack` remains leanest on small ZSets (`1.01×`) and Lists (`1.25×`). |
 | **[`ycsb.md`](ycsb.md)** | Industry-standard upstream `go-ycsb` Workloads **A, B, C, D, F** (Zipfian 0.99 / Latest, unpipelined `P=1` 1 KB Hashes): Rudis vs. Valkey 9.2.0 vs. Dragonfly v2.1. | Rudis beats Dragonfly v2.1 on all 5 run workloads (+4.9% to +15.4%) while trailing Valkey 9.2.0 by 3.3%–23.2% (and ~2× higher p99) on unpipelined `P=1` Zipfian Hash workloads. |
 | **[`ann_benchmarks.md`](ann_benchmarks.md)** | Vector evaluation on INRIA Texmex **SIFT-128-Euclidean** (`siftsmall`, 10K) QPS vs. Recall@10 Pareto curve (`FT.SEARCH` HNSW + Rudis Vector Sets `NOQUANT`/`Q8`/`BIN`): Rudis vs. Dragonfly v2.1. | At ≥99.7% Recall@10, Rudis HNSW (`EF=16`) reaches **21,407 QPS** (0.57 ms p50, **25.07 MB** ΔPSS) vs. Dragonfly v2.1 (`EF=64`) **11,382 QPS** (1.22 ms p50, 29.49 MB) — **1.88× higher QPS** and 15% less RAM. |
+| **[`realworld_scenarios.md`](realworld_scenarios.md)** | 7 production stress scenarios (512 conns P=1/P=8, active `allkeys-lru` eviction at 256 MB, 1–5 s TTL churn, 16 KB/64 KB payloads, connection churn): Rudis vs. Valkey 9.2.0 vs. Dragonfly v2.1. | Rudis leads **512 conns P=8** (**1.71M/s**, +17% Valkey / +91% Dragonfly v2.1), **TTL churn** (**1.47M/s**, +19% Dragonfly / +79% Valkey), and **connection churn** (**257K/s**); Valkey 9.2.0 leads active LRU eviction (**804K** vs 724K) and 16–64 KB payloads (+6–9%). |
 
 ### Reading order
 
@@ -78,6 +79,7 @@ individual report when the two disagree.
 | `memory_footprint.md` (`memory_footprint_results.json`) | |
 | `ycsb.md` (`ycsb_results.json`) | |
 | `ann_benchmarks.md` (`ann_benchmarks_results.json`) | |
+| `realworld_scenarios.md` (`realworld_scenarios_results.json`) | |
 | | `baseline.md`, `write_batching.md`, `squashed_scaling.md`, `pipeline_squashing.md` (console output transcribed directly into the report; no JSON artifact) |
 | | `production_benchmark_validation.md` (raw `memtier_benchmark` console output is reproduced verbatim in the report itself, but no separate result file exists) |
 | | `scaling_and_profiling_report.md` (`scripts/profile_and_benchmark.py` writes this Markdown file directly; there is no intermediate JSON to diff against) |

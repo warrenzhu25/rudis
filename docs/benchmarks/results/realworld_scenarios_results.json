@@ -1,0 +1,296 @@
+{
+  "timestamp_utc": "2026-12-08T08:30:52.036638+00:00",
+  "host": {
+    "os": "Linux-7.1.6-1rodete1-amd64-x86_64-with-glibc2.43",
+    "server_threads": 8,
+    "test_time_s": 10,
+    "server_cpus": "8-15",
+    "client_cpus": "0-7"
+  },
+  "scenarios": [
+    {
+      "name": "high_conn_512_p1",
+      "label": "512 Conns, 1:10 SET:GET (256 B, P=1)",
+      "maxmemory": null,
+      "threads": 8,
+      "clients": 64,
+      "args": [
+        "--ratio=1:10",
+        "--data-size=256",
+        "--pipeline=1",
+        "--key-minimum=1",
+        "--key-maximum=200000",
+        "--key-pattern=R:R"
+      ]
+    },
+    {
+      "name": "high_conn_512_p8",
+      "label": "512 Conns, 1:10 SET:GET (256 B, P=8)",
+      "maxmemory": null,
+      "threads": 8,
+      "clients": 64,
+      "args": [
+        "--ratio=1:10",
+        "--data-size=256",
+        "--pipeline=8",
+        "--key-minimum=1",
+        "--key-maximum=200000",
+        "--key-pattern=R:R"
+      ]
+    },
+    {
+      "name": "active_lru_eviction_256mb",
+      "label": "Active LRU Eviction (maxmemory 256MB, 1:1, 4KB, P=8)",
+      "maxmemory": "256mb",
+      "threads": 8,
+      "clients": 8,
+      "args": [
+        "--ratio=1:1",
+        "--data-size=4096",
+        "--pipeline=8",
+        "--key-minimum=1",
+        "--key-maximum=150000",
+        "--key-pattern=R:R"
+      ]
+    },
+    {
+      "name": "ttl_churn_1to5s",
+      "label": "TTL Churn (1-5s expiry, 1:1 SET:GET, 256 B, P=8)",
+      "maxmemory": null,
+      "threads": 8,
+      "clients": 8,
+      "args": [
+        "--ratio=1:1",
+        "--data-size=256",
+        "--pipeline=8",
+        "--expiry-range=1-5",
+        "--key-minimum=1",
+        "--key-maximum=200000",
+        "--key-pattern=R:R"
+      ]
+    },
+    {
+      "name": "large_value_16kb_1to10",
+      "label": "Large Payload 16 KB (1:10 SET:GET, P=4)",
+      "maxmemory": null,
+      "threads": 8,
+      "clients": 8,
+      "args": [
+        "--ratio=1:10",
+        "--data-size=16384",
+        "--pipeline=4",
+        "--key-minimum=1",
+        "--key-maximum=20000",
+        "--key-pattern=R:R"
+      ]
+    },
+    {
+      "name": "large_value_64kb_1to10",
+      "label": "Large Payload 64 KB (1:10 SET:GET, P=2)",
+      "maxmemory": null,
+      "threads": 8,
+      "clients": 8,
+      "args": [
+        "--ratio=1:10",
+        "--data-size=65536",
+        "--pipeline=2",
+        "--key-minimum=1",
+        "--key-maximum=5000",
+        "--key-pattern=R:R"
+      ]
+    },
+    {
+      "name": "conn_churn_reconnect_100",
+      "label": "Connection Churn (reconnect every 100 ops, 64c, P=1)",
+      "maxmemory": null,
+      "threads": 8,
+      "clients": 8,
+      "args": [
+        "--ratio=1:10",
+        "--data-size=256",
+        "--pipeline=1",
+        "--reconnect-interval=100",
+        "--key-minimum=1",
+        "--key-maximum=100000",
+        "--key-pattern=R:R"
+      ]
+    }
+  ],
+  "engines": {
+    "rudis": {
+      "version": "rudis 0.1.0 (5c8e6282)",
+      "scenarios": {
+        "high_conn_512_p1": {
+          "ops_sec": 314391.4,
+          "kb_sec": 91459.9,
+          "avg_ms": 1.627,
+          "p50_ms": 1.503,
+          "p99_ms": 5.023,
+          "p999_ms": 11.839
+        },
+        "high_conn_512_p8": {
+          "ops_sec": 1708821.2,
+          "kb_sec": 497124.0,
+          "avg_ms": 2.393,
+          "p50_ms": 2.191,
+          "p99_ms": 6.591,
+          "p999_ms": 15.871
+        },
+        "active_lru_eviction_256mb": {
+          "ops_sec": 724474.1,
+          "kb_sec": 2052661.5,
+          "avg_ms": 0.705,
+          "p50_ms": 0.607,
+          "p99_ms": 2.975,
+          "p999_ms": 6.463
+        },
+        "ttl_churn_1to5s": {
+          "ops_sec": 1469633.9,
+          "kb_sec": 276533.7,
+          "avg_ms": 0.346,
+          "p50_ms": 0.295,
+          "p99_ms": 1.415,
+          "p999_ms": 4.927
+        },
+        "large_value_16kb_1to10": {
+          "ops_sec": 161328.6,
+          "kb_sec": 2588016.1,
+          "avg_ms": 1.585,
+          "p50_ms": 1.455,
+          "p99_ms": 4.767,
+          "p999_ms": 9.535
+        },
+        "large_value_64kb_1to10": {
+          "ops_sec": 54012.5,
+          "kb_sec": 3459025.2,
+          "avg_ms": 2.366,
+          "p50_ms": 2.175,
+          "p99_ms": 6.687,
+          "p999_ms": 13.247
+        },
+        "conn_churn_reconnect_100": {
+          "ops_sec": 257288.7,
+          "kb_sec": 74710.0,
+          "avg_ms": 0.246,
+          "p50_ms": 0.207,
+          "p99_ms": 1.127,
+          "p999_ms": 3.983
+        }
+      }
+    },
+    "valkey": {
+      "version": "Valkey server v=9.2.0 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=b14445888825fa89",
+      "scenarios": {
+        "high_conn_512_p1": {
+          "ops_sec": 322848.6,
+          "kb_sec": 93920.7,
+          "avg_ms": 1.585,
+          "p50_ms": 1.391,
+          "p99_ms": 4.575,
+          "p999_ms": 10.367
+        },
+        "high_conn_512_p8": {
+          "ops_sec": 1462549.2,
+          "kb_sec": 425477.7,
+          "avg_ms": 2.796,
+          "p50_ms": 2.687,
+          "p99_ms": 6.431,
+          "p999_ms": 12.863
+        },
+        "active_lru_eviction_256mb": {
+          "ops_sec": 804471.5,
+          "kb_sec": 2191933.1,
+          "avg_ms": 0.634,
+          "p50_ms": 0.591,
+          "p99_ms": 1.951,
+          "p999_ms": 5.407
+        },
+        "ttl_churn_1to5s": {
+          "ops_sec": 821776.7,
+          "kb_sec": 148557.7,
+          "avg_ms": 0.62,
+          "p50_ms": 0.575,
+          "p99_ms": 1.855,
+          "p999_ms": 4.895
+        },
+        "large_value_16kb_1to10": {
+          "ops_sec": 175888.4,
+          "kb_sec": 2821583.1,
+          "avg_ms": 1.454,
+          "p50_ms": 1.415,
+          "p99_ms": 3.951,
+          "p999_ms": 7.167
+        },
+        "large_value_64kb_1to10": {
+          "ops_sec": 57165.4,
+          "kb_sec": 3660944.0,
+          "avg_ms": 2.235,
+          "p50_ms": 2.143,
+          "p99_ms": 6.207,
+          "p999_ms": 13.631
+        },
+        "conn_churn_reconnect_100": {
+          "ops_sec": 246397.6,
+          "kb_sec": 71547.6,
+          "avg_ms": 0.257,
+          "p50_ms": 0.191,
+          "p99_ms": 1.207,
+          "p999_ms": 3.871
+        }
+      }
+    },
+    "dragonfly": {
+      "version": "dragonfly v2.1-1bfc6b18e0e48a9a98c730c25c6c8e788eaf2d85",
+      "scenarios": {
+        "high_conn_512_p1": {
+          "ops_sec": 275968.0,
+          "kb_sec": 80282.5,
+          "avg_ms": 1.853,
+          "p50_ms": 1.639,
+          "p99_ms": 6.591,
+          "p999_ms": 14.527
+        },
+        "high_conn_512_p8": {
+          "ops_sec": 893259.3,
+          "kb_sec": 259862.7,
+          "avg_ms": 4.579,
+          "p50_ms": 3.999,
+          "p99_ms": 14.783,
+          "p999_ms": 28.415
+        },
+        "ttl_churn_1to5s": {
+          "ops_sec": 1231991.9,
+          "kb_sec": 229461.5,
+          "avg_ms": 0.413,
+          "p50_ms": 0.367,
+          "p99_ms": 1.455,
+          "p999_ms": 4.287
+        },
+        "large_value_16kb_1to10": {
+          "ops_sec": 161859.0,
+          "kb_sec": 2596525.1,
+          "avg_ms": 1.58,
+          "p50_ms": 1.543,
+          "p99_ms": 4.319,
+          "p999_ms": 10.687
+        },
+        "large_value_64kb_1to10": {
+          "ops_sec": 49903.5,
+          "kb_sec": 3195884.7,
+          "avg_ms": 2.561,
+          "p50_ms": 2.415,
+          "p99_ms": 6.975,
+          "p999_ms": 14.655
+        },
+        "conn_churn_reconnect_100": {
+          "ops_sec": 257010.8,
+          "kb_sec": 74629.3,
+          "avg_ms": 0.246,
+          "p50_ms": 0.199,
+          "p99_ms": 1.047,
+          "p999_ms": 3.503
+        }
+      }
+    }
+  }
+}
