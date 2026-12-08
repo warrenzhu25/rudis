@@ -606,6 +606,7 @@ fn default_compat_config_value(name: &str) -> &'static str {
         | "lazyfree-lazy-server-del"
         | "lazyfree-lazy-user-del"
         | "lazyfree-lazy-user-flush"
+        | "slave-lazy-flush"
         | "activedefrag"
         | "active-defrag-enabled"
         | "aof-load-truncated"
@@ -1231,6 +1232,10 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
         "repl-diskless-sync",
         get_flag!(crate::replication::REPL_DISKLESS_SYNC),
     ),
+    (
+        "jemalloc-bg-thread",
+        get_with!(|_r| yes_no(crate::allocator::background_thread_enabled())),
+    ),
 ];
 
 /// Parameters CONFIG GET reports only when named exactly, never for a
@@ -1307,6 +1312,9 @@ pub(super) fn write_config_get_reply(router: &Router, patterns: &[Bytes], out: &
             }
         }
         for &name in crate::config::REDIS_CONFIG_NAMES {
+            if !is_exact && HIDDEN_CONFIG_GETTERS.iter().any(|(h, _)| *h == name) {
+                continue;
+            }
             if ((is_exact && pat_str == name)
                 || (!is_exact && crate::pubsub::glob_match(pat_str.as_bytes(), name.as_bytes())))
                 && seen.insert(name)
@@ -1695,6 +1703,7 @@ fn config_set_known(name: &str) -> bool {
         .chain(HIDDEN_CONFIG_GETTERS)
         .any(|(n, _)| *n == name)
         || REDIS_ONLY_CONFIGS.binary_search(&name).is_ok()
+        || crate::config::REDIS_CONFIG_NAMES.contains(&name)
 }
 
 pub(super) fn apply_config_set_pairs(router: &Router, pairs: &[(Bytes, Bytes)], out: &mut Vec<u8>) {
