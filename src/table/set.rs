@@ -188,7 +188,7 @@ impl RudisTable {
             for m in members {
                 set.insert(m);
             }
-            RudisSet::Full(set)
+            RudisSet::Full(Box::new(set))
         };
         let added = set.len();
         let entry = RudisEntry::new(

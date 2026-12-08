@@ -483,21 +483,8 @@ pub fn execute_local_command(
             Command::Hexists { .. } => hash::exec_hexists(cmd, db, out),
             Command::Hlen(..) => hash::exec_hlen(cmd, db, out),
             Command::Hgetall(key) => {
-                match db.hgetall(key) {
-                    Ok(pairs) => {
-                        write_resp_map_len(out, pairs.len());
-                        for (k, v) in pairs {
-                            out.extend_from_slice(format!("${}\r\n", k.len()).as_bytes());
-                            out.extend_from_slice(&k);
-                            out.extend_from_slice(b"\r\n");
-                            out.extend_from_slice(format!("${}\r\n", v.len()).as_bytes());
-                            out.extend_from_slice(&v);
-                            out.extend_from_slice(b"\r\n");
-                        }
-                    }
-                    Err(err) => {
-                        write_resp_err(out, err);
-                    }
+                if let Err(err) = db.write_hgetall_resp(key, out) {
+                    write_resp_err(out, err);
                 }
                 false
             }

@@ -1861,6 +1861,15 @@ impl ShardDb {
     }
 
     #[inline]
+    pub fn write_hgetall_resp(
+        &mut self,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), &'static str> {
+        self.table.write_hgetall_resp(key, out)
+    }
+
+    #[inline]
     pub fn hkeys(&mut self, key: &[u8]) -> Result<Vec<Bytes>, &'static str> {
         self.table.hkeys(key)
     }

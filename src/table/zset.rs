@@ -551,7 +551,8 @@ impl RudisTable {
 
         let (_, insert_idx) = self.table.find_or_prepare_insert(key, h);
         let mut zset = if elements.len() <= SMALL_ZSET_LIMIT {
-            let v = self.arena.acquire_small_zset(elements.len());
+            let est = crate::packedzset::PackedZSet::estimate_bytes(elements);
+            let v = self.arena.acquire_small_zset(est);
             RudisZSet::Small(v)
         } else {
             RudisZSet::new()
@@ -803,9 +804,11 @@ impl RudisTable {
                                     RudisZSet::Small(v) => {
                                         let elem_idx =
                                             if opts.rev { n - 1 - start_u } else { start_u };
-                                        return Ok(crate::shard::CompactResp::Array1Bulk(
-                                            v[elem_idx].1.to_bytes(),
-                                        ));
+                                        if let Some((_, m)) = v.nth(elem_idx) {
+                                            return Ok(crate::shard::CompactResp::Array1Bulk(
+                                                Bytes::copy_from_slice(m),
+                                            ));
+                                        }
                                     }
                                     RudisZSet::Full(tree) => {
                                         let m_opt = if opts.rev {
@@ -830,11 +833,11 @@ impl RudisTable {
                             match zset {
                                 RudisZSet::Small(v) => {
                                     if opts.rev {
-                                        for (_, m) in v.iter().rev().skip(start_u).take(limit) {
+                                        for (_, m) in v.iter_rev().skip(start_u).take(limit) {
                                             crate::connection::write_resp_bulk(out, m);
                                         }
                                     } else {
-                                        for (_, m) in &v[start_u..=stop_u] {
+                                        for (_, m) in v.iter().skip(start_u).take(limit) {
                                             crate::connection::write_resp_bulk(out, m);
                                         }
                                     }

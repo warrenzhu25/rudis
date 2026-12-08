@@ -1751,7 +1751,7 @@ fn test_rudis_zset_compact_members_across_encodings() {
         vec![b'w'; 300],
         b"bin\0ary".to_vec(),
     ];
-    for fill in [0usize, 100] {
+    for fill in [0usize, SMALL_ZSET_LIMIT + 10] {
         let mut z = RudisZSet::new();
         let mut want: Vec<(Vec<u8>, f64)> = Vec::new();
         for (i, m) in special.iter().enumerate() {

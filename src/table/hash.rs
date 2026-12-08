@@ -1213,6 +1213,75 @@ impl RudisTable {
         }
     }
 
+    /// Zero-allocation RESP serializer for `HGETALL`: writes directly from
+    /// `SmallHash` or `PackedHash` into `out` without intermediate `Vec`,
+    /// `Bytes::copy_from_slice`, or `format!` allocations.
+    pub fn write_hgetall_resp(
+        &mut self,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), &'static str> {
+        let mut hidden = HiddenFields::default();
+        if !self.hash_field_expires.is_empty() {
+            self.purge_expired_hash_fields(key);
+            hidden = self.replica_hidden_fields(key);
+        }
+        let h = hash_key(key);
+        let Some(idx) = self.table.find(key, h) else {
+            crate::connection::write_resp_map_len(out, 0);
+            return Ok(());
+        };
+        if self.check_expired_slot(idx) {
+            crate::connection::write_resp_map_len(out, 0);
+            return Ok(());
+        }
+        let Some(entry) = self.table.get_slot(idx) else {
+            crate::connection::write_resp_map_len(out, 0);
+            return Ok(());
+        };
+        match &entry.val {
+            RudisValue::SmallHash(pairs) => {
+                if hidden.0.is_empty() {
+                    crate::connection::write_resp_map_len(out, pairs.len());
+                    for (k, v) in pairs.iter() {
+                        crate::connection::write_resp_bulk(out, k);
+                        crate::connection::write_resp_bulk(out, v);
+                    }
+                } else {
+                    let count = pairs.iter().filter(|(k, _)| !hidden.hides(k)).count();
+                    crate::connection::write_resp_map_len(out, count);
+                    for (k, v) in pairs.iter() {
+                        if !hidden.hides(k) {
+                            crate::connection::write_resp_bulk(out, k);
+                            crate::connection::write_resp_bulk(out, v);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            RudisValue::Hash(map) => {
+                if hidden.0.is_empty() {
+                    crate::connection::write_resp_map_len(out, map.len());
+                    for (k, v) in map.iter() {
+                        crate::connection::write_resp_bulk(out, k);
+                        crate::connection::write_resp_bulk(out, v);
+                    }
+                } else {
+                    let count = map.iter().filter(|(k, _)| !hidden.hides(k)).count();
+                    crate::connection::write_resp_map_len(out, count);
+                    for (k, v) in map.iter() {
+                        if !hidden.hides(k) {
+                            crate::connection::write_resp_bulk(out, k);
+                            crate::connection::write_resp_bulk(out, v);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(errors::WRONGTYPE),
+        }
+    }
+
     pub fn hkeys(&mut self, key: &[u8]) -> Result<Vec<Bytes>, &'static str> {
         let mut hidden = HiddenFields::default();
         if !self.hash_field_expires.is_empty() {

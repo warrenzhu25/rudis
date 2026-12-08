@@ -44,6 +44,7 @@ pub mod netsec;
 pub mod packedhash;
 pub mod packedlist;
 pub mod packedset;
+pub mod packedzset;
 pub mod pagestore;
 pub mod probabilistic;
 pub mod pubsub;

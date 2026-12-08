@@ -23,11 +23,11 @@
 
 | Scenario (Raw Payload) | Rudis 0.1.0 | Valkey 9.2.0 | Dragonfly v1.39.0 | Most Memory-Efficient |
 | :--- | ---: | ---: | ---: | :--- |
-| **1M Strings** (9 B key + 64 B val = 69.6 MB) | 132.2 MB (1.90×, 138.6 B/k) | 111.4 MB (1.60×, 116.8 B/k) | **109.6 MB** (1.57×, **115.0 B/k**) | **Dragonfly** (Rudis +20.6%) |
-| **200K Strings** (9 B key + 1 KB val = 197.0 MB) | 219.4 MB (1.11×, 1,150.4 B/k) | 254.5 MB (1.29×, 1,334.2 B/k) | **190.2 MB** (0.97×, **997.2 B/k**)\* | **Dragonfly\*** (Rudis **−13.8%** vs Valkey) |
-| **100K Hashes × 10 fields** (39.0 MB) | 52.8 MB (1.35×, 553.8 B/k) | 47.1 MB (1.21×, 493.8 B/k) | **46.5 MB** (1.19×, **487.7 B/k**) | **Dragonfly** (Rudis +13.5%) |
-| **50K ZSets × 20 members** (23.3 MB) | 48.0 MB (2.06×, 1,006.6 B/k) | **23.5 MB** (1.01×, **493.7 B/k**) | 33.1 MB (1.42×, 694.4 B/k) | **Valkey 9.2.0** (Rudis **2.04×** Valkey) |
-| **50K Lists × 20 items** (30.9 MB) | 49.1 MB (1.59×, 1,030.0 B/k) | **38.8 MB** (1.26×, **814.7 B/k**) | 50.2 MB (1.62×, 1,052.8 B/k) | **Valkey 9.2.0** (Rudis **−2.2%** vs Dragonfly, +26.5% vs Valkey) |
+| **1M Strings** (9 B key + 64 B val = 69.6 MB) | 132.6 MB (1.91×, 139.1 B/k) | 111.6 MB (1.60×, 117.0 B/k) | **109.3 MB** (1.57×, **114.7 B/k**) | **Dragonfly** (Rudis +21.3%) |
+| **200K Strings** (9 B key + 1 KB val = 197.0 MB) | 218.4 MB (1.11×, 1,145.2 B/k) | 254.4 MB (1.29×, 1,333.9 B/k) | **190.3 MB** (0.97×, **997.9 B/k**)\* | **Dragonfly\*** (Rudis **−14.2%** vs Valkey) |
+| **100K Hashes × 10 fields** (39.0 MB) | 53.7 MB (1.38×, 563.0 B/k) | **46.9 MB** (1.20×, **491.7 B/k**) | 47.3 MB (1.21×, 496.3 B/k) | **Valkey 9.2.0** (Rudis +14.5%) |
+| **50K ZSets × 20 members** (23.3 MB) | 34.1 MB (1.46×, 715.2 B/k) | **23.4 MB** (1.00×, **490.4 B/k**) | 33.0 MB (1.41×, 691.5 B/k) | **Valkey 9.2.0** (Rudis **−29.0%** after `#20` `PackedZSet`, +3.3% vs Dragonfly) |
+| **50K Lists × 20 items** (30.9 MB) | 49.7 MB (1.61×, 1,042.0 B/k) | **38.8 MB** (1.25×, **813.6 B/k**) | 49.2 MB (1.59×, 1,031.0 B/k) | **Valkey 9.2.0** (Rudis ≈ Dragonfly, +28.1% vs Valkey) |
 
 > \* **Transparency note on `200K Strings (1 KB)`:** The benchmark populates a constant-byte 1 KB value (`"v" * 1024`). Dragonfly's `CompactObj` applies inline compression to highly repetitive strings, which is why its ΔPSS (`190.2 MB`, `0.97×`) is smaller than the raw uncompressed payload. On incompressible (random/encrypted) 1 KB values, Dragonfly's footprint rises above 1.0× while Rudis stays flat at `1.11×` (13.8% leaner than Valkey's `1.29×`, where `jemalloc` rounds `1024 B + SDS header` into the 1280 B size class).
 
@@ -37,9 +37,9 @@
 
 Measuring exact PSS exposes exactly where Rudis is competitive and where it still leaves RAM on the table:
 
-1. **Biggest gap — Small Sorted Sets (`50K ZSets × 20 members`: `2.06×` vs Valkey `1.01×`):**
-   - **Root cause:** Valkey encodes small ZSets (`≤ 128` members) in a single flat `listpack` byte buffer with zero per-node pointers or dual index structures. Rudis currently allocates a full dual-index structure (`HashMap` + ordered index) even for 20-member ZSets.
-   - **Optimization plan:** Add a compact `SmallZSet` inline representation (flat sorted `Vec<(CompactBytes, f64)>` or packed byte buffer) for ZSets below a configurable threshold (e.g. `zset-max-listpack-entries = 128`), promoting to the full dual index only when exceeded. Expected savings: **~45–50% RAM reduction** on small ZSets.
+1. **Small Sorted Sets (`50K ZSets × 20 members`: improved from `48.0 MB / 2.06×` → `34.1 MB / 1.46×` in `#20`):**
+   - **What changed:** Replaced `Vec<(OrderedScore, CompactKey)>` with contiguous byte-packed `PackedZSet` (`src/packedzset.rs`, up to 128 members) and boxed `RudisZSet::Full(Box<ZIndex>)`, cutting small ZSet RAM by **29.0%** and matching Dragonfly (`33.0 MB / 1.41×`).
+   - **Remaining gap vs Valkey (`23.4 MB / 1.00×`):** Valkey encodes integer/short float scores (`0`, `1.5`, `3`) as 1–4 byte compact `listpack` strings (vs 8-byte `f64` in `PackedZSet`) and uses a single shared hash table rather than 8 per-shard open-addressed tables.
 2. **Small Strings (`1M Strings × 64 B`: `138.6 B/key` vs `115–117 B/key`, +22 B/key):**
    - **Root cause:** Per-entry metadata (TTL/LRU/LFU fields + key/value heap headers + `Entry` enum discriminant/alignment padding) adds ~22 bytes per key compared to Valkey's `embstr` and Dragonfly's `CompactObj`.
    - **Optimization plan:** Pack `Entry` metadata (move optional TTL out-of-line into a separate expiry map or compact `Option<NonZeroU32>` relative timestamp), inline small keys/values (≤ 23 bytes via `CompactString`/`SmallBytes`), and shrink the `Value` enum by boxing cold/large variants (`Stream`, `Hnsw`, `VectorSet`).

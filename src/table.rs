@@ -162,13 +162,14 @@ pub enum ListDirection {
     Right,
 }
 
-const SMALL_ZSET_LIMIT: usize = 64;
+const SMALL_ZSET_LIMIT: usize = 128;
 
 #[derive(Clone, Debug)]
 pub enum RudisZSet {
-    Small(Vec<(OrderedScore, CompactKey)>),
-    /// Each member stored once; see [`crate::zindex`].
-    Full(crate::zindex::ZIndex),
+    Small(crate::packedzset::PackedZSet),
+    /// Each member stored once; see [`crate::zindex`]. Boxed so `RudisZSet::Small`
+    /// stays 32 bytes instead of paying `size_of::<ZIndex>()` (~256 B) per small ZSet.
+    Full(Box<crate::zindex::ZIndex>),
 }
 
 impl Default for RudisZSet {
@@ -179,7 +180,7 @@ impl Default for RudisZSet {
 
 impl RudisZSet {
     pub fn new() -> Self {
-        RudisZSet::Small(Vec::new())
+        RudisZSet::Small(crate::packedzset::PackedZSet::new())
     }
 
     #[inline]
@@ -198,49 +199,21 @@ impl RudisZSet {
     #[inline]
     pub fn get_score(&self, member: &[u8]) -> Option<f64> {
         match self {
-            RudisZSet::Small(v) => {
-                let m_len = member.len();
-                if v.len() == 1 {
-                    if v[0].1.len() == m_len && v[0].1.as_ref() == member {
-                        return Some(v[0].0.0);
-                    }
-                    return None;
-                }
-                v.iter()
-                    .find(|(_, m)| m.len() == m_len && m.as_ref() == member)
-                    .map(|(s, _)| s.0)
-            }
+            RudisZSet::Small(v) => v.get_score(member),
             RudisZSet::Full(z) => z.get(member),
         }
     }
 
     pub fn insert(&mut self, score: f64, member: Bytes) {
-        let member = CompactKey::new(&member);
         match self {
             RudisZSet::Small(v) => {
-                if v.is_empty() {
-                    v.push((OrderedScore(score), member));
-                    return;
-                }
-                if v.len() == 1 && v[0].1 == member {
-                    v[0].0 = OrderedScore(score);
-                    return;
-                }
-                if let Some(pos) = v.iter().position(|(_, m)| m == &member) {
-                    v.remove(pos);
-                }
-                let ord = (OrderedScore(score), member);
-                let insert_idx = match v.binary_search(&ord) {
-                    Ok(idx) | Err(idx) => idx,
-                };
-                v.insert(insert_idx, ord);
-
+                v.insert(score, &member);
                 if v.len() > SMALL_ZSET_LIMIT {
                     let mut z = crate::zindex::ZIndex::with_capacity(v.len());
-                    for (s, m) in v.drain(..) {
-                        z.insert(&m, s.0);
+                    for (s, m) in v.iter() {
+                        z.insert(m, s.0);
                     }
-                    *self = RudisZSet::Full(z);
+                    *self = RudisZSet::Full(Box::new(z));
                 }
             }
             RudisZSet::Full(z) => {
@@ -251,23 +224,14 @@ impl RudisZSet {
 
     pub fn remove(&mut self, member: &[u8]) -> Option<f64> {
         match self {
-            RudisZSet::Small(v) => v
-                .iter()
-                .position(|(_, m)| m.as_ref() == member)
-                .map(|pos| v.remove(pos).0.0),
+            RudisZSet::Small(v) => v.remove(member),
             RudisZSet::Full(z) => z.remove(member),
         }
     }
 
     pub fn rank(&self, member: &[u8], rev: bool) -> Option<usize> {
         match self {
-            RudisZSet::Small(v) => {
-                if rev {
-                    v.iter().rev().position(|(_, m)| m.as_ref() == member)
-                } else {
-                    v.iter().position(|(_, m)| m.as_ref() == member)
-                }
-            }
+            RudisZSet::Small(v) => v.rank(member, rev),
             RudisZSet::Full(z) => {
                 let r = z.rank(member)?;
                 Some(if rev { z.len() - 1 - r } else { r })
@@ -315,8 +279,8 @@ impl RudisZSet {
                 let items: Vec<(Bytes, f64)> = match self {
                     RudisZSet::Small(v) => v
                         .iter()
-                        .filter(|(_, m)| filter_fn(m.as_slice()))
-                        .map(|(s, m)| (m.to_bytes(), s.0))
+                        .filter(|(_, m)| filter_fn(m))
+                        .map(|(s, m)| (Bytes::copy_from_slice(m), s.0))
                         .collect(),
                     RudisZSet::Full(tree) => tree
                         .iter()
@@ -334,8 +298,8 @@ impl RudisZSet {
                 let items: Box<dyn Iterator<Item = (Bytes, f64)>> = match self {
                     RudisZSet::Small(v) => Box::new(
                         v.iter()
-                            .filter(|(_, m)| filter_fn(m.as_slice()))
-                            .map(|(s, m)| (m.to_bytes(), s.0)),
+                            .filter(|(_, m)| filter_fn(m))
+                            .map(|(s, m)| (Bytes::copy_from_slice(m), s.0)),
                     ),
                     RudisZSet::Full(tree) => Box::new(
                         tree.iter()
@@ -367,7 +331,7 @@ impl RudisZSet {
             let get_items: Box<dyn Iterator<Item = (f64, &[u8])>> = match self {
                 RudisZSet::Small(v) => Box::new(
                     v.iter()
-                        .map(|(s, m)| (s.0, m.as_slice()))
+                        .map(|(s, m)| (s.0, m))
                         .filter(move |(s, _)| in_range(*s)),
                 ),
                 RudisZSet::Full(tree) => Box::new(
@@ -415,17 +379,16 @@ impl RudisZSet {
             match self {
                 RudisZSet::Small(v) => {
                     if opts.rev {
-                        v.iter()
-                            .rev()
+                        v.iter_rev()
                             .skip(start_u)
                             .take(limit)
-                            .map(|(OrderedScore(s), m)| (m.to_bytes(), *s))
+                            .map(|(OrderedScore(s), m)| (Bytes::copy_from_slice(m), s))
                             .collect()
                     } else {
                         v.iter()
                             .skip(start_u)
                             .take(limit)
-                            .map(|(OrderedScore(s), m)| (m.to_bytes(), *s))
+                            .map(|(OrderedScore(s), m)| (Bytes::copy_from_slice(m), s))
                             .collect()
                     }
                 }
@@ -455,8 +418,9 @@ impl RudisZSet {
         match self {
             RudisZSet::Small(v) => {
                 for _ in 0..n {
-                    let (OrderedScore(s), m) = v.remove(0);
-                    popped.push((Bytes::from(m), s));
+                    if let Some(pair) = v.pop_first() {
+                        popped.push(pair);
+                    }
                 }
             }
             RudisZSet::Full(z) => {
@@ -476,8 +440,9 @@ impl RudisZSet {
         match self {
             RudisZSet::Small(v) => {
                 for _ in 0..n {
-                    let (OrderedScore(s), m) = v.pop().unwrap();
-                    popped.push((Bytes::from(m), s));
+                    if let Some(pair) = v.pop_last() {
+                        popped.push(pair);
+                    }
                 }
             }
             RudisZSet::Full(z) => {
@@ -494,8 +459,8 @@ impl RudisZSet {
     pub fn for_each<F: FnMut(&[u8], f64)>(&self, mut f: F) {
         match self {
             RudisZSet::Small(v) => {
-                for (OrderedScore(s), m) in v {
-                    f(m.as_slice(), *s);
+                for (OrderedScore(s), m) in v.iter() {
+                    f(m, s);
                 }
             }
             RudisZSet::Full(z) => {
@@ -510,7 +475,7 @@ impl RudisZSet {
         match self {
             RudisZSet::Small(v) => v
                 .iter()
-                .map(|(OrderedScore(s), m)| (m.to_bytes(), *s))
+                .map(|(OrderedScore(s), m)| (Bytes::copy_from_slice(m), s))
                 .collect(),
             RudisZSet::Full(tree) => tree
                 .iter()
@@ -542,7 +507,7 @@ impl RudisZSet {
                 .iter()
                 .skip(start_u)
                 .take(stop_u - start_u + 1)
-                .map(|(_, m)| m.clone())
+                .map(|(_, m)| CompactKey::new(m))
                 .collect(),
             RudisZSet::Full(tree) => tree
                 .iter()
@@ -573,7 +538,7 @@ impl RudisZSet {
                     let le = if max_inc { *s <= max } else { *s < max };
                     ge && le
                 })
-                .map(|(_, m)| m.clone())
+                .map(|(_, m)| CompactKey::new(m))
                 .collect(),
             RudisZSet::Full(tree) => tree
                 .iter()
@@ -596,8 +561,8 @@ impl RudisZSet {
         let to_remove: Vec<CompactKey> = match self {
             RudisZSet::Small(v) => v
                 .iter()
-                .filter(|(_, m)| min.matches(m.as_ref(), true) && max.matches(m.as_ref(), false))
-                .map(|(_, m)| m.clone())
+                .filter(|(_, m)| min.matches(m, true) && max.matches(m, false))
+                .map(|(_, m)| CompactKey::new(m))
                 .collect(),
             RudisZSet::Full(tree) => tree
                 .iter()
@@ -616,7 +581,7 @@ impl RudisZSet {
         match self {
             RudisZSet::Small(v) => v
                 .iter()
-                .filter(|(_, m)| min.matches(m.as_ref(), true) && max.matches(m.as_ref(), false))
+                .filter(|(_, m)| min.matches(m, true) && max.matches(m, false))
                 .count(),
             RudisZSet::Full(tree) => tree
                 .iter()
@@ -659,8 +624,9 @@ pub struct SmallSetEntry {
 #[derive(Clone, Debug)]
 pub enum RudisSet {
     Small(Vec<SmallSetEntry>),
-    /// Members packed in an arena; see [`crate::packedset`].
-    Full(crate::packedset::PackedSet),
+    /// Members packed in an arena; see [`crate::packedset`]. Boxed so small sets
+    /// stay 24 bytes instead of paying `size_of::<PackedSet>()`.
+    Full(Box<crate::packedset::PackedSet>),
 }
 
 impl Default for RudisSet {
@@ -715,7 +681,7 @@ impl RudisSet {
         if cap <= SMALL_SET_LIMIT {
             RudisSet::Small(Vec::with_capacity(cap))
         } else {
-            RudisSet::Full(crate::packedset::PackedSet::with_capacity(cap))
+            RudisSet::Full(Box::new(crate::packedset::PackedSet::with_capacity(cap)))
         }
     }
 
@@ -790,7 +756,7 @@ impl RudisSet {
                     for m in v.drain(..) {
                         set.insert(m.member.as_slice());
                     }
-                    *self = RudisSet::Full(set);
+                    *self = RudisSet::Full(Box::new(set));
                 }
                 true
             }
@@ -818,7 +784,7 @@ impl RudisSet {
                     for m in v.drain(..) {
                         set.insert(m.member.as_slice());
                     }
-                    *self = RudisSet::Full(set);
+                    *self = RudisSet::Full(Box::new(set));
                 }
                 true
             }
@@ -1485,7 +1451,10 @@ impl RudisValue {
             RudisValue::Hash(h) => h.iter().map(|(k, v)| k.len() + v.len() + 32).sum(),
             RudisValue::List(l) => l.iter().map(|b| b.len() + 16).sum(),
             RudisValue::Set(s) => s.len() * 32,
-            RudisValue::ZSet(z) => z.len() * 48,
+            RudisValue::ZSet(z) => match z.as_ref() {
+                RudisZSet::Small(p) => p.heap_bytes() + 32,
+                RudisZSet::Full(tree) => tree.len() * 48,
+            },
             RudisValue::HyperLogLog(_) => 16384,
             RudisValue::Stream(s) => s.len() * 64,
             RudisValue::Tiered(_) => 24,
@@ -6041,11 +6010,11 @@ impl RudisTable {
                                 RudisZSet::Small(v) => {
                                     if opts.rev {
                                         for (OrderedScore(s), m) in
-                                            v.iter().rev().skip(start_u).take(limit)
+                                            v.iter_rev().skip(start_u).take(limit)
                                         {
                                             out.extend_from_slice(b"*2\r\n");
                                             crate::connection::write_resp_bulk(out, m);
-                                            crate::connection::write_resp_score(out, *s);
+                                            crate::connection::write_resp_score(out, s);
                                         }
                                     } else {
                                         for (OrderedScore(s), m) in
@@ -6053,7 +6022,7 @@ impl RudisTable {
                                         {
                                             out.extend_from_slice(b"*2\r\n");
                                             crate::connection::write_resp_bulk(out, m);
-                                            crate::connection::write_resp_score(out, *s);
+                                            crate::connection::write_resp_score(out, s);
                                         }
                                     }
                                 }
@@ -6083,17 +6052,17 @@ impl RudisTable {
                                 RudisZSet::Small(v) => {
                                     if opts.rev {
                                         for (OrderedScore(s), m) in
-                                            v.iter().rev().skip(start_u).take(limit)
+                                            v.iter_rev().skip(start_u).take(limit)
                                         {
                                             crate::connection::write_resp_bulk(out, m);
-                                            crate::connection::write_resp_score(out, *s);
+                                            crate::connection::write_resp_score(out, s);
                                         }
                                     } else {
                                         for (OrderedScore(s), m) in
                                             v.iter().skip(start_u).take(limit)
                                         {
                                             crate::connection::write_resp_bulk(out, m);
-                                            crate::connection::write_resp_score(out, *s);
+                                            crate::connection::write_resp_score(out, s);
                                         }
                                     }
                                 }
@@ -6121,7 +6090,7 @@ impl RudisTable {
                         match zset {
                             RudisZSet::Small(v) => {
                                 if opts.rev {
-                                    for (_, m) in v.iter().rev().skip(start_u).take(limit) {
+                                    for (_, m) in v.iter_rev().skip(start_u).take(limit) {
                                         crate::connection::write_resp_bulk(out, m);
                                     }
                                 } else {

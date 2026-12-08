@@ -259,7 +259,7 @@ fn zset_digest(d: &mut Digest20, z: &RudisZSet) {
     };
     match z {
         RudisZSet::Small(v) => {
-            for (score, member) in v {
+            for (score, member) in v.iter() {
                 add(member, score.0);
             }
         }
@@ -704,7 +704,7 @@ mod tests {
         for m in members.iter().rev() {
             full_set.insert(m.as_bytes());
         }
-        let full = RudisSet::Full(full_set);
+        let full = RudisSet::Full(Box::new(full_set));
         assert_eq!(
             vdigest(&RudisValue::Set(Box::new(small))),
             vdigest(&RudisValue::Set(Box::new(full)))
@@ -723,7 +723,7 @@ mod tests {
             let s = if *s == 0.0 { 0.0 } else { *s };
             z.insert(m.as_bytes(), s);
         }
-        let full = RudisZSet::Full(z);
+        let full = RudisZSet::Full(Box::new(z));
         assert_eq!(
             vdigest(&RudisValue::ZSet(Box::new(small.clone()))),
             vdigest(&RudisValue::ZSet(Box::new(full)))

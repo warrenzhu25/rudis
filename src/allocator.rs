@@ -374,7 +374,7 @@ pub const MAX_ARENA_POOLED: usize = 1024;
 pub struct SmallCollectionArena {
     list_pool: Vec<crate::packedlist::PackedList>,
     set_pool: Vec<Vec<crate::table::SmallSetEntry>>,
-    zset_pool: Vec<Vec<(crate::table::OrderedScore, crate::compact::CompactKey)>>,
+    zset_pool: Vec<crate::packedzset::PackedZSet>,
     pub allocations_saved: u64,
     pub recycles_count: u64,
 }
@@ -445,30 +445,24 @@ impl SmallCollectionArena {
     }
 
     #[inline(always)]
-    pub fn acquire_small_zset(
-        &mut self,
-        min_cap: usize,
-    ) -> Vec<(crate::table::OrderedScore, crate::compact::CompactKey)> {
-        if let Some(mut v) = self.zset_pool.pop() {
+    pub fn acquire_small_zset(&mut self, min_bytes: usize) -> crate::packedzset::PackedZSet {
+        if let Some(mut z) = self.zset_pool.pop() {
             self.allocations_saved += 1;
-            if v.capacity() < min_cap {
-                v.reserve(min_cap - v.capacity());
+            if z.capacity_bytes() < min_bytes {
+                z.reserve_bytes(min_bytes - z.capacity_bytes());
             }
-            v
+            z
         } else {
-            Vec::with_capacity(min_cap.max(16))
+            crate::packedzset::PackedZSet::with_capacity_bytes(min_bytes)
         }
     }
 
     #[inline(always)]
-    pub fn recycle_small_zset(
-        &mut self,
-        mut v: Vec<(crate::table::OrderedScore, crate::compact::CompactKey)>,
-    ) {
-        v.clear();
-        if v.capacity() <= 512 && self.zset_pool.len() < MAX_ARENA_POOLED {
+    pub fn recycle_small_zset(&mut self, mut z: crate::packedzset::PackedZSet) {
+        z.clear();
+        if z.capacity_bytes() <= 4096 && self.zset_pool.len() < MAX_ARENA_POOLED {
             self.recycles_count += 1;
-            self.zset_pool.push(v);
+            self.zset_pool.push(z);
         }
     }
 
@@ -508,7 +502,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::table::{OrderedScore, RudisTable, ZAddFlags};
+    use crate::table::{RudisTable, ZAddFlags};
 
     #[test]
     fn test_thread_net_bytes_tracks_local_allocations() {
@@ -654,8 +648,8 @@ mod tests {
         assert_eq!(arena.pool_stats().2, 0);
 
         // 4. ZSet pool
-        let mut z = arena.acquire_small_zset(8);
-        z.push((OrderedScore(1.0), crate::compact::CompactKey::new(b"zm1")));
+        let mut z = arena.acquire_small_zset(64);
+        z.insert(1.0, b"zm1");
         arena.recycle_small_zset(z);
         assert_eq!(arena.recycles_count, 3);
         assert_eq!(arena.pool_stats().3, 1);
