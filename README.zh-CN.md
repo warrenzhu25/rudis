@@ -145,7 +145,7 @@ HNSW / NVMe 分层状态；跨分片请求通过无锁 SPSC 环形队列路由�
 
 | 文档 | 说明 |
 | :--- | :--- |
-| **[13 篇内部原理深度博客（中文 \| English）](docs/blog/zh-CN/README.md)** | 架构对比、SIMD 逐 bit 追踪、流式 RDB、混沌工程与真实 Bug 踩坑复盘 |
+| **[内部原理深度博客（中文 13 篇 + 总纲 \| English 13 篇）](docs/blog/zh-CN/README.md)** | 架构对比、SIMD 逐 bit 追踪、流式 RDB、混沌工程与真实 Bug 踩坑复盘 |
 | **[Redis / Valkey 零停机迁移指南](docs/migration-from-redis.md)** | 在线复制切流步骤与一键验证脚本 |
 | **[配置、部署与功能矩阵参考](docs/reference.md)** | 完整 CLI 参数、`rudis.conf`、systemd / Docker / K8s / Helm 与 TCL 兼容清单 |
 | **[运维手册与内建 HA](docs/operations.md)** | 1M+2R 零 Sentinel 高可用（`scripts/setup_ha.sh`）、TLS 热重载、Prometheus & Grafana |

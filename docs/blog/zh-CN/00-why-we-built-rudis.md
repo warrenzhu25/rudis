@@ -61,14 +61,14 @@
 ### 2. 消灭 `fork()` 内存税：无 `fork()` 快照 + 零落盘流式增量 RDB
 - **怎么做**：
   - **持久化**：各分片基于 DashTable 段级协作式快照生成一致性 RDB，全程零 `fork()`、零 CoW 内存翻倍风险；
-  - **零停机迁移（外部 Redis / Valkey → Rudis）**：实现 `StreamingRdbDemuxer`，主库一边发 TCP RDB 流，Shard 0 一边零解压增量计算 CRC64 并按 Key 实时切片发给各目标核并行 LZF 向量化解压入库，**全程不落临时盘**；还支持 `CONFIG SET rdb-skip-unsupported-modules yes` 跳过 Redis Stack 模块键不中断迁移；
+  - **在线迁移（外部 Redis / Valkey → Rudis）**：实现 `StreamingRdbDemuxer`，主库一边发 TCP RDB 流，Shard 0 一边零解压增量计算 CRC64 并按 Key 实时切片发给各目标核并行 LZF 向量化解压入库，**全程不落临时盘**；还支持 `CONFIG SET rdb-skip-unsupported-modules yes` 跳过 Redis Stack 模块键不中断迁移；
   - **内部高速复制（Rudis ↔ Rudis）**：支持原生 per-shard 并行 `DFLY FLOW`，每个核直接建独立 TCP 流直载，避免单流瓶颈。
 - **关键设计权衡**：
   - `DFLY FLOW` 并行多流仅在 Rudis 之间生效，对接 Redis/Valkey 时自动回落标准 `PSYNC2` + 流式增量 RDB；
   - 早期我们尝试过纯内存 `Vec<u8>` 无盘缓存，反而比落盘 `mmap` 慢 35%，最终改用 Linux `memfd_create` 与流式直载才彻底翻盘。
 - **实测效果**（`scripts/test_valkey_migration.py`）：
-  - Valkey → Rudis 在线迁移（201K keys / 132.6 MB，8 线程）：**0.201 s（658.9 MB/s）**，业务切流停顿仅 **0.39 ms**（Dragonfly 为 `0.214 s` / `29.20 ms`），支持反向复制回滚；
-  - 放大到 501K keys / 332.9 MB：Dragonfly 纯批量导入略快 ~1.5%（`0.528 s` vs Rudis `0.536 s`），Rudis 切流停顿更短（`0.23 ms` vs `20.53 ms`）；
+  - Valkey → Rudis 在线迁移（201K keys / 132.6 MB，8 线程）：**0.201 s（658.9 MB/s）**，`REPLICAOF NO ONE` 提升耗时 **0.39 ms**（Dragonfly 为 `0.214 s` / `29.20 ms`），支持反向复制回滚。注意提升耗时不等于业务停顿：业务实际切换多久，取决于客户端或代理多快切到新地址；
+  - 放大到 501K keys / 332.9 MB：Dragonfly 纯批量导入略快 ~1.5%（`0.528 s` vs Rudis `0.536 s`），Rudis 的 `REPLICAOF NO ONE` 提升耗时更短（`0.23 ms` vs `20.53 ms`）；
   - Rudis → Rudis 原生 8 核并行 `DFLY FLOW`（1M × 512 B / 544.4 MiB）：**0.690 s（789.5 MiB/s）**。
 - **深度阅读**：[第 3 篇：无 `fork()` 快照与 `memfd_create` 复盘](03-forkless-persistence-and-3x-full-sync.md) | [第 12 篇：流式增量 RDB 与并行复制](12-lua-streams-json-and-probabilistic-internals.md) | [零停机迁移手册](../migration-from-redis.md)
 
@@ -89,15 +89,15 @@
 
 ### 4. AI 时代的 Self-Healing：热点自适应、免手动调参与云上灰故障自愈
 
-这是我最看重的一块——尽量不引入新配置开关，用简单、防误伤、零热路径开销的规则让数据库**自己诊断、自己保护**：
+这是我最看重的一块——尽量不引入新配置开关，用简单、防误伤、尽量不碰命令热路径的规则让数据库**自己诊断、自己保护**：
 
 - **热点倾斜自适应（Hot Key & Hot Slot）**：
   - **Hot Slot 两层自动治理**：单槽打满单核（≥ 50K ops/s）时在节点内部将其标记为 `SUBSHARDED_SLOT`，按完整 Key 哈希把同槽里的无辜普通 Key 自动打散到本机其他核（跨节点依然严格遵守 Redis Cluster CRC16 槽位，客户端零感知）；同时后台可把繁忙核上的其他普通槽平滑挪往空闲核，邻居 p99 降低 **−40.5%**（`0.37ms → 0.22ms`）。
-  - **Hot Key 阴影缓存 + 写多自动退避**：1/64 采样识别读热点 Key，在各核 L1 缓存预编码 RESP 响应，单热 Key 读吞吐达 **4.17M ops/s**（p99 0.455 ms）。同时针对“写多反而得不偿失”的问题，做了**写频熔断**：若已缓存热 Key 在 1 秒内被写入 ≥ 16 次，立刻自动驱逐并进入 5 秒冷却期，彻底避免写锁争抢与跨核 L1 失效抖动（读热路径 0 额外开销）。
+  - **Hot Key 阴影缓存 + 写多自动退避**：1/64 采样识别读热点 Key，在各核 L1 缓存预编码 RESP 响应，单热 Key 读吞吐达 **4.17M ops/s**（p99 0.455 ms）。同时针对“写多反而得不偿失”的问题，做了**写频熔断**：若已缓存热 Key 在 1 秒内被写入 ≥ 16 次，立刻自动驱逐并进入 5 秒冷却期，避免写锁争抢与跨核 L1 失效抖动（读热路径 0 额外开销）。
 - **内存与慢查询自诊断**：
-  - 启动默认开启硬件感知 `Auto-Config`（探测 SMT / NUMA / IRQ / cgroup 边界），内建 `TS.*` 自监控时序与零热路径开销 `AUTOTUNE DIAGNOSE` 慢查询归因；
+  - 启动默认开启硬件感知 `Auto-Config`（探测 SMT / NUMA / IRQ / cgroup 边界），内建 `TS.*` 自监控时序，以及只在命令进入慢日志时才运行的 `AUTOTUNE DIAGNOSE` 慢查询归因；
   - 纯 Rust 自适应 LZF 字符串压缩（内存 ≥ 80% 可自动开启，1 KiB JSON 场景 `used_memory` **−80.8%**、RSS **−66.0%**，代价是约 +8%–12% 读写 CPU 开销）。
-- **三大云上灰故障零配置自愈（1s 后台采样，0 热路径开销）**：
+- **三大云上灰故障零配置自愈（后台每秒采样，不在命令热路径上）**：
   1. **慢 Replica 自动保主**：Master 内存正常时只打 `SLOW_REPLICA` 预警绝不误杀；只有当 Master 内存 ≥ 85% 且某从节点持续 3s 高积压时，自动**精准只断开这一个最慢从节点**保主，健康从节点零影响；
   2. **物理核邻居抢占（CPU Steal）避让**：每秒解析 Linux `/proc/stat` 每核 `steal%`，某分片核持续 ≥ 20% 时在允许 `cpuset` 内用 `sched_setaffinity` 将该分片迁往健康空闲核（60s 防抖，满核时绝不抢占其他分片的核）；
   3. **慢磁盘 / AOF `fsync` 降级**：监测 `fsync` 峰值耗时与 `/proc/pressure/io` IO PSI，持续慢盘自动开启 `no-appendfsync-on-rewrite yes` 保护前台延迟。
