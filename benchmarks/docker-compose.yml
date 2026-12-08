@@ -1,0 +1,84 @@
+# Turnkey 4-engine standard memtier_benchmark comparison suite.
+# Each engine is isolated under its own Compose profile so only one server
+# runs at a time (preventing cross-engine CPU contention).
+#
+# Usage:
+#   ./benchmarks/run_standard_memtier.sh --mode docker
+#
+# Or manually run a single engine + memtier:
+#   docker compose -f benchmarks/docker-compose.yml --profile rudis up -d
+#   docker compose -f benchmarks/docker-compose.yml run --rm memtier \
+#     -s 127.0.0.1 -p 6379 --protocol=redis -t 8 -c 8 --pipeline=16 \
+#     --data-size=1024 --ratio=1:10 --key-minimum=1 --key-maximum=1000000 --test-time=15
+#   docker compose -f benchmarks/docker-compose.yml --profile rudis down
+
+services:
+  rudis:
+    image: ${RUDIS_IMAGE:-ghcr.io/warrenzhu25/rudis:latest}
+    profiles: ["rudis"]
+    network_mode: host
+    ulimits:
+      memlock: -1
+      nofile: 65536
+    command:
+      - "--port"
+      - "${BENCH_PORT:-6379}"
+      - "--threads"
+      - "${BENCH_THREADS:-8}"
+      - "--aof"
+      - "false"
+      - "--protected-mode"
+      - "no"
+      - "--no-pin"
+
+  valkey:
+    image: ${VALKEY_IMAGE:-valkey/valkey:8}
+    profiles: ["valkey"]
+    network_mode: host
+    command:
+      - "valkey-server"
+      - "--port"
+      - "${BENCH_PORT:-6379}"
+      - "--io-threads"
+      - "${BENCH_THREADS:-8}"
+      - "--save"
+      - ""
+      - "--appendonly"
+      - "no"
+      - "--protected-mode"
+      - "no"
+
+  redis:
+    image: ${REDIS_IMAGE:-redis:8}
+    profiles: ["redis"]
+    network_mode: host
+    command:
+      - "redis-server"
+      - "--port"
+      - "${BENCH_PORT:-6379}"
+      - "--io-threads"
+      - "${BENCH_THREADS:-8}"
+      - "--save"
+      - ""
+      - "--appendonly"
+      - "no"
+      - "--protected-mode"
+      - "no"
+
+  dragonfly:
+    image: ${DRAGONFLY_IMAGE:-docker.dragonflydb.io/dragonflydb/dragonfly:latest}
+    profiles: ["dragonfly"]
+    network_mode: host
+    ulimits:
+      memlock: -1
+      nofile: 65536
+    command:
+      - "--port=${BENCH_PORT:-6379}"
+      - "--proactor_threads=${BENCH_THREADS:-8}"
+      - "--dbfilename="
+      - "--bind=127.0.0.1"
+
+  memtier:
+    image: ${MEMTIER_IMAGE:-redislabs/memtier_benchmark:latest}
+    profiles: ["client"]
+    network_mode: host

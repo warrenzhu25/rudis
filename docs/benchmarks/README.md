@@ -32,6 +32,10 @@ provenance note before quoting a figure from it.
 | **[`search_hnsw.md`](search_hnsw.md)** | End-to-end RediSearch & HNSW benchmark (20K × 128D clustered vectors, 8 cores): Rudis vs. Dragonfly v1.39. | After 6 `perf`-driven waves + lock-free per-shard indexing: leads Dragonfly on **all 4 query workloads** and **total RAM** — **24,116 QPS** BM25 (+41.5%), **20,304 QPS** KNN-10 (+13.2%, **99.2% vs. 73.5% Recall@10**), **16,353 QPS** `Text+KNN` (+13.7%), **10,462 QPS** `TAG+KNN` (1.92×); ingestion **23,577 docs/s** (22.2× vs. baseline) and **90.7 MB PSS** (13.0 MB less RAM than Dragonfly's 103.7 MB). |
 | **[`vector_sets.md`](vector_sets.md)** | Redis 8 native Vector Set (`VADD` / `VSIM`) across `NOQUANT`, `Q8`, `BIN`, `FILTER`, and 8-key sharded scaling (8 cores). | After quantization & filter optimizations: **14,370 vec/s** 8-key `Q8` ingest (**3.03×**, −15.6% PSS), **7,281 vec/s** `BIN` ingest (**5.85×**), **13,062–14,183 QPS** `VSIM` (<1 ms p50; **94.5%** `Q8` / **100.0%** `NOQUANT` Recall@10), and **2.32×–2.73×** faster `FILTER`. |
 | **[`cluster_asm.md`](cluster_asm.md)** | Real 6-node **3M+3R** Cluster throughput & live **Atomic Slot Migration** (`CLUSTER MIGRATION IMPORT`) under continuous load. | **1,061,574 ops/sec** steady-state 3M+3R cluster throughput (P16, 1 KB, p99 2.29 ms); migrates **3,000 slots / 18,297 keys** live in **0.345 s** (53K keys/s, 51.8 MB/s) with **79.5%** retention, **0.743 ms p50**, **29.92 ms max** cutover pause, and **0 errors / 0 lost keys**. |
+| **[`standard_memtier.md`](standard_memtier.md)** | Turnkey industry-standard `memtier_benchmark` suite (Docker + native) across 6 workloads: Rudis 0.1.0 vs. Valkey 9.2.0 vs. Dragonfly v1.39.0 (8 cores). | Rudis leads 64 B `GET` (**2.13M/s**, +69% Valkey / +112% Dragonfly), 64 B `SET` (**1.73M/s**), and 256 B Gaussian skewed `1:10` (**1.50M/s**); Valkey 9.2.0 leads 1 KB uniform `1:10`/`1:1` (**999K / 894K**); Dragonfly leads unpipelined `P=1` (**306K/s**, 0.66 ms p99). |
+| **[`memory_footprint.md`](memory_footprint.md)** | Static kernel PSS/RSS memory footprint across 5 core data-structure workloads (1M Strings, 100K Hashes, 50K ZSets, 50K Lists): Rudis vs. Valkey 9.2.0 vs. Dragonfly v1.39.0. | Rudis beats Valkey by **−13.8%** on 1 KB Strings (`1.11×` vs `1.29×`) and tracks within 12–26% on Hashes/Lists, while exposing a **2.04×** gap on small 20-member ZSets (`2.06×` vs Valkey `1.01×` `listpack`) targeted for optimization. |
+| **[`ycsb.md`](ycsb.md)** | Industry-standard upstream `go-ycsb` Workloads **A, B, C, D, F** (Zipfian 0.99 / Latest, unpipelined `P=1` 1 KB Hashes): Rudis vs. Valkey 9.2.0 vs. Dragonfly v1.39.0. | Rudis leads bulk `LOAD` (**99.0K ops/s**, +25.5% Valkey / +5.5% Dragonfly) and tracks within 3.6% on Workload B, while trailing by 6–21% (and ~2× higher p99) on unpipelined Zipfian Hash workloads A/C/D/F. |
+| **[`ann_benchmarks.md`](ann_benchmarks.md)** | Standard INRIA Texmex **SIFT-128-Euclidean** (`siftsmall`) QPS vs. Recall@10 Pareto curve (`FT.SEARCH` HNSW + Rudis Vector Sets `NOQUANT`/`Q8`/`BIN`). | At ≥99.8% Recall@10, Rudis HNSW (`EF=16`) reaches **25,982 QPS** (0.49 ms p50, **25.75 MB** ΔPSS) vs. Dragonfly (`EF=64`) **13,653 QPS** (1.06 ms p50, 29.27 MB) — **1.90× higher QPS** and 12% less RAM. |
 
 ### Reading order
 
@@ -63,6 +67,10 @@ individual report when the two disagree.
 | `search_hnsw.md` (`benchmark_search_hnsw_results.json`) | |
 | `vector_sets.md` (`benchmark_vset_results.json`) | |
 | `cluster_asm.md` (`benchmark_cluster_asm_results.json`) | |
+| `standard_memtier.md` (`standard_memtier_results.json`) | |
+| `memory_footprint.md` (`memory_footprint_results.json`) | |
+| `ycsb.md` (`ycsb_results.json`) | |
+| `ann_benchmarks.md` (`ann_benchmarks_results.json`) | |
 | | `baseline.md`, `write_batching.md`, `squashed_scaling.md`, `pipeline_squashing.md` (console output transcribed directly into the report; no JSON artifact) |
 | | `production_benchmark_validation.md` (raw `memtier_benchmark` console output is reproduced verbatim in the report itself, but no separate result file exists) |
 | | `scaling_and_profiling_report.md` (`scripts/profile_and_benchmark.py` writes this Markdown file directly; there is no intermediate JSON to diff against) |
