@@ -199,6 +199,55 @@ docker run -d --name rudis \
   and [`deploy/monitoring/prometheus-alerts.yaml`](deploy/monitoring/prometheus-alerts.yaml) match
   the exact metrics exported by `--metrics-port`.
 
+### `io_uring` in Containers and Kubernetes
+
+Rudis runs on `io_uring` when the kernel lets it and falls back to `epoll` otherwise. Both serve
+the same commands; `epoll` is slower. The startup log prints the backend and, when it is `epoll`,
+the cause (`EPERM` from a seccomp profile, `kernel.io_uring_disabled`, `ENOSYS` from an old kernel
+or a sandbox such as gVisor, or `ENOMEM` from the locked-memory limit). A shard whose own ring
+cannot be created logs its own warning. `INFO server` reports the backend of the shard that
+answered as `multiplexing_api`.
+
+**Docker.** The default seccomp profile blocks `io_uring_setup`, `io_uring_enter` and
+`io_uring_register`. [`deploy/seccomp/rudis-io-uring.json`](deploy/seccomp/rudis-io-uring.json) is
+Docker's default profile with exactly those three syscalls added, which keeps the rest of the
+sandbox; `seccomp=unconfined` also works but drops all syscall filtering. Rudis also needs a
+locked-memory limit large enough for its rings:
+
+```bash
+docker run -d --name rudis -p 127.0.0.1:6379:6379 \
+  --security-opt seccomp=deploy/seccomp/rudis-io-uring.json --ulimit memlock=-1 \
+  -v rudis-data:/var/lib/rudis rudis:latest
+```
+
+In Compose, set `security_opt: ["seccomp=./rudis-io-uring.json"]` and
+`ulimits: { memlock: -1 }`. Docker Desktop on macOS and Windows may block `io_uring` inside its
+VM whatever the profile says, so containers there run on `epoll`.
+
+**Kubernetes.** The `RuntimeDefault` seccomp profile used by
+[`deploy/k8s/statefulset.yaml`](deploy/k8s/statefulset.yaml) and the Helm chart blocks `io_uring`
+under containerd and CRI-O as well, so those manifests run on `epoll` as shipped. To run on
+`io_uring`:
+
+1. Copy `rudis-io-uring.json` to every node that may run Rudis, under the kubelet seccomp
+   directory (by default `/var/lib/kubelet/seccomp/profiles/rudis-io-uring.json`).
+2. Point the pod at it (Helm: `podSecurityContext.seccompProfile`):
+   ```yaml
+   seccompProfile:
+     type: Localhost
+     localhostProfile: profiles/rudis-io-uring.json
+   ```
+3. Kubernetes has no per-pod `ulimit`; containers inherit the container runtime's locked-memory
+   limit. If shards log `ENOMEM` and fall back to `epoll`, raise `LimitMEMLOCK` for containerd or
+   CRI-O on the nodes.
+
+**CPU pinning.** Rudis pins its shard threads to the CPUs in its affinity mask and reads the
+cgroup CPU quota when sizing shards. Inside a container the mask is the container's cpuset, which
+other pods share unless the node reserves the cores: for exclusive
+cores, give the pod Guaranteed QoS (CPU requests equal to limits, in whole CPUs) on nodes whose
+kubelet runs the `static` CPU manager policy, and set `--threads` to that CPU count. The shipped
+manifests request 2 and limit 4 CPUs, which is Burstable QoS and does not get exclusive cores.
+
 ### Logging & Observability
 
 - Rudis logs via `tracing`/`tracing-subscriber`, controlled by the standard `RUST_LOG`

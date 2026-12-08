@@ -66,6 +66,12 @@ podSecurityContext:
   runAsNonRoot: true
   runAsUser: 1000
   fsGroup: 1000
+  # RuntimeDefault blocks io_uring, so Rudis runs on epoll. To run on io_uring,
+  # install deploy/seccomp/rudis-io-uring.json on the nodes and use:
+  #   seccompProfile:
+  #     type: Localhost
+  #     localhostProfile: profiles/rudis-io-uring.json
+  # See docs/reference.md "io_uring in Containers and Kubernetes".
   seccompProfile:
     type: RuntimeDefault
 

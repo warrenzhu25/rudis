@@ -57,10 +57,25 @@ Rudis 原生兼容 RESP2、RESP3、Redis Cluster 与 Memcached 文本协议，�
 ### Docker（多架构 `amd64` / `arm64`）
 
 ```bash
-docker run --rm -p 6379:6379 -p 9121:9121 ghcr.io/warrenzhu25/rudis:v0.1.0
+docker run --rm -p 127.0.0.1:6379:6379 -p 127.0.0.1:9121:9121 ghcr.io/warrenzhu25/rudis:v0.1.0
 redis-cli -p 6379 SET hello world
 redis-cli -p 6379 GET hello
 ```
+
+这条快速体验命令跑的是 **epoll**：Docker 默认的 seccomp 配置会拦掉 `io_uring`。另外镜像关闭了 protected mode，
+如果要把端口开放到 `127.0.0.1` 以外，请先设置密码。在 Linux 主机的 Docker 里使用 `io_uring`，需要用仓库自带的
+profile 放行三个 `io_uring` 系统调用，并调高 locked memory 上限：
+
+```bash
+curl -LO https://raw.githubusercontent.com/warrenzhu25/rudis/main/deploy/seccomp/rudis-io-uring.json
+docker run --rm -p 127.0.0.1:6379:6379 \
+  --security-opt seccomp=rudis-io-uring.json --ulimit memlock=-1 \
+  ghcr.io/warrenzhu25/rudis:v0.1.0
+redis-cli -p 6379 INFO server | grep multiplexing_api   # 输出 io_uring 或 epoll
+```
+
+macOS / Windows 上的 Docker Desktop 可能在其虚拟机里直接禁用 `io_uring`，profile 也无效。性能测试请使用原生二进制，
+不要用容器；Kubernetes 部署见 [`docs/reference.md`](docs/reference.md#io_uring-in-containers-and-kubernetes)。
 
 ### 预编译 Linux 二进制（`x86_64` / `aarch64`）
 
@@ -80,8 +95,8 @@ cargo build --release
 ```
 
 > **提示**：跨分片的多 Key Lua 脚本会返回 `CROSSSLOT`（请使用 `{hash_tag}` 或 `--threads 1`）。
-> Linux 下默认启用 `io_uring`；在 Docker 默认 seccomp 下会自动平滑回落至 `epoll`（放行
-> `io_uring_*` 系统调用即可开启 `io_uring`）。
+> Linux 下默认启用 `io_uring`，不可用时回落至 `epoll`；启动日志会写明当前的 I/O 后端以及没用上 `io_uring` 的原因，
+> `INFO server` 中的 `multiplexing_api` 字段也会显示当前后端。
 
 ---
 

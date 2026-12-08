@@ -13,3 +13,8 @@ License and keeps its own license:
 - vendor/monoio/: a patched copy of monoio (https://github.com/bytedance/monoio),
   dual-licensed under MIT or Apache-2.0; see vendor/monoio/LICENSE-MIT,
   vendor/monoio/LICENSE-APACHE and vendor/monoio/RUDIS_PATCHES.md.
+
+- deploy/seccomp/rudis-io-uring.json: Docker's default seccomp profile from
+  moby/profiles (https://github.com/moby/profiles), Apache License 2.0, with
+  the io_uring_setup, io_uring_enter and io_uring_register syscalls added;
+  see deploy/seccomp/README.md.

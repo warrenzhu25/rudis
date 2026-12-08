@@ -62,10 +62,27 @@ table on the request path, and no `fork()` for snapshots.
 ### Docker (multi-arch `amd64` / `arm64`)
 
 ```bash
-docker run --rm -p 6379:6379 -p 9121:9121 ghcr.io/warrenzhu25/rudis:v0.1.0
+docker run --rm -p 127.0.0.1:6379:6379 -p 127.0.0.1:9121:9121 ghcr.io/warrenzhu25/rudis:v0.1.0
 redis-cli -p 6379 SET hello world
 redis-cli -p 6379 GET hello
 ```
+
+This quick start runs on **epoll**: Docker's default seccomp profile blocks `io_uring`, and the image
+disables protected mode, so publish the port beyond `127.0.0.1` only after setting a password. To run on
+`io_uring` in Docker on a Linux host, allow the three `io_uring` syscalls with the bundled profile and
+raise the locked-memory limit:
+
+```bash
+curl -LO https://raw.githubusercontent.com/warrenzhu25/rudis/main/deploy/seccomp/rudis-io-uring.json
+docker run --rm -p 127.0.0.1:6379:6379 \
+  --security-opt seccomp=rudis-io-uring.json --ulimit memlock=-1 \
+  ghcr.io/warrenzhu25/rudis:v0.1.0
+redis-cli -p 6379 INFO server | grep multiplexing_api   # io_uring or epoll
+```
+
+Docker Desktop on macOS/Windows may block `io_uring` inside its VM regardless of the profile. Benchmark
+the native binary rather than a container; see
+[`docs/reference.md`](docs/reference.md#io_uring-in-containers-and-kubernetes) for Kubernetes.
 
 ### Prebuilt Linux Binaries (`x86_64` / `aarch64`)
 
@@ -85,8 +102,9 @@ cargo build --release
 ```
 
 > **Notes:** Multi-key Lua scripts across shards return `CROSSSLOT` (use `{hash_tags}` or
-> `--threads 1`). On Linux, Rudis uses `io_uring` by default and falls back cleanly to `epoll`
-> inside Docker's default seccomp profile unless `io_uring_*` syscalls are allowed.
+> `--threads 1`). On Linux, Rudis uses `io_uring` by default and falls back to `epoll` where
+> `io_uring` is unavailable; the startup log names the backend and why `io_uring` was not used,
+> and `INFO server` reports it as `multiplexing_api`.
 
 ---
 
