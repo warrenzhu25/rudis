@@ -20,7 +20,9 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{IoSlice, Write};
+use std::io::{IoSlice, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -83,6 +85,7 @@ pub fn get_kafka_wal_sync(base_port: u16) -> KafkaWalSync {
 
 struct ShardWal {
     file: File,
+    write_pos: u64,
 }
 
 impl ShardWal {
@@ -94,28 +97,34 @@ impl ShardWal {
             .append(true)
             .read(true)
             .open(path)?;
-        Ok(Self { file })
+        let write_pos = file.metadata()?.len();
+        Ok(Self { file, write_pos })
     }
 
+    /// Appends one `KWAL` frame using a single `writev()` syscall and returns
+    /// the exact byte offset of `raw_batch` inside the WAL file (enabling
+    /// zero-double-write WAL-as-Segment reads via `pread`).
     fn append(
         &mut self,
         key: &[u8],
         base_offset: u64,
         raw_batch: &[u8],
         fsync: bool,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<u64> {
         let mut hdr = [0u8; 20];
         hdr[0..4].copy_from_slice(b"KWAL");
         hdr[4..8].copy_from_slice(&(key.len() as u32).to_le_bytes());
         hdr[8..12].copy_from_slice(&(raw_batch.len() as u32).to_le_bytes());
         hdr[12..20].copy_from_slice(&base_offset.to_le_bytes());
+        let batch_file_offset = self.write_pos + 20 + key.len() as u64;
         // Single writev() syscall instead of 3 separate write() syscalls.
         let mut slices = [
             IoSlice::new(&hdr),
             IoSlice::new(key),
             IoSlice::new(raw_batch),
         ];
-        let mut total_left = hdr.len() + key.len() + raw_batch.len();
+        let frame_len = hdr.len() + key.len() + raw_batch.len();
+        let mut total_left = frame_len;
         let mut idx = 0usize;
         while total_left > 0 {
             let n = self.file.write_vectored(&slices[idx..])?;
@@ -138,10 +147,22 @@ impl ShardWal {
                 }
             }
         }
+        self.write_pos += frame_len as u64;
         if fsync {
             self.file.sync_data()?;
         }
-        Ok(())
+        Ok(batch_file_offset)
+    }
+
+    #[cfg(unix)]
+    fn pread_into(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        self.file.read_exact_at(dst, offset)
+    }
+
+    #[cfg(not(unix))]
+    fn pread_into(&mut self, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(dst)
     }
 }
 
@@ -156,9 +177,9 @@ fn append_shard_wal(
     base_offset: u64,
     raw_batch: &[u8],
     mode: KafkaWalSync,
-) -> Result<(), String> {
+) -> Result<Option<u64>, String> {
     if mode == KafkaWalSync::None {
-        return Ok(());
+        return Ok(None);
     }
     SHARD_WALS.with(|cell| {
         let mut map = cell.borrow_mut();
@@ -169,9 +190,171 @@ fn append_shard_wal(
             e.insert(wal);
         }
         let wal = map.get_mut(&(port, shard_id)).unwrap();
-        wal.append(key, base_offset, raw_batch, mode == KafkaWalSync::Fsync)
-            .map_err(|e| format!("write kafka wal: {}", e))
+        let off = wal
+            .append(key, base_offset, raw_batch, mode == KafkaWalSync::Fsync)
+            .map_err(|e| format!("write kafka wal: {}", e))?;
+        Ok(Some(off))
     })
+}
+
+fn read_wal_batch_into(port: u16, shard_id: usize, file_offset: u64, dst: &mut [u8]) -> bool {
+    SHARD_WALS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let std::collections::hash_map::Entry::Vacant(e) = map.entry((port, shard_id)) {
+            let dir = crate::config::data_dir(port);
+            let Ok(wal) = ShardWal::open(&dir, port, shard_id) else {
+                return false;
+            };
+            e.insert(wal);
+        }
+        let Some(wal) = map.get_mut(&(port, shard_id)) else {
+            return false;
+        };
+        wal.pread_into(file_offset, dst).is_ok()
+    })
+}
+
+/// Startup crash recovery: scans this shard's `rudis_kafka_wal_{port}_s{shard_id}.log`
+/// (if present), validates every `KWAL` frame and its SSE4.2 CRC32C, cleanly truncates
+/// any torn tail frame from an abrupt crash (`kill -9` / power loss), registers topics
+/// in `TOPIC_REGISTRIES`, and indexes recovered batches as zero-RAM `WalBatchRef`s.
+pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
+    let dir = crate::config::data_dir(base_port);
+    let path = dir.join(format!("rudis_kafka_wal_{}_s{}.log", base_port, shard_id));
+    if !path.exists() {
+        return 0;
+    }
+    let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&path) else {
+        return 0;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return 0;
+    };
+    if file_len == 0 {
+        return 0;
+    }
+
+    let mut pos = 0u64;
+    let mut recovered_batches = 0usize;
+    let mut hdr = [0u8; 20];
+
+    while pos + 20 <= file_len {
+        if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        if &hdr[0..4] != b"KWAL" {
+            break;
+        }
+        let key_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+        let batch_len = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+        let base_offset = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
+        let batch_file_offset = pos + 20 + key_len as u64;
+        let next_pos = batch_file_offset + batch_len as u64;
+        if key_len == 0 || batch_len < 61 || next_pos > file_len {
+            break;
+        }
+
+        let mut key_buf = vec![0u8; key_len];
+        let mut batch_buf = vec![0u8; batch_len];
+        if file.read_exact(&mut key_buf).is_err() || file.read_exact(&mut batch_buf).is_err() {
+            break;
+        }
+
+        // Validate every concatenated RecordBatch v2 inside this WAL frame.
+        let mut bpos = 0usize;
+        let mut total_records = 0u32;
+        let mut frame_valid = true;
+        while bpos < batch_buf.len() {
+            if batch_buf.len() - bpos < 61 {
+                frame_valid = false;
+                break;
+            }
+            let blen =
+                i32::from_be_bytes(batch_buf[bpos + 8..bpos + 12].try_into().unwrap()) as usize;
+            if blen < 49 || bpos + 12 + blen > batch_buf.len() {
+                frame_valid = false;
+                break;
+            }
+            let magic = batch_buf[bpos + 16] as i8;
+            let expected_crc =
+                u32::from_be_bytes(batch_buf[bpos + 17..bpos + 21].try_into().unwrap());
+            let actual_crc = crc32c(&batch_buf[bpos + 21..bpos + 12 + blen]);
+            if magic != 2 || actual_crc != expected_crc {
+                frame_valid = false;
+                break;
+            }
+            let recs = i32::from_be_bytes(batch_buf[bpos + 57..bpos + 61].try_into().unwrap());
+            if recs <= 0 {
+                frame_valid = false;
+                break;
+            }
+            total_records += recs as u32;
+            bpos += 12 + blen;
+        }
+        if !frame_valid || total_records == 0 {
+            break;
+        }
+
+        // Register topic/partition in metadata registry if key is `__kafka:{topic}:{part}`.
+        if let Ok(key_str) = std::str::from_utf8(&key_buf)
+            && let Some(rest) = key_str.strip_prefix("__kafka:")
+            && let Some((topic, part_str)) = rest.rsplit_once(':')
+            && let Ok(part) = part_str.parse::<i32>()
+        {
+            crate::kafka::get_or_create_topic(base_port, topic, part + 1);
+        }
+
+        let key_bytes = Bytes::from(key_buf);
+        RAW_PARTITION_LOGS.with(|cell| {
+            let mut logs = cell.borrow_mut();
+            let log = logs.entry((base_port, key_bytes)).or_default();
+            log.wal_batches.push(WalBatchRef {
+                first_offset: base_offset,
+                record_count: total_records,
+                file_offset: batch_file_offset,
+                byte_len: batch_len as u32,
+            });
+            log.next_offset = log.next_offset.max(base_offset + total_records as u64);
+        });
+
+        pos = next_pos;
+        recovered_batches += 1;
+    }
+
+    // Truncate any torn tail frame left behind by a crash.
+    if pos < file_len {
+        let _ = file.set_len(pos);
+        let _ = file.sync_data();
+    }
+
+    // Install the open WAL handle in append mode at `pos` for immediate preads & appends.
+    if let Ok(append_file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .open(&path)
+    {
+        SHARD_WALS.with(|cell| {
+            cell.borrow_mut().insert(
+                (base_port, shard_id),
+                ShardWal {
+                    file: append_file,
+                    write_pos: pos,
+                },
+            );
+        });
+    }
+
+    if recovered_batches > 0 {
+        crate::log_notice!(
+            "[Shard {}] Recovered {} Kafka WAL batches ({} bytes) from {}",
+            shard_id,
+            recovered_batches,
+            pos,
+            path.display()
+        );
+    }
+    recovered_batches
 }
 
 // ---------------------------------------------------------------------------
@@ -284,6 +467,18 @@ pub struct RawBatchEntry {
     pub first_offset: u64,
     pub record_count: u32,
     pub raw_bytes: Bytes,
+    /// Byte offset of `raw_bytes` inside the per-shard WAL when `--kafka-wal-sync` is active.
+    pub wal_file_offset: Option<u64>,
+}
+
+/// Lightweight 24-byte cold index entry pointing directly into the per-shard WAL file
+/// (eliminates double-writing large durable batches to a second NVMe tier file!).
+#[derive(Debug, Clone, Copy)]
+pub struct WalBatchRef {
+    pub first_offset: u64,
+    pub record_count: u32,
+    pub file_offset: u64,
+    pub byte_len: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -299,6 +494,7 @@ pub struct SealedRawSegment {
 pub struct KafkaPartitionLog {
     pub hot_batches: VecDeque<RawBatchEntry>,
     pub hot_bytes: usize,
+    pub wal_batches: Vec<WalBatchRef>,
     pub sealed_segments: Vec<SealedRawSegment>,
     pub next_offset: u64,
     pub log_start_offset: u64,
@@ -330,22 +526,49 @@ pub fn produce_raw_on_shard(
 
         let (rec_count, patched) = validate_and_patch_raw_batches(raw_batch, base_offset)?;
 
-        if wal_mode != KafkaWalSync::None {
+        let wal_file_offset = if wal_mode != KafkaWalSync::None {
             append_shard_wal(base_port, shard_id, key, base_offset, &patched, wal_mode)
-                .map_err(|_| ERR_INVALID_REQUEST)?;
-        }
+                .map_err(|_| ERR_INVALID_REQUEST)?
+        } else {
+            None
+        };
 
         let batch_len = patched.len();
         log.hot_batches.push_back(RawBatchEntry {
             first_offset: base_offset,
             record_count: rec_count,
             raw_bytes: patched,
+            wal_file_offset,
         });
         log.hot_bytes += batch_len;
         log.next_offset += rec_count as u64;
 
-        // For large batches (>= 64 KB), coalesce up to 1 MiB before sealing an
-        // O_DIRECT NVMe segment so we don't stall on every single large Produce.
+        // WAL-as-Segment fast path: when WAL is enabled, data is ALREADY durably
+        // on disk at `wal_file_offset`. Evict oldest hot RAM entries directly into
+        // lightweight `WalBatchRef` pointers with ZERO second disk write!
+        if wal_mode != KafkaWalSync::None {
+            let hot_cap = chunk_threshold.max(1024 * 1024);
+            if log.hot_bytes >= hot_cap && log.hot_batches.len() > 1 {
+                let keep = (log.hot_batches.len() / 4).clamp(1, 4);
+                let drain_n = log.hot_batches.len() - keep;
+                for _ in 0..drain_n {
+                    if let Some(b) = log.hot_batches.pop_front() {
+                        log.hot_bytes = log.hot_bytes.saturating_sub(b.raw_bytes.len());
+                        if let Some(foff) = b.wal_file_offset {
+                            log.wal_batches.push(WalBatchRef {
+                                first_offset: b.first_offset,
+                                record_count: b.record_count,
+                                file_offset: foff,
+                                byte_len: b.raw_bytes.len() as u32,
+                            });
+                        }
+                    }
+                }
+            }
+            return Ok((base_offset as i64, log.log_start_offset as i64, None));
+        }
+
+        // Non-WAL (`wal=none`) path: seal oldest hot batches into O_DIRECT NVMe segments.
         let effective_threshold = if batch_len >= 64 * 1024 {
             chunk_threshold.max(1024 * 1024)
         } else {
@@ -450,6 +673,7 @@ pub async fn finish_raw_seal_async(
                         first_offset: pending.first_offset,
                         record_count: pending.record_count as u32,
                         raw_bytes: Bytes::from(pending.payload),
+                        wal_file_offset: None,
                     });
                 }
             });
@@ -482,6 +706,7 @@ fn load_raw_segment_cached(
 /// `(raw_record_batches_bytes, high_watermark, log_start_offset)`.
 pub fn fetch_raw_on_shard(
     base_port: u16,
+    shard_id: usize,
     key: &Bytes,
     fetch_offset: u64,
     max_bytes: usize,
@@ -500,8 +725,29 @@ pub fn fetch_raw_on_shard(
         let mut out = Vec::with_capacity(budget.min(512 * 1024));
         let mut hit_budget = false;
 
+        // 0. Serve overlapping WAL-as-Segment batches via direct pread (zero double-write!).
+        if !log.wal_batches.is_empty() {
+            let idx = log
+                .wal_batches
+                .partition_point(|b| b.first_offset + b.record_count as u64 <= fetch_offset);
+            for wref in &log.wal_batches[idx..] {
+                let blen = wref.byte_len as usize;
+                if !out.is_empty() && out.len() + blen > budget {
+                    hit_budget = true;
+                    break;
+                }
+                let old_len = out.len();
+                out.resize(old_len + blen, 0);
+                if !read_wal_batch_into(base_port, shard_id, wref.file_offset, &mut out[old_len..])
+                {
+                    out.truncate(old_len);
+                    break;
+                }
+            }
+        }
+
         // 1. Serve overlapping sealed NVMe/S3 raw segments (zero deserialization!).
-        if !log.sealed_segments.is_empty() {
+        if !hit_budget && !log.sealed_segments.is_empty() {
             let idx = log
                 .sealed_segments
                 .partition_point(|s| s.first_offset + s.record_count <= fetch_offset);
@@ -597,6 +843,7 @@ pub fn raw_log_len_on_shard(base_port: u16, key: &[u8]) -> Option<usize> {
 /// On-demand Redis `XRANGE` decoding for raw Kafka partitions (zero hot-path cost!).
 pub fn raw_log_xrange_on_shard(
     base_port: u16,
+    shard_id: usize,
     key: &[u8],
     start: &str,
     end: &str,
@@ -604,7 +851,8 @@ pub fn raw_log_xrange_on_shard(
     tm: Option<&Rc<ShardTierManager>>,
 ) -> Option<Vec<(StreamId, Vec<(Bytes, Bytes)>)>> {
     let key_bytes = Bytes::copy_from_slice(key);
-    let (raw_bytes, _, _) = fetch_raw_on_shard(base_port, &key_bytes, 0, 16 * 1024 * 1024, tm)?;
+    let (raw_bytes, _, _) =
+        fetch_raw_on_shard(base_port, shard_id, &key_bytes, 0, 16 * 1024 * 1024, tm)?;
     let records: Vec<KafkaRecord> = decode_record_batches(&raw_bytes).ok()?;
     let mut out = Vec::with_capacity(records.len());
     for rec in records {

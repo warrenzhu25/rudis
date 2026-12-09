@@ -27,16 +27,17 @@ use crate::table::{
 };
 use protocol::{
     API_API_VERSIONS, API_CREATE_TOPICS, API_DELETE_TOPICS, API_FETCH, API_FIND_COORDINATOR,
-    API_HEARTBEAT, API_JOIN_GROUP, API_LEAVE_GROUP, API_LIST_OFFSETS, API_METADATA,
-    API_OFFSET_COMMIT, API_OFFSET_FETCH, API_PRODUCE, API_SYNC_GROUP, ERR_CORRUPT_MESSAGE,
-    ERR_ILLEGAL_GENERATION, ERR_INVALID_PARTITIONS, ERR_INVALID_REQUEST, ERR_NONE,
-    ERR_TOPIC_ALREADY_EXISTS, ERR_UNKNOWN_MEMBER_ID, ERR_UNKNOWN_TOPIC_OR_PARTITION,
+    API_HEARTBEAT, API_INIT_PRODUCER_ID, API_JOIN_GROUP, API_LEAVE_GROUP, API_LIST_OFFSETS,
+    API_METADATA, API_OFFSET_COMMIT, API_OFFSET_FETCH, API_PRODUCE, API_SYNC_GROUP,
+    ERR_CORRUPT_MESSAGE, ERR_ILLEGAL_GENERATION, ERR_INVALID_PARTITIONS, ERR_INVALID_REQUEST,
+    ERR_NONE, ERR_TOPIC_ALREADY_EXISTS, ERR_UNKNOWN_MEMBER_ID, ERR_UNKNOWN_TOPIC_OR_PARTITION,
     ERR_UNSUPPORTED_VERSION, KafkaReader, KafkaRecord, KafkaWriter, RequestHeader, SUPPORTED_APIS,
     decode_record_batches_zero_copy, encode_record_batch, is_flexible, write_response_header,
 };
 
 const MAX_KAFKA_FRAME_SIZE: usize = 64 * 1024 * 1024;
 static NEXT_KAFKA_WAITER_ID: AtomicU64 = AtomicU64::new(1 << 60);
+static NEXT_PRODUCER_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
 
 type DecodedChunkEntries = Vec<(StreamId, Vec<(Bytes, Bytes)>)>;
 
@@ -811,6 +812,7 @@ pub fn fetch_raw_or_stream_on_shard(
 ) -> Result<KafkaRawFetchOutcome, String> {
     if let Some((raw_batches, high_watermark, log_start_offset)) = log::fetch_raw_on_shard(
         db.port,
+        db.shard_id,
         key,
         fetch_offset,
         max_bytes,
@@ -956,6 +958,7 @@ async fn dispatch_frame(
             router.base_port(),
         )?)),
         API_DELETE_TOPICS => Ok(Some(handle_delete_topics(&hdr, &mut r, router).await?)),
+        API_INIT_PRODUCER_ID => Ok(Some(handle_init_producer_id(&hdr))),
         _ => {
             // Return minimal unsupported error frame for unknown API keys.
             let mut w = KafkaWriter::with_capacity(16);
@@ -970,6 +973,20 @@ async fn dispatch_frame(
 // 1. ApiVersions (18) v0..=v3
 // ---------------------------------------------------------------------------
 
+fn handle_init_producer_id(hdr: &RequestHeader) -> Vec<u8> {
+    let v = hdr.api_version;
+    let flex = is_flexible(API_INIT_PRODUCER_ID, v);
+    let pid = NEXT_PRODUCER_ID.fetch_add(1, Ordering::Relaxed);
+    let mut w = KafkaWriter::new_framed(32);
+    write_response_header(&mut w, API_INIT_PRODUCER_ID, v, hdr.correlation_id);
+    w.write_i32(0); // throttle_time_ms
+    w.write_i16(ERR_NONE); // error_code
+    w.write_i64(pid); // producer_id
+    w.write_i16(0); // producer_epoch
+    w.write_empty_tagged_fields(flex);
+    w.finish_framed()
+}
+
 fn handle_api_versions(hdr: &RequestHeader) -> Vec<u8> {
     let v = hdr.api_version;
     let supported = (0..=3).contains(&v);
@@ -979,7 +996,13 @@ fn handle_api_versions(hdr: &RequestHeader) -> Vec<u8> {
     // ApiVersions always uses Response Header v0!
     write_response_header(&mut w, API_API_VERSIONS, v, hdr.correlation_id);
     if !supported {
+        // Per KIP-511, UNSUPPORTED_VERSION must return a valid v0 ApiVersionsResponse
+        // containing `error_code = 35` and the broker's supported ApiVersions range.
         w.write_i16(ERR_UNSUPPORTED_VERSION);
+        w.write_array_len(1, false);
+        w.write_i16(API_API_VERSIONS);
+        w.write_i16(0);
+        w.write_i16(3);
         return w.into_framed();
     }
     w.write_i16(ERR_NONE);

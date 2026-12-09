@@ -848,5 +848,96 @@ fn test_kafka_raw_passthrough_wal_durability_and_xrange() {
     assert!(xr.contains("wal-msg-0"));
     assert!(xr.contains("wal-msg-2"));
 
+    // 4. Simulate crash with a torn tail frame appended to the WAL, then recover on a fresh port!
+    let orig_wal = wal_files[0].path();
+    let recover_redis_port = 16906;
+    let recover_kafka_port = 19097;
+    let recover_dir =
+        std::env::temp_dir().join(format!("rudis_kafka_wal_recover_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&recover_dir);
+    std::fs::create_dir_all(&recover_dir).unwrap();
+    // Copy original WAL to both shard slots (or exact shard name for recover_redis_port)
+    let orig_name = orig_wal.file_name().unwrap().to_string_lossy().to_string();
+    let shard_suffix = orig_name.rsplit('_').next().unwrap(); // e.g. "s0.log"
+    let target_wal = recover_dir.join(format!(
+        "rudis_kafka_wal_{}_{}",
+        recover_redis_port, shard_suffix
+    ));
+    let mut corrupted = std::fs::read(&orig_wal).unwrap();
+    // Append a torn/partial KWAL tail frame simulating mid-write SIGKILL / power loss!
+    corrupted.extend_from_slice(
+        b"KWAL\x10\x00\x00\x00\xff\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00partial",
+    );
+    std::fs::write(&target_wal, &corrupted).unwrap();
+
+    rudis::config::set_data_dir(recover_redis_port, recover_dir.clone());
+    rudis::kafka::set_kafka_port(recover_redis_port, Some(recover_kafka_port));
+    rudis::kafka::log::set_kafka_wal_sync(
+        recover_redis_port,
+        rudis::kafka::log::KafkaWalSync::Fsync,
+    );
+    start_test_server(recover_redis_port, 2);
+
+    let mut rkstream = None;
+    for _ in 0..40 {
+        if let Ok(s) = TcpStream::connect(format!("127.0.0.1:{}", recover_kafka_port)) {
+            rkstream = Some(s);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let mut rkstream = rkstream.expect("failed to connect to recovered Kafka port");
+    rkstream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // Verify all 3 fsync'd records survived torn-tail truncation and are Fetch-able!
+    let rfresp = kafka_roundtrip(&mut rkstream, build_fetch_v12(10, 0, "wal-topic", 0, 0));
+    let mut rfr = KafkaReader::new(&rfresp);
+    assert_eq!(rfr.read_i32().unwrap(), 10);
+    rfr.skip_tagged_fields().unwrap();
+    let _throttle = rfr.read_i32().unwrap();
+    assert_eq!(rfr.read_i16().unwrap(), ERR_NONE);
+    let _session = rfr.read_i32().unwrap();
+    assert_eq!(rfr.read_array_len(true).unwrap().unwrap(), 1);
+    let _t = rfr.read_string(true).unwrap();
+    assert_eq!(rfr.read_array_len(true).unwrap().unwrap(), 1);
+    let _p = rfr.read_i32().unwrap();
+    assert_eq!(rfr.read_i16().unwrap(), ERR_NONE);
+    assert_eq!(rfr.read_i64().unwrap(), 3); // high_watermark = 3 recovered!
+    let _lso = rfr.read_i64().unwrap();
+    let _ls = rfr.read_i64().unwrap();
+    let _ab = rfr.read_array_len(true).unwrap().unwrap();
+    let _pr = rfr.read_i32().unwrap();
+    let rraw = rfr.read_nullable_bytes(true).unwrap().unwrap();
+    let rdecoded = decode_record_batches(rraw).unwrap();
+    assert_eq!(rdecoded.len(), 3);
+    assert_eq!(rdecoded[0].offset, 0);
+    assert_eq!(rdecoded[0].value.as_deref(), Some(b"wal-msg-0".as_slice()));
+    assert_eq!(rdecoded[2].offset, 2);
+    assert_eq!(rdecoded[2].value.as_deref(), Some(b"wal-msg-2".as_slice()));
+
+    // Verify subsequent Produce continues cleanly at offset 3!
+    let recs3 = [KafkaRecord {
+        offset: 0,
+        timestamp_ms: 1700000004,
+        key: Some(Bytes::from_static(b"k3")),
+        value: Some(Bytes::from_static(b"wal-msg-3-after-crash")),
+    }];
+    let resp3 = kafka_roundtrip(
+        &mut rkstream,
+        build_produce_v9(11, 1, "wal-topic", 0, &recs3),
+    );
+    let mut r3 = KafkaReader::new(&resp3);
+    assert_eq!(r3.read_i32().unwrap(), 11);
+    r3.skip_tagged_fields().unwrap();
+    assert_eq!(r3.read_array_len(true).unwrap().unwrap(), 1);
+    assert_eq!(r3.read_string(true).unwrap(), "wal-topic");
+    assert_eq!(r3.read_array_len(true).unwrap().unwrap(), 1);
+    assert_eq!(r3.read_i32().unwrap(), 0);
+    assert_eq!(r3.read_i16().unwrap(), ERR_NONE);
+    assert_eq!(r3.read_i64().unwrap(), 3); // base_offset = 3!
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::remove_dir_all(&recover_dir);
 }

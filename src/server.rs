@@ -599,6 +599,9 @@ pub fn run_shard_worker(
         };
 
         let kafka_port = crate::kafka::get_kafka_port(base_port);
+        if kafka_port.is_some() {
+            crate::kafka::log::recover_shard_wal_on_shard(base_port, shard_id);
+        }
         let kafka_listeners: Vec<monoio::net::TcpListener> = if let Some(kp) = kafka_port {
             crate::netsec::bind_all_on_cpu(&bind_addrs, kp, tcp_backlog, incoming_cpu)
                 .unwrap_or_else(|e| panic!("[Shard {}] Kafka: {}", shard_id, e))

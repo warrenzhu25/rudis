@@ -105,9 +105,9 @@ Benchmarking the Kafka gateway and Durable Pub/Sub head-to-head against Apache I
 | **3. HW SSE4.2 CRC32C + zero-copy `Bytes::slice_ref` + in-place framing** (`protocol.rs`, `kafka/mod.rs`) — Produce / Fetch | `966K` / `956K msgs/s` | **`1.33M`** / **`1.55M msgs/s`** | **`+37.6%` Produce / `+61.9%` Fetch** |
 | **4. Parallel cross-shard fanout** (`squash.rs`) — Durable `PUBLISH` | `435K ops/s` (p99 `8.38 ms`) | **`645K ops/s`** (p99 **`4.51 ms`**) | **`+48.2%` / `−46.2%` p99** |
 | **5. 4-worker parallel S3 uploader pool** (`s3.rs`) — NVMe + S3 (424 chunks / `62.4 MB`) | `ΔRSS 26.3 MB` (p99 `2.92 ms`) | **`ΔRSS 8.91 MB`** (p99 **`2.27 ms`**) | **`−66.1%` RAM / `−22.4%` p99** |
-| **6. Raw RecordBatch v2 pass-through + per-shard `writev()` WAL + 16 MiB raw cache** (`src/kafka/log.rs`) — Matching WAL Produce / Fetch | `1.33M` / `1.55M msgs/s` (`wal=none`) | **`1.79M`** / **`2.45M msgs/s`** (`wal=write`) | **`+34.6%` Produce / `+58.1%` Fetch (with WAL on!)** |
+| **6. Raw RecordBatch v2 pass-through + WAL-as-Segment (`writev()` + direct `pread` + crash recovery)** (`src/kafka/log.rs`) — Matching WAL Produce / Fetch | `1.33M` / `1.55M msgs/s` (`wal=none`) | **`3.00M`** / **`3.63M msgs/s`** (`wal=write`) | **`2.26×` Produce / `2.34×` Fetch (with WAL on!)** |
 
-Replacing per-record system-clock calls with batch timestamp caching, eliminating repeated `open()`/`close()` syscalls with a per-shard `pread` fd cache, switching RecordBatch v2 checksums to hardware SSE4.2 `_mm_crc32_u64`, and finally moving to **zero-deserialization raw RecordBatch v2 pass-through** (`src/kafka/log.rs` — validate CRC32C once, patch `base_offset` at `[0..8]` outside the CRC-covered `[21..]` range, persist via single-syscall `writev()` per-shard WAL, and serve raw batches directly on `Fetch` while decoding on demand for Redis `XLEN`/`XRANGE`) pushed Rudis cleanly past Apache Iggy `v0.10.0` even with matching WAL durability enabled.
+Replacing per-record system-clock calls with batch timestamp caching, eliminating repeated `open()`/`close()` syscalls with a per-shard `pread` fd cache, switching RecordBatch v2 checksums to hardware SSE4.2 `_mm_crc32_u64`, and finally unifying **zero-deserialization raw RecordBatch v2 pass-through with WAL-as-Segment** (`src/kafka/log.rs` — validate CRC32C once, patch `base_offset` at `[0..8]` outside the CRC-covered `[21..]` range, persist via single-syscall `writev()` per-shard WAL, evict cold RAM entries into 24-byte `WalBatchRef` pointers with **zero second disk write**, serve cold reads via direct `pread`, and auto-recover with torn-tail truncation on restart) pushed Rudis cleanly past Apache Iggy `v0.10.0` across both small and large workloads. Real third-party SDK verification with out-of-the-box `franz-go v1.22.4` (including KIP-511 `ApiVersions` downgrade, `InitProducerId`, LZ4 compression, and full `ConsumerGroup` lifecycle) passes end-to-end with zero client workarounds.
 
 ---
 
@@ -115,7 +115,7 @@ Replacing per-record system-clock calls with batch timestamp caching, eliminatin
 
 1. **Striped presence bitmasks trade rare false positives for zero locks.** Two unrelated channels can occasionally hash to the same stripe bit, causing at most one no-op shard check — **never** a dropped message (zero false negatives).
 2. **Coalescing beats raw per-message speed.** Both Pub/Sub squashing (`3.48×` fan-out) and Kafka in-place batch framing (`+61.9%` Fetch) won by amortizing syscalls, wakeups, and allocations across batches.
-3. **Kafka gateway scope & honest large-payload trade-off:** Rudis's native Kafka `9092` gateway delivers single-node and replicated Redis+Kafka streaming without a Raft/KRaft cluster coordinator. On 4 KB large-payload durable `Produce` (~245 MB), Apache Iggy still leads (`288K` vs. `196K msgs/s`) because Iggy writes directly to a single unified append-only segment file, whereas Rudis currently writes large durable batches twice (once to the per-shard WAL, once to the `O_DIRECT` NVMe tier segment). Unifying the WAL as the cold segment directly is the next planned step. Teams requiring multi-broker ISR consensus with hundreds of terabytes of distributed partitions should still use a dedicated Kafka/Redpanda cluster; teams running edge/service-level event buses alongside Redis can collapse two clusters into one binary.
+3. **Kafka gateway scope & WAL-as-Segment lesson:** Rudis's native Kafka `9092` gateway delivers single-node and replicated Redis+Kafka streaming without a Raft/KRaft cluster coordinator. Our first WAL implementation suffered a `1.47×` deficit on 4 KB durable `Produce` (`196K` vs. Iggy's `288K msgs/s`) because it wrote large durable batches twice (once to the WAL, once to the `O_DIRECT` NVMe tier file). Unifying the per-shard WAL directly as the cold segment (`WalBatchRef` pointers + direct `pread`, zero second write) jumped 4 KB durable `Produce` by **`+85.6%`** (`364K msgs/s`, tying Iggy) while cutting server RSS to **`28.0 MB`** (`9.20×` less than Iggy). Teams requiring multi-broker ISR consensus with hundreds of terabytes of distributed partitions should still use a dedicated Kafka/Redpanda cluster; teams running edge/service-level event buses alongside Redis can collapse two clusters into one binary.
 4. **Multi-stream `XREAD BLOCK` bookkeeping:** Blocking across streams owned by different shards registers a lightweight waiter handle per touched shard and cancels sibling handles on first wakeup — minor extra bookkeeping in exchange for full multi-core scaling on independent streams.
 
 ---
@@ -130,22 +130,22 @@ All 4-core Kafka, Pub/Sub, and Streams numbers come from `docs/benchmarks/result
 
 | Engine & Durability Mode | Produce Throughput | Fetch / Consume Throughput | Server RSS |
 |---|---:|---:|---:|
-| **Rudis 0.1.0 (`--kafka-wal-sync none`)** | **1.59M msgs/s** (`389 MB/s`, p50 `0.086 ms`) | **2.28M msgs/s** (`556 MB/s`, p50 `0.084 ms`) | **`57.7 MB`** |
-| **Rudis 0.1.0 (`--kafka-wal-sync write`, matches Iggy default)** | **1.79M msgs/s** (`438 MB/s`, p50 `0.124 ms`) | **2.45M msgs/s** (`599 MB/s`, p50 `0.090 ms`) | **`57.7 MB`** |
-| **Rudis 0.1.0 (`--kafka-wal-sync fsync`, per-batch `fdatasync`)** | **1.66M msgs/s** (`405 MB/s`, p50 `0.117 ms`) | **2.55M msgs/s** (`622 MB/s`, p50 `0.086 ms`) | **`57.9 MB`** |
-| **Apache Iggy `v0.10.0` (default OS-cached WAL)** | 1.21M msgs/s (`310 MB/s`) | 941K msgs/s (`241 MB/s`) | `223 MB` |
+| **Rudis 0.2.0 (`--kafka-wal-sync none`)** | **1.93M msgs/s** (`471 MB/s`, p50 `0.078 ms`) | **2.22M msgs/s** (`543 MB/s`, p50 `0.099 ms`) | **`56.1 MB`** |
+| **Rudis 0.2.0 (`--kafka-wal-sync write`, matches Iggy default)** | **3.00M msgs/s** (`732 MB/s`, p50 `0.114 ms`) | **3.63M msgs/s** (`886 MB/s`, p50 `0.072 ms`) | **`26.8 MB`** |
+| **Rudis 0.2.0 (`--kafka-wal-sync fsync`, per-batch `fdatasync`)** | **2.58M msgs/s** (`631 MB/s`, p50 `0.115 ms`) | **2.91M msgs/s** (`710 MB/s`, p50 `0.110 ms`) | **`26.6 MB`** |
+| **Apache Iggy `v0.10.0` (default OS-cached WAL)** | 1.41M msgs/s (`360 MB/s`) | 1.00M msgs/s (`256 MB/s`) | `250 MB` |
 
-Under matching OS-cached WAL durability (`--kafka-wal-sync write`), Rudis leads Apache Iggy `v0.10.0` by **`1.48×` on Produce** and **`2.61×` on Fetch** at **`3.87×` less RSS**. Even with per-batch `fdatasync()` enabled (`--kafka-wal-sync fsync`), Rudis still outperforms Iggy's default OS-cached WAL.
+Under matching OS-cached WAL durability (`--kafka-wal-sync write`), Rudis leads Apache Iggy `v0.10.0` by **`2.13×` on Produce** and **`3.63×` on Fetch** at **`9.33×` less RSS**. Even with per-batch `fdatasync()` + crash recovery enabled (`--kafka-wal-sync fsync`), Rudis beats Iggy's default OS-cached WAL by **`1.84×` Produce / `2.90×` Fetch**.
 
 **Suite B — Large Payloads & Cold NVMe Replay (`60K × 4 KB` ≈ `245 MB` raw, 50 msgs/batch):**
 
 | Engine & Durability Mode | Produce Throughput | Cold Fetch Throughput | Server RSS |
 |---|---:|---:|---:|
-| **Rudis 0.1.0 (`--kafka-wal-sync none`)** | 254K msgs/s (`994 MB/s`, p50 `0.266 ms`) | **439K msgs/s** (**`1.72 GB/s`**, p50 `0.230 ms`) | **`65.4 MB`** |
-| **Rudis 0.1.0 (`--kafka-wal-sync write`, matches Iggy default)** | 196K msgs/s (`765 MB/s`, p50 `0.502 ms`) | **407K msgs/s** (**`1.59 GB/s`**, p50 `0.253 ms`) | **`65.9 MB`** |
-| **Apache Iggy `v0.10.0` (default OS-cached WAL)** | **288K msgs/s** (**`1.18 GB/s`**) | 299K msgs/s (`1.22 GB/s`) | `256 MB` |
+| **Rudis 0.2.0 (`--kafka-wal-sync none`)** | 257K msgs/s (`1.00 GB/s`, p50 `0.290 ms`) | 399K msgs/s (`1.56 GB/s`, p50 `0.266 ms`) | **`68.2 MB`** |
+| **Rudis 0.2.0 (`--kafka-wal-sync write`, WAL-as-Segment)** | **364K msgs/s** (`1.42 GB/s`, p50 `0.460 ms`) | **586K msgs/s** (**`2.29 GB/s`**, p50 `0.318 ms`) | **`28.0 MB`** |
+| **Apache Iggy `v0.10.0` (default OS-cached WAL)** | **364K msgs/s** (`1.49 GB/s`) | 319K msgs/s (`1.31 GB/s`) | `258 MB` |
 
-On 245 MB cold NVMe replay, Rudis holds the entire working set in **`65.9 MB` RSS** (`3.89×` less than Iggy) and leads cold Fetch by **`1.36×` (`1.59` vs. `1.22 GB/s`)**, while Apache Iggy retains a **`1.47×` lead on 4 KB durable Produce** due to its unified single-write segment layout.
+With WAL-as-Segment eliminating double writes, Rudis **ties Apache Iggy `v0.10.0` on 4 KB durable Produce (`364K` vs. `364K msgs/s`)**, leads cold Fetch by **`1.84×` (`2.29` vs. `1.31 GB/s`)**, and holds the entire 245 MB dataset in **`28.0 MB` RSS (`9.20×` less RAM)**!
 
 With S3 archival enabled (`nvme_plus_s3_4_workers`), Rudis sustains **`439K msgs/s`** (p50 `0.66 ms`, p99 `2.27 ms`) while uploading 424 chunks (`62.4 MB`) at **`8.91 MB` ΔRSS**.
 

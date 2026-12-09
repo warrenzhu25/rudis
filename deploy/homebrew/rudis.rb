@@ -7,7 +7,7 @@
 class Rudis < Formula
   desc "Thread-per-core Redis & Kafka-compatible in-memory data store in Rust"
   homepage "https://github.com/warrenzhu25/rudis"
-  url "https://github.com/warrenzhu25/rudis/archive/refs/tags/v0.1.0.tar.gz"
+  url "https://github.com/warrenzhu25/rudis/archive/refs/tags/v0.2.0.tar.gz"
   license "MIT"
   head "https://github.com/warrenzhu25/rudis.git", branch: "main"
 

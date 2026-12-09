@@ -7,6 +7,20 @@ or the persistence format; such changes are called out under **Breaking**.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
+### Added
+- **Native Kafka Wire-Protocol Gateway (`--kafka-port 9092`)** with `ApiVersions` (including KIP-511 downgrade), `Metadata`, `Produce`, `Fetch` (+ `BlockHub` long-poll), `ListOffsets`, `CreateTopics`, `DeleteTopics`, `InitProducerId`, Consumer Groups (`FindCoordinator`, `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, `OffsetCommit`, `OffsetFetch`), pure-Rust LZ4 compression, hardware SSE4.2 CRC32C, and zero-overhead replica `XADD` propagation. Verified out-of-the-box with `franz-go v1.22.4` (including idempotent producer & LZ4).
+- **Zero-Deserialization Raw RecordBatch v2 Pass-Through & WAL-as-Segment (`--kafka-wal-sync none|write|fsync`)** (`src/kafka/log.rs`): single-syscall `writev()` per-shard WAL, zero-double-write cold segment `pread` with 24-byte `WalBatchRef` pointers, startup crash recovery with torn-tail truncation, and on-demand Redis `XLEN`/`XRANGE`/`DEL` interoperability.
+  - Strict apples-to-apples 4-core benchmarks vs. official Apache Iggy `v0.10.0`:
+    - **200K × 256 B (`wal=write`)**: **3.00M msgs/s Produce (2.13× Iggy)**, **3.63M msgs/s Fetch (3.63× Iggy)** at **26.8 MB RSS (9.33× less)**.
+    - **200K × 256 B (`wal=fsync`)**: **2.58M msgs/s Produce**, **2.91M msgs/s Fetch** at **26.6 MB RSS**.
+    - **60K × 4 KB (~245 MB cold NVMe, `wal=write`)**: **364K msgs/s Produce (1.42 GB/s, tying Iggy)**, **586K msgs/s cold Fetch (2.29 GB/s, 1.84× Iggy)** at **28.0 MB RSS (9.20× less)**.
+- **Durable Pub/Sub (`--durable-pubsub-prefix`)**: pipelined cross-shard fanout persisting `PUBLISH` streams to chunked NVMe/S3 (`645K ops/s` at `20.2 MB` ΔRSS) with live Redis Stream & Kafka `9092` replay.
+- **Zero-Dependency AWS SigV4 S3 Client (`src/s3.rs`)**: RDB cold-start restore/backup, 4-worker parallel cold-chunk archival (`−66.1%` ΔRSS), HTTPS system CA root loader, and retention GC.
+- **Cloud-Native Ops & DX**: minimalist Go Kubernetes Operator (`deploy/k8s/operator/`), `rudis doctor` & `rudis support-bundle`, `docker-compose.dev.yml`, and Homebrew formula (`deploy/homebrew/rudis.rb`).
+- **Refactored 14-Part Single-Topic Engineering Blog & Embedded-Font Kindle EPUBs** (`docs/blog/rudis-blog-zh-CN.epub`, `docs/blog/rudis-blog-en.epub`).
+
 ## [0.1.0] - 2026-12-07
 
 The first release. (First tagged on 2026-11-23, updated on 2026-11-27 and 2026-12-03, and re-cut on 2026-12-07 with streaming incremental RDB loading, native per-shard `DFLY FLOW` parallel replication, adaptive LZF compression, hardware-aware Auto-Config, gray-failure self-healing, and an 8-scenario cluster chaos suite.)

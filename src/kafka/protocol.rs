@@ -30,6 +30,7 @@ pub const API_SYNC_GROUP: i16 = 14;
 pub const API_API_VERSIONS: i16 = 18;
 pub const API_CREATE_TOPICS: i16 = 19;
 pub const API_DELETE_TOPICS: i16 = 20;
+pub const API_INIT_PRODUCER_ID: i16 = 22;
 
 pub const ERR_NONE: i16 = 0;
 pub const ERR_OFFSET_OUT_OF_RANGE: i16 = 1;
@@ -58,6 +59,7 @@ pub const SUPPORTED_APIS: &[(i16, i16, i16)] = &[
     (API_API_VERSIONS, 0, 3),
     (API_CREATE_TOPICS, 0, 5),
     (API_DELETE_TOPICS, 0, 4),
+    (API_INIT_PRODUCER_ID, 0, 4),
 ];
 
 /// Returns true if `(api_key, api_version)` uses Kafka flexible encoding
@@ -78,6 +80,7 @@ pub fn is_flexible(api_key: i16, api_version: i16) -> bool {
         API_API_VERSIONS => api_version >= 3,
         API_CREATE_TOPICS => api_version >= 5,
         API_DELETE_TOPICS => api_version >= 4,
+        API_INIT_PRODUCER_ID => api_version >= 2,
         _ => false,
     }
 }

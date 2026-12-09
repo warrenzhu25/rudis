@@ -3504,6 +3504,7 @@ impl ShardDb {
     ) -> Result<Vec<(crate::table::StreamId, Vec<(Bytes, Bytes)>)>, &'static str> {
         if let Some(entries) = crate::kafka::log::raw_log_xrange_on_shard(
             self.port,
+            self.shard_id,
             key,
             start,
             end,
