@@ -73,18 +73,18 @@ Rudis 把「冷数据下沉 NVMe」「历史段归档 S3」和「Kafka 9092 协�
 | `src/s3.rs:L156-L178` | `enqueue_chunk_upload` | 向 4 线程后台上传队列非阻塞投递 S3 归档任务 |
 | `src/s3.rs:L410-L465` | `S3Client::request` | 手写 AWS SigV4 四级 HMAC 签名与原生 HTTP/1.1 收发 |
 | `src/router.rs:L685-L705` | `kafka_partition_shard` | 确定性轮询放置 `(hash(topic) + partition) % num_shards`，消除分区热点 |
-| `src/kafka/protocol.rs:L127-L162` | `crc32c` / `crc32c_sse42` | 运行时探测 SSE4.2 指令集的硬件加速 CRC32C 校验 |
-| `src/kafka/log.rs:L173-L196` | `load_s3_wal_segment_cached` | 每核 4 槽 `VecDeque` LRU 缓存，消除 S3 冷 WAL 顺序回溯的重复 GET |
-| `src/kafka/log.rs:L406-L438` | `ShardWal::append` | 单次 `writev()` 原子拼写 3 段离散内存写入 `KWAL` 帧 |
-| `src/kafka/log.rs:L773-L1025` | `recover_shard_wal_on_shard` | 零 RAM 恢复 `WalBatchRef` 索引、幂等生产者状态并截断撕裂尾帧 |
-| `src/kafka/log.rs:L1087-L1141` | `validate_and_patch_raw_batches` | 校验 `RecordBatch v2` CRC32C 并原地修补 `base_offset` |
-| `src/kafka/log.rs:L1210-L1444` | `produce_raw_on_shard` | 幂等生产者去重、`KAFKA.REPLICATE` 主从复制与 WAL-as-Segment 零双写驱逐 |
-| `src/kafka/log.rs:L1456-L1640` | `compact_partition_on_shard` | Kafka `cleanup.policy=compact` 键去重、墓碑删除、WAL 滚段 + `KDEL` 崩溃标记与旧段 GC |
-| `src/kafka/log.rs:L1915-L1943` | `find_offset_by_timestamp_on_shard` | 基于 `partition_point` 的 O(log N) 时间戳二分定位 |
-| `src/kafka/mod.rs:L1032-L1144` | `handle_kafka_connection` | Kafka 9092 连接循环、复用 `read_buf` 与单端口粘性迁移（`AdoptKafkaConnection`） |
-| `src/kafka/mod.rs:L1286-L1422` | `handle_metadata` | 每核虚拟 Broker 广播（`kafka_port + shard_id`）与零跳 Leader 路由 |
-| `src/kafka/mod.rs:L1428-L1639` | `handle_produce`（`acks=-1`） | 等待 `PSYNC2` 从节点 ACK 并在超时时返回 `ERR_REQUEST_TIMED_OUT` |
-| `src/kafka/mod.rs:L2066-L2161` | `handle_create_topics`（`cleanup.policy`） | 解析 `cleanup.policy=compact` 配置并启用分区日志压缩 |
+| `src/kafka/protocol.rs:L141-L176` | `crc32c` / `crc32c_sse42` | 运行时探测 SSE4.2 指令集的硬件加速 CRC32C 校验 |
+| `src/kafka/log.rs:L306-L329` | `load_s3_wal_segment_cached` | 每核 4 槽 `VecDeque` LRU 缓存，消除 S3 冷 WAL 顺序回溯的重复 GET |
+| `src/kafka/log.rs:L539-L571` | `ShardWal::append` | 单次 `writev()` 原子拼写 3 段离散内存写入 `KWAL` 帧 |
+| `src/kafka/log.rs:L906-L1158` | `recover_shard_wal_on_shard` | 零 RAM 恢复 `WalBatchRef` 索引、幂等生产者状态并截断撕裂尾帧 |
+| `src/kafka/log.rs:L1220-L1274` | `validate_and_patch_raw_batches` | 校验 `RecordBatch v2` CRC32C 并原地修补 `base_offset` |
+| `src/kafka/log.rs:L1343-L1601` | `produce_raw_on_shard` | 幂等生产者去重、`KAFKA.REPLICATE` 主从复制与 WAL-as-Segment 零双写驱逐 |
+| `src/kafka/log.rs:L1613-L1797` | `compact_partition_on_shard` | Kafka `cleanup.policy=compact` 键去重、墓碑删除、WAL 滚段 + `KDEL` 崩溃标记与旧段 GC |
+| `src/kafka/log.rs:L2072-L2100` | `find_offset_by_timestamp_on_shard` | 基于 `partition_point` 的 O(log N) 时间戳二分定位 |
+| `src/kafka/mod.rs:L1033-L1145` | `handle_kafka_connection` | Kafka 9092 连接循环、复用 `read_buf` 与单端口粘性迁移（`AdoptKafkaConnection`） |
+| `src/kafka/mod.rs:L1639-L1775` | `handle_metadata` | 每核虚拟 Broker 广播（`kafka_port + shard_id`）与零跳 Leader 路由 |
+| `src/kafka/mod.rs:L1781-L1992` | `handle_produce`（`acks=-1`） | 等待 `PSYNC2` 从节点 ACK 并在超时时返回 `ERR_REQUEST_TIMED_OUT` |
+| `src/kafka/mod.rs:L2444-L2539` | `handle_create_topics`（`cleanup.policy`） | 解析 `cleanup.policy=compact` 配置并启用分区日志压缩 |
 
 ---
 
@@ -181,7 +181,7 @@ pub async fn stash_record(
 
 ### 片段 2：`validate_and_patch_raw_batches` 与 SSE4.2 硬件 CRC32C
 
-**源码位置**：`src/kafka/log.rs:L1087-L1136` & `src/kafka/protocol.rs:L128-L159`
+**源码位置**：`src/kafka/log.rs:L1220-L1269` & `src/kafka/protocol.rs:L142-L173`
 
 ```rust
 pub fn validate_and_patch_raw_batches(
@@ -256,7 +256,7 @@ unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
 
 ### 片段 3：`ShardWal::append` — 单次 `writev()` 分散写与部分写推进
 
-**源码位置**：`src/kafka/log.rs:L409-L449`
+**源码位置**：`src/kafka/log.rs:L542-L582`
 
 ```rust
 fn append(
@@ -318,7 +318,7 @@ fn append(
 
 ### 片段 4：`WAL-as-Segment` 零双写驱逐与崩溃恢复截断
 
-**源码位置**：`src/kafka/log.rs:L959-L966` & `src/kafka/log.rs:L1319-L1350`
+**源码位置**：`src/kafka/log.rs:L1476-L1507` & `src/kafka/log.rs:L1092-L1099`
 
 ```rust
 // --- 1. 热路径：WAL-as-Segment 零双写驱逐 ---
@@ -453,7 +453,7 @@ if wal_mode != KafkaWalSync::None {
 
 ### 片段 6：确定性分区放置、虚拟 Broker 与单端口粘性连接迁移
 
-**源码位置**：`src/router.rs:L685-L704` & `src/kafka/mod.rs:L1116-L1140`
+**源码位置**：`src/router.rs:L685-L704` & `src/kafka/mod.rs:L1117-L1141`
 
 ```rust
 // --- 1. src/router.rs —— (hash(topic) + partition) % num_shards 确定性轮询放置 ---
@@ -626,7 +626,7 @@ fn load_s3_wal_segment_cached(port: u16, s3_key: &str) -> Option<Vec<u8>> {
 
 ### 片段 8：Kafka Log Compaction（`cleanup.policy=compact`）与原子 WAL 滚段回收
 
-**源码位置**：`src/kafka/mod.rs:L2095-L2123` & `src/kafka/log.rs:L1321-L1329, L1439-L1440, L1504-L1633`
+**源码位置**：`src/kafka/mod.rs:L2473-L2501` & `src/kafka/log.rs:L1478-L1486, L1596-L1597, L1661-L1790`
 
 ```rust
 // --- 1. CreateTopics 解析 cleanup.policy=compact（src/kafka/mod.rs） ---

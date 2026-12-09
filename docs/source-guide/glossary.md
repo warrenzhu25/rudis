@@ -31,7 +31,7 @@
 | **Mailbox（邮箱）** | Shard 之间传递消息的通道。每对 Shard 之间有一条单生产者单消费者队列，整体是 N×N 的网格。 | `src/mailbox.rs`、`src/server_mailbox.rs` |
 | **SPSC 队列** | Single-Producer Single-Consumer：只有一个线程写、一个线程读的无锁队列，不需要 CAS 循环。 | `src/mailbox.rs` |
 | **Dekker 唤醒** | 接收方没事做时会睡眠；发送方写入消息后，用一对内存屏障判断对方是否已睡，只在需要时唤醒，避免每条消息都发一次唤醒。 | `src/mailbox.rs` |
-| **`ShardMessage`** | 邮箱里传递的消息枚举，例如 `FastGet`、`Mget`、`AdoptConnection`、`AsmDumpStep`。 | `src/shard.rs` |
+| **`ShardMessage`** | 邮箱里传递的消息枚举，例如 `FastGet`、`Mget`、`AdoptConnection`、`AsmDumpStep`。 | `src/shard_messages.rs` |
 | **`Router`** | 每个 Shard 上的路由器：根据 key 算出归属的 Shard，本核的直接执行，别的核的通过邮箱转发并等待结果。 | `src/router.rs`（及 `router_*.rs`） |
 | **Scatter-Gather** | 多键命令（如 `MGET`）把 key 按 Shard 拆开并行发出（scatter），再把结果按原顺序拼回（gather）。 | `src/router.rs` |
 | **撕裂读（torn read）** | 一个跨核 `MGET` 读到了另一个跨核 `MSET` 只写了一半的结果。 | `src/router.rs` |

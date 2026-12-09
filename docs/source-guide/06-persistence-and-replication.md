@@ -12,7 +12,8 @@
 > **涉及源码**：
 > - `src/redis_rdb.rs`（约 4,250 行）：Redis/Valkey RDB v1–v12 与 DUMP 编解码、LZF/listpack/ziplist 解析、异步让出式加载、`StreamingRdbDemuxer` 零解压流式按核分发
 > - `src/aof.rs`（约 3,400 行）：每核 `AofWriter` 双缓冲与 `pwrite` 写穿、`appendfsync always` 组提交、`MappedFile` 零拷贝 `mmap` 回放、无阻塞增量重写与后台截断关闭
-> - `src/replication.rs`（约 7,780 行）：`ReplicationHub`、`ReplicationBacklog` 环形积压缓冲、`FullSyncCut` 无 Fork 每核切点与 `psync_holes`、`RdbSpool` 四后端落盘、双通道复制与每核并行 `DFLY FLOW`
+> - `src/replication.rs`（约 4,900 行）：`ReplicationHub`、`ReplicationBacklog` 环形积压缓冲、`FullSyncCut` 无 Fork 每核切点与 `psync_holes`、`RdbSpool` 四后端落盘、双通道复制与每核并行 `DFLY FLOW`
+> - `src/replication/sync.rs`：全量同步数据的接收与装载，包括 `RdbSpool`（含 `memfd_create` 内存文件）与每核并行的 `DFLY FLOW`（原在 `src/replication.rs`，已拆出）
 
 ---
 
@@ -60,11 +61,11 @@
 | `src/aof.rs:L880-L906` | `rewrite_shard_aof_live` | 无 Fork 增量 AOF 重写入口：构建分片 `AofImage` 并交后台线程写 RDB Preamble |
 | `src/aof.rs:L1207-L1344` | `catch_up_and_swap` | 增量追尾、离核预 `fsync`、单核无命令穿插临界 `rename` 与 `AofWriter` 切换 |
 | `src/aof.rs:L1574-L1652` | `MappedFile` | `mmap(PROT_READ, MAP_PRIVATE)` + `MADV_SEQUENTIAL` 只读文件映射 |
-| `src/replication.rs:L2303-L2338` | `arm_full_sync` / `finish_full_sync` | 无 Fork 每核全量快照切点管理与乱序区间 `psync_holes` 登记 |
-| `src/replication.rs:L2658-L2693` | `try_partial_resync` | PSYNC2 部分重同步判定（校验 `replid`、积压范围与 `psync_holes`） |
-| `src/replication.rs:L2727-L2949` | `deliver` / `append_locked` | 主节点复制分发核心：锁内定序写 backlog 与副本缓冲，锁外唤醒写协程 |
-| `src/replication.rs:L5001-L5346` | `RdbSpool` | 全量同步 RDB 接收器：统一封装 `Streaming`/`Memfd`/`File`/`Memory` 四种后端 |
-| `src/replication.rs:L5908-L6121` | `run_shard_dfly_flow` | 单核原生 `DFLY FLOW` 协程：在本核 `io_uring` 建连、收块、装载并消费增量流 |
+| `src/replication.rs:L2306-L2341` | `arm_full_sync` / `finish_full_sync` | 无 Fork 每核全量快照切点管理与乱序区间 `psync_holes` 登记 |
+| `src/replication.rs:L2661-L2696` | `try_partial_resync` | PSYNC2 部分重同步判定（校验 `replid`、积压范围与 `psync_holes`） |
+| `src/replication.rs:L2730-L2952` | `deliver` / `append_locked` | 主节点复制分发核心：锁内定序写 backlog 与副本缓冲，锁外唤醒写协程 |
+| `src/replication/sync.rs:L116-L469` | `RdbSpool` | 全量同步 RDB 接收器：统一封装 `Streaming`/`Memfd`/`File`/`Memory` 四种后端 |
+| `src/replication/sync.rs:L1034-L1247` | `run_shard_dfly_flow` | 单核原生 `DFLY FLOW` 协程：在本核 `io_uring` 建连、收块、装载并消费增量流 |
 
 ---
 
@@ -275,7 +276,7 @@
 
 ### 片段 4：`ReplicationHub::finish_full_sync` — 无 Fork 切点收口与 `psync_holes` 保护
 
-**源码位置**：`src/replication.rs:L2317-L2337`
+**源码位置**：`src/replication.rs:L2320-L2340`
 
 ```rust
     pub fn finish_full_sync(&self, id: u64) -> (String, u64, Vec<u8>) {
@@ -316,7 +317,7 @@
 
 ### 片段 5：`RdbSpool::in_memory` — Linux `memfd_create` 零盘内存文件与所有权移交
 
-**源码位置**：`src/replication.rs:L5082-L5107`
+**源码位置**：`src/replication/sync.rs:L202-L226`
 
 ```rust
     fn in_memory(header: RdbLen) -> Self {

@@ -13,7 +13,7 @@
 > - `src/compact.rs`（约 2,450 行）：24 字节 `CompactKey`（含 40-bit 内联 TTL）、16 字节 `CompactStr`（多级位压缩、LZF 压缩、拆包胖指针、读时共享与原地覆写）
 > - `src/table.rs`（约 5,590 行）：40 字节 `RudisEntry`、DashTable 可扩展哈希引擎（`RudisFlatTable` / `RawSegment` / 分离式 Arena）、单段分裂与伙伴段缩容、`RudisTable` 过期与淘汰
 > - `src/table/string.rs`（约 1,120 行）：字符串读写热路径、惰性过期检查与读时零拷贝共享升级
-> - `src/shard.rs`（约 7,600 行）：单核私有 `ShardDb` 数据库包装、DB 0 内嵌零跳转、定时主动过期循环
+> - `src/shard.rs`（约 4,200 行）：单核私有 `ShardDb` 数据库包装、DB 0 内嵌零跳转、定时主动过期循环
 
 ---
 
@@ -57,7 +57,7 @@
 | `src/table/flat.rs:L855-L955` | `RudisFlatTable::split_or_grow_segment` | 单段微秒级分裂、墓碑清理与目录翻倍 |
 | `src/table/string.rs:L13-L57` | `RudisTable::get_with_hash` | 字符串读热路径、惰性过期、大串读时共享升级与 LRU/LFU 更新 |
 | `src/table.rs:L1734-L1773, L3408-L3445` | `set_extended_with_hash` / `active_expire_cycle` | 原地覆写写路径与时间片受限的主动过期抽样循环 |
-| `src/shard.rs:L1180-L5355, L1238-L1248, L3304-L3330` | `ShardDb` / `switch_db_slow` / `active_expire_cycle` | 单核数据库封装、DB 0 零跳转内嵌与全库过期调度 |
+| `src/shard.rs:L18-L4193, L76-L86, L2142-L2168` | `ShardDb` / `switch_db_slow` / `active_expire_cycle` | 单核数据库封装、DB 0 零跳转内嵌与全库过期调度 |
 
 ---
 
