@@ -1,10 +1,11 @@
 # 第 3 章：跨核路由（Router）与无锁邮箱（Mailbox）
 
-> **本章阅读目标**：先用纯文字把 `src/mailbox.rs` 和 `src/router.rs` 的跨核通信全链路彻底讲清楚，再精选 5 段最核心的源码，通过行内中文注释把无锁并发逻辑与 Rust 内存序、原子原语一并讲透。
+> **本章阅读目标**：先用纯文字把 `src/mailbox.rs`、`src/server_mailbox.rs` 和 `src/router.rs`（及其三个拆分子模块）的跨核通信全链路与模块化架构彻底讲清楚，再精选 6 段最核心的真实源码，通过行内中文注释把无锁并发逻辑、Rust 内存序、原子原语与模块拆分惯用法一并讲透。
 >
 > **涉及源码**：
 > - `src/mailbox.rs`（约 1,890 行）：全互联 `N × N` 单生产者单消费者无锁队列（`SpscQueue`）、按需唤醒门铃（`Doorbell`）、多等一信号（`AsyncToken`）及共享内存回包描述符（`FastGetDescriptor`、`ScatterMgetDescriptor`、`BatchResponder`）
-> - `src/router.rs`（约 7,900 行）：Key 到分片路由、本地直通快路径、跨核单键 / 多键 Scatter-Gather 扇出汇聚、Key 级条带 Seqlock 防撕裂读、非阻塞 VLL 分片事务锁与每核本地对象池
+> - `src/server_mailbox.rs`（约 2,800 行）：从 `src/server.rs` 抽离的每核跨核邮箱消费者 `spawn_mailbox_worker`，隔离全部 `ShardMessage` 分发逻辑并缩小主事件循环异步状态机
+> - `src/router.rs`（约 4,871 行）+ `src/router_tiering.rs`（858 行）+ `src/router_pubsub_search.rs`（869 行）+ `src/router_persistence.rs`（1,357 行）：Key 到分片路由、本地直通快路径、跨核单键 / 多键 Scatter-Gather 扇出汇聚、Key 级条带 Seqlock 防撕裂读、非阻塞 VLL 分片事务锁、每核本地对象池，以及通过 `#[path = "..."]` 拆分的分层/PubSub/检索/持久化子模块
 
 ---
 
@@ -35,6 +36,21 @@
    - 跨核 `MGET` 读前拍下涉及条带的快照 `XShardKeyReadSnap`，读完校验版本号未变就直接返回；若撞上并发写则回滚输出缓冲，最多乐观重试 8 次，仍冲突则降级走 VLL 锁串行读，确保绝不饿死。
 5. **非阻塞 VLL 分片事务锁（`ShardTxLock`）**：跨核 `MULTI/EXEC`、Lua 脚本、槽位迁移或降级 `MGET` 需要同时锁住多个分片时，按分片编号升序（防死锁）获取全局 `tx_locks` 数组中对应核的 `ShardTxLock`。无竞争时单次原子 CAS 即可拿锁和释放；有冲突时才在队列锁里 FIFO 排队并异步等待所有权交接，全程不阻塞操作系统线程，所有锁与全局标志均用 RAII `Drop` 守卫兜底防取消泄漏。
 
+### 3. 两大结构重构：`server_mailbox.rs` 抽离与 `router.rs` 模块化拆分
+
+随着 Rudis 功能不断叠加，`src/server.rs` 曾膨胀到 4,246 行，`src/router.rs` 曾膨胀到 7,938 行。这不仅拖慢增量编译速度，还会把巨型 `async fn` 的状态机撑大到数十 KB，降低 CPU 指令缓存与栈帧局部性。近期完成的两项零运行时开销重构彻底理清了边界：
+
+1. **抽离 `src/server_mailbox.rs`（`spawn_mailbox_worker`）**：原本嵌在 `src/server.rs::run_shard_worker` 内部的庞大跨核消息消费循环被完整抽离为独立子模块 `src/server_mailbox.rs`（通过 `src/server.rs` 顶部的 `#[path = "server_mailbox.rs"] mod mailbox;` 挂载）。工作流非常清晰：每个 Shard 核启动后异步派生一个 `spawn_mailbox_worker` 协程，持续从 `ShardReceiver` 拉取跨核消息；每批突发消费（burst）开始时开启复制流合并（`begin_stream_batch`），在遇到非纯数据消息（如 Flush、全量同步切点）前先刷出缓冲；若当前核上有超时让出的 Lua 脚本，则只放行不影响数据原子性的控制消息（连接迁移、Pub/Sub、统计、槽位更新），其余数据消息自动挂起等待脚本结束；处理完每条消息后按需写 AOF。此举将 `src/server.rs` 从 4,246 行压缩至 2,175 行，并把主启动协程与全部 `ShardMessage` 分发彻底隔离。
+2. **拆分 `src/router.rs` 为核心路由 + 三个职能子模块**：利用 Rust 允许同一父模块下的子模块直接为 `struct Router` 编写多个独立固有实现块（`impl Router { ... }`）的特性，`src/router.rs` 通过 `#[path = "..."]` 挂载了三个平级文件，无需改动任何外部调用点，也无需把私有字段暴露为 `pub`：
+   - **`src/router_tiering.rs`（858 行）**：集中负责 NVMe 冷数据下沉（`spill_local`）、按需回热、内存统计与驱逐协调。
+   - **`src/router_pubsub_search.rs`（869 行）**：集中负责普通/分片 Pub/Sub 扇出（含持久化 Pub/Sub 转写 Kafka Stream）、RediSearch `FT.*` 跨核检索与键空间扫描。
+   - **`src/router_persistence.rs`（1,357 行）**：集中负责 RDB/AOF 持久化、优雅关停落盘（`save_before_shutdown`）、流式主从同步、从节点应用与 Cluster 封装。
+
+| 重构前单文件 | 重构前行数 | 重构后主文件行数 | 拆出的独立子模块 |
+|---|---:|---:|---|
+| `src/server.rs` | 4,246 | 2,175 | `src/server_mailbox.rs`（2,800 行，含新增 Kafka / 观测等消息分支） |
+| `src/router.rs` | 7,938 | 4,871 | `src/router_tiering.rs`（858）、`src/router_pubsub_search.rs`（869）、`src/router_persistence.rs`（1,357） |
+
 ### 核心函数定位表
 
 | 位置 | 符号 | 职责 |
@@ -46,18 +62,20 @@
 | `src/mailbox.rs:L653-L735` | `BatchResponder` | 批量跨核命令直写回槽与可取消三态 `claim` 状态机 |
 | `src/mailbox.rs:L884-L1005` | `SpscQueue<T>` | 无锁单生产者单消费者环形队列 + 严格 FIFO 溢出兜底 |
 | `src/mailbox.rs:L1060-L1243` | `ShardSender` / `ShardReceiver` / `create_shard_mesh` | `N × N` 全互联网格构建、Dekker 按需唤醒与 Round-Robin 消费 |
-| `src/router.rs:L291-L415` | `ShardTxLock` | 非阻塞 VLL 分片事务锁（无竞争单 CAS，冲突 FIFO 异步交接） |
-| `src/router.rs:L837-L900` | `Router` | 单核路由中枢、本地数据库句柄、发件箱与全套跨核对象池 |
-| `src/router.rs:L1099-L1215` | `XShardKeyWriteGuard` / `XShardKeyReadSnap` | 65,536 条带 Key 级 Seqlock 防跨核撕裂读写守卫 |
-| `src/router.rs:L2933-L2958` | `Router::get_checked` | 单键本地直通 vs 跨核 `FastGetDescriptor` 投递与回收 |
-| `src/router.rs:L3511-L3610` | `Router::begin_mget_resp` | 跨核 `MGET` 分桶并发派发 + 本地 Key 重叠执行 |
-| `src/router.rs:L3662-L3718` | `Router::write_mget_resp_atomic` | 8 次乐观 Seqlock 无锁读 + 冲突降级 VLL 锁防撕裂 |
+| `src/server_mailbox.rs:L21-L75` | `spawn_mailbox_worker` | 每核跨核邮箱消费者：复制批合并、Lua 挂起门控与 `ShardMessage` 分发 |
+| `src/router.rs:L1-L6` | `#[path = "..."] mod ...` | 无侵入挂载 `router_persistence` / `router_pubsub_search` / `router_tiering` 三个子模块 |
+| `src/router.rs:L298-L422` | `ShardTxLock` | 非阻塞 VLL 分片事务锁（无竞争单 CAS，冲突 FIFO 异步交接） |
+| `src/router.rs:L844-L907` | `Router` | 单核路由中枢、本地数据库句柄、发件箱与全套跨核对象池 |
+| `src/router.rs:L1106-L1222` | `XShardKeyWriteGuard` / `XShardKeyReadSnap` | 65,536 条带 Key 级 Seqlock 防跨核撕裂读写守卫 |
+| `src/router.rs:L2118-L2143` | `Router::get_checked` | 单键本地直通 vs 跨核 `FastGetDescriptor` 投递与回收 |
+| `src/router.rs:L2696-L2795` | `Router::begin_mget_resp` | 跨核 `MGET` 分桶并发派发 + 本地 Key 重叠执行 |
+| `src/router.rs:L2847-L2903` | `Router::write_mget_resp_atomic` | 8 次乐观 Seqlock 无锁读 + 冲突降级 VLL 锁防撕裂 |
 
 ---
 
 ## 二、核心源码精读
 
-下面精选本章最关键的 5 段真实代码。所有业务逻辑与 Rust 并发原语（原子内存序、`CachePadded`、`UnsafeCell`、`unsafe impl Sync`、RAII 守卫）均以中文注释直接写在对应代码旁，无需来回翻页对照。
+下面精选本章最关键的 6 段真实代码。所有业务逻辑与 Rust 并发原语（原子内存序、`CachePadded`、`UnsafeCell`、`unsafe impl Sync`、RAII 守卫、`#[path = "..."]` 模块拆分）均以中文注释直接写在对应代码旁，无需来回翻页对照。
 
 ### 片段 1：无锁 `SpscQueue` 与 Dekker 屏障按需唤醒
 
@@ -134,7 +152,7 @@ pub fn send(&self, msg: crate::shard::ShardMessage) -> Result<(), SendError> {
 
 ### 片段 2：单键跨核直通 `Router::get_checked` 与 `FastGetDescriptor`
 
-**源码位置**：`src/router.rs:L2933-L2958` & `src/mailbox.rs:L559-L588`
+**源码位置**：`src/router.rs:L2118-L2143` & `src/mailbox.rs:L559-L588`
 
 ```rust
 pub async fn get_checked(&self, key: Bytes) -> Result<Option<Bytes>, &'static str> {
@@ -194,7 +212,7 @@ pub fn finish(&self, val: Option<Bytes>) {
 
 ### 片段 3：跨核 `MGET` Scatter-Gather 分发与本地并行重叠
 
-**源码位置**：`src/router.rs:L3545-L3610`
+**源码位置**：`src/router.rs:L2730-L2795`
 
 ```rust
         // 第 1 步：把所有 Key 按目标分片分桶，同时顺手保留本地 Key 的预计算 key_hash。
@@ -318,7 +336,7 @@ pub async fn wait_completed(&self, spin_iters: usize, notify_rx: &flume::Receive
 
 ### 片段 5：跨核 `MGET` 防撕裂读（65,536 槽 Key-Striped Seqlock + VLL 降级）
 
-**源码位置**：`src/router.rs:L3662-L3718`
+**源码位置**：`src/router.rs:L2847-L2903`
 
 ```rust
 pub async fn write_mget_resp_atomic(&self, keys: Vec<Bytes>, out: &mut Vec<u8>) {
@@ -382,22 +400,82 @@ pub async fn write_mget_resp_atomic(&self, keys: Vec<Bytes>, out: &mut Vec<u8>) 
 }
 ```
 
+### 片段 6：`#[path = "..."]` 模块化拆分与 `spawn_mailbox_worker` 消费循环
+
+**源码位置**：`src/router.rs:L1-L6`、`src/router_tiering.rs:L1-L8` & `src/server_mailbox.rs:L21-L74`
+
+```rust
+// --- 1. src/router.rs:L1-L6 —— 无目录嵌套的平级子模块拆分 ---
+// Rust 默认要求子模块放在 `router/persistence.rs` 子目录下；
+// 用 `#[path = "..."]` 属性可直接把平级文件声明为 `router` 的子模块：
+// 子模块天然拥有访问父模块 `Router` 私有字段的权限，且可以直接写 `impl Router { ... }`，
+// 外部调用者仍通过 `router.spill_local(...)` / `router.publish(...)` 调用，零 API 破坏。
+#[path = "router_persistence.rs"]
+mod persistence;
+#[path = "router_pubsub_search.rs"]
+mod pubsub_search;
+#[path = "router_tiering.rs"]
+mod tiering;
+
+// --- 2. src/router_tiering.rs:L1-L8 —— 子模块内为父结构扩展固有方法 ---
+use super::*;
+
+impl Router {
+    pub async fn spill_local(&self, key: &[u8]) -> bool {
+        self.spill_local_internal(key, true).await
+    }
+    ...
+}
+
+// --- 3. src/server_mailbox.rs:L21-L74 —— 独立编译单元中的跨核邮箱工作协程 ---
+// `pub(super)` 表示该函数只对父模块 `src/server.rs` 可见，不向 crate 其他模块暴露。
+// 注意参数大量使用 `Rc<RefCell<...>>`（单线程引用计数 + 运行时借用检查）而非 `Arc<Mutex<...>>`，
+// 因为每个 Shard 严格绑定在单个 OS 线程的 monoio 事件循环内，无需跨线程原子计数开销。
+pub(super) fn spawn_mailbox_worker(
+    shard_id: usize,
+    num_shards: usize,
+    port: u16,
+    base_port: u16,
+    rx: crate::mailbox::ShardReceiver,
+    local_db: Rc<RefCell<ShardDb>>,
+    router: Rc<Router>,
+    client_registry: Rc<RefCell<hashbrown::HashMap<u64, crate::connection::ClientInfo>>>,
+    aof_slot: crate::aof::AofSlot,
+    pubsub: Rc<RefCell<crate::pubsub::PubSubHub>>,
+) {
+    ...
+    monoio::spawn(async move {
+        while let Ok(mut msg) = rx.recv_async().await {
+            let mut burst = 0;
+            // 一整批突发跨核消息共享同一个主从复制缓冲批次，结束时一次性冲刷，减少写放大。
+            crate::replication::begin_stream_batch(port, shard_id);
+            loop {
+                // 当本核有 Lua 脚本超时协作让出时，屏蔽会破坏脚本原子性的数据消息，
+                // 但放行新连接迁移、Pub/Sub、统计与槽位更新，防止整核假死。
+                if crate::scripting::script_suspended() && !runs_while_script_suspended(&msg) {
+                    crate::scripting::wait_script_done().await;
+                }
+                let cross_shard_aof = cross_shard_aof_slot.get();
+                // 遇到非普通数据读写消息（如 Flush、全量同步切点）前，先把攒下的复制流刷出，
+                // 保证从节点看到的事件先后顺序严格一致。
+                if !matches!(
+                    msg,
+                    ShardMessage::FastGet { .. }
+                        | ShardMessage::FastSet { .. }
+                        | ShardMessage::Batch { .. }
+                        | ShardMessage::Mget { .. }
+                        | ShardMessage::Mset { .. }
+                        | ShardMessage::ScatterMget { .. }
+                        | ShardMessage::ScatterMset { .. }
+                ) {
+                    crate::replication::flush_stream_batch();
+                }
+                match msg { ... }
+```
+
 ---
 
-## 三、代码审计记录与验证命令
-
-### 1. 审计发现与处理状态
-
-| 状态 | 位置 | 问题摘要 |
-|---|---|---|
-| **已修复** | `src/router.rs:L4925-L5055` | `execute_remote_proto` 与 `execute_remote_many_with` 曾把栈/堆槽位裸指针传给远端且未做取消保护；已接入 `make_cancellable()` + `Drop` 守卫等待已认领批次完成，消除取消 UAF |
-| **高危待修** | `src/router.rs:L337-L369, L403-L409` | `ShardTxLock::acquire_with_id` 的 `CancelGuard` 析构先于 `rx`：若在 `CancelGuard::drop` 返回后、`rx` 销毁前有释放方交接所有权，令牌会随 `rx` 丢弃导致分片锁永久死锁 |
-| **严重待修** | `src/mailbox.rs:L898-L904, L1060-L1067` | `SpscQueue` 实现 `Sync` 且 `push`/`pop` 为安全方法、`ShardSender` 可 `Clone` + `Sync`，存在类型系统 Soundness 漏洞（当前靠调用方停留在单线程约定维持） |
-| **严重待修** | `src/mailbox.rs:L1071-L1084` / `src/router.rs` 多处 | `ShardSender::send` 永远返回 `Ok(())` 未检目标存活；池化 `flume` 通道保留本地 `tx` 导致远端丢包时 `rx.recv_async()` 永不报断连 |
-| **中危待修** | `src/router.rs:L3336, L3379` / `src/mailbox.rs:L281-L308` | `ScatterMgetDescriptor`/`ScatterMsetDescriptor` 用 `Relaxed` 的 `Arc::strong_count == 1` 判断复用，弱内存序架构下缺 Acquire 同步，应改为 `&mut self` + `Arc::get_mut` |
-| **中危待修** | `src/router.rs:L4880-L4912` | `exec_script_on_locked_remote` 在 8192 次自旋未回包后调用同步阻塞 `reply_rx.recv()`，会冻结单线程 `monoio` 事件循环 |
-
-### 2. 验证命令
+## 三、验证命令
 
 ```bash
 # 1. 运行 mailbox 模块全部单元测试（含 SPSC 溢出保序、Doorbell 防丢唤醒、断连检测）

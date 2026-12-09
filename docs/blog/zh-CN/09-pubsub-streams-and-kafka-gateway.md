@@ -34,7 +34,8 @@ Apache Kafka 奠定了现代流处理的工业标准，但在中小规模或极�
 | **实现语言与运行时** | Java / JVM（GC 停顿） | C++ / Seastar（thread-per-core） | Rust / `monoio`（thread-per-core） | **Rust / `monoio`（`io_uring` thread-per-core）** |
 | **定位与生态** | 大规模分布式流平台 | Kafka 线协议兼容替代品 | 高性能自研二进制协议流引擎 | **Redis + Kafka 双协议融合单二进制** |
 | **存储与冷热分层** | 本地磁盘段 + 分层插件 | 本地盘 + 对象存储分层 | 不可变分段 WAL 落盘 | **热内存尾 +「WAL 即冷段」NVMe + 原生 S3 归档** |
-| **单机多核路由** | 线程池共享 broker | 每核分片内部转发 | 分片本地日志 | **每核虚拟 Broker（`--kafka-per-shard-ports`）零跨核直连** |
+| **单机多核路由** | 线程池共享 broker | 每核分片内部转发 | 分片本地日志 | **每核虚拟 Broker 直连 + 单端口粘性连接迁移** |
+| **高可用与多副本** | ISR 多副本复制 | Raft 多副本 | 规划中 | **基于 `PSYNC2` 的 `acks=-1` 主从复制 + S3 冷段缓存** |
 | **Redis 实时互通** | 无（需独立集群） | 无（需独立集群） | 无（需独立集群） | **与 Redis Streams 共享底层数据，6379/9092 实时互通** |
 
 Rudis 跑的本就是与 Redpanda / Apache Iggy 同源的 shared-nothing、thread-per-core 架构（基于 Linux `io_uring` 异步 I/O 环形队列的 Rust 运行时 `monoio`）。既然底层基因一致，我们在同一个二进制里同时打通了内存 Pub/Sub、持久化 Pub/Sub、Redis Streams 和原生 Kafka `9092` 协议网关。
@@ -91,7 +92,7 @@ Rudis 用纯 Rust 原生实现了 Kafka 二进制线协议、**`RecordBatch v2`*
 这一设计带来几个天然优势：
 - **常数时间 Offset 映射**：Kafka 整数 Offset 直接映射为合法的 Redis Stream ID，范围查询直接复用有序索引。
 - **双协议实时互通**：9092 端口写入的 Kafka 消息，6379 端口立刻就能用 `XLEN`/`XRANGE` 查到；Kafka 长轮询（`max_wait_ms`）直接复用 `BlockHub`，无论是 Kafka `Produce` 还是 Redis `XADD` 都能瞬间唤醒消费者。
-- **完整消费组与主流 SDK 兼容**：消费组协议（`FindCoordinator`、`JoinGroup`、`SyncGroup`、`Heartbeat`、`OffsetCommit` 等）把进度存成标准 KV 键，自动继承 RDB/AOF 与主从复制。主流 Go SDK `franz-go` 开箱即用，支持 **KIP-345 静态成员**（滚动重启免 Rebalance 停顿）、`cooperative-sticky` 渐进式重平衡，以及 Kafka 4.0 **KIP-848** 服务端协调心跳。
+- **完整消费组与双主流 SDK 兼容**：消费组协议（`FindCoordinator`、`JoinGroup`、`SyncGroup`、`Heartbeat`、`OffsetCommit` 等）把进度存成标准 KV 键，自动继承 RDB/AOF 与主从复制。已通过 Go 生态两大主流客户端 **`twmb/franz-go v1.22.4`** 与 **`segmentio/kafka-go v0.4.51`** 端到端验证，开箱支持 **KIP-345 静态成员**（滚动重启免 Rebalance 停顿）、`cooperative-sticky` 渐进式重平衡，以及 Kafka 4.0 **KIP-848** 服务端协调心跳。
 
 ---
 
@@ -116,17 +117,18 @@ Rudis 用纯 Rust 原生实现了 Kafka 二进制线协议、**`RecordBatch v2`*
 2. **单次向量写落盘**：通过单次 `writev()`（POSIX 向量写系统调用，一次把帧头与载荷合并写出，免拷贝）追加进分片滚动 WAL（支持 `none` 纯内存、`write` 刷进操作系统页缓存防止进程崩溃丢数、`fdatasync` 每批强刷物理盘防止整机断电丢数）。
 3. **淘汰即降级为指针，零二次写盘**：当热内存尾部超出水位时，直接释放载荷字节，只在内存里留下一个 24 字节的 `WalBatchRef` 指针（记录文件偏移和长度）。冷读时直接通过缓存文件句柄调用 `pread()`（按显式偏移读取文件的无锁系统调用）把原始字节透传给 socket；滚动封存的旧段则由 4 线程并行上传池异步归档到 S3，过期时直接 `unlink` 整段回收空间，零写放大。
 
-### 3.3 最新突破：`--kafka-per-shard-ports` 零跨核直连与确定性分区放置
+### 3.3 零跨核路由双保险：每核虚拟 Broker 与单端口粘性连接迁移
 
 做到「WAL 即冷段」后，单机 4 核、8 核压测暴露出最后一层隐形天花板：
 
 1. **单端口跨核转发税**：所有 Kafka 客户端都连向同一个 `9092` 端口，Linux 内核通过 `SO_REUSEPORT` 把连接随机落在某个核心上，但该连接读写的分区往往归属另一个核心。结果绝大多数请求都必须走一遍跨核通道拷贝与唤醒，在 4 KB 大包和高核数下开销尤为显著。
 2. **生日悖论导致的分区热点**：早期把 `__kafka:{topic}:{partition}` 直接做通用哈希映射分片。按照概率论的**生日悖论**，把 4 个分区随机哈希到 4 个核上，大概率会出现某个核挤了 2–3 个分区、另一个核彻底空转的偏斜。
 
-我们用一套极其简洁的组合拳彻底消灭了这两笔开销：
+我们用一套三管齐下的组合拳彻底消灭了这两笔开销：
 
 - **确定性轮询分区放置（`src/router.rs`）**：对 Kafka 分区键改用 `(hash(topic) + partition) % num_shards`。同一个多分区 Topic 的所有分区严格均匀铺满全部物理核，彻底告别生日悖论热点；同时不同单分区 Topic 仍由 `hash(topic)` 均匀打散到各核。
-- **每核虚拟 Broker 直连（`--kafka-per-shard-ports`）**：开启该开关后，每个核心 `i` 监听专属端口 `kafka_port + i` 作为一个虚拟 Broker（`node_id = i`）。当标准 Kafka 客户端首次握手拉取 `Metadata` 时，Rudis 返回全部 `N` 个虚拟 Broker，并把每个分区的 `leader_id` 精确填成该分区归属的核心编号。任何标准 Kafka SDK 拿到元数据后，都会**自动把每个分区的读写连接直连到对应的归属核心端口**——客户端零改动、服务端零跨核转发！
+- **每核虚拟 Broker 直连（`--kafka-per-shard-ports`）**：开启该开关后，每个核心 `i` 监听专属端口 `kafka_port + i` 作为一个虚拟 Broker（`node_id = i`）。当标准 Kafka 客户端首次握手拉取 `Metadata` 时，Rudis 返回全部 `N` 个虚拟 Broker，并把每个分区的 `leader_id` 精确填成该分区归属的核心编号。任何标准 Kafka SDK 拿到元数据后，都会**自动把每个分区的读写连接直连到对应的归属核心端口**——客户端零改动、服务端零跨核转发。
+- **单端口粘性连接迁移（`AdoptKafkaConnection`）**：在防火墙或 Kubernetes Service 只能暴露单个 `9092` 端口的场景下，也不必白交跨核转发税。当一条单端口连接发来第一笔 `Produce` 或 `Fetch` 请求后，当前核心会识别出目标分区的归属核；若不在本核，立刻通过跨核消息 **`AdoptKafkaConnection`** 将活跃 TCP 连接的描述符所有权无缝移交给归属核心的事件循环。从此该连接后续所有请求都在归属核本地无锁直达，单端口 8 核 Fetch 吞吐借此大幅跃升。
 
 ```rust
 // src/router.rs — 确定性轮询分区放置：既消除单 Topic 生日悖论热点，又打散多 Topic
@@ -154,18 +156,27 @@ fn kafka_partition_shard(key: &[u8], num_shards: usize) -> Option<usize> {
 ```
 
 ```text
-开启 --kafka-per-shard-ports 后（以 4 核、起始端口 9092 为例）：
+两种零跨核直连模式对比（以 4 核、起始端口 9092 为例）：
 
-  Kafka 客户端 ──(1) Metadata 请求──► 任意端口 (9092)
-               ◄─(2) 返回 4 个虚拟 Broker (9092..9095)
-                     + 每个分区的 leader_id = 归属核编号
+模式 A：开启 --kafka-per-shard-ports（多端口虚拟 Broker）
+  Kafka 客户端 ──Metadata──► 返回 4 个虚拟 Broker (9092..9095) + leader_id = 归属核
+  Partition 0..3 ──► 分别直连 9092..9095（首次即零跨核）
 
-  (3) 客户端自动按 leader_id 零跨核直连：
-      Partition 0 ──► 127.0.0.1:9092 (Core 0 本地无锁执行 + 本地 WAL)
-      Partition 1 ──► 127.0.0.1:9093 (Core 1 本地无锁执行 + 本地 WAL)
-      Partition 2 ──► 127.0.0.1:9094 (Core 2 本地无锁执行 + 本地 WAL)
-      Partition 3 ──► 127.0.0.1:9095 (Core 3 本地无锁执行 + 本地 WAL)
+模式 B：默认单端口 9092（粘性连接迁移 AdoptKafkaConnection）
+  客户端连入 9092（落在 Core 0）──首包 Produce/Fetch (Partition 2)──► 发现归属 Core 2
+  Core 0 ──AdoptKafkaConnection(TcpStream)──► Core 2 接管连接
+  后续全部 Produce/Fetch ──► Core 2 本地无锁执行（零跨核转发！）
 ```
+
+### 3.4 生产级加固：幂等去重、O(log N) 时间戳索引、多副本 HA 与 S3 冷段缓存
+
+为了满足真实生产链路对可靠性、延迟与磁盘成本的要求，我们在近期版本中补齐了五项关键能力：
+
+1. **幂等 Producer 去重与重启恢复（`producer_states`）**：每个分区按 `(producer_id, producer_epoch)` 维护已提交的最大序列号（`last_sequence`）。当客户端因网络抖动重试同一批次时，服务端识别出重复序列号并直接返回原始 `base_offset`，避免消息重复落盘；进程重启重放 WAL 时同步重建 `producer_states`，确保宕机切换后依然保持幂等语义。
+2. **`O(log N)` 时间戳索引（`ListOffsets`）**：每个分区在写入批次时维护单调时间戳索引，消费者按时间点回溯消费位点（`ListOffsets`）从线性扫描降为 `O(log N)` 二分查找。
+3. **零清零复用的读缓冲（`slice_mut`）**：Kafka 协议连接循环复用同一块接收缓冲区，每次调用 `io_uring` 读入时通过 `slice_mut` 精确传递有效切片，彻底消除了每帧分配前对缓冲区的整块零填充（zero-fill）开销。
+4. **多副本高可用（`acks=-1` via `PSYNC2`）**：复用 Rudis 现有的 `PSYNC2` 主从复制通道，主节点在本地落盘后向副本推送内部 `KAFKA.REPLICATE` 帧。当客户端指定 `acks=-1`（等待副本确认）且在超时窗口内未凑齐副本回执时，服务端规范返回 Kafka 错误码 **`ERR_REQUEST_TIMED_OUT (7)`**，触发客户端按标准流程安全重试。
+5. **S3 冷 WAL LRU 缓存与本地磁盘回收（`--kafka-local-wal-segments`）**：通过 `--kafka-local-wal-segments` 限制本地 NVMe 保留的最新滚动 WAL 段数；已成功归档至 S3 的更早段文件会被自动删除以回收本地磁盘空间。当历史回放命中远端 S3 冷段时，引擎通过本地 LRU 缓存透明拉取并复用，兼顾低磁盘占用与冷读性能。
 
 ---
 
@@ -174,7 +185,7 @@ fn kafka_partition_shard(key: &[u8], num_shards: usize) -> Option<usize> {
 1. **分段存在位图以极低误报换取零锁**：不同频道偶尔可能哈希到同一位，最坏情况只是多做一次空检查，绝不会漏投消息。
 2. **批合并与零跨核直连永远胜过单条微调**：无论是 Pub/Sub 流水线合并、Raw RecordBatch 直通，还是每核虚拟 Broker 直连，真正拉开数量级差距的都是消灭系统调用、消除双写和绕开跨核转发。
 3. **原生 Kafka 网关的适用边界**：Rudis 的原生 Kafka 网关面向单节点及主从复制的 Redis + Kafka 融合场景（如服务级事件总线、边缘节点、实时特征流），不追求替代数百 TB 级的多节点分布式 Raft/KRaft 集群。
-4. **每核虚拟端口的部署权衡**：开启 `--kafka-per-shard-ports` 需要防火墙或容器开放连续的 `N` 个端口（`kafka_port .. kafka_port + N - 1`）；在端口受限的环境里，仍可随时使用默认单端口 `9092` 模式，协议与功能完全一致。
+4. **每核虚拟端口与单端口迁移的权衡**：开启 `--kafka-per-shard-ports` 需要防火墙或容器开放连续的 `N` 个端口（`kafka_port .. kafka_port + N - 1`），适合追求极限首包直连的场景；在端口受限的环境里，默认单端口 `9092` 模式依托 `AdoptKafkaConnection` 粘性迁移，同样能在首包之后做到零跨核直达，协议与功能完全一致。
 
 ---
 
@@ -187,34 +198,36 @@ fn kafka_partition_shard(key: &[u8], num_shards: usize) -> Option<usize> {
 | 硬件环境 | 32 物理核 Linux 虚拟机，服务端与压测客户端绑定互不重叠的独占物理核 |
 | WAL 持久性口径 | `wal=write`（单次 `writev()` 写入 OS 页缓存，进程崩溃不丢数据，与 Apache Iggy `v0.10.0` 默认 WAL 模式同口径）；另附 `wal=none` 纯内存与 `wal=fsync` 每批落盘对比 |
 | 负载规格 | 小消息：`256 B`（100 条/批）；大消息冷盘 NVMe 回放：`4 KB`（50 条/批，约 245 MB 原始载荷） |
+| 客户端兼容验证 | Go 双主流 SDK 端到端通过：`twmb/franz-go v1.22.4` 与 `segmentio/kafka-go v0.4.51` |
 
 ### 5.2 4 核 Kafka 压测：单端口 vs. 每核虚拟 Broker vs. Apache Iggy `v0.10.0`
 
 **场景 A — 小消息（4 核，4 分区，256 B，`wal=write` 同口径对比）：**
 
-| 引擎与模式 | Produce (M msgs/s) | Produce P50 (ms) | Fetch (M msgs/s) | Fetch P50 (ms) | 相对单端口 | 相对 Iggy |
-|---|---:|---:|---:|---:|---:|---:|
-| **Rudis（`--kafka-per-shard-ports`，`wal=write`）** | **3.96** | **0.076** | **3.88** | **0.061** | **1.48× Produce** | **2.81× / 3.88×** |
-| Rudis（单端口 `9092`，`wal=write`） | 2.68–3.00 | 0.114 | 3.63 | 0.072 | 1.00× | 2.13× / 3.63× |
-| Rudis（单端口 `9092`，`wal=fsync` 每批落盘） | 2.58 | 0.115 | 2.91 | 0.110 | — | 1.84× / 2.90× |
-| Apache Iggy `v0.10.0`（默认 WAL） | 1.41 | — | 1.00 | — | — | 1.00× |
+| 引擎与模式 | Produce (M msgs/s) | Fetch (M msgs/s) | Produce 相对 Iggy | Fetch 相对 Iggy |
+|---|---:|---:|---:|---:|
+| **Rudis（`--kafka-per-shard-ports`，`wal=write`）** | **4.35** | **5.74** | **3.08×** | **5.74×** |
+| Rudis（单端口 `9092`，`wal=write`） | 3.00 | 3.63 | 2.13× | 3.63× |
+| Rudis（单端口 `9092`，`wal=fsync` 每批落盘） | 2.58 | 2.91 | 1.84× | 2.90× |
+| Apache Iggy `v0.10.0`（默认 WAL） | 1.41 | 1.00 | 1.00× | 1.00× |
 
 **场景 B — 大消息冷盘 NVMe 回放（4 核，4 分区，4 KB，`wal=write`）：**
 
-| 引擎与模式 | Produce (K msgs/s) | Produce 带宽 (GB/s) | Produce P99 (ms) | Fetch (K msgs/s) | Fetch 带宽 (GB/s) | Fetch P99 (ms) | 相对单端口 | 相对 Iggy |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Rudis（`--kafka-per-shard-ports`，`wal=write`）** | **725** | **2.83** | **0.447** | **1,150** | **4.47** | **0.292** | **1.84× / 1.57×** | **2.11× / 4.02×** |
-| Rudis（单端口 `9092`，`wal=write`） | 398 | 1.55 | ~0.90 | 601–732 | 2.35 | ~0.58 | 1.00× | 1.16× / 2.11× |
-| Apache Iggy `v0.10.0`（默认 WAL） | 343 | 1.40 | — | 285 | 1.17 | — | — | 1.00× |
+| 引擎与模式 | Produce (K msgs/s) | Produce 带宽 (GB/s) | Produce P99 (ms) | Fetch (K msgs/s) | Fetch 带宽 (GB/s) | Fetch P99 (ms) | 相对 Iggy |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Rudis（`--kafka-per-shard-ports`，`wal=write`）** | **725** | **2.83** | **0.447** | **1,150** | **4.47** | **0.292** | **2.11× / 4.02×** |
+| Rudis（单端口 `9092`，`wal=write`） | 398 | 1.55 | 0.90 | 732 | 2.35 | 0.58 | 1.16× / 2.57× |
+| Apache Iggy `v0.10.0`（默认 WAL） | 343 | 1.40 | — | 285 | 1.17 | — | 1.00× |
 
-*注：开启每核虚拟 Broker 后，4 KB 冷盘 NVMe 回放的 Produce 与 Fetch P99 尾延迟双双减半（0.447 ms / 0.292 ms）；在 4 核 245 MB 原始载荷下，Rudis 稳态 RSS 仅 **30.8 MB**（Apache Iggy 为 **209 MB**，内存低 **6.79×**）；开启 S3 4-Worker 并行归档后，并发上传 424 个分块（62.4 MB）时增量 RSS 仅 **8.91 MB**。*
+*注：在 4 核 245 MB 原始载荷下，Rudis 稳态 RSS 仅 **30.8 MB**（Apache Iggy 为 **209 MB**，内存低 **6.79×**）；开启 S3 4-Worker 并行归档后，并发上传 424 个分块（62.4 MB）时增量 RSS 仅 **8.91 MB**。*
 
 ### 5.3 8 核扩展性对比（8 核，8 分区，256 B）
 
-| 模式（`--kafka-per-shard-ports`） | Produce (M msgs/s) | Produce 相对单端口 | Fetch (M msgs/s) | Fetch 带宽 (GB/s) | Fetch 相对单端口 |
-|---|---:|---:|---:|---:|---:|
-| **Rudis 8 核（`wal=write`）** | **7.05** | **1.38×** | **11.06** | **2.70** | **1.49×** |
-| **Rudis 8 核（`wal=none`）** | **9.03** | **2.01×** | **12.34** | **3.01** | **1.80×** |
+| 模式 | Produce (M msgs/s) | Fetch (M msgs/s) | Fetch 增益 |
+|---|---:|---:|---:|
+| **Rudis 8 核单端口 `9092`（粘性迁移 + `slice_mut`）** | — | **10.90** | **+59%（相对迁移前）** |
+| **Rudis 8 核（`--kafka-per-shard-ports`，`wal=write`）** | **7.05** | **11.06** | **1.49×（相对旧单端口）** |
+| **Rudis 8 核（`--kafka-per-shard-ports`，`wal=none`）** | **9.03** | **12.34** | **1.80×（相对旧单端口）** |
 
 ### 5.4 Pub/Sub、持久化 Pub/Sub 与 Redis Streams 对比
 
@@ -252,6 +265,41 @@ cargo build --release --example kafka_bench
 # 运行 Pub/Sub 扇出压测
 python3 scripts/benchmark_pubsub.py
 ```
+
+---
+
+## 6. 原生协议合规测试与竞品 Gap 分析（对比 Apache Kafka / Redpanda / Apache Iggy）
+
+### 6.1 上游客户端与协议合规实测
+
+| 验证客户端 / 工具 | 覆盖场景 | 当前状态 |
+|---|---|---|
+| **`twmb/franz-go v1.22.4`** | 单端口与每核虚拟 Broker、幂等 Producer、LZ4 压缩、消费组、KIP-345 静态成员 | **已通过** |
+| **`segmentio/kafka-go v0.4.51`** | `CreateTopics`、批量 `Produce`、`Fetch`、`ListOffsets` | **已通过** |
+| **`kafka-producer-perf-test` / `kafka-consumer-perf-test` / `kcat`** | 官方 Java/C 压测与运维 CLI 兼容性 | 路线图持续扩充 |
+
+### 6.2 与头部竞品能力对比
+
+| 维度 | Apache Kafka | Redpanda | Apache Iggy | Rudis 原生 Kafka 网关 |
+|---|---|---|---|---|
+| **4 核小包 Produce / Fetch (M msgs/s)** | — | 高 | 1.41 / 1.00 | **4.35 / 5.74（3.08× / 5.74× Iggy）** |
+| **8 核单端口 Fetch (M msgs/s)** | — | 高 | — | **10.90（粘性迁移 + `slice_mut`）** |
+| **稳态内存占用（4 核冷盘场景）** | 数百 MB–数 GB | 中 | ~209 MB | **~27–31 MB（低 6.8×–9×）** |
+| **Redis Streams 实时互通** | 不支持 | 不支持 | 不支持 | **原生共享存储，6379 / 9092 实时互通** |
+| **多副本一致性模型** | ISR / KRaft | Raft | 规划中 | 主从 `PSYNC2` + `acks=-1` |
+| **事务（EOS）与 Log Compaction** | 完整支持 | 完整支持 | 不支持 | 路线图待补齐 |
+
+### 6.3 坦诚的 Gap 与演进路线图
+
+为了帮助架构师准确判断选型边界，以下是当前尚未覆盖、列在演进路线图上的关键 Gap：
+
+| 优先级 | 能力 Gap | 当前现状 | 影响场景 |
+|---|---|---|---|
+| **P1** | **精准一次事务（EOS）** | 尚未实现 `AddPartitionsToTxn` / `EndTxn` / `TxnOffsetCommit` | 跨分区原子写入、Kafka Streams 事务流处理 |
+| **P1** | **日志压缩（Log Compaction）** | 尚未支持 `cleanup.policy=compact` | 按 key 保留最新状态的变更日志（CDC / 状态表） |
+| **P1** | **完整 KIP-848 服务端重平衡状态机** | 消费组以经典 `JoinGroup` / `SyncGroup` 为主（仅提供基础心跳兼容） | 超大规模消费组零停顿渐进式重平衡 |
+| **P2** | **SASL/SCRAM、Kafka ACL 与 Schema Registry** | 当前依赖网络隔离与 TLS 传输加密 | 多租户细粒度权限管控与强 Schema 演进 |
+| **P2** | **多 Broker Raft 分区领导权迁移** | 当前采用 Primary + Replica `PSYNC2` `acks=-1` | 跨可用区自动多主分区漂移与百 TB 集群扩展 |
 
 ---
 

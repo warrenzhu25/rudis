@@ -30,9 +30,10 @@
 |---|---|---|---|
 | **核心引擎** | Arrow + DataFusion + S3 Parquet | 自研 Mito LSM + DataFusion + S3 | 32 分片内存热引擎 + Gorilla TSDB + 原生联动 |
 | **异步运行时** | `tokio`（多线程工作窃取） | `tokio`（多线程工作窃取） | `monoio`（单线程 `io_uring`） |
-| **写入协议** | OTLP、Remote Write、JSON | OTLP、Remote Write、Influx、Loki、SQL | OTLP（Metrics/Logs/Traces）、Remote Write、Influx、Loki |
+| **写入协议** | OTLP、Remote Write、JSON | OTLP、Remote Write、Influx、Loki、SQL | OTLP（JSON & Protobuf + Gzip）、Remote Write、Influx、Loki |
 | **查询能力** | PromQL + 完整 SQL（任意多表 JOIN） | PromQL + 完整 SQL + 流式物化 | PromQL（`rate`/`by`/`=~`）+ LogQL + Tempo + `trace_id` 原生联动 |
-| **核心优势** | 极低 S3 存储成本 + 全栈 UI + 跨月 SQL 报表 | 存算分离弹性集群 + 复杂分析 | **单进程 30 MB 极简运维、微秒级热查、零额外运行时冲突** |
+| **冷热分层** | S3 Parquet 统一存储 | 本地热层 + S3 冷层 | 内存热窗 + 缓冲 WAL + TTL 淘汰与 S3 `OBSB` 透明冷回读 |
+| **核心优势** | 极低 S3 存储成本 + 全栈 UI + 跨月 SQL 报表 | 存算分离弹性集群 + 复杂分析 | **单进程极简运维、微秒级热查、零额外运行时冲突** |
 
 ---
 
@@ -131,32 +132,105 @@ pub fn correlate_by_trace_id(trace_id: &str, metric_window_pad_ms: u64) -> Corre
 }
 ```
 
-### 4.3 零依赖对接 Grafana 全家桶与 PromQL 常用函数
+### 4.3 纯 Rust OTLP Protobuf、Gzip 与官方 OTel SDK 兼容
+
+真实生产环境里的 OpenTelemetry SDK 与 Collector 默认并不会发送冗长的 JSON，而是使用二进制 **Protobuf（`application/x-protobuf`）** 并开启 **Gzip 压缩**与 **HTTP Chunked 分块传输**。
+
+我们在 `src/observability/http.rs` 中用纯 Rust 实现了零重量级依赖的 OTLP Protobuf 解码器（直接覆盖 `ExportTraceServiceRequest`、`ExportLogsServiceRequest` 与 `ExportMetricsServiceRequest`），同时接入基于 `flate2` 的 `Content-Encoding: gzip` 解压和 RFC 7230 `Transfer-Encoding: chunked` 解帧。整条写入链路已通过官方 **OpenTelemetry Go SDK `v1.48.0`** 端到端实测验证，无论客户端使用原始非压缩模式还是默认的 `gzip` 压缩模式均可即插即用。
+
+### 4.4 持久化 WAL 99.8× 加速、TTL 淘汰与 S3 冷 Trace 透明回读
+
+为了让三合一数据在进程重启和长周期保留场景下同样可靠，我们围绕持久化与冷热分层做了三项关键工程化设计（`src/observability/mod.rs`）：
+
+1. **常驻 `64 KiB BufWriter<File>` 缓冲 WAL（99.8× 写入加速）**：
+   - 初版 Observability WAL 在每次写入 Span/Log 时都会重新 `open()` + `write()` + `close()` 文件，高频写入下大量时间消耗在内核文件描述符开关上，吞吐停留在约 22.5K events/s；
+   - 改为每个实例常驻一个 **`64 KiB` 容量的 `BufWriter<File>`** 顺序追加 `OBSS`（Span）与 `OBSL`（Log）二进制记录，并在进程优雅停机时调用 `flush_obs_wal` 统一落盘后，持久化写入吞吐直接跃升至 **2.25M events/s（99.8× 加速）**，重启时按序重放自动恢复热内存视图。
+2. **TTL 过期淘汰（GC）与容量水位控制**：
+   - 通过环境变量 **`RUDIS_OBS_RETENTION_SECS`**（默认 `86400` 秒，即 24 小时）以及每分片 Trace/Log 上限定期清理过期数据，防止长运行进程内存无限膨胀。
+3. **S3 `OBSB` 冷归档与透明回读**：
+   - 当配置了 S3 对象存储时，因 TTL 或容量水位被淘汰的 Trace 及其关联日志不会直接丢弃，而是自动打包成紧凑的 **`OBSB` 二进制归档包**异步上传至 S3（`obs/traces/{trace_id}.bin`），同时在分片内保留轻量的 `cold_trace_index` 索引；
+   - 当用户通过 Tempo `GET /api/traces/{id}` 或三合一 `GET /api/v1/correlate` 查询已落冷的历史调用链时，引擎自动透明回源 S3 拉取并解码 `OBSB` 包返回，对前端 Grafana 面板完全无感。
+
+### 4.5 零依赖对接 Grafana 全家桶与业界标准 `/metrics` 命名
 
 在同一个 `--metrics-port` HTTP 服务上，我们用纯 Rust 补齐了三类生态接口（`src/observability/http.rs` 与 `src/timeseries/http.rs`）：
-- **Grafana Prometheus 数据源**：新增 `/api/v1/labels`、`/api/v1/label/<name>/values`、`/api/v1/series` 元数据端点，并实现 PromQL 最核心的 `rate()` / `irate()` / `increase()`（含计数器重置处理）、`sum/avg/min/max/count by (label)` 分组归约，以及零依赖正则标签匹配 `=~` / `!~`。
+- **Grafana Prometheus 数据源**：提供 `/api/v1/labels`、`/api/v1/label/<name>/values`、`/api/v1/series` 元数据端点，并实现 PromQL 最核心的 `rate()` / `irate()` / `increase()`（含计数器重置处理）、`sum/avg/min/max/count by (label)` 分组归约，以及零依赖正则标签匹配 `=~` / `!~`。
 - **Grafana Loki 数据源**：支持 `POST /loki/api/v1/push` 写入与 `GET /loki/api/v1/query_range` LogQL 筛选（`{service="checkout"} |= "exhausted"`）。
-- **Grafana Tempo 数据源**：支持 `GET /api/traces/{trace_id}` 精确查链与 `GET /api/search?service=...&minDurationMs=...` 慢调用链检索。
+- **Grafana Tempo 数据源**：支持 `GET /api/traces/{trace_id}` 精确查链（含 S3 冷回读）与 `GET /api/search?service=...&minDurationMs=...` 慢调用链检索。
+- **对齐上游标准的 Prometheus `/metrics` 命名（`src/telemetry.rs`）**：为了能直接复用开源社区现成的 Grafana 监控大盘与告警规则，Rudis 将内置自监控指标全面对齐上游命名规范——Kafka 指标采用 `kafka_server_*`（如 `kafka_server_brokertopicmetrics_messagesin_total`）、TSDB 指标采用 `prometheus_tsdb_*`（如 `prometheus_tsdb_head_samples_appended_total`、`prometheus_tsdb_s3_cold_reads_total`）、可观测性管道指标采用 `otelcol_*`（如 `otelcol_receiver_accepted_spans_total`、`otelcol_exporter_s3_cold_reads_total`）。
 
 ---
 
-## 5. 能力清单、验证与复现
+## 5. 能力清单、基准测试与一键 Grafana 演示栈
 
 ### 5.1 协议与端点支持总览
 
 | 信号类型 | 写入端点 | 查询端点 | 生态兼容 |
 |---|---|---|---|
-| **Metrics** | `POST /v1/metrics`、`/api/v1/write`、`/api/v2/write`、`TS.*` | `GET /api/v1/query`、`query_range`、`labels`、`series` | OTel、Prometheus、Grafana、Telegraf |
-| **Logs** | `POST /v1/logs`、`POST /loki/api/v1/push` | `GET /loki/api/v1/query_range` | OTel、Grafana Loki、Promtail |
-| **Traces** | `POST /v1/traces` | `GET /api/traces/{id}`、`GET /api/search` | OTel、Grafana Tempo |
+| **Metrics** | `POST /v1/metrics`（JSON/Protobuf+Gzip）、`/api/v1/write`、`/api/v2/write`、`TS.*` | `GET /api/v1/query`、`query_range`、`labels`、`series` | OTel Go SDK `v1.48.0`、Prometheus、Grafana、Telegraf |
+| **Logs** | `POST /v1/logs`（JSON/Protobuf+Gzip）、`POST /loki/api/v1/push` | `GET /loki/api/v1/query_range` | OTel、Grafana Loki、Promtail |
+| **Traces** | `POST /v1/traces`（JSON/Protobuf+Gzip） | `GET /api/traces/{id}`（含 S3 冷回读）、`GET /api/search` | OTel、Grafana Tempo |
 | **三合一联动** | 自动按 `trace_id` 归置 | `GET /api/v1/correlate?trace_id=...` | 单次请求返回 Spans + Logs + Metrics |
 
-### 5.2 本地端到端复现
+### 5.2 Observability WAL 优化实测（`examples/obs_bench.rs`）
+
+| 持久化模式 | WAL 写入吞吐 (events/s) | 相对初版提升 |
+|---|---:|---:|
+| 初版每条 `open/write/close` WAL | 22,500 | 1.0× |
+| **常驻 `64 KiB BufWriter<File>` WAL** | **2,250,000** | **99.8×** |
+
+### 5.3 一键启动 Grafana + Rudis 三合一演示栈（`deploy/observability/`）
+
+无需手写配置，仓库内置了开箱即用的 Docker Compose 演示栈（含 Grafana 11 与预置的 Prometheus、Loki、Tempo 三数据源，已自动打通 Loki `trace_id` 跳转 Tempo 与 Tempo `tracesToLogsV2` 跳转 Loki）：
 
 ```bash
-# 运行三合一端到端集成测试（覆盖 OTLP 写入、Loki、Tempo、PromQL rate/by/=~ 与 /api/v1/correlate）
-cargo test --test e2e_observability
+# 1. 一键拉起 Rudis + Grafana 三合一演示栈（免登录直达三合一看板）
+docker compose -f deploy/observability/docker-compose.yml up -d --build
+
+# 2. 发送关联好的 OTLP Metrics + Traces + Logs + Loki 模拟流量
+python3 deploy/observability/demo_traffic.py http://127.0.0.1:9121
+
+# 3. 浏览器打开 http://127.0.0.1:3000 即可体验指标、日志与调用链一键钻取
 ```
+
+### 5.4 本地单元测试与基准复现
+
+```bash
+# 运行三合一端到端集成测试（覆盖 OTLP Protobuf/Gzip、Loki、Tempo、S3 冷回读、PromQL 与 /api/v1/correlate）
+cargo test --test e2e_observability
+
+# 运行 Observability WAL 写入与三合一联动基准测试
+cargo run --release --example obs_bench
+```
+
+---
+
+## 6. 上游 SDK 实测与竞品 Gap 分析（对比 Grafana Stack / OpenObserve）
+
+### 6.1 官方 OpenTelemetry SDK 端到端实测
+
+我们直接使用官方 **OpenTelemetry Go SDK `v1.48.0`** 的全部三类 HTTP Exporter（`otlptracehttp`、`otlpmetrichttp`、`otlploghttp`）对 Rudis 进行了端到端实测，覆盖**原始非压缩模式**以及 SDK 默认开启的 **`Content-Encoding: gzip` + `Transfer-Encoding: chunked`** 模式。正是这次上游 SDK 实测第一时间暴露并推动我们补齐了 HTTP 层的 `flate2` Gzip 解压与 RFC 7230 Chunked 分块解帧，确保真实业务代码接入零魔改。
+
+### 6.2 与 Grafana 全家桶及 OpenObserve 对比
+
+| 维度 | Grafana Stack（Prom + Loki + Tempo） | OpenObserve | Rudis 原生三合一 |
+|---|---|---|---|
+| **部署形态与常驻内存** | 3+ 独立服务集群，数百 MB–数 GB | 单/多节点 Rust + S3 Parquet | **单二进制（~30 MB RSS），零额外运行时** |
+| **三合一 `trace_id` 联动** | 跨 3 套系统拼接查询 | 跨表/索引关联 | **单分片零跨核 `hash(trace_id)` 关联（~70 µs）** |
+| **持久 WAL 写入吞吐** | 各组件独立落盘 | 批量写对象存储 | **2.25M events/s（64 KiB `BufWriter`）** |
+| **冷热分层** | 各自对象存储后端 | S3 Parquet 统一存储 | **TTL GC + S3 `OBSB` 透明冷回读** |
+| **OTLP 接入协议** | HTTP + **gRPC (`:4317`)** | HTTP + **gRPC (`:4317`)** | HTTP/Protobuf + Gzip（`:9121`） |
+| **日志/链路高级查询** | 完整 LogQL + TraceQL + Service Graph | 完整 SQL + 全文索引 | 标签+子串筛选 + Tempo 检索 + `/api/v1/correlate` |
+
+### 6.3 坦诚的 Gap 与演进路线图
+
+| 优先级 | 能力 Gap | 当前现状 | 后续方向 |
+|---|---|---|---|
+| **P0** | **OTLP gRPC（`:4317`）** | 目前仅支持 OTLP HTTP/Protobuf（`:9121`） | 许多 K8s Sidecar 与 Collector 默认连 gRPC `:4317`，补齐后可进一步降低接入改造成本 |
+| **P1** | **Loki Snappy Protobuf 写入** | 目前支持 Loki JSON `POST /loki/api/v1/push` | Promtail 与 Grafana Alloy 默认发送 Snappy Protobuf，补齐后可零配置直连 |
+| **P1** | **LogQL 管道与全文倒排索引** | 支持标签匹配与子串过滤 | 补齐 `| json` / `| logfmt`、`count_over_time(...)` 以及 Trigram/Bloom 全文加速索引（对标 VictoriaLogs / OpenObserve） |
+| **P2** | **TraceQL 与 Service Graph** | 支持 Tempo `/api/traces/{id}` 与 `/api/search` | 支持 `{ duration > 500ms && status = error }` 类表达式与自动生成 RED 服务拓扑图指标 |
+| **P2** | **长期 OLAP 自由分析** | 刻意暂不在主进程引入 DataFusion/Parquet | 未来由独立解耦进程 `rudis-olap` 扫描 S3 归档，保持主进程极致轻量 |
 
 ---
 

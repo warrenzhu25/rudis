@@ -29,10 +29,10 @@
 
 | 维度 | RedisTimeSeries | Prometheus / VictoriaMetrics | InfluxDB / QuestDB | Rudis TSDB v2 |
 |---|---|---|---|---|
-| **协议生态** | `TS.*` (RESP) | Remote Write + PromQL (HTTP) | Line Protocol + SQL/Flux | `TS.*` + Remote Write + Line Protocol + PromQL-lite |
+| **协议生态** | `TS.*` (RESP) | Remote Write + PromQL (HTTP) | Line Protocol + SQL/Flux | `TS.*` + Remote Write + Line Protocol + PromQL（`rate`/`by`/`=~`） |
 | **存储压缩** | Gorilla 块 | Gorilla / Zstd 块 | 列存 + Delta/RLE | 纯 Rust Gorilla（DoD + XOR）块 |
 | **多核写入** | 单线程 | 多核并发 | 多核并发 | 32 分片锁条带并发写入 |
-| **持久化与归档** | RDB / AOF | 本地 TSDB 块 + 对象存储 | 本地列存 + Parquet/S3 | 块级二进制 WAL + S3 异步冷归档 |
+| **持久化与归档** | RDB / AOF | 本地 TSDB 块 + 对象存储 | 本地列存 + Parquet/S3 | 块级二进制 WAL + S3 异步归档与透明冷回读 |
 | **定位优势** | Redis 内嵌轻量时序 | 大规模 K8s 指标监控 | 跨月/跨年海量 OLAP 分析 | 单进程零运维、亚毫秒热查、多协议直连 |
 
 ---
@@ -115,17 +115,21 @@ fn encode_xor_value(
 
 流式降采样通过 `TS.CREATERULE src dst AGGREGATION avg 60000` 挂接在源序列上：每来一条新样本，规则累加器只维护当前打开时间桶的 `sum/min/max/first/last/count`；一旦新时间戳跨入下一个桶，就把上一桶的聚合值自动写入目标序列，整条链路 O(1) 内存、零后台扫描。
 
-### 3.3 块级二进制 WAL 持久化与 S3 异步归档
+### 3.3 块级二进制 WAL 持久化、S3 异步归档与透明冷回读
 
-每当一个 Gorilla 压缩块封口，引擎把它以紧凑的二进制记录（魔数 `TSCH` + key + retention + labels + 时间范围 + Gorilla 压缩字节）追加写入数据目录下的 `rudis_ts_wal_{port}.log`；进程优雅停机时自动把所有未满 256 点的 `active` 热缓冲也封块落盘；重启时由 Shard 0 一次性顺序回放恢复所有序列与倒排索引。如果配置了 `--s3-snapshot-uri`，封口块还会通过现成的异步后台队列 `s3::enqueue_chunk_upload` 零阻塞归档到对象存储。
+每当一个 Gorilla 压缩块封口，引擎把它以紧凑的二进制记录（魔数 `TSCH` + key + retention + labels + 时间范围 + Gorilla 压缩字节）追加写入数据目录下的 `rudis_ts_wal_{port}.log`；进程优雅停机时自动把所有未满 256 点的 `active` 热缓冲也封块落盘；重启时由 Shard 0 一次性顺序回放恢复所有序列与倒排索引。
+
+如果配置了 `--s3-snapshot-uri`，封口块还会通过异步后台队列 `s3::enqueue_chunk_upload` 零阻塞归档到对象存储，并在 `SealedTsChunk` 上记录对应的 `s3_key`。更重要的是，查询链路支持**透明的 S3 冷块回读（Cold Read Fallback）**：当历史压缩块已释放本地内存字节、仅保留元数据时，`collect_range_with_port` 会自动调用 `s3::get_chunk_from_s3` 按需拉回原始 Gorilla 字节并就地解码，同时递增原子计数器 `TS_S3_COLD_READS_TOTAL`（在 `/metrics` 端点以 Prometheus 上游标准名称 `prometheus_tsdb_s3_cold_reads_total` 暴露），对上层 `TS.RANGE` 和 PromQL 查询完全透明。
 
 ### 3.4 零外部依赖对接 Prometheus 与 InfluxDB 生态
 
-复用 Rudis 现有的 `--metrics-port` HTTP 监听端口（`src/telemetry.rs` 与 `src/timeseries/http.rs`），我们用纯 Rust 实现了零外部依赖的 Snappy 块解压器与 Protobuf 线协议解码器，直接对外提供四个标准端点：
+复用 Rudis 现有的 `--metrics-port` HTTP 监听端口（`src/telemetry.rs` 与 `src/timeseries/http.rs`），我们用纯 Rust 实现了零外部依赖的 Snappy 块解压器与 Protobuf 线协议解码器，直接对外提供经过端到端兼容验证的标准生态接口：
 
-- `POST /api/v1/write`：**Prometheus Remote Write**（Snappy + Protobuf `WriteRequest`），Prometheus、Grafana Agent、VictoriaMetrics `vmagent` 与 OpenTelemetry Collector 零改造即可写入；
-- `POST /api/v2/write` & `POST /write`：**InfluxDB Line Protocol**（`measurement,tag=v field=1.0 [ts]`，支持 `ns`/`us`/`ms`/`s` 精度），直接兼容 Telegraf 与各类 IoT 采集器；
-- `GET /api/v1/query` & `GET /api/v1/query_range`：**Prometheus / Grafana JSON 查询 API**，支持标签选择器与 `avg/sum/min/max/count` 聚合，可直接把 Rudis 配成 Grafana 的 Prometheus 数据源。
+- **Prometheus Remote Write（`POST /api/v1/write`）**：完整支持 Snappy 压缩的 Protobuf `WriteRequest` 线协议，Prometheus、Grafana Agent、VictoriaMetrics `vmagent` 与 OpenTelemetry Collector 零改造即可写入；
+- **InfluxDB Line Protocol（`POST /api/v2/write` & `POST /write`）**：原生解析 `measurement,tag=v field=1.0 [ts]` 格式（支持 `ns`/`us`/`ms`/`s` 时间精度），直接兼容 Telegraf 与各类 IoT 采集器；
+- **PromQL 查询与 Grafana 元数据 API**：
+  - `GET /api/v1/query` & `GET /api/v1/query_range`：支持标签选择器（含零外部依赖的正则匹配 `=~` 与 `!~`）、计数器速率函数 `rate()` / `irate()` / `increase()`（内置计数器重置处理），以及 `sum` / `avg` / `min` / `max` / `count` 配合 `by (label)` 的分组聚合；
+  - `GET /api/v1/labels`、`GET /api/v1/label/<name>/values`、`GET /api/v1/series`：提供标准元数据发现端点，把 Rudis 配置为 Grafana 的 Prometheus 数据源后，面板可直接自动补全指标名与标签值。
 
 ---
 
@@ -159,6 +163,43 @@ cargo test --test e2e_timeseries
 # 2. 运行 TSDB 压缩率、倒排索引与 8 线程写入基准测试
 cargo run --release --example tsdb_bench
 ```
+
+---
+
+## 5. CNCF PromQL 官方合规测试与竞品 Gap 分析（对比 Prometheus / VictoriaMetrics / GreptimeDB）
+
+### 5.1 CNCF `prometheus/compliance` 实测结果（17 / 23 通过，73.9%）
+
+为了避免“自说自话式兼容”，我们直接拿 **CNCF 官方 `prometheus/compliance`（`promql-test-queries.yml`）** 里的 23 类核心查询对 Rudis TSDB 进行了逐项实测，结果如下：
+
+- **已通过（17 / 23，73.9%）**：
+  - 全部 6 类向量选择器（裸指标名、`=`、`!=`、`=~`、`!~`、多标签组合筛选）；
+  - 聚合算子 `sum` / `avg` / `max` / `min` 与 `by (...)` 分组归约；
+  - 速率与增量函数 `rate(...[1m])`、`sum by (...) (rate(...))`、`increase(...[1m])`；
+  - 元数据发现 `/api/v1/labels`、`/api/v1/series`，以及真实 Snappy Protobuf `POST /api/v1/write`。
+- **尚未通过的 6 项精确 Gap（6 / 23）**：
+  - `without(label)` 排除式分组修饰符；
+  - `topk` / `bottomk` 排序截断函数；
+  - `histogram_quantile(0.95, ...)`（计算 P95/P99 分位延迟的核心函数）；
+  - 二元算术运算（`vector * scalar` 与计算错误率比例的 `vector / vector`）；
+  - 子查询嵌套与 `offset 1m` 时间偏移修饰符。
+
+### 5.2 与主流时序引擎对比
+
+| 维度 | Prometheus | VictoriaMetrics | GreptimeDB | Rudis TSDB v2 |
+|---|---|---|---|---|
+| **压缩率（字节/样本）** | ~1.3–2.0 B | **~0.8–1.2 B**（Gorilla + Zstd） | 列存高压缩 | **1.36–2.14 B**（Gorilla 7.5×–11.8×） |
+| **CNCF PromQL 合规覆盖** | **100%** | ~98%+（MetricsQL） | 高（PromQL + SQL） | **73.9%（17/23 核心场景）** |
+| **协议与进程形态** | 独立服务（Remote Write / PromQL） | 独立服务（多协议） | 分布式/独立服务（SQL + PromQL） | **单进程内嵌（`TS.*` + Remote Write + Influx + PromQL）** |
+| **冷热分层** | 本地盘 + Thanos/Mimir | 本地盘 + 对象存储 | 本地 + S3 Parquet | **块级 WAL + S3 透明冷回读** |
+
+### 5.3 优先级演进路线图
+
+| 优先级 | 计划补齐项 | 核心价值 |
+|---|---|---|
+| **P0** | `histogram_quantile()` + 二元运算符（`/`、`*`） | 打通微服务的 P95/P99 延迟分位图与请求错误率公式 |
+| **P1** | `without(label)`、`topk` / `bottomk`、`offset` | 将 CNCF PromQL 核心合规通过率推向 95%+ |
+| **P2** | Parquet / Arrow 长期冷数据导出 | 承接跨月/跨年海量历史指标的离线 OLAP 分析 |
 
 ---
 
