@@ -33,6 +33,15 @@ impl RudisTable {
     ) -> Result<usize, &'static str> {
         let max_entries = crate::connection::HASH_MAX_ENTRIES.load(atomic::Ordering::Relaxed);
         let max_value = crate::connection::HASH_MAX_VALUE.load(atomic::Ordering::Relaxed);
+        if !self.hash_field_expires.is_empty() {
+            self.purge_expired_hash_fields(key.as_ref());
+            if let Some(fmap) = self.hash_field_expires.get_mut(key.as_ref()) {
+                fmap.remove(field.as_ref());
+                if fmap.is_empty() {
+                    self.hash_field_expires.remove(key.as_ref());
+                }
+            }
+        }
         if let Some((idx, entry)) = self.table.find_entry_mut(key.as_ref(), h) {
             if self.num_expires > 0
                 && let Some(expire_at) = entry.expire_at()
@@ -555,6 +564,11 @@ impl RudisTable {
             } else {
                 results.push(-1);
             }
+        }
+        if let Some(m) = self.hash_field_expires.get(key)
+            && m.is_empty()
+        {
+            self.hash_field_expires.remove(key);
         }
         Ok(results)
     }
@@ -1429,7 +1443,19 @@ impl RudisTable {
                 };
 
             if is_empty {
-                self.table.remove(idx);
+                self.hash_field_expires.remove(key);
+                if let Some(entry) = self.table.remove(idx) {
+                    self.recycle_value(entry.val);
+                }
+            } else if !deleted_fields.is_empty()
+                && let Some(fmap) = self.hash_field_expires.get_mut(key)
+            {
+                for f in &deleted_fields {
+                    fmap.remove(f.as_ref());
+                }
+                if fmap.is_empty() {
+                    self.hash_field_expires.remove(key);
+                }
             }
             Ok((results, deleted_fields))
         } else {

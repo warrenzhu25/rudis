@@ -3439,15 +3439,23 @@ fn unpack_msgpack_raw(
     Ok(Value::String(s))
 }
 
+const MAX_MSGPACK_UNPACK_DEPTH: usize = 128;
+
 fn unpack_msgpack_array(
     lua: &Lua,
     buf: &[u8],
     offset: &mut usize,
     len: usize,
+    depth: usize,
 ) -> mlua::Result<Value> {
+    if depth >= MAX_MSGPACK_UNPACK_DEPTH {
+        return Err(mlua::Error::RuntimeError(
+            "msgpack unpack recursion limit exceeded".to_string(),
+        ));
+    }
     let tbl = lua.create_table()?;
     for i in 1..=len {
-        let v = unpack_msgpack_val(lua, buf, offset)?;
+        let v = unpack_msgpack_val_depth(lua, buf, offset, depth + 1)?;
         tbl.raw_set(i, v)?;
     }
     Ok(Value::Table(tbl))
@@ -3458,11 +3466,17 @@ fn unpack_msgpack_map(
     buf: &[u8],
     offset: &mut usize,
     len: usize,
+    depth: usize,
 ) -> mlua::Result<Value> {
+    if depth >= MAX_MSGPACK_UNPACK_DEPTH {
+        return Err(mlua::Error::RuntimeError(
+            "msgpack unpack recursion limit exceeded".to_string(),
+        ));
+    }
     let tbl = lua.create_table()?;
     for _ in 0..len {
-        let k = unpack_msgpack_val(lua, buf, offset)?;
-        let v = unpack_msgpack_val(lua, buf, offset)?;
+        let k = unpack_msgpack_val_depth(lua, buf, offset, depth + 1)?;
+        let v = unpack_msgpack_val_depth(lua, buf, offset, depth + 1)?;
         if k != Value::Nil {
             tbl.raw_set(k, v)?;
         }
@@ -3471,6 +3485,15 @@ fn unpack_msgpack_map(
 }
 
 fn unpack_msgpack_val(lua: &Lua, buf: &[u8], offset: &mut usize) -> mlua::Result<Value> {
+    unpack_msgpack_val_depth(lua, buf, offset, 0)
+}
+
+fn unpack_msgpack_val_depth(
+    lua: &Lua,
+    buf: &[u8],
+    offset: &mut usize,
+    depth: usize,
+) -> mlua::Result<Value> {
     if *offset >= buf.len() {
         return Err(mlua::Error::RuntimeError(
             "unexpected end of msgpack data".to_string(),
@@ -3486,11 +3509,11 @@ fn unpack_msgpack_val(lua: &Lua, buf: &[u8], offset: &mut usize) -> mlua::Result
         0xc3 => Ok(Value::Boolean(true)),
         0x80..=0x8f => {
             let len = (b & 0x0f) as usize;
-            unpack_msgpack_map(lua, buf, offset, len)
+            unpack_msgpack_map(lua, buf, offset, len, depth)
         }
         0x90..=0x9f => {
             let len = (b & 0x0f) as usize;
-            unpack_msgpack_array(lua, buf, offset, len)
+            unpack_msgpack_array(lua, buf, offset, len, depth)
         }
         0xa0..=0xbf => {
             let len = (b & 0x1f) as usize;
@@ -3550,19 +3573,19 @@ fn unpack_msgpack_val(lua: &Lua, buf: &[u8], offset: &mut usize) -> mlua::Result
         }
         0xdc => {
             let len = read_u16(buf, offset)? as usize;
-            unpack_msgpack_array(lua, buf, offset, len)
+            unpack_msgpack_array(lua, buf, offset, len, depth)
         }
         0xdd => {
             let len = read_u32(buf, offset)? as usize;
-            unpack_msgpack_array(lua, buf, offset, len)
+            unpack_msgpack_array(lua, buf, offset, len, depth)
         }
         0xde => {
             let len = read_u16(buf, offset)? as usize;
-            unpack_msgpack_map(lua, buf, offset, len)
+            unpack_msgpack_map(lua, buf, offset, len, depth)
         }
         0xdf => {
             let len = read_u32(buf, offset)? as usize;
-            unpack_msgpack_map(lua, buf, offset, len)
+            unpack_msgpack_map(lua, buf, offset, len, depth)
         }
         _ => Ok(Value::Nil),
     }

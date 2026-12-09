@@ -319,6 +319,11 @@ pub fn redact_config_output(raw: &str) -> String {
     let mut redact_next_value = false;
     for line in lines {
         if redact_next_value {
+            if line.starts_with("$-1") {
+                out.push(line.to_string());
+                redact_next_value = false;
+                continue;
+            }
             if line.starts_with('$') {
                 out.push("$10".to_string());
                 continue;

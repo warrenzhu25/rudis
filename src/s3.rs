@@ -537,16 +537,25 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn shared_https_client_config() -> Arc<rustls::ClientConfig> {
+    static TLS_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    TLS_CFG
+        .get_or_init(|| {
+            let root_store = load_system_root_certs();
+            Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(root_store)
+                    .with_no_client_auth(),
+            )
+        })
+        .clone()
+}
+
 fn send_https(tcp: TcpStream, host: &str, req: &[u8]) -> Result<Vec<u8>, String> {
     let server_name_str = host.split(':').next().unwrap_or(host).to_string();
     let server_name = rustls_pki_types::ServerName::try_from(server_name_str)
         .map_err(|e| format!("invalid TLS server name: {}", e))?;
-    let root_store = load_system_root_certs();
-    let config = Arc::new(
-        rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth(),
-    );
+    let config = shared_https_client_config();
     let conn = rustls::ClientConnection::new(config, server_name)
         .map_err(|e| format!("TLS client init: {}", e))?;
     let mut tls = rustls::StreamOwned::new(conn, tcp);

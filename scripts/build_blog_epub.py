@@ -263,18 +263,22 @@ def markdown_to_xhtml(md: str, add_cjk_space: bool) -> tuple[str, str]:
     return title, "\n".join(out)
 
 
-def build_epub(lang: str, output_path: str):
+def build_epub(lang: str, output_path: str, src_dir: str = "", title: str = ""):
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     blog_dir = (
-        os.path.join(repo_root, "docs", "blog", "zh-CN")
-        if lang == "zh-CN"
-        else os.path.join(repo_root, "docs", "blog")
+        os.path.join(repo_root, src_dir)
+        if src_dir
+        else (
+            os.path.join(repo_root, "docs", "blog", "zh-CN")
+            if lang == "zh-CN"
+            else os.path.join(repo_root, "docs", "blog")
+        )
     )
     files = sorted(glob.glob(os.path.join(blog_dir, "[0-9][0-9]-*.md")))
     if not files:
-        raise RuntimeError(f"No numbered blog files found in {blog_dir}")
+        raise RuntimeError(f"No numbered markdown files found in {blog_dir}")
 
-    book_title = (
+    book_title = title or (
         "Rudis 内部原理 — 工程技术博客全集"
         if lang == "zh-CN"
         else "How Rudis Works Internally — Complete Blog Series"
@@ -402,12 +406,14 @@ def build_epub(lang: str, output_path: str):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Build Kindle-friendly EPUB from Rudis blog")
+    ap = argparse.ArgumentParser(description="Build Kindle-friendly EPUB from Rudis docs")
     ap.add_argument("--lang", choices=["en", "zh-CN"], default="zh-CN")
+    ap.add_argument("--src-dir", default="", help="Optional repo-relative source directory")
+    ap.add_argument("--title", default="", help="Optional EPUB title override")
     ap.add_argument("-o", "--output", default="")
     args = ap.parse_args()
     out = args.output or f"docs/blog/rudis-blog-{args.lang}.epub"
-    build_epub(args.lang, out)
+    build_epub(args.lang, out, args.src_dir, args.title)
 
 
 if __name__ == "__main__":

@@ -4470,10 +4470,13 @@ fn handle_cluster_bus_conn(stream: TcpStream, hub: &Arc<ClusterHub>) {
             let Ok(msg_len) = parts[3].parse::<usize>() else {
                 break;
             };
-            if ch_len + msg_len > 64 * 1024 * 1024 {
+            let Some(total_len) = ch_len.checked_add(msg_len) else {
+                break;
+            };
+            if total_len > 64 * 1024 * 1024 {
                 break;
             }
-            let mut payload = vec![0u8; ch_len + msg_len];
+            let mut payload = vec![0u8; total_len];
             if reader.read_exact(&mut payload).is_err() {
                 break;
             }
@@ -4813,7 +4816,6 @@ fn handle_cluster_bus_line_from(
             let req_epoch: u64 = parts[2].parse().unwrap_or(0);
             let claimed_master = parts[3];
             let is_master = *hub.role.read() == "master";
-            let last_vote = hub.last_vote_epoch.load(Ordering::Relaxed);
             // Down, and not failed over yet: once another node took its
             // slots, a later election (another replica) must not take them.
             let (master_is_down, master_epoch) = {
@@ -4840,21 +4842,39 @@ fn handle_cluster_bus_line_from(
                 rv && candidate_offset.is_some_and(|o| o >= hub.my_repl_offset())
             };
 
-            if may_vote && req_epoch > last_vote && master_is_down && epoch_ok {
-                hub.last_vote_epoch.store(req_epoch, Ordering::SeqCst);
-                hub.current_epoch.fetch_max(req_epoch, Ordering::SeqCst);
-                Some(format!(
-                    "+FAILOVER_AUTH_ACK {} {}\r\n",
-                    hub.my_id(),
-                    req_epoch
-                ))
-            } else {
-                // The epoch to beat, so the candidate retries above it.
-                Some(format!(
-                    "-ERR vote rejected epoch={}\r\n",
-                    current.max(master_epoch)
-                ))
+            if may_vote && master_is_down && epoch_ok {
+                // Atomic CAS prevents two concurrent bus threads from both
+                // granting a vote for the same `req_epoch` (split-brain guard).
+                let mut won = false;
+                let mut prev = hub.last_vote_epoch.load(Ordering::SeqCst);
+                while req_epoch > prev {
+                    match hub.last_vote_epoch.compare_exchange_weak(
+                        prev,
+                        req_epoch,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => {
+                            won = true;
+                            break;
+                        }
+                        Err(actual) => prev = actual,
+                    }
+                }
+                if won {
+                    hub.current_epoch.fetch_max(req_epoch, Ordering::SeqCst);
+                    return Some(format!(
+                        "+FAILOVER_AUTH_ACK {} {}\r\n",
+                        hub.my_id(),
+                        req_epoch
+                    ));
+                }
             }
+            // The epoch to beat, so the candidate retries above it.
+            Some(format!(
+                "-ERR vote rejected epoch={}\r\n",
+                current.max(master_epoch)
+            ))
         }
         "FAILOVER_ANNOUNCE" => {
             // FAILOVER_ANNOUNCE <new_master_id> <epoch> <slots>

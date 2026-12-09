@@ -3078,7 +3078,10 @@ impl<'a> FilterParser<'a> {
     fn parse_pow(&mut self) -> Result<FilterVal, String> {
         let left = self.parse_unary()?;
         if self.eat_op(b"^") || self.eat_op(b"**") {
-            let r = self.parse_pow()?;
+            self.enter_depth()?;
+            let res = self.parse_pow();
+            self.depth -= 1;
+            let r = res?;
             return Ok(match (left.as_f64(), r.as_f64()) {
                 (Some(a), Some(b)) => FilterVal::Num(a.powf(b)),
                 _ => FilterVal::Null,

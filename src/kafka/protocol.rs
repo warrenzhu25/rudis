@@ -174,7 +174,7 @@ impl<'a> KafkaReader<'a> {
     }
 
     pub fn read_bytes_exact(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.buf.len() {
+        if n > self.remaining() {
             return Err(format!(
                 "unexpected EOF: need {} bytes, have {}",
                 n,

@@ -17,7 +17,7 @@
 //! 5. **On-Demand Redis Stream Interop**: `XLEN` and `XRANGE` decode raw batches
 //!    on demand with zero cost on the Kafka hot path.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{IoSlice, Read, Seek, SeekFrom, Write};
@@ -25,8 +25,9 @@ use std::io::{IoSlice, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use parking_lot::RwLock;
 
 use crate::kafka::protocol::{
@@ -66,17 +67,31 @@ impl KafkaWalSync {
 
 static WAL_SYNC_MODES: std::sync::OnceLock<RwLock<HashMap<u16, KafkaWalSync>>> =
     std::sync::OnceLock::new();
+static WAL_SYNC_GEN: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static TLS_WAL_SYNC: Cell<(u64, u16, KafkaWalSync)> = const { Cell::new((0, 0, KafkaWalSync::None)) };
+}
 
 pub fn set_kafka_wal_sync(base_port: u16, mode: KafkaWalSync) {
     let map = WAL_SYNC_MODES.get_or_init(|| RwLock::new(HashMap::new()));
     map.write().insert(base_port, mode);
+    WAL_SYNC_GEN.fetch_add(1, Ordering::Release);
 }
 
+#[inline]
 pub fn get_kafka_wal_sync(base_port: u16) -> KafkaWalSync {
-    WAL_SYNC_MODES
+    let epoch = WAL_SYNC_GEN.load(Ordering::Acquire);
+    let cached = TLS_WAL_SYNC.get();
+    if cached.0 == epoch && cached.1 == base_port {
+        return cached.2;
+    }
+    let mode = WAL_SYNC_MODES
         .get()
         .and_then(|m| m.read().get(&base_port).copied())
-        .unwrap_or(KafkaWalSync::None)
+        .unwrap_or(KafkaWalSync::None);
+    TLS_WAL_SYNC.set((epoch, base_port, mode));
+    mode
 }
 
 // ---------------------------------------------------------------------------
@@ -269,16 +284,24 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
                 frame_valid = false;
                 break;
             }
-            let blen =
-                i32::from_be_bytes(batch_buf[bpos + 8..bpos + 12].try_into().unwrap()) as usize;
-            if blen < 49 || bpos + 12 + blen > batch_buf.len() {
+            let blen_i32 = i32::from_be_bytes(batch_buf[bpos + 8..bpos + 12].try_into().unwrap());
+            if blen_i32 < 49 {
+                frame_valid = false;
+                break;
+            }
+            let blen = blen_i32 as usize;
+            let Some(frame_end) = bpos.checked_add(12).and_then(|v| v.checked_add(blen)) else {
+                frame_valid = false;
+                break;
+            };
+            if frame_end > batch_buf.len() {
                 frame_valid = false;
                 break;
             }
             let magic = batch_buf[bpos + 16] as i8;
             let expected_crc =
                 u32::from_be_bytes(batch_buf[bpos + 17..bpos + 21].try_into().unwrap());
-            let actual_crc = crc32c(&batch_buf[bpos + 21..bpos + 12 + blen]);
+            let actual_crc = crc32c(&batch_buf[bpos + 21..frame_end]);
             if magic != 2 || actual_crc != expected_crc {
                 frame_valid = false;
                 break;
@@ -414,14 +437,20 @@ thread_local! {
 /// CRC32C, patches each batch's `base_offset` sequentially starting from
 /// `assign_base_offset` (outside the CRC-covered `[21..]` region!), and returns
 /// `(total_records_count, patched_raw_bytes)`.
+///
+/// Uses `Bytes::try_into_mut()` to patch truly in-place with zero heap allocation
+/// and zero `memcpy` whenever the caller holds the unique reference!
 pub fn validate_and_patch_raw_batches(
-    raw: &[u8],
+    raw: Bytes,
     assign_base_offset: u64,
 ) -> Result<(u32, Bytes), i16> {
     if raw.len() < 61 {
         return Err(ERR_CORRUPT_MESSAGE);
     }
-    let mut owned = raw.to_vec();
+    let mut owned = match raw.try_into_mut() {
+        Ok(m) => m,
+        Err(b) => BytesMut::from(b.as_ref()),
+    };
     let mut pos = 0usize;
     let mut cur_offset = assign_base_offset;
     let mut total_records = 0u32;
@@ -430,9 +459,18 @@ pub fn validate_and_patch_raw_batches(
         if owned.len() - pos < 61 {
             return Err(ERR_CORRUPT_MESSAGE);
         }
-        let batch_length =
-            i32::from_be_bytes(owned[pos + 8..pos + 12].try_into().unwrap()) as usize;
-        if batch_length < 49 || pos + 12 + batch_length > owned.len() {
+        let batch_len_i32 = i32::from_be_bytes(owned[pos + 8..pos + 12].try_into().unwrap());
+        if batch_len_i32 < 49 {
+            return Err(ERR_CORRUPT_MESSAGE);
+        }
+        let batch_length = batch_len_i32 as usize;
+        let Some(frame_end) = pos
+            .checked_add(12)
+            .and_then(|v| v.checked_add(batch_length))
+        else {
+            return Err(ERR_CORRUPT_MESSAGE);
+        };
+        if frame_end > owned.len() {
             return Err(ERR_CORRUPT_MESSAGE);
         }
         let magic = owned[pos + 16] as i8;
@@ -440,7 +478,7 @@ pub fn validate_and_patch_raw_batches(
             return Err(ERR_INVALID_REQUEST);
         }
         let expected_crc = u32::from_be_bytes(owned[pos + 17..pos + 21].try_into().unwrap());
-        let actual_crc = crc32c(&owned[pos + 21..pos + 12 + batch_length]);
+        let actual_crc = crc32c(&owned[pos + 21..frame_end]);
         if actual_crc != expected_crc {
             return Err(ERR_CORRUPT_MESSAGE);
         }
@@ -452,10 +490,10 @@ pub fn validate_and_patch_raw_batches(
         owned[pos..pos + 8].copy_from_slice(&(cur_offset as i64).to_be_bytes());
         cur_offset += records_count as u64;
         total_records += records_count as u32;
-        pos += 12 + batch_length;
+        pos = frame_end;
     }
 
-    Ok((total_records, Bytes::from(owned)))
+    Ok((total_records, owned.freeze()))
 }
 
 // ---------------------------------------------------------------------------
@@ -513,7 +551,7 @@ pub fn produce_raw_on_shard(
     base_port: u16,
     shard_id: usize,
     key: &Bytes,
-    raw_batch: &[u8],
+    raw_batch: Bytes,
     has_tier: bool,
 ) -> Result<(i64, i64, Option<PendingRawSeal>), i16> {
     let wal_mode = get_kafka_wal_sync(base_port);
@@ -722,7 +760,7 @@ pub fn fetch_raw_on_shard(
         }
 
         let budget = max_bytes.max(1024);
-        let mut out = Vec::with_capacity(budget.min(512 * 1024));
+        let mut out = Vec::with_capacity(budget.min(64 * 1024));
         let mut hit_budget = false;
 
         // 0. Serve overlapping WAL-as-Segment batches via direct pread (zero double-write!).
@@ -758,11 +796,18 @@ pub fn fetch_raw_on_shard(
                     while pos + 12 <= raw_seg.len() {
                         let b_off =
                             i64::from_be_bytes(raw_seg[pos..pos + 8].try_into().unwrap()) as u64;
-                        let b_len =
-                            i32::from_be_bytes(raw_seg[pos + 8..pos + 12].try_into().unwrap())
-                                as usize;
-                        let frame_end = pos + 12 + b_len;
-                        if frame_end > raw_seg.len() || b_len < 49 {
+                        let b_len_i32 =
+                            i32::from_be_bytes(raw_seg[pos + 8..pos + 12].try_into().unwrap());
+                        if b_len_i32 < 49 {
+                            break;
+                        }
+                        let b_len = b_len_i32 as usize;
+                        let Some(frame_end) =
+                            pos.checked_add(12).and_then(|v| v.checked_add(b_len))
+                        else {
+                            break;
+                        };
+                        if frame_end > raw_seg.len() {
                             break;
                         }
                         let recs =

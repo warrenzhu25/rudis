@@ -74,31 +74,31 @@
       }
     },
     "large_4kb_cold_nvme_4_cores": {
-      "workload": "4 partitions/streams, 60,000 x 4 KB (~245 MB raw), 50 msgs/batch, WAL-as-Segment cold NVMe replay",
+      "workload": "4 partitions/streams, 60,000 x 4 KB (~245 MB raw), 50 msgs/batch, zero-copy WAL-as-Segment cold NVMe replay",
       "rudis_wal_none": {
-        "produce_msgs_sec": 256754.0,
-        "produce_mb_sec": 1003.0,
-        "produce_p50_ms": 0.290,
-        "fetch_msgs_sec": 399038.0,
-        "fetch_mb_sec": 1558.7,
-        "fetch_p50_ms": 0.266,
-        "rss_mb": 68.2
+        "produce_msgs_sec": 274973.0,
+        "produce_mb_sec": 1074.1,
+        "produce_p50_ms": 0.287,
+        "fetch_msgs_sec": 366935.0,
+        "fetch_mb_sec": 1433.3,
+        "fetch_p50_ms": 0.268,
+        "rss_mb": 67.7
       },
       "rudis_wal_write_matching_iggy_default": {
-        "produce_msgs_sec": 363600.0,
-        "produce_mb_sec": 1420.3,
-        "produce_p50_ms": 0.460,
-        "fetch_msgs_sec": 585924.0,
-        "fetch_mb_sec": 2288.8,
-        "fetch_p50_ms": 0.318,
-        "rss_mb": 28.0
+        "produce_msgs_sec": 397508.0,
+        "produce_mb_sec": 1552.8,
+        "produce_p50_ms": 0.417,
+        "fetch_msgs_sec": 601312.0,
+        "fetch_mb_sec": 2348.9,
+        "fetch_p50_ms": 0.255,
+        "rss_mb": 30.8
       },
       "apache_iggy_0_10_0_default_wal": {
-        "produce_msgs_sec": 364171.0,
-        "produce_mb_sec": 1491.7,
-        "fetch_msgs_sec": 319184.0,
-        "fetch_mb_sec": 1307.4,
-        "rss_mb": 257.5
+        "produce_msgs_sec": 342738.0,
+        "produce_mb_sec": 1403.9,
+        "fetch_msgs_sec": 285176.0,
+        "fetch_mb_sec": 1168.1,
+        "rss_mb": 209.1
       }
     }
   },

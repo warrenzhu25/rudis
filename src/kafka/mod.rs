@@ -99,10 +99,24 @@ pub struct TopicMeta {
 
 static TOPIC_REGISTRIES: std::sync::OnceLock<RwLock<HashMap<u16, HashMap<String, TopicMeta>>>> =
     std::sync::OnceLock::new();
+static TOPICS_GEN: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static TLS_KNOWN_TOPICS: RefCell<(u64, HashMap<(u16, String), i32>)> =
+        RefCell::new((0, HashMap::new()));
+}
 
 static KAFKA_PORTS: std::sync::OnceLock<RwLock<HashMap<u16, u16>>> = std::sync::OnceLock::new();
 static STREAM_CHUNK_BYTES: std::sync::OnceLock<RwLock<HashMap<u16, usize>>> =
     std::sync::OnceLock::new();
+static STREAM_CHUNK_GEN: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static TLS_STREAM_CHUNK: std::cell::Cell<(u64, u16, usize)> =
+        const { std::cell::Cell::new((0, 0, DEFAULT_STREAM_CHUNK_BYTES)) };
+    static TLS_STREAM_KEYS: RefCell<HashMap<(String, i32), Bytes>> =
+        RefCell::new(HashMap::new());
+}
 static STREAM_RETENTION_BYTES: std::sync::OnceLock<RwLock<HashMap<u16, usize>>> =
     std::sync::OnceLock::new();
 static DURABLE_PUBSUB_PREFIX: std::sync::OnceLock<RwLock<HashMap<u16, String>>> =
@@ -154,13 +168,22 @@ pub const DEFAULT_STREAM_CHUNK_BYTES: usize = 256 * 1024;
 pub fn set_stream_chunk_bytes(base_port: u16, bytes: usize) {
     let map = STREAM_CHUNK_BYTES.get_or_init(|| RwLock::new(HashMap::new()));
     map.write().insert(base_port, bytes);
+    STREAM_CHUNK_GEN.fetch_add(1, Ordering::Release);
 }
 
+#[inline]
 pub fn get_stream_chunk_bytes(base_port: u16) -> usize {
-    STREAM_CHUNK_BYTES
+    let epoch = STREAM_CHUNK_GEN.load(Ordering::Acquire);
+    let cached = TLS_STREAM_CHUNK.get();
+    if cached.0 == epoch && cached.1 == base_port {
+        return cached.2;
+    }
+    let val = STREAM_CHUNK_BYTES
         .get()
         .and_then(|m| m.read().get(&base_port).copied())
-        .unwrap_or(DEFAULT_STREAM_CHUNK_BYTES)
+        .unwrap_or(DEFAULT_STREAM_CHUNK_BYTES);
+    TLS_STREAM_CHUNK.set((epoch, base_port, val));
+    val
 }
 
 /// Sets per-partition sealed-chunk retention limit in bytes (0 = unlimited).
@@ -200,14 +223,48 @@ fn registries() -> &'static RwLock<HashMap<u16, HashMap<String, TopicMeta>>> {
 }
 
 pub fn kafka_stream_key(topic: &str, partition: i32) -> Bytes {
-    Bytes::from(format!("__kafka:{}:{}", topic, partition))
+    TLS_STREAM_KEYS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(b) = cache.get(&(topic.to_string(), partition)) {
+            return b.clone();
+        }
+        let b = Bytes::from(format!("__kafka:{}:{}", topic, partition));
+        if cache.len() < 256 {
+            cache.insert((topic.to_string(), partition), b.clone());
+        }
+        b
+    })
 }
 
 pub fn get_or_create_topic(port: u16, topic: &str, default_partitions: i32) -> i32 {
+    let epoch = TOPICS_GEN.load(Ordering::Acquire);
+    let tls_hit = TLS_KNOWN_TOPICS.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.0 != epoch {
+            st.1.clear();
+            st.0 = epoch;
+            return None;
+        }
+        st.1.get(&(port, topic.to_string())).copied()
+    });
+    if let Some(p) = tls_hit
+        && p >= default_partitions
+    {
+        return p;
+    }
     {
         let guard = registries().read();
-        if let Some(m) = guard.get(&port).and_then(|t| t.get(topic)) {
-            return m.partitions;
+        if let Some(m) = guard.get(&port).and_then(|t| t.get(topic))
+            && m.partitions >= default_partitions
+        {
+            let p = m.partitions;
+            TLS_KNOWN_TOPICS.with(|cell| {
+                let mut st = cell.borrow_mut();
+                if st.1.len() < 256 {
+                    st.1.insert((port, topic.to_string()), p);
+                }
+            });
+            return p;
         }
     }
     let mut guard = registries().write();
@@ -215,7 +272,12 @@ pub fn get_or_create_topic(port: u16, topic: &str, default_partitions: i32) -> i
     let meta = entry.entry(topic.to_string()).or_insert(TopicMeta {
         partitions: default_partitions.max(1),
     });
-    meta.partitions
+    if default_partitions > meta.partitions {
+        meta.partitions = default_partitions;
+    }
+    let p = meta.partitions;
+    TOPICS_GEN.fetch_add(1, Ordering::Release);
+    p
 }
 
 pub fn create_topic(port: u16, topic: &str, partitions: i32) -> Result<(), i16> {
@@ -228,6 +290,7 @@ pub fn create_topic(port: u16, topic: &str, partitions: i32) -> Result<(), i16> 
         return Err(ERR_TOPIC_ALREADY_EXISTS);
     }
     entry.insert(topic.to_string(), TopicMeta { partitions });
+    TOPICS_GEN.fetch_add(1, Ordering::Release);
     Ok(())
 }
 
@@ -237,7 +300,10 @@ pub fn delete_topic(port: u16, topic: &str) -> Result<i32, i16> {
         return Err(ERR_UNKNOWN_TOPIC_OR_PARTITION);
     };
     match entry.remove(topic) {
-        Some(meta) => Ok(meta.partitions),
+        Some(meta) => {
+            TOPICS_GEN.fetch_add(1, Ordering::Release);
+            Ok(meta.partitions)
+        }
         None => Err(ERR_UNKNOWN_TOPIC_OR_PARTITION),
     }
 }
@@ -732,8 +798,15 @@ pub async fn produce_raw_and_seal_async(
         (db.tier_manager.is_some(), db.tier_manager.clone())
     };
 
+    let has_replicas = crate::replication::has_connected_replicas(base_port);
+    let repl_copy = if has_replicas {
+        Some(raw_batch.clone())
+    } else {
+        None
+    };
+
     let (base_offset, log_start_offset, pending) =
-        log::produce_raw_on_shard(base_port, shard_id, key, &raw_batch, has_tier)?;
+        log::produce_raw_on_shard(base_port, shard_id, key, raw_batch, has_tier)?;
 
     // Wake any Kafka Fetch / Redis XREAD waiters registered on this partition key.
     {
@@ -743,8 +816,8 @@ pub async fn produce_raw_and_seal_async(
 
     // Replicate to connected replicas as standard Redis `XADD` commands (zero cost
     // when no replicas are connected).
-    if crate::replication::has_connected_replicas(base_port)
-        && let Ok(records) = decode_record_batches_zero_copy(&raw_batch, Some(&raw_batch))
+    if let Some(raw_for_repl) = repl_copy
+        && let Ok(records) = decode_record_batches_zero_copy(&raw_for_repl, Some(&raw_for_repl))
     {
         let mut resp = Vec::with_capacity(256);
         for (i, rec) in records.into_iter().enumerate() {
@@ -903,7 +976,7 @@ pub async fn handle_kafka_connection(
         }
         let frame_bytes = Bytes::from(payload);
 
-        match dispatch_frame(&frame_bytes, &router, &advertise_host, kafka_port).await {
+        match dispatch_frame(frame_bytes, &router, &advertise_host, kafka_port).await {
             Ok(Some(resp)) => {
                 let (wres, _) = stream.write_all(resp).await;
                 if wres.is_err() {
@@ -921,13 +994,20 @@ pub async fn handle_kafka_connection(
 }
 
 async fn dispatch_frame(
-    frame: &Bytes,
+    frame: Bytes,
     router: &Router,
     advertise_host: &str,
     kafka_port: u16,
 ) -> Result<Option<Vec<u8>>, String> {
-    let mut r = KafkaReader::new(frame);
-    let hdr = RequestHeader::decode(&mut r)?;
+    let (hdr, body_offset) = {
+        let mut r = KafkaReader::new(&frame);
+        let hdr = RequestHeader::decode(&mut r)?;
+        (hdr, frame.len() - r.remaining())
+    };
+    if hdr.api_key == API_PRODUCE {
+        return handle_produce(&hdr, body_offset, frame, router).await;
+    }
+    let mut r = KafkaReader::new(&frame[body_offset..]);
     match hdr.api_key {
         API_API_VERSIONS => Ok(Some(handle_api_versions(&hdr))),
         API_METADATA => Ok(Some(handle_metadata(
@@ -937,7 +1017,6 @@ async fn dispatch_frame(
             advertise_host,
             kafka_port,
         )?)),
-        API_PRODUCE => handle_produce(&hdr, &mut r, frame, router).await,
         API_FETCH => Ok(Some(handle_fetch(&hdr, &mut r, router).await?)),
         API_LIST_OFFSETS => Ok(Some(handle_list_offsets(&hdr, &mut r, router).await?)),
         API_FIND_COORDINATOR => Ok(Some(handle_find_coordinator(
@@ -1156,50 +1235,79 @@ fn handle_metadata(
 
 async fn handle_produce(
     hdr: &RequestHeader,
-    r: &mut KafkaReader<'_>,
-    frame: &Bytes,
+    body_offset: usize,
+    frame: Bytes,
     router: &Router,
 ) -> Result<Option<Vec<u8>>, String> {
     let v = hdr.api_version;
     let flex = is_flexible(API_PRODUCE, v);
 
-    if v >= 3 {
-        let _transactional_id = r.read_nullable_string(flex)?;
-    }
-    let acks = r.read_i16()?;
-    let _timeout_ms = r.read_i32()?;
+    // Parse byte ranges while borrowing `&frame`, then consume `frame` so
+    // single-partition Produce holds refcount == 1 and patches `base_offset`
+    // in-place via `Bytes::try_into_mut()` with zero allocation/memcpy!
+    let base_ptr = frame.as_ptr() as usize;
+    let (acks, parsed_topics) = {
+        let mut r = KafkaReader::new(&frame[body_offset..]);
+        if v >= 3 {
+            let _transactional_id = r.read_nullable_string(flex)?;
+        }
+        let acks = r.read_i16()?;
+        let _timeout_ms = r.read_i32()?;
 
-    let topic_count = r.read_array_len(flex)?.unwrap_or(0);
-    let mut topic_responses = Vec::with_capacity(topic_count);
-
-    for _ in 0..topic_count {
-        let topic_name = r.read_string(flex)?;
-        let part_count = r.read_array_len(flex)?.unwrap_or(0);
-        let mut part_responses = Vec::with_capacity(part_count);
-
-        for _ in 0..part_count {
-            let partition = r.read_i32()?;
-            let records_bytes = r.read_nullable_bytes(flex)?;
+        let topic_count = r.read_array_len(flex)?.unwrap_or(0);
+        let mut topics = Vec::with_capacity(topic_count);
+        for _ in 0..topic_count {
+            let topic_name = r.read_string(flex)?;
+            let part_count = r.read_array_len(flex)?.unwrap_or(0);
+            let mut parts = Vec::with_capacity(part_count);
+            for _ in 0..part_count {
+                let partition = r.read_i32()?;
+                let range = r.read_nullable_bytes(flex)?.map(|raw| {
+                    let start = raw.as_ptr() as usize - base_ptr;
+                    (start, start + raw.len())
+                });
+                if flex {
+                    r.skip_tagged_fields()?;
+                }
+                parts.push((partition, range));
+            }
             if flex {
                 r.skip_tagged_fields()?;
             }
+            topics.push((topic_name, parts));
+        }
+        if flex && r.remaining() > 0 {
+            r.skip_tagged_fields()?;
+        }
+        (acks, topics)
+    };
 
-            // Ensure topic exists in registry (auto-create with at least partition+1).
-            let existing = get_or_create_topic(router.base_port(), &topic_name, partition + 1);
-            if partition < 0 || partition >= existing {
-                // Expand partition count if auto-created or return error if negative.
-                if partition < 0 {
-                    part_responses.push((partition, ERR_UNKNOWN_TOPIC_OR_PARTITION, -1, -1, -1));
-                    continue;
-                }
+    let total_non_empty: usize = parsed_topics
+        .iter()
+        .flat_map(|(_, ps)| ps.iter())
+        .filter(|(_, r)| r.is_some())
+        .count();
+    let mut frame_opt = Some(frame);
+    let mut topic_responses = Vec::with_capacity(parsed_topics.len());
+
+    for (topic_name, parts) in parsed_topics {
+        let mut part_responses = Vec::with_capacity(parts.len());
+        for (partition, range_opt) in parts {
+            let _ = get_or_create_topic(router.base_port(), &topic_name, partition + 1);
+            if partition < 0 {
+                part_responses.push((partition, ERR_UNKNOWN_TOPIC_OR_PARTITION, -1, -1, -1));
+                continue;
             }
-
-            let Some(raw) = records_bytes else {
+            let Some((start, end)) = range_opt else {
                 part_responses.push((partition, ERR_NONE, 0, -1, 0));
                 continue;
             };
 
-            let raw_slice = frame.slice_ref(raw);
+            let raw_slice = if total_non_empty == 1 {
+                frame_opt.take().unwrap().slice(start..end)
+            } else {
+                frame_opt.as_ref().unwrap().slice(start..end)
+            };
             let key = kafka_stream_key(&topic_name, partition);
             match router.kafka_produce_raw(key, raw_slice).await {
                 Ok(outcome) => {
@@ -1216,13 +1324,7 @@ async fn handle_produce(
                 }
             }
         }
-        if flex {
-            r.skip_tagged_fields()?;
-        }
         topic_responses.push((topic_name, part_responses));
-    }
-    if flex && r.remaining() > 0 {
-        r.skip_tagged_fields()?;
     }
 
     if acks == 0 {
