@@ -18,44 +18,68 @@
 
 ## 一、文件职责与完整流程
 
-在 Thread-per-Core（每核一线程、无共享数据）架构下，每个 CPU 核独占一份 `ShardDb`，本地读写完全不需要锁。但客户端连接落到 Shard A 后，发来的命令可能要访问属于 Shard B 的 Key，甚至像 `MGET` / `MSET` 这样一次横跨多个核心。Rudis 用 `mailbox.rs` 提供极低延迟的无锁跨核传输底座，用 `router.rs` 负责路由决策、并发扇出汇聚以及跨核一致性保护。
+在每核一线程的模型里，每个核独占一份 `ShardDb`，读写本核数据不需要锁。麻烦在于：连接落在核 A，命令要访问的 key 却可能属于核 B；`MGET`、`MSET` 这样的命令甚至一次涉及好几个核。
 
-### 1. `src/mailbox.rs` 做了什么？
+本章的两个主角分工如下：
 
-`src/mailbox.rs` 承担全节点的跨核消息投递与回包同步，核心设计可以按层次分为四个部分：
+- `src/mailbox.rs`：核与核之间的消息通道，负责“把消息送到、把结果带回”；
+- `src/router.rs`：每个核上的路由器，负责“这个 key 归谁、要不要转发、多个核的结果怎么拼、怎么保证一致”。
 
-1. **全互联 `N × N` 无锁 SPSC 队列网格**：服务启动时，`create_shard_mesh` 一次性建好 `N × N` 条单生产者-单消费者环形队列 `SpscQueue`。从核 `i` 发往核 `j` 只写专属的 `rings[i][j]`，因此**生产者之间零锁竞争**；读指针 `head` 和写指针 `tail` 各用 `CachePadded` 独占 64 字节缓存行，彻底消除多核伪共享。环形队列满时不会丢消息，而是转入带锁的兜底 `overflow` 双端队列，并在后续腾出空位时严格按先进先出顺序把溢出项倒回环内，保证任意两核之间**永不乱序**（槽位屏障 `SlotBarrier` 正依赖此不变量）。
-2. **Dekker 屏障与零分配门铃（`Doorbell`）**：每个核的收件箱 `ShardReceiver` 用轮询游标 `next_ring` 依次扫描来自所有核的入站环，防止某个高流量核饿死其他核。为了避免高频跨核发消息每次都触发唤醒系统调用，发送方和接收方使用经典的 Dekker 握手协议：目标核忙时 `sleeping` 为 `false`，发送方只做一次无锁入队就返回，**零唤醒开销**；只有目标核即将休眠并置位 `sleeping = true` 时，发送方才按响 `Doorbell`。相比早年用 `flume::bounded(1)` 发信号吃掉约 11% CPU，`Doorbell` 仅用单字节三态原子状态机，无人等待时退化为一条原子交换指令。此外，针对多协程等待同一事件的场景，还提供了极简的 `AsyncToken`，避开了 `flume` 在 `monoio` 下的重复入队 OOM 陷阱。
-3. **绕过通用 Channel 的共享内存回包描述符**：单键跨核 `GET`/`SET`、多核 `MGET`/`MSET` 以及 Pipeline 批量执行都不再为每次请求新建一次性通道，而是由发起核从本地对象池借出复用的 `Arc` 描述符发给远端：
-   - **`FastGetDescriptor` / `FastSetDescriptor`**：远端核把查到的值直接写进描述符内部的 `UnsafeCell` 槽位，用 `Release` 语义置位 `done` 并按响 `Doorbell`，本核醒来直接零拷贝取走。
-   - **`ScatterMgetDescriptor` / `ScatterMsetDescriptor`**：为多键命令的每个下标分配独占缓存行的结果槽位，所有目标核并发往各自负责的下标直写，并用原子计数器 `pending` 倒计时——只有最后一个减到 0 的远端核才按需唤醒发起核。
-   - **`BatchResponder`**：面向批量命令与通用跨核调用，支持把结果直接写回调用方准备好的 `CompactResp` 切片，同时通过三态 `claim` 状态机支持可取消批次，防止外层取消时产生悬垂写入。
+### 1. `src/mailbox.rs`：核间消息通道
 
-### 2. `src/router.rs` 做了什么？
+按从底层到上层的顺序，有三部分。
 
-`src/router.rs` 是每个 Shard 线程内部的路由与协调中枢（由于大量使用单线程免锁的 `Rc<RefCell<...>>`，天然不能跨线程共享），它的工作流程分为五个部分：
+1. **N×N 的无锁队列网格。** 启动时，`create_shard_mesh` 为每一对核建一条单生产者单消费者（SPSC）环形队列 `SpscQueue`，共 N×N 条。核 `i` 发给核 `j` 的消息只写 `rings[i][j]`，所以发送方之间没有任何竞争。
+   - 队列的读指针 `head` 和写指针 `tail` 各自用 `CachePadded` 占满一个 64 字节缓存行，避免两个核改不同变量却争同一个缓存行（伪共享）。
+   - 队列满了不会丢消息：多出来的消息先放进一个带锁的溢出队列 `overflow`，等环里有空位再按先进先出的顺序挪回去。这保证了任意两个核之间的消息不会乱序，槽位屏障 `SlotBarrier` 就依赖这一点。
+2. **只在需要时唤醒接收方（Dekker 握手 + `Doorbell`）。** 每个核的收件箱 `ShardReceiver` 用游标 `next_ring` 轮流扫描所有来源的队列，防止某个流量大的核把别人饿死。
+   如果每发一条消息都唤醒一次接收方，系统调用的开销会很大。所以接收方在准备睡眠前把 `sleeping` 置为 `true`，发送方入队后看一眼这个标志：对方醒着就直接返回，对方要睡了才按一下门铃 `Doorbell`。这一对“先写自己的标志、再读对方的标志”的操作就是 Dekker 握手，配合内存屏障保证不会漏唤醒。
+   - 早期用 `flume::bounded(1)` 做唤醒信号，大约吃掉 11% 的 CPU。现在的 `Doorbell` 只是一个单字节的三态原子变量，没人等待时只是一条原子交换指令。
+   - 多个协程等同一件事时用 `AsyncToken`，避开了 `flume` 在 `monoio` 下重复入队导致内存不断增长的问题。
+3. **用共享描述符带回结果，不为每次请求建通道。** 单键 `GET`/`SET`、多键 `MGET`/`MSET` 和 pipeline 批量执行，都由发起方从本核的对象池借一个可复用的 `Arc` 描述符，随消息发给远端，远端把结果直接写进描述符里。
+   - `FastGetDescriptor` / `FastSetDescriptor`：远端把值写进描述符里的 `UnsafeCell` 槽位，用 `Release` 语义把 `done` 置位，再按门铃；发起方醒来直接取走结果。
+   - `ScatterMgetDescriptor` / `ScatterMsetDescriptor`：多键命令的每个下标一个结果槽，各占一个缓存行，各个远端核并发写自己负责的下标。原子计数器 `pending` 倒数，减到 0 的那个核负责唤醒发起方。
+   - `BatchResponder`：用于批量命令和通用的跨核调用，结果直接写进发起方准备好的 `CompactResp` 数组。它有一个三态的 `claim` 状态机：发起方取消了这批请求时，远端不会再往已经失效的内存里写。
 
-1. **Key 到分片路由与本地快路径**：收到命令后先调用 `target_shard` 计算归属核——单机模式对 Hash Tag 做 `FxHash` + `splitmix64` 取模，Cluster 或动态槽模式用 `CRC16(hash_tag) % 16384` 查本核缓存的 `slot_owners` 表（若该槽已分裂为热点子分片 `SUBSHARDED_SLOT`，则退回全 Key 哈希散列到本地所有核）。一旦发现 `target == self.shard_id`，直接借用本核 `local_db` 完成读写，零跨核、零分配、零锁。
-2. **每核本地对象池消除稳态分配**：`Router` 内部为所有高频跨核载体都建了每核私有的复用池，包括 `FastGetDescriptor`、`FastSetDescriptor`、`ScatterMgetDescriptor`、`ScatterMsetDescriptor`、`BatchResponder`、分桶 `Vec` 以及通知通道池。稳态流量下，一次跨核请求几乎不触发堆内存分配。
-3. **单键跨核与多键 Scatter-Gather 并行重叠**：单键跨核 `GET`/`SET` 借用 `FastGetDescriptor` / `FastSetDescriptor` 投递给目标核，先按配置自旋（默认 0 次，避免在单核事件循环里空转耽误同核其他连接），未就绪再异步挂起。多键 `MGET`/`MSET` 则拆分成「派发（`begin_mget_resp`）」和「汇聚（`finish_mget_resp`）」两阶段：先按目标分片分桶并把所有远端 `ScatterMget` 一次性打出去，**在远端核并行查表的同时**，本核顺手把本地 Key 查完并写入同一个描述符，把多核并行度吃满；Pipeline 中连续多个 `MGET` 还能先全部派发再依次汇聚，把多次跨核 RTT 合并为一次。
-4. **跨核防撕裂读（65,536 槽 Key-Striped Seqlock）**：跨核 `MSET k1 v1 k2 v2` 落到两个核上有时间差，若并发 `MGET k1 k2` 读到「新 `k1` + 旧 `k2`」就发生了撕裂读。Rudis 在全局维护一张 65,536 条带的 `KEY_STRIPES` 原子版本号表（高 16 位记活跃跨核写计数，低 48 位记单调递增写版本号）：
-   - 跨核 `MSET` 写前给涉及的条带同时加活跃位和版本号，写完通过 RAII 守卫 `XShardKeyWriteGuard` 的 `Drop` 清除活跃位但保留版本号 `+1`；若撞上重叠跨核写或降级加锁读，自动退回 VLL 锁保证线性化。
-   - 跨核 `MGET` 读前拍下涉及条带的快照 `XShardKeyReadSnap`，读完校验版本号未变就直接返回；若撞上并发写则回滚输出缓冲，最多乐观重试 8 次，仍冲突则降级走 VLL 锁串行读，确保绝不饿死。
-5. **非阻塞 VLL 分片事务锁（`ShardTxLock`）**：跨核 `MULTI/EXEC`、Lua 脚本、槽位迁移或降级 `MGET` 需要同时锁住多个分片时，按分片编号升序（防死锁）获取全局 `tx_locks` 数组中对应核的 `ShardTxLock`。无竞争时单次原子 CAS 即可拿锁和释放；有冲突时才在队列锁里 FIFO 排队并异步等待所有权交接，全程不阻塞操作系统线程，所有锁与全局标志均用 RAII `Drop` 守卫兜底防取消泄漏。
+### 2. `src/router.rs`：路由与跨核协调
 
-### 3. 两大结构重构：`server_mailbox.rs` 抽离与 `router.rs` 模块化拆分
+每个核有一个 `Router`。它内部大量使用 `Rc<RefCell<…>>`，因此只能在本线程使用。它做五件事。
 
-随着 Rudis 功能不断叠加，`src/server.rs` 曾膨胀到 4,246 行，`src/router.rs` 曾膨胀到 7,938 行。这不仅拖慢增量编译速度，还会把巨型 `async fn` 的状态机撑大到数十 KB，降低 CPU 指令缓存与栈帧局部性。近期完成的两项零运行时开销重构彻底理清了边界：
+1. **算出 key 归哪个核，本核的直接执行。** `target_shard` 计算归属：
+   - 单机模式：对 key（或其中的 hash tag）做 `FxHash` + `splitmix64`，再对核数取模；
+   - 集群模式或动态槽模式：算 `CRC16(hash_tag) % 16384` 得到槽号，查本核缓存的 `slot_owners` 表。如果这个槽因为太热被拆成了子分片（`SUBSHARDED_SLOT`），改用整个 key 的哈希在本机各核之间分散。
 
-1. **抽离 `src/server_mailbox.rs`（`spawn_mailbox_worker`）**：原本嵌在 `src/server.rs::run_shard_worker` 内部的庞大跨核消息消费循环被完整抽离为独立子模块 `src/server_mailbox.rs`（通过 `src/server.rs` 顶部的 `#[path = "server_mailbox.rs"] mod mailbox;` 挂载）。工作流非常清晰：每个 Shard 核启动后异步派生一个 `spawn_mailbox_worker` 协程，持续从 `ShardReceiver` 拉取跨核消息；每批突发消费（burst）开始时开启复制流合并（`begin_stream_batch`），在遇到非纯数据消息（如 Flush、全量同步切点）前先刷出缓冲；若当前核上有超时让出的 Lua 脚本，则只放行不影响数据原子性的控制消息（连接迁移、Pub/Sub、统计、槽位更新），其余数据消息自动挂起等待脚本结束；处理完每条消息后按需写 AOF。此举将 `src/server.rs` 从 4,246 行压缩至 2,175 行，并把主启动协程与全部 `ShardMessage` 分发彻底隔离。
-2. **拆分 `src/router.rs` 为核心路由 + 三个职能子模块**：利用 Rust 允许同一父模块下的子模块直接为 `struct Router` 编写多个独立固有实现块（`impl Router { ... }`）的特性，`src/router.rs` 通过 `#[path = "..."]` 挂载了三个平级文件，无需改动任何外部调用点，也无需把私有字段暴露为 `pub`：
-   - **`src/router_tiering.rs`（858 行）**：集中负责 NVMe 冷数据下沉（`spill_local`）、按需回热、内存统计与驱逐协调。
-   - **`src/router_pubsub_search.rs`（869 行）**：集中负责普通/分片 Pub/Sub 扇出（含持久化 Pub/Sub 转写 Kafka Stream）、RediSearch `FT.*` 跨核检索与键空间扫描。
-   - **`src/router_persistence.rs`（1,357 行）**：集中负责 RDB/AOF 持久化、优雅关停落盘（`save_before_shutdown`）、流式主从同步、从节点应用与 Cluster 封装。
+   算出来是本核（`target == self.shard_id`），就直接借用本核 `local_db` 执行，不经过邮箱。
+2. **对象池，稳定运行时几乎不分配内存。** 上面提到的各种描述符、`BatchResponder`、分桶用的 `Vec`、通知通道，都在每个核上有自己的复用池。
+3. **单键转发，多键先发后收。**
+   - 单键 `GET`/`SET`：借一个 `FastGetDescriptor` / `FastSetDescriptor` 发给目标核。可以配置先自旋等一会儿（默认 0 次，因为在单线程事件循环里空转会耽误同核的其他连接），没结果就异步挂起。
+   - 多键 `MGET`/`MSET`：拆成两步。`begin_mget_resp` 按目标核分组，把所有远端请求一次性发出去；远端在查表的同时，本核把属于自己的 key 也查完，写进同一个描述符。`finish_mget_resp` 再等齐结果。pipeline 里连续几个 `MGET` 可以先全部发出、再依次收结果，几次跨核往返合成一次。
+4. **防止跨核撕裂读（按 key 分条带的 seqlock）。** 跨核 `MSET k1 v1 k2 v2` 在两个核上执行，有先后之差。如果并发的 `MGET k1 k2` 恰好读到“新的 k1 + 旧的 k2”，就是撕裂读。
+   Rudis 维护一张全局的版本号表 `KEY_STRIPES`，共 65,536 个条带，key 按哈希落到某个条带。每个条带是一个原子整数：高 16 位记“正在进行的跨核写”数量，低 48 位是递增的写版本号。
+   - 写：跨核 `MSET` 开始前，给涉及的条带加上“进行中”标记并递增版本号；写完由守卫 `XShardKeyWriteGuard` 在 `Drop` 时去掉“进行中”标记，版本号保留。如果碰到重叠的跨核写，或者有读方已经降级为加锁读，就改用 VLL 锁，保证线性一致。
+   - 读：跨核 `MGET` 开始前记下涉及条带的版本号（`XShardKeyReadSnap`），读完再比一次。没变就说明期间没有写入，直接返回；变了就丢掉已经写好的输出、重读，最多乐观重试 8 次，仍然冲突就降级为加 VLL 锁读，保证不会一直重试下去。
+5. **跨多个核的锁（`ShardTxLock`，VLL）。** 跨核的 `MULTI/EXEC`、Lua 脚本、槽迁移，以及上面降级的 `MGET`，需要同时锁住几个核。做法是按核编号从小到大依次获取全局 `tx_locks` 数组里对应的 `ShardTxLock`，固定顺序可以避免死锁。
+   - 没有竞争时，加锁和解锁各是一次原子 CAS；
+   - 有竞争时，在队列里按先来后到排队，异步等待锁交到自己手里，不阻塞操作系统线程；
+   - 所有锁都由 RAII 守卫在 `Drop` 时释放，请求被取消也不会漏解锁。
 
-| 重构前单文件 | 重构前行数 | 重构后主文件行数 | 拆出的独立子模块 |
+### 3. 两次文件拆分：`server_mailbox.rs` 和 `router_*.rs`
+
+`src/server.rs` 和 `src/router.rs` 一度分别长到 4,246 行和 7,938 行。文件太大不只影响阅读：增量编译变慢，巨大的 `async fn` 生成的状态机也会达到几十 KB。后来做了两次拆分，运行时行为不变。
+
+1. **邮箱消费循环拆进 `src/server_mailbox.rs`。** 原来写在 `run_shard_worker` 里的跨核消息循环，搬到了 `spawn_mailbox_worker`（`src/server.rs` 顶部用 `#[path = "server_mailbox.rs"] mod mailbox;` 引入）。它的流程：
+   - 每个核启动后派生一个 `spawn_mailbox_worker` 协程，不断从 `ShardReceiver` 取消息；
+   - 每批消息开始时打开复制流合并（`begin_stream_batch`），遇到不是纯数据读写的消息（如 flush、全量同步的切点）前，先把攒着的复制数据发出去；
+   - 如果本核有一个超时让出的 Lua 脚本，只放行不影响数据的控制消息（连接移交、Pub/Sub、统计、槽位更新），数据读写消息等脚本结束再处理；
+   - 每条消息处理完，按需写 AOF。
+2. **`src/router.rs` 拆成核心路由加三个子模块。** Rust 允许同一模块下的子模块各自为 `struct Router` 写 `impl Router { ... }`。`src/router.rs` 用 `#[path = "..."]` 引入三个文件，外部调用不用改，私有字段也不用改成 `pub`：
+   - `src/router_tiering.rs`：NVMe 冷数据下沉（`spill_local`）、按需读回、内存统计与淘汰；
+   - `src/router_pubsub_search.rs`：Pub/Sub 和分片 Pub/Sub 的扇出（包括把持久化 Pub/Sub 写成 Kafka Stream）、`FT.*` 跨核检索、keyspace 扫描；
+   - `src/router_persistence.rs`：RDB/AOF、关停前落盘（`save_before_shutdown`）、流式主从同步、从库应用复制流、集群相关封装。
+
+| 拆分前的文件 | 拆分前行数 | 拆分后主文件行数 | 拆出的文件 |
 |---|---:|---:|---|
-| `src/server.rs` | 4,246 | 2,175 | `src/server_mailbox.rs`（2,800 行，含新增 Kafka / 观测等消息分支） |
+| `src/server.rs` | 4,246 | 2,175 | `src/server_mailbox.rs`（约 2,800 行，后来又增加了 Kafka、可观测性等消息） |
 | `src/router.rs` | 7,938 | 4,871 | `src/router_tiering.rs`（858）、`src/router_pubsub_search.rs`（869）、`src/router_persistence.rs`（1,357） |
 
 ### 核心函数定位表

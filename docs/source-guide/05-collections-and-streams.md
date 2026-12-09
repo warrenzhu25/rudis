@@ -18,33 +18,65 @@
 
 ## 一、文件职责与完整流程
 
-第 4 章中 `RudisValue` 被严格锁定在 **16 字节**。为了把 Hash、List、Set、ZSet 的内存密度压到接近 Valkey `listpack` 的水平，同时不牺牲大集合的 $O(1)$ / $O(\log N)$ 性能，Rudis 为所有集合贯彻了三条统一原则：**小集合单块内联打包、大集合无缝晋升为 `PageStore` 紧凑页存储、索引句柄从 4 字节 `u32` 起步按需宽化到 `u64`**。
+第 4 章里 `RudisValue` 被限定为 16 字节，集合类型（Hash、List、Set、ZSet）要放进这 16 字节里，同时内存密度要接近 Valkey 的 listpack，大集合还要保持 O(1) / O(log N) 的性能。所有集合遵循同样三条原则：
 
-### 1. `src/pagestore.rs` 做了什么？
+- **小集合打包成一整块**，一次分配、一次指针跳转就能访问；
+- **大集合换成 `PageStore` 紧凑页**，不再给每个元素单独分配堆内存；
+- **索引句柄先用 4 字节的 `u32`**，不够用时才整体升级为 `u64`。
 
-`src/pagestore.rs` 是大 Hash、大 Set 和大 ZSet 共同依赖的底层内存页引擎，彻底消灭了传统 `HashMap<Bytes, Bytes>` 为每个元素单独分配堆内存的开销：
+### 1. `src/pagestore.rs`：大集合共用的页存储
 
-1. **4 KiB 紧凑页与内联首页**：多个变长元素紧密拼进 4 KiB 页（对齐 `jemalloc` 尺寸类；超过 1 KiB 的大负载独占一页避免切碎普通页）。Page 0 直接内联在 `Pages` 结构体里，小规模大集合少跳一次 `Vec` 指针；全空页压入 `free_pages` 栈复用。
-2. **零额外空间的墓碑位与两段式原地压缩**：每条记录头部只有一个 varint 整数，编码 `(长度 << 1) | dead`，最低位 `bit 0` 就是删除标记——删元素只需把该字节按位或 `1` 并累加本页死字节数 `dead`。当一页死字节达到已用空间一半时，触发两段式压缩：所有者先通过只读迭代器 `moves(page)` 算出所有存活条目的「旧句柄 → 新句柄」映射和哈希，再调用 `compact(page)` 用 `copy_within` 原地前移并缩容，最后把外层哈希表或有序块里的旧句柄批量更新为新句柄。
-3. **窄句柄起步、按需宽化**：通过 `Handle` trait 统一抽象 `u32`（高 20 位页号 + 低 12 位页内偏移，可寻址约 4 GiB）与 `u64` 两种句柄。外层容器全部以 `Inner<u32>` 起步省去一半索引内存，只有页号用满时才走冷路径 `widen()` 一次性无损升级为 `Inner<u64>`。
+大 Hash、大 Set、大 ZSet 都建在 `PageStore` 上。它替代了 `HashMap<Bytes, Bytes>` 那种“每个元素一次堆分配”的做法。
 
-### 2. Hash / List / Set / ZSet 各自做了什么？
+1. **4 KiB 的页，第一页内联。** 多个变长元素紧挨着放进 4 KiB 的页里（4 KiB 正好是 jemalloc 的一个尺寸档位）。超过 1 KiB 的大元素单独占一页，免得把普通页切碎。第 0 页直接内嵌在 `Pages` 结构体里，元素不多的大集合可以少一次指针跳转。完全空了的页放进 `free_pages` 栈，供以后复用。
+2. **删除只改一个位，删多了再压缩。** 每条记录开头是一个 varint，内容是 `(长度 << 1) | dead`，最低位就是删除标记。删除一个元素只要把这个位置 1，并累加本页的“已删除字节数” `dead`。
+   当一页的已删除字节达到已用空间的一半时，分两步压缩：
+   1. 拥有者用只读迭代器 `moves(page)` 算出每个存活条目的“旧句柄 → 新句柄”和哈希；
+   2. 调用 `compact(page)`，用 `copy_within` 把存活数据往前挪并缩小页，再把外层哈希表或有序索引里的旧句柄批量换成新句柄。
+3. **句柄先窄后宽。** `Handle` trait 统一了两种句柄：`u32`（高 20 位页号 + 低 12 位页内偏移，可寻址约 4 GiB）和 `u64`。外层容器一律从 `Inner<u32>` 开始，索引内存省一半；只有页号用完时，才走一次 `widen()`，整体无损升级成 `Inner<u64>`。
 
-四大集合均按「小集合极致紧致 → 超阈值原地晋升大集合」的路线组织：
+### 2. Hash、List、Set、ZSet
 
-1. **Hash（`smallhash.rs`、`packedhash.rs`、`table/hash.rs`）**：小 Hash 用 `SmallHash`，把 `[count: u32][len: u32]` 头部和所有 varint 打包的字段值放进一整块手工精确分配的堆内存，本体仅 1 个 8 字节 `NonNull<u8>` 指针，可直接内嵌在 16 字节 `RudisValue` 里，一次分配、一次解引用。超过字段数或长度阈值后，原地晋升为 `Box<PackedHash>`：由 `hashbrown::HashTable<H>` 仅存 4 字节句柄，`PageStore` 里存 `[varint flen][field][value]`（连 `vlen` 都省掉，因为 `PageStore` 已知总长），更新等长值直接原地覆写。字段级 TTL（`HEXPIRE`）挂在 `RudisTable.hash_field_expires` 旁路表中，未用过 `HEXPIRE` 时零开销跳过；只读副本不主动删过期字段，而是通过 `replica_hidden_fields` 视图在读路径屏蔽，等主库同步 `HDEL`。
-2. **List（`packedlist.rs`）**：采用类似 Redis Quicklist 的双向字节块队列 `VecDeque<Chunk>`（`Chunk` 严控 32 字节免装箱）。长度不超过 63 字节的短元素打包进 4 KiB `Chunk::Packed`，每个元素首尾各存一份长度（尾部为反转 LEB128），支持高效反向遍历与 `RPOP`；块头预留前向空隙，`LPUSH` 直接往左写不再 $O(N)$ 搬移。超过 63 字节的长元素直接以 `Chunk::Big(Bytes)` 零拷贝共享。
-3. **Set（`packedset.rs`、`table.rs`）**：64 个成员以内用 `RudisSet::Small(Vec<SmallSetEntry>)`，每项预存 8 字节哈希和内联 `CompactKey`，线性扫描先比哈希再比字节；超过 64 项晋升为 `Box<PackedSet>`（`HashTable<H>` + `PageStore<H>`）。`PackedSet` 专门维护了一个 `pop_cursor` 桶游标，避免连续 `SPOP` 排空几十万成员时每次都从 0 号桶重扫空桶导致尾延迟飙升。
-4. **ZSet（`packedzset.rs`、`zindex.rs`）**：128 项以内且单成员不超过 64 字节时，用单块有序字节缓冲 `PackedZSet` 存放；超限后晋升为 `Box<ZIndex>`。`ZIndex` **没有使用 Redis 传统的跳表**，而是用 `PageStore` 存唯一一份 `[score: f64][member]`，`HashTable<H>` 做 $O(1)$ 查分，再用双层双端队列 `VecDeque<VecDeque<H>>` 存按 `(score, member)` 排序的 4 字节句柄分段（每段严格封顶 127 个句柄，恰好 512 字节，绝不翻倍扩容）。这样内存直接减半、缓存局部性远胜随机指针跳表，`ZPOPMIN`/`ZPOPMAX` 从首尾段直接弹出零搬移，更新分数时只需摘掉句柄、原地改写页内 8 字节 score 再重新插入有序位置，连哈希表都不用动。
+四种集合都是“小的时候尽量紧凑，超过阈值原地升级为大结构”。
 
-### 3. `src/table/stream.rs` 与 `RudisStream` 做了什么？
+1. **Hash**（`smallhash.rs`、`packedhash.rs`、`table/hash.rs`）
+   - 小 Hash 是 `SmallHash`：一块按需精确分配的堆内存，开头是 `[count: u32][len: u32]`，后面是 varint 编码的字段和值。`SmallHash` 本身只是一个 8 字节的 `NonNull<u8>` 指针，可以直接放进 16 字节的 `RudisValue`。
+   - 字段数或长度超过阈值后，升级为 `Box<PackedHash>`：`hashbrown::HashTable<H>` 里只存 4 字节句柄，字段和值存在 `PageStore` 里，格式是 `[varint flen][field][value]`（值的长度不用存，因为 `PageStore` 记录了整条的长度）。更新为等长的值时直接原地覆写。
+   - 字段级 TTL（`HEXPIRE`）记在旁路表 `RudisTable.hash_field_expires` 里，没用过 `HEXPIRE` 的 Hash 完全不受影响。只读从库不主动删除过期字段，而是在读的时候通过 `replica_hidden_fields` 把它们隐藏，等主库同步过来的 `HDEL`。
+2. **List**（`packedlist.rs`）
+   结构类似 Redis 的 quicklist：一个由字节块组成的双端队列 `VecDeque<Chunk>`，每个 `Chunk` 控制在 32 字节以内，不需要再装箱。
+   - 不超过 63 字节的短元素打包进 4 KiB 的 `Chunk::Packed`。每个元素前后各存一次长度（后面那份是反向的 LEB128），所以既能正向也能反向遍历，`RPOP` 很快。块的开头预留空隙，`LPUSH` 直接往左写，不必把整块往后挪。
+   - 超过 63 字节的长元素直接存成 `Chunk::Big(Bytes)`，零拷贝共享。
+3. **Set**（`packedset.rs`、`table.rs`）
+   - 64 个成员以内用 `RudisSet::Small(Vec<SmallSetEntry>)`：每项存 8 字节哈希和内联的 `CompactKey`，查找时线性扫描，先比哈希再比字节。
+   - 超过 64 个升级为 `Box<PackedSet>`（`HashTable<H>` + `PageStore<H>`）。`PackedSet` 维护一个桶游标 `pop_cursor`：连续 `SPOP` 掏空几十万个成员时，不用每次都从 0 号桶开始扫空桶，避免尾延迟越来越高。
+4. **ZSet**（`packedzset.rs`、`zindex.rs`）
+   - 不超过 128 个成员、且每个成员不超过 64 字节时，用一整块有序字节缓冲 `PackedZSet`。
+   - 超过后升级为 `Box<ZIndex>`。`ZIndex` 不用 Redis 的跳表，由三部分组成：
+     - `PageStore` 里存唯一一份 `[score: f64][member]`；
+     - `HashTable<H>` 按成员查分数，O(1)；
+     - 一个“段的队列” `VecDeque<VecDeque<H>>`，按 `(score, member)` 排好序存放 4 字节句柄。每段最多 127 个句柄，正好 512 字节，满了就分段，不会整体翻倍扩容。
 
-`RudisStream` 承载 Redis Stream 消息日志、消费者组与冷热分层，流程分为四个环节：
+     相比跳表，内存少一半，缓存局部性也好得多。`ZPOPMIN`/`ZPOPMAX` 直接从首尾段弹出，不用搬移数据。更新分数时，从有序段里摘下句柄，原地改写页里的 8 字节分数，再插回新位置；哈希表不用动。
 
-1. **热消息、宏观节点与冷分块**：活跃消息按 `StreamId(ms, seq)` 存在 `BTreeMap` 里；为了支持 Redis 风格的 `XTRIM ~` 近似裁剪和 `XINFO` 节点数统计，另用 `nodes: VecDeque<Vec<StreamId>>` 模拟每块 100 条的宏节点粒度。已经落盘 NVMe/S3 的历史不可变区块记录在 `sealed_chunks` 中，与活跃内存无缝衔接。
-2. **双索引 PEL 与三段式 `XREADGROUP CLAIM`**：每个消费者组 `StreamGroup` 和每个消费者 `StreamConsumer` 各维护一份待确认消息表（PEL）：组级 PEL 用于 `XAUTOCLAIM`/`XPENDING` 全局扫描，消费者私有 PEL 用于快速拉取个人未确认消息和删除消费者。执行带 `CLAIM min-idle` 的 `XREADGROUP >` 时，按三段优先级排序抢占：先捞已被 `XNACK` 退回的消息（`delivery_time_ms == 0`，内部按 `nack_seq` FIFO），再捞超期最久的在途消息，剩余额度才从 `last_delivered_id` 之后读取新消息，并精确或按墓碑距离估算 `entries_read` 与 `lag`。
-3. **Redis 8.0 幂等生产者（IDMP）**：每个 `IdmpProducer` 同时维护哈希表（$O(1)$ 判断重复 IID）与双端队列（按窗口时长 `idmp_duration` 或最大条数 `idmp_maxsize` 做 FIFO 过期淘汰），拦截网络重试导致的重复写入。
-4. **多种策略的 `XTRIM` 裁剪**：支持精确逐条裁剪与按宏节点整块 `pop_front()` 的近似裁剪，并完整实现 Redis 8.2 的三种引用语义：`KeepRef`（保留 PEL 引用）、`DelRef`（级联清理各组 PEL）、`Acked`（仅裁剪所有消费者组都已 ACK 的消息）。
+### 3. `src/table/stream.rs`：Stream
+
+`RudisStream` 实现 Redis Stream 的消息日志、消费者组和冷热分层，分四部分。
+
+1. **热数据、宏节点和冷数据块。**
+   - 活跃消息按 `StreamId(ms, seq)` 存在 `BTreeMap` 里。
+   - Redis 的近似裁剪 `XTRIM ~` 和 `XINFO` 里的节点数，都以“每 100 条一个宏节点”为单位。Rudis 用 `nodes: VecDeque<Vec<StreamId>>` 模拟这个粒度。
+   - 已经写到 NVMe/S3 的历史数据块记录在 `sealed_chunks` 里，读取时和内存里的数据接在一起。
+2. **两份 PEL，以及 `XREADGROUP` 的 `CLAIM`。** 每个消费者组 `StreamGroup` 和每个消费者 `StreamConsumer` 各有一份“已投递、未确认”的消息表（PEL）：
+   - 组级 PEL 供 `XAUTOCLAIM`、`XPENDING` 全组扫描；
+   - 消费者级 PEL 供快速列出某个消费者自己的未确认消息，以及删除消费者时清理。
+
+   执行带 `CLAIM min-idle` 的 `XREADGROUP >` 时，按优先级依次取消息：先取被 `XNACK` 退回的（`delivery_time_ms == 0`，按 `nack_seq` 先进先出）；再取已投递但空闲最久的；还有名额，才从 `last_delivered_id` 之后读新消息。同时算出 `entries_read` 和 `lag`（能精确就精确，否则按墓碑距离估算）。
+3. **Redis 8.0 的幂等生产（IDMP）。** 每个 `IdmpProducer` 同时维护一个哈希表（O(1) 判断某个 IID 是否已经写过）和一个双端队列（按时间窗口 `idmp_duration` 或条数上限 `idmp_maxsize` 先进先出地过期）。网络重试造成的重复写入会被拦下。
+4. **`XTRIM` 的几种裁剪方式。** 支持逐条精确裁剪，也支持按宏节点整块 `pop_front()` 的近似裁剪；并实现了 Redis 8.2 的三种引用策略：
+   - `KeepRef`：保留 PEL 里对被裁消息的引用；
+   - `DelRef`：同时从各消费者组的 PEL 里删除；
+   - `Acked`：只裁剪所有消费者组都已确认（ACK）的消息。
 
 ### 核心函数定位表
 
