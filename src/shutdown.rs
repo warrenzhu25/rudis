@@ -324,6 +324,9 @@ mod tests {
 
     #[test]
     fn test_a_released_batch_no_longer_counts() {
+        // A concurrent quiesce test sets QUIESCING, which makes enter_batch
+        // refuse; hold the lock so this test sees batches admitted.
+        let _guard = TEST_LOCK.lock();
         let busy = || INFLIGHT[254 % INFLIGHT_SLOTS].load(Ordering::SeqCst);
         let before = busy();
         let mut guard = enter_batch(254);
