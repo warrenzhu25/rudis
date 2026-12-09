@@ -17,29 +17,57 @@
 
 ## 一、文件职责与完整流程
 
-本章覆盖 Rudis 引擎里计算最密集、语义最复杂的三大高级子系统：全文与混合检索、HNSW 向量引擎以及 Lua 5.4 脚本沙箱。三者在查询、写入与跨核协调上都围绕 Thread-per-Core 做了大量内存瘦身与热路径优化。
+本章讲三个计算最密集、语义最复杂的子系统：全文检索与混合检索、HNSW 向量检索、Lua 5.4 脚本沙箱。三者都围绕“每核一线程”做了内存压缩和热路径优化。
 
-### 1. `src/search.rs` 做了什么？
+### 1. `src/search.rs`：全文检索与混合检索
 
-`src/search.rs` 负责 `FT.CREATE`、`FT.SEARCH`、`FT.AGGREGATE` 等全文与混合检索能力，核心流程分为写入同步与查询执行两段：
+负责 `FT.CREATE`、`FT.SEARCH`、`FT.AGGREGATE` 等命令，分写入同步和查询执行两部分。
 
-1. **写入旁路同步与元数据瘦身**：客户端执行 `HSET`、`JSON.SET` 或 `DEL` 落库后，会同步调用 `index_document_hook` / `index_json_document_hook` / `delete_document_hook`，把命中前缀的文档更新进对应的 `InvertedIndex`。每个文档对应一条 `DocMeta`：多数纯文本文档没有数值、标签或多段向量字段，因此这些冷字段统一用 `Option<Box<...>>` 包装成 8 字节空指针以大幅压缩内存占用；同时反向记录该文档包含的所有词项列表 `terms`，删除文档时只需定向清理对应倒排链，不必扫描整张倒排表。此外，索引还维护了一张按稠密文档 ID 下标直访的 `doc_lens` 数组，让 BM25 打分循环避开高频哈希表查找；数值字段则通过包装 `f64::total_cmp` 的 `OrderedF64` 存入 `BTreeMap` 组成 `RangeTree`，支持 $O(\log N + K)$ 区间扫描。
-2. **查询解析、最小链交集与混合预过滤 KNN**：收到 `FT.SEARCH` 后，`parse_query` 将查询语句解析为深度上限 64 的 `QueryAst`。对于纯词项 `AND` 查询，`evaluate_ast` 会把各词项的倒排链按长度升序排列，从最短链出发做交集并提前把 `idf` 和 `1 / avgdl` 提到循环外，零中间冗余计算。遇到「过滤条件 + 向量 KNN」混合查询时，采用两级自适应策略：当过滤结果占比 ≤ 10%（`ADHOC_BF`）或不足 `k` 条时，直接对过滤集跑精确暴力搜索并用 `select_nth_unstable_by` $O(N)$ 选出 Top-K；占比更高时，把允许的节点编号压进紧凑的 `Vec<u64>` 位图交给 HNSW 做图内过滤，如果图连通性不足导致召回不够 `k` 条，再自动兜底回退暴力搜索保证召回完整。最终支持 RRF 或线性加权融合排序与聚合流水线。
+1. **写入时同步更新索引，文档元数据尽量瘦。**
+   - `HSET`、`JSON.SET`、`DEL` 写库之后，分别调用 `index_document_hook`、`index_json_document_hook`、`delete_document_hook`，把前缀匹配的文档更新到对应的倒排索引 `InvertedIndex`。
+   - 每个文档对应一条 `DocMeta`。大多数纯文本文档没有数值、标签或多段向量字段，所以这些字段都用 `Option<Box<...>>` 包装，没有时只占一个 8 字节的空指针。
+   - `DocMeta` 还记着这个文档包含的所有词 `terms`。删除文档时只需清理这些词的倒排链，不用扫描整个倒排表。
+   - 索引另有一个按文档 ID 直接下标访问的 `doc_lens` 数组，BM25 打分循环因此不用查哈希表。数值字段用包装了 `f64::total_cmp` 的 `OrderedF64` 做键，存进 `BTreeMap`（称为 `RangeTree`），区间查询是 O(log N + K)。
+2. **查询：解析、从最短的倒排链开始求交集、带过滤的 KNN。**
+   - `parse_query` 把查询解析成 `QueryAst`，深度最多 64 层。
+   - 纯粹由词组成的 `AND` 查询，`evaluate_ast` 把各个词的倒排链按长度从短到长排序，从最短的那条开始求交集；`idf` 和 `1 / avgdl` 提前算好放在循环外。
+   - “过滤条件 + 向量 KNN”的混合查询分两种情况：
+     - 过滤后剩下的文档不超过 10%（`ADHOC_BF`），或者不足 `k` 条：直接对这些文档做精确的暴力计算，用 `select_nth_unstable_by` 以 O(N) 选出前 k 个；
+     - 剩下的比例更高：把允许的节点编号做成紧凑的 `Vec<u64>` 位图，交给 HNSW 在图搜索过程中过滤。如果因为图的连通性不够，找到的结果不足 `k` 条，自动退回暴力搜索，保证结果完整。
+   - 最终支持 RRF 或线性加权的融合排序，以及聚合流水线。
 
-### 2. `src/vector.rs` 做了什么？
+### 2. `src/vector.rs`：向量检索
 
-`src/vector.rs` 同时支撑 `FT.SEARCH` 的向量字段索引、Redis 8 风格 `VSET` 向量集合以及 `SemanticCache` 语义缓存：
+同时支撑三种用途：`FT.SEARCH` 的向量字段、Redis 8 风格的 `VSET` 向量集合、`SemanticCache` 语义缓存。
 
-1. **三级运行时 SIMD 分派与代数预计算**：距离计算函数（点积、L2、Cosine）在运行时通过 `is_x86_feature_detected!` 依次探测 `AVX-512F`、`AVX2 + FMA`，并平滑降级到可由编译器自动向量化的纯安全分块实现。为了加速 Cosine 距离与 SQ8 标量量化，每个 `HnswNode` 都会预存 `inv_norm`（`1 / ||x||`）和量化累加和 `sum_q` / `sum_q_sq`，把每次邻居计算从三次累加压缩为单次点积，吞吐提升近 3 倍。内存 FP32、SQ8、1-bit BIN 和磁盘溢出 `.vtier` 四种存储形态通过 `Cow<'a, [f32]>` 统一抽象，内存 FP32 零拷贝直接借用。
-2. **HNSW 双堆波束搜索与零分配防重**：`HnswIndex` 在上层贪心速降到 Layer 1 后，在 Layer 0 用一对反向比较的 `BinaryHeap`（最小堆 `candidates` 扩展最近候选，最大堆 `w` 维护当前 Top-`ef` 最远边界）做波束搜索。为了避免每次查询新建 `HashSet` 产生大量堆分配，Rudis 用 `thread_local!` 维护代际数组 `VisitedTable`，每次查询只需把 `epoch` 加 1 即可 $O(1)$ 重置；遍历邻居列表时，还会提前用 `_mm_prefetch` 把下一个邻居的向量缓存行预取进 L1，把随机 DRAM 延迟隐藏在当前节点的 SIMD 计算里。图内过滤时，被位图拒绝的节点仍会进入 `candidates` 保持图连通，但不会进入结果堆 `w`。
+1. **运行时选择 SIMD 实现，提前算好常用量。**
+   - 距离函数（点积、L2、余弦）在运行时用 `is_x86_feature_detected!` 依次检测 AVX-512F、AVX2 + FMA；都没有时，退回由编译器自动向量化的普通 safe 实现。
+   - 每个 `HnswNode` 预先存好 `inv_norm`（`1 / ||x||`）以及 SQ8 量化值的和 `sum_q`、平方和 `sum_q_sq`。余弦距离和 SQ8 距离因此只需要算一次点积，不用累加三遍，吞吐接近提高 3 倍。
+   - 向量有四种存储形式：内存中的 FP32、SQ8、1 位的 BIN，以及溢出到磁盘的 `.vtier`。它们通过 `Cow<'a, [f32]>` 统一访问，内存中的 FP32 直接借用，不复制。
+2. **HNSW 搜索：两个堆，防重复访问不分配内存。**
+   - `HnswIndex` 先在上层贪心地往下走到第 1 层，然后在第 0 层做波束搜索：用一对方向相反的 `BinaryHeap`，最小堆 `candidates` 取出最近的候选继续扩展，最大堆 `w` 保存目前最好的 `ef` 个结果、并给出当前的最远距离边界。
+   - 判断节点是否访问过，不为每次查询新建一个 `HashSet`，而是用 `thread_local!` 里的 `VisitedTable`：数组里存“代数”，每次查询把 `epoch` 加 1，相当于 O(1) 清空。
+   - 遍历邻居时，用 `_mm_prefetch` 提前把下一个邻居的向量读进 L1 缓存，把随机访问内存的延迟藏在当前节点的 SIMD 计算后面。
+   - 带过滤的搜索中，被位图排除的节点仍然进入 `candidates`（保持图的连通性），但不会进入结果堆 `w`。
 
-### 3. `src/scripting.rs` 做了什么？
+### 3. `src/scripting.rs`：Lua 脚本
 
-`src/scripting.rs` 实现了 `EVAL`/`EVALSHA` 与 Redis 7 `FCALL`/`FUNCTION` 引擎，兼顾执行速度、安全隔离和慢脚本治理：
+实现 `EVAL`/`EVALSHA`，以及 Redis 7 的 `FCALL`/`FUNCTION`，兼顾执行速度、安全隔离和对慢脚本的处理。
 
-1. **跨核 VLL 原子锁与每核复用虚拟机**：执行前若脚本涉及多个跨核键，`lock_cross_shard_if_needed` 会按 Shard ID 升序获取跨核锁（`CrossShardScriptGuard`）保证分布式原子性且避免死锁。单核内每次从头创建沙箱并编译 Lua 脚本耗时约 50 微秒（比 `SET` 慢百倍），因此每个核通过 `thread_local! static SCRIPT_VM` 长期复用一个 `ScriptVm`，并把编译后的 chunk 存进 Lua 注册表（`mlua::RegistryKey`，上限 10,000 条），借出与归还由 RAII 守卫 `VmLease` 托管；执行 `SCRIPT FLUSH` 时只需原子递增全局 `SCRIPT_GENERATION`，各核下次借用时自动重建干净 VM。
-2. **四层纵深沙箱防御**：第一层在 C 级初始化时根本不加载 `io`、`package`、`debug` 标准库并设 256 MiB 堆内存上限；第二层包装 `load`/`loadstring` 强制文本模式阻断预编译字节码逃逸，裁剪 `os` 仅留 `os.clock`；第三层给所有标准库及 `redis`/`cjson`/`cmsgpack` 套上只读代理元表，并拦截 `rawset`/`getmetatable`/`setmetatable` 防止跨脚本污染；第四层清空 `_G` 并挂载元表，禁止隐式读写全局变量。
-3. **慢脚本协作式让出与 `SCRIPT KILL` 防吞错**：脚本运行在独立 `mlua::Thread` 协程中，全局指令 hook 每 10,000 条指令触发一次。未超 `busy-reply-threshold` 前一口气同步跑完；超时后标记 `busy`，每跑 10 毫秒且确认当前处于主协程（不误挂起脚本内部自建的 `coroutine.create`）时返回 `VmState::Yield`。外层 `drive_script` 随即置位 `SCRIPT_SUSPENDED` 保护本核数据原子性，保存 11 个线程局部连接状态后休眠 1 毫秒把事件循环还给 `monoio`，让其他连接能收到 `-BUSY` 或投递 `SCRIPT KILL`。一旦收到 `SCRIPT KILL`（仅允许尚未执行过写命令的脚本），hook 会立即升级为每行/每条指令抛错，彻底堵死脚本用 `while true do pcall(...) end` 吞错逃避查杀的漏洞。
+1. **跨核脚本加锁；每个核复用一个虚拟机。**
+   - 脚本涉及多个核上的 key 时，`lock_cross_shard_if_needed` 按 Shard 编号从小到大获取跨核锁（`CrossShardScriptGuard`），保证原子性，也避免死锁。
+   - 每次都新建沙箱、编译脚本，大约要 50 微秒，比一次 `SET` 慢上百倍。所以每个核用 `thread_local! static SCRIPT_VM` 长期保留一个 `ScriptVm`，编译好的代码块存在 Lua 注册表里（`mlua::RegistryKey`，最多 10,000 条）。借用和归还由 RAII 守卫 `VmLease` 管理。
+   - 执行 `SCRIPT FLUSH` 时，只把全局的 `SCRIPT_GENERATION` 加一；各核下次借用时发现代数变了，自动重建一个干净的虚拟机。
+2. **四层沙箱。**
+   1. 初始化时根本不加载 `io`、`package`、`debug` 这三个标准库，并把堆内存上限设为 256 MiB；
+   2. 包装 `load`/`loadstring`，只允许加载文本，禁止加载预编译的字节码；`os` 库只保留 `os.clock`；
+   3. 所有标准库以及 `redis`、`cjson`、`cmsgpack` 都套上只读代理，并拦截 `rawset`、`getmetatable`、`setmetatable`，防止一个脚本改动影响到其他脚本；
+   4. 清空 `_G` 并挂上元表，禁止隐式地读写全局变量。
+3. **慢脚本主动让出 CPU；`SCRIPT KILL` 不会被 `pcall` 吞掉。**
+   - 脚本在独立的 `mlua::Thread` 协程里运行，全局指令钩子每执行 10,000 条指令触发一次。
+   - 运行时间没超过 `busy-reply-threshold` 时，脚本一口气跑完。超过之后标记为 `busy`：之后每运行 10 毫秒，并且确认当前在脚本的主协程里（而不是脚本自己用 `coroutine.create` 创建的协程），就返回 `VmState::Yield` 让出。
+   - 外层的 `drive_script` 随即设置 `SCRIPT_SUSPENDED`（保护本核数据，见第 1 章的邮箱循环），保存 11 个线程局部的连接状态，休眠 1 毫秒，把事件循环让给其他连接。其他连接此时可以收到 `-BUSY`，也可以发送 `SCRIPT KILL`。
+   - 收到 `SCRIPT KILL`（只允许终止还没执行过写命令的脚本）后，钩子改为每一行、每一条指令都抛出错误。这样脚本即使写了 `while true do pcall(...) end` 来吞掉错误，也逃不掉。
 
 ### 核心函数定位表
 
@@ -173,7 +201,7 @@
 unsafe fn dot_f32_u8_avx2(query: &[f32], u8_data: &[u8]) -> f32 {
     use core::arch::x86_64::*;
     unsafe {
-        // 取两切片较短长度作为统一边界，确保下面所有非对齐加载和 get_unchecked 绝不越界。
+        // 取两切片较短长度作为统一边界，确保下面所有非对齐加载和 get_unchecked 都不会越界。
         let len = query.len().min(u8_data.len());
         let mut i = 0;
         // 拆成 acc0 / acc1 两条独立的 8-lane 累加链：
@@ -181,7 +209,7 @@ unsafe fn dot_f32_u8_avx2(query: &[f32], u8_data: &[u8]) -> f32 {
         let mut acc0 = _mm256_setzero_ps();
         let mut acc1 = _mm256_setzero_ps();
 
-        // 每次迭代推进 16 维：全程在向量寄存器内完成 u8 -> i32 -> f32 拓宽，零堆分配反量化。
+        // 每次迭代推进 16 维：全程在向量寄存器内完成 u8 -> i32 -> f32 拓宽，反量化不需要堆分配。
         while i + 16 <= len {
             let raw8_0 = _mm_loadl_epi64(u8_data.as_ptr().add(i) as *const __m128i);
             let i32_0 = _mm256_cvtepu8_epi32(raw8_0);
@@ -341,7 +369,7 @@ fn install_script_hook(
             use std::sync::atomic::Ordering;
             if run.was_stopped() {
                 // 收到 SCRIPT KILL 后立刻把 hook 升级为「每行 + 每条指令」抛错：
-                // 彻底堵死脚本用 `while true do pcall(...) end` 吞掉异常继续空转的逃逸手段。
+                // 防止脚本用 `while true do pcall(...) end` 吞掉异常继续空转的逃逸手段。
                 let err_run = run.clone();
                 let _ = lua.set_global_hook(
                     mlua::HookTriggers::new()

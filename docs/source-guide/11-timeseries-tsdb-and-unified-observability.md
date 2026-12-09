@@ -21,57 +21,81 @@
 
 ## 一、文件职责与完整流程
 
-在传统监控栈中，Metrics（Prometheus/VictoriaMetrics）、Logs（Loki/Elasticsearch）和 Traces（Tempo/Jaeger）往往拆成三套独立集群，故障排查时只能靠人工跨系统拼凑时间窗与 `trace_id`。Rudis 在同一进程内用纯原生 Rust 实现了共享标签与时间底座的 **TSDB v2** 与 **Unified Observability**，无需引入任何外部 OLAP 或独立存储运行时。
+传统的监控体系里，Metrics（Prometheus/VictoriaMetrics）、Logs（Loki/Elasticsearch）、Traces（Tempo/Jaeger）通常是三套独立的系统。排查故障时，只能人工在几个系统之间对齐时间窗口和 `trace_id`。
 
-### 1. `src/timeseries/`（TSDB v2）做了什么？
+Rudis 在同一个进程里，用 Rust 实现了时序数据库 **TSDB v2** 和**统一可观测性**引擎，两者共用标签和时间的基础设施，不依赖外部的 OLAP 或存储系统。
 
-TSDB v2 同时服务于 Redis `TS.*` 命令、Rudis 自身秒级健康监控以及开源 Prometheus/InfluxDB 生态，完整执行链路分为六个环节：
+### 1. `src/timeseries/`：TSDB v2
 
-1. **32 分片锁条带并行写入（`TsEngine`）**：全局单例 `ENGINE`（通过 `OnceLock<TsEngine>` 懒初始化）内部固定划分为 `TS_SHARDS = 32` 个 `RwLock<TsShard>` 分片。写入一条样本 `(key, ts_ms, value)` 时，先用 `hash_key(key) & 31` 定位目标分片并只获取该分片的写锁，避免全局单锁瓶颈。
-2. **有序活跃缓冲与 Gorilla 位压缩封块（`Series::push` + `gorilla.rs`）**：每条时间线维护一个活跃切片 `active: Vec<Sample>` 和一个不可变压缩块队列 `sealed_chunks: VecDeque<SealedTsChunk>`。顺序写入直接 `push`，乱序写入通过 `binary_search_by_key` 保持时间戳严格递增（同时间戳则覆盖）。当 `active` 攒满 `CHUNK_SAMPLES = 256` 个点时，立刻调用 `gorilla::encode_chunk` 封成紧凑字节块并清空 `active`：
-   - **时间戳 Delta-of-Delta 编码**：第 0 个点写完整 64 位时间戳，第 1 个点写 64 位差值，后续每个点计算二阶差分 `dod = delta - prev_delta`；固定采样间隔下 `dod == 0`，仅需写 **1 bit**（`0`），小抖动按 `[-63, 64]`/`[-255, 256]`/`[-2047, 2048]` 分别编码为 9/12/16 bit。
-   - **浮点值 IEEE-754 XOR 编码**：将 `f64` 按原位转成 `u64` 与前值异或；值不变时 `xor == 0` 仅写 **1 bit**；值缓变时复用上一个样本的前导零/尾随零窗口，只写中间有效位，将原本 16 B/sample 的原始样本压缩至 **1.3–2.2 B/sample**（8×–12× 压缩率）。
-3. **流式降采样聚合（`CompactionRule`）**：每条源时间线可挂载多条 `TS.CREATERULE` 规则（支持 `Avg`/`Sum`/`Min`/`Max`/`First`/`Last`/`Count`）。每次 `Series::push` 时顺手推进当前时间桶累加器；一旦新样本跨入下一个 `bucket_ms` 桶，立刻闭合旧桶并把聚合结果递归写入目标降采样时间线，全程流式 O(1) 内存、无需事后全量扫表。
-4. **倒排标签索引（`InvertedLabelIndex`）**：新时间线首次创建时，将其所有标签 `(k, v)` 登记到倒排表 `by_pair: HashMap<(String, String), BTreeSet<String>>` 和键表 `by_key: HashMap<String, BTreeSet<String>>`。查询 `TS.MRANGE` / PromQL 时，先对所有正向过滤条件（`Eq`、`Exists`、`RegexMatch`）做 `BTreeSet` 倒排交集，把候选集合迅速收窄到 O(matched)，再剔除负向条件（`Neq`、`NotExists`、`RegexNotMatch`）。
-5. **二进制 `TSCH` WAL 持久化与 S3 冷块回源**：每次封出新 Gorilla 块且开启持久化时，加轻量写入锁把带 `b"TSCH"` 魔数的完整块帧追加到 `rudis_ts_wal_{port}.log`；服务重启时 `recover_ts_wal` 顺序回放恢复内存块与倒排索引。历史块归档至 S3 后可释放本地 `chunk.bytes`，查询范围命中的冷块会在 `collect_range_with_port` 内透明调用 `s3::get_chunk_from_s3` 拉回并实时解压，调用方零感知。
-6. **开源协议 HTTP 适配与完整递归下降 PromQL AST（`src/timeseries/http.rs`）**：内建纯 Rust Snappy 解压与 Protobuf 线协议解析器，原生承接 Prometheus Remote Write（`POST /api/v1/write`）、InfluxDB Line Protocol（`POST /api/v2/write`、`/write`）以及 PromQL 瞬时/区间查询（`GET /api/v1/query`、`/api/v1/query_range`、`/api/v1/labels`、`/api/v1/series`）。PromQL 引擎采用手写递归下降解析器将表达式编译为强类型 `PromExpr` AST，支持嵌套任意层级的：
-   - 向量/区间选择器与时间偏移（`offset 5m`）；
-   - 子查询（`rate(http_requests_total[5m])[30m:1m]`）；
-   - 全套区间函数与聚合算子，配合 `by (...)` / `without (...)` 分组修饰符以及 `topk(k, ...)` / `bottomk(k, ...)`；
-   - 带 `+Inf` 边界校验、单调累计修正与桶内线性插值的 `histogram_quantile(phi, expr)`；
-   - 遵循运算符优先级的二元算术运算（`+`/`-`/`*`/`/`，支持标量-标量、向量-标量及按标签匹配对齐的向量-向量运算）。
-   这套纯 Rust AST 求值器在 CNCF PromQL 基准测试的 **23 个查询类别中达成 23/23（100%）覆盖**。
+TSDB v2 同时服务三类用户：Redis 的 `TS.*` 命令、Rudis 自己的秒级健康监控，以及 Prometheus/InfluxDB 生态。分六部分。
 
-### 2. `src/observability/`（三合一统一可观测性）做了什么？
+1. **32 个分片并行写入（`TsEngine`）。** 全局单例 `ENGINE`（`OnceLock<TsEngine>`，首次使用时初始化）固定分成 `TS_SHARDS = 32` 个 `RwLock<TsShard>`。写入一个样本 `(key, ts_ms, value)` 时，用 `hash_key(key) & 31` 找到分片，只拿这一个分片的写锁，避免全局一把锁成为瓶颈。
+2. **活跃缓冲攒满 256 个点，用 Gorilla 编码压缩成块（`Series::push` + `gorilla.rs`）。** 每条时间线有一个活跃数组 `active: Vec<Sample>` 和一个已封存压缩块的队列 `sealed_chunks: VecDeque<SealedTsChunk>`。按时间顺序写入时直接 `push`；乱序写入用 `binary_search_by_key` 插到正确位置，保证时间戳严格递增（时间戳相同则覆盖）。`active` 攒满 `CHUNK_SAMPLES = 256` 个点后，调用 `gorilla::encode_chunk` 压缩成一个字节块，并清空 `active`。Gorilla 编码分两部分：
+   - **时间戳用“差值的差值”**（delta-of-delta）：第 0 个点存完整的 64 位时间戳，第 1 个点存 64 位差值；之后每个点只存二阶差 `dod = delta - prev_delta`。采样间隔固定时 `dod == 0`，只需 **1 位**；有小抖动时，按范围 `[-63, 64]` / `[-255, 256]` / `[-2047, 2048]` 分别用 9 / 12 / 16 位。
+   - **数值用异或**（IEEE-754 XOR）：把 `f64` 的位模式当成 `u64`，和前一个值异或。值没变时结果为 0，只需 **1 位**；值缓慢变化时，沿用上一个样本的前导零和尾随零个数，只存中间的有效位。
+   - 原本每个样本 16 字节，压缩后约 **1.3–2.2 字节**，压缩比 8–12 倍。
+3. **边写边降采样（`CompactionRule`）。** 每条源时间线可以挂多条 `TS.CREATERULE` 规则（`Avg`/`Sum`/`Min`/`Max`/`First`/`Last`/`Count`）。每次 `Series::push` 时顺便更新当前时间桶的累加值；新样本一旦进入下一个 `bucket_ms` 时间桶，就结束旧桶，把聚合结果写入目标时间线（目标也可以再有自己的规则）。整个过程是流式的，内存 O(1)，不需要事后再扫一遍数据。
+4. **标签倒排索引（`InvertedLabelIndex`）。** 新时间线第一次创建时，把它的每个标签 `(k, v)` 登记到两张表：`by_pair: HashMap<(String, String), BTreeSet<String>>` 和 `by_key: HashMap<String, BTreeSet<String>>`。执行 `TS.MRANGE` 或 PromQL 查询时，先对所有“正向”条件（`Eq`、`Exists`、`RegexMatch`）取 `BTreeSet` 的交集，把候选范围缩小到与匹配数量相当；再去掉满足“负向”条件（`Neq`、`NotExists`、`RegexNotMatch`）的时间线。
+5. **块级二进制 WAL，以及从 S3 读回冷数据。** 开启持久化时，每封出一个新的 Gorilla 块，就加一把轻量的写锁，把带魔数 `b"TSCH"` 的整块追加到 `rudis_ts_wal_{port}.log`；重启时由 `recover_ts_wal` 顺序回放，恢复内存中的块和倒排索引。历史块归档到 S3 后，可以释放本地的 `chunk.bytes`。查询范围用到这些冷块时，`collect_range_with_port` 自动调用 `s3::get_chunk_from_s3` 拉回来解压，调用方不需要关心数据在哪里。
+6. **兼容开源协议的 HTTP 接口，以及完整的 PromQL 解析器（`src/timeseries/http.rs`）。** 内置 Rust 实现的 Snappy 解压和 Protobuf 解析，直接支持：
+   - Prometheus Remote Write（`POST /api/v1/write`）；
+   - InfluxDB Line Protocol（`POST /api/v2/write`、`/write`）；
+   - PromQL 查询（`GET /api/v1/query`、`/api/v1/query_range`、`/api/v1/labels`、`/api/v1/series`）。
 
-可观测性引擎把 Traces、Logs 与上面的 Metrics TSDB 无缝融为一体，核心流程分为五个环节：
+   PromQL 用手写的递归下降解析器编译成强类型的 `PromExpr` 语法树，支持任意嵌套：
+   - 向量选择器、区间选择器和时间偏移（`offset 5m`）；
+   - 子查询（如 `rate(http_requests_total[5m])[30m:1m]`）；
+   - 全部区间函数和聚合运算，以及 `by (...)` / `without (...)` 分组、`topk(k, ...)` / `bottomk(k, ...)`；
+   - `histogram_quantile(phi, expr)`：检查 `+Inf` 边界，修正非单调的累计值，在桶内做线性插值；
+   - 按优先级计算的二元算术（`+`/`-`/`*`/`/`），支持标量与标量、向量与标量，以及按标签匹配的向量与向量。
 
-1. **`hash(trace_id) % 32` 同分片共置（`ObsEngine`）**：全局 `OBS_ENGINE` 同样划分为 `OBS_SHARDS = 32` 个 `RwLock<ObsShard>` 分片。所有 Span 和携带 `trace_id` 的 Log 都按 `hash_key(trace_id) & 31` 落入**同一个 `ObsShard`** 的 `traces` 与 `trace_logs` 两张哈希表。这种共置设计带来双重收益：
-   - 写入侧：随机 UUID `trace_id` 天然把流量均匀打散到 32 个分片，彻底消除热门服务写入热点；
-   - 查询侧：按 `trace_id` 拉取完整调用树 + 全部关联日志只需**单分片、零跨核、一次读锁**。不带 `trace_id` 的独立日志则按 `hash(service) % 32` 散列存入 `recent_logs` 有界环形缓冲。
-2. **64 KiB `BufWriter` 持久二进制 WAL**：开启观测持久化后，`OBS_WALS` 为每个端口维护一个长期打开的文件句柄，外包 64 KiB 的 `BufWriter<File>`，避免每条 Span/Log 都触发一次 `open` + `write` 系统调用。Span 按 `b"OBSS"` 魔数、Log 按 `b"OBSL"` 魔数写入 `rudis_obs_wal_{port}.log`，在保留完整落盘耐久性的同时把吞吐推升至百万级事件/秒；重启时 `recover_obs_wal` 顺序重放并安全忽略崩溃截断的半截尾帧。
-3. **零外部依赖的 OTLP/HTTP + 纯 Rust OTLP gRPC（HTTP/2 h2c）双通道接入**：
-   - **OTLP/HTTP（`src/telemetry.rs` + `src/observability/http.rs`）**：OpenTelemetry Collector 推送 HTTP 批次时按三层流水线处理——传输层解析 `Transfer-Encoding: chunked`（附 16 MiB 防打爆上限，超限回 `413`）；压缩层对 `Content-Encoding: gzip` 用 `flate2::read::GzDecoder` 解压；协议层用零拷贝游标 `OtlpPb` 直接解码 OTLP Metrics/Traces/Logs Protobuf 与 JSON。
-   - **纯 Rust OTLP gRPC（`src/observability/grpc.rs`）**：为了在 `monoio` 运行时中支持标准 4317 端口的 OTLP gRPC 而不引入 `tonic`/`h2`/`prost` 依赖树，`src/observability/grpc.rs` 用约 600 行纯 Rust 实现了完整的 HTTP/2 明文（h2c）服务端：校验 24 字节连接序言后发送 `SETTINGS` + 16 MiB `WINDOW_UPDATE`，循环处理 `SETTINGS`/`PING`/`GOAWAY`/`HEADERS`/`DATA` 帧并实时回送流级与连接级流控窗口；内置 HPACK 静态表、动态表与基于 `OnceLock` 懒构建的 RFC 7541 Huffman Trie 解码器；收到 `END_STREAM` 后按 gRPC 5 字节长度前缀帧（`[compressed_flag: 1B][len: 4B BE]`）拆包、按需 gzip 解压，再直接复用 `ingest_otlp_{traces,logs,metrics}_pb` 入库并返回标准 `grpc-status` Trailer。
-4. **Loki Snappy Protobuf 推送、LogQL 流水线与词元倒排索引（`http.rs` + `mod.rs`）**：
-   - **Loki Protobuf 写入**：Promtail / Grafana Alloy 默认推送 Snappy 压缩的 `logproto.PushRequest` Protobuf，`ingest_loki_push_pb` 先尝试 `snappy_decode_block` 解压（兼容未压缩原始 Protobuf），再复用 `OtlpPb` 解出 `{labels}`、纳秒 `Timestamp` 与日志正文。
-   - **LogQL 流水线与词元倒排索引**：查询端支持 `count_over_time(...)` / `rate(...)` 指标包装，以及 `{selector} |= "err" != "debug" | json | logfmt | field="val"` 链式流水线。为了加速全文包含检索，每个 `ObsShard` 写入日志时同步分词并写入 `token_index: HashMap<String, VecDeque<u64>>`（按递增 `seq` 记录倒排链，单链限长 4096，TTL 淘汰时同步裁剪）；当查询包含单个干净词元（长度 ≥ 3 的字母/数字/`_`/`-`）时，直接查倒排链并用 `seq - first_seq` O(1) 索引定位 `recent_logs`，彻底避免全量扫描。
-5. **TraceQL 检索与自动 RED / 服务依赖图指标派生（`http.rs` + `mod.rs`）**：
-   - **Tempo TraceQL**：`parse_traceql` 解析 `{ resource.service.name = "checkout" && duration > 500ms && status = error && span.http.method != "GET" }` 风格的布尔合取条件，支持 `>=`/`>`/`<=`/`<`/`=`/`!=` 与纳秒时长单位换算。
-   - **零配置 RED 与 Service Graph 指标**：每条 Span 写入分片后，`record_span_red_metrics` 自动向同进程 TSDB v2 写入三类标准 Prometheus 指标：调用计数 `traces_spanmetrics_calls_total{service, operation, status_code}`、9 档延迟直方图桶 + `+Inf` 桶 `traces_spanmetrics_duration_milliseconds_bucket{service, operation, le}`，以及在同分片查到父 Span 服务名时自动生成的跨服务调用边指标 `traces_service_graph_request_total{client, server}`——让 Grafana 直接用 PromQL `histogram_quantile` 画 P99 延迟与服务拓扑图，无需额外部署 SpanMetrics Connector。
-6. **TTL 保留期 GC 与 `OBSB` S3 冷 Trace 归档回源**：每个分片按 `RUDIS_OBS_MAX_TRACES_PER_SHARD`（默认 8,192）和 `RUDIS_OBS_RETENTION_SECS`（默认 24 小时）淘汰过期 Trace。淘汰时 `evict_trace_and_archive` 会把该 `trace_id` 对应的全部 Span 与共置 Log 一起打包成 `b"OBSB"` 二进制包，非阻塞投递到 `s3::enqueue_obs_upload` 归档至 `obs/traces/{trace_id}.bin`，并在内存 `cold_trace_index` 记下 S3 对象键。后续查询未命中热内存时，`get_trace_and_logs_for_port` 自动查冷索引并从 S3 透明拉回解压。
-7. **一键三合一关联查询（`/api/v1/correlate`）**：收到 `GET /api/v1/correlate?trace_id=...&window_pad_ms=...` 时，`correlate_by_trace_id_for_port` 先单分片零跳取出该 Trace 的全部 Span 和关联 Log（热内存或 S3 冷回源），汇总出涉及的去重服务列表 `services` 与时间包络 `[start_ms, end_ms]`，再向左右各扩宽 `window_pad_ms`（默认 30 秒），调用 TSDB 倒排索引一次性拉出这些服务在该时间窗内的全部指标序列，在单次 HTTP 响应中返回完整的「调用链 + 日志 + 指标」现场。
+   这套求值器覆盖了 CNCF PromQL 基准测试的全部 **23 类查询（23/23）**。
 
-### 关键规格与实测指标速览
+### 2. `src/observability/`：Traces、Logs 与 Metrics 一体化
+
+把 Traces、Logs 和上面的 Metrics 时序库放在一起，分七部分。
+
+1. **同一个 `trace_id` 的数据放在同一个分片（`ObsEngine`）。** 全局的 `OBS_ENGINE` 也分成 `OBS_SHARDS = 32` 个 `RwLock<ObsShard>`。所有 Span，以及带 `trace_id` 的日志，都按 `hash_key(trace_id) & 31` 放进**同一个 `ObsShard`** 的 `traces` 和 `trace_logs` 两张表。好处有两个：
+   - 写入：`trace_id` 通常是随机 UUID，天然把流量均匀分到 32 个分片，不会因为某个服务特别热而集中到一个分片；
+   - 查询：按 `trace_id` 取完整的调用树和所有相关日志，只需要访问**一个分片、加一次读锁**，不用跨分片。
+
+   不带 `trace_id` 的日志按 `hash(service) % 32` 分片，存进容量固定的环形缓冲 `recent_logs`。
+2. **64 KiB 缓冲的二进制 WAL。** 开启持久化后，`OBS_WALS` 为每个端口保持一个打开着的文件，外面包一层 64 KiB 的 `BufWriter<File>`，不必每条 Span 或日志都 `open` + `write` 一次。Span 以魔数 `b"OBSS"`、日志以 `b"OBSL"` 写入 `rudis_obs_wal_{port}.log`。这样既保证数据落盘，吞吐又能达到每秒百万级事件。重启时由 `recover_obs_wal` 顺序回放，崩溃留下的半截尾帧会被安全地忽略。
+3. **两种 OTLP 接入：HTTP，以及自己实现的 gRPC（HTTP/2 明文）。**
+   - **OTLP/HTTP**（`src/telemetry.rs` + `src/observability/http.rs`）：OpenTelemetry Collector 推送的 HTTP 请求分三层处理——传输层解析 `Transfer-Encoding: chunked`（最多 16 MiB，超出返回 `413`）；压缩层对 `Content-Encoding: gzip` 用 `flate2::read::GzDecoder` 解压；协议层用零拷贝的游标 `OtlpPb` 直接解码 OTLP 的 Metrics/Traces/Logs（Protobuf 或 JSON）。
+   - **OTLP gRPC**（`src/observability/grpc.rs`）：为了在 `monoio` 里支持标准的 4317 端口，又不引入 `tonic`/`h2`/`prost` 这一整套依赖，用大约 600 行 Rust 实现了一个 HTTP/2 明文（h2c）服务端：
+     - 校验 24 字节的连接序言，发送 `SETTINGS` 和 16 MiB 的 `WINDOW_UPDATE`；
+     - 循环处理 `SETTINGS`/`PING`/`GOAWAY`/`HEADERS`/`DATA` 帧，及时回送流级和连接级的流控窗口；
+     - 内置 HPACK 静态表、动态表，以及按 RFC 7541 构建（首次使用时用 `OnceLock` 建好）的 Huffman 解码树；
+     - 收到 `END_STREAM` 后，按 gRPC 的 5 字节前缀（`[compressed_flag: 1B][len: 4B BE]`）拆出消息，需要时 gzip 解压，再交给 `ingest_otlp_{traces,logs,metrics}_pb` 入库，并返回标准的 `grpc-status` trailer。
+4. **Loki 推送、LogQL，以及日志的词倒排索引（`http.rs` + `mod.rs`）。**
+   - **Loki Protobuf 写入**：Promtail / Grafana Alloy 默认推送 Snappy 压缩的 `logproto.PushRequest`。`ingest_loki_push_pb` 先尝试 `snappy_decode_block` 解压（没压缩的原始 Protobuf 也能处理），再用 `OtlpPb` 解出标签 `{labels}`、纳秒时间戳和日志正文。
+   - **LogQL 与倒排索引**：查询支持 `count_over_time(...)`、`rate(...)` 这类指标包装，以及形如 `{selector} |= "err" != "debug" | json | logfmt | field="val"` 的过滤流水线。为了加速“日志包含某个词”这类查询，每个 `ObsShard` 写入日志时同步分词，写进 `token_index: HashMap<String, VecDeque<u64>>`（按递增的 `seq` 记录，每个词最多 4096 条，随 TTL 淘汰一起裁剪）。查询里只有一个“干净”的词（长度 ≥ 3，只含字母、数字、`_`、`-`）时，直接查倒排链，再用 `seq - first_seq` 以 O(1) 定位到 `recent_logs` 里的日志，不用全量扫描。
+5. **TraceQL 查询，以及自动生成 RED 和服务依赖指标（`http.rs` + `mod.rs`）。**
+   - **TraceQL**：`parse_traceql` 解析形如 `{ resource.service.name = "checkout" && duration > 500ms && status = error && span.http.method != "GET" }` 的“与”条件，支持 `>=`/`>`/`<=`/`<`/`=`/`!=` 以及时长单位换算（统一到纳秒）。
+   - **自动指标**：每条 Span 写入后，`record_span_red_metrics` 自动往同进程的 TSDB 写三类标准 Prometheus 指标：
+     - 调用次数 `traces_spanmetrics_calls_total{service, operation, status_code}`；
+     - 延迟直方图 `traces_spanmetrics_duration_milliseconds_bucket{service, operation, le}`（9 个桶加 `+Inf`）；
+     - 在同一分片里找到父 Span 的服务名时，生成跨服务调用的边 `traces_service_graph_request_total{client, server}`。
+
+     Grafana 可以直接用 PromQL 的 `histogram_quantile` 画 P99 延迟和服务拓扑图，不需要另外部署 SpanMetrics Connector。
+6. **按保留期淘汰，旧 Trace 打包归档到 S3（`OBSB`）。** 每个分片按 `RUDIS_OBS_MAX_TRACES_PER_SHARD`（默认 8,192）和 `RUDIS_OBS_RETENTION_SECS`（默认 24 小时）淘汰 Trace。淘汰时，`evict_trace_and_archive` 把这个 `trace_id` 的所有 Span 和同分片的日志打包成一个 `b"OBSB"` 二进制包，非阻塞地交给 `s3::enqueue_obs_upload` 上传到 `obs/traces/{trace_id}.bin`，并在内存的 `cold_trace_index` 里记下对象键。之后查询在内存里找不到时，`get_trace_and_logs_for_port` 自动查这个索引，从 S3 拉回并解压。
+7. **一次请求拿到“调用链 + 日志 + 指标”（`/api/v1/correlate`）。** 收到 `GET /api/v1/correlate?trace_id=...&window_pad_ms=...` 时，`correlate_by_trace_id_for_port`：
+   1. 从单个分片取出这个 Trace 的全部 Span 和相关日志（内存里没有就从 S3 读回）；
+   2. 汇总出涉及的服务列表 `services` 和时间范围 `[start_ms, end_ms]`，两端各放宽 `window_pad_ms`（默认 30 秒）；
+   3. 用 TSDB 的倒排索引一次取出这些服务在这个时间窗内的全部指标；
+   4. 在一个 HTTP 响应里返回完整的调用链、日志和指标。
+
+### 关键规格一览
 
 | 维度 | TSDB v2（`src/timeseries/`） | 统一可观测性（`src/observability/`） |
 |---|---|---|
-| 分片并行度 | 32 分片 `RwLock<TsShard>`（按 `hash(key) & 31`） | 32 分片 `RwLock<ObsShard>`（按 `hash(trace_id) & 31` 共置） |
-| 核心编码 / 压缩 | Gorilla Delta-of-Delta + IEEE-754 XOR（256 点/块，1.3–2.2 B/sample，8×–12× 压缩） | 紧凑小端二进制帧（`OBSS` / `OBSL` / `OBSB`）+ OTLP/Loki Snappy & Gzip |
-| 查询引擎能力 | 递归下降 `PromExpr` AST，CNCF PromQL 类别 **23/23（100%）** | LogQL 流水线 + 词元倒排索引、TraceQL、自动 RED/Service Graph、`/api/v1/correlate` |
-| 持久化 WAL | `TSCH` 块级二进制 WAL（`rudis_ts_wal_{port}.log`） | 64 KiB `BufWriter` 持久流式 WAL（`rudis_obs_wal_{port}.log`，约 2.25M events/s） |
-| 冷存储归档 | 封块归档 S3，`collect_range_with_port` 透明冷读 | 淘汰 Trace 打包 `OBSB` 归档 S3，`get_trace_and_logs_for_port` 透明冷读 |
-| 开源协议生态 | Redis `TS.*`、Prometheus Remote Write & PromQL、InfluxDB Line Protocol | OTLP gRPC（纯 Rust HTTP/2 h2c）、OTLP/HTTP（Protobuf/JSON/Gzip/Chunked）、Loki（Snappy PB/JSON）、Tempo |
+| 分片 | 32 个 `RwLock<TsShard>`，按 `hash(key) & 31` | 32 个 `RwLock<ObsShard>`，按 `hash(trace_id) & 31` 共置 |
+| 编码 / 压缩 | Gorilla（delta-of-delta + XOR），每块 256 点，1.3–2.2 B/样本，压缩 8–12 倍 | 紧凑的小端二进制帧（`OBSS` / `OBSL` / `OBSB`）；OTLP/Loki 支持 Snappy 和 gzip |
+| 查询 | 递归下降的 `PromExpr` 语法树，CNCF PromQL 23/23 类 | LogQL 流水线 + 词倒排索引、TraceQL、自动 RED/服务依赖图、`/api/v1/correlate` |
+| WAL | `TSCH` 块级二进制 WAL（`rudis_ts_wal_{port}.log`） | 64 KiB `BufWriter` 流式 WAL（`rudis_obs_wal_{port}.log`，约 225 万事件/秒） |
+| 冷存储 | 封存的块归档到 S3，`collect_range_with_port` 自动读回 | 淘汰的 Trace 打包成 `OBSB` 归档到 S3，`get_trace_and_logs_for_port` 自动读回 |
+| 兼容协议 | Redis `TS.*`、Prometheus Remote Write 与 PromQL、InfluxDB Line Protocol | OTLP gRPC（Rust 实现的 HTTP/2 h2c）、OTLP/HTTP（Protobuf/JSON/gzip/chunked）、Loki（Snappy PB/JSON）、Tempo |
 
 ### 核心函数定位表
 
@@ -109,7 +133,7 @@ TSDB v2 同时服务于 Redis `TS.*` 命令、Rudis 自身秒级健康监控以�
 ```rust
     // Samples 2..N：二阶差分（Delta-of-Delta）时间戳 + 浮点 XOR 压缩。
     for s in &samples[2..] {
-        // 用 i128 暂存差值，彻底杜绝 u64 相减下溢或大时间跨度导致 i64 溢出。
+        // 用 i128 暂存差值，避免 u64 相减下溢或大时间跨度导致 i64 溢出。
         let delta: i128 = (s.ts_ms as i128) - (prev_ts as i128);
         let dod: i128 = delta - prev_delta;
         prev_ts = s.ts_ms;
@@ -133,7 +157,7 @@ TSDB v2 同时服务于 Redis `TS.*` 命令、Rudis 自身秒级健康监控以�
             w.write_bits((dod as i64) as u64, 64);
         }
 
-        // f64::to_bits() 零成本按原位解释 IEEE-754 双精度浮点的 64 个二进制位，
+        // f64::to_bits() 不做转换，直接按位解释 IEEE-754 双精度浮点的 64 个二进制位，
         // 解压时用 f64::from_bits() 精确还原（无任何浮点精度损失，甚至保真 NaN 位模式）。
         encode_xor_value(
             &mut w,
@@ -189,7 +213,7 @@ fn encode_xor_value(
 ```rust
 // --- 1. 32 分片锁条带引擎与写入路径（src/timeseries/mod.rs） ---
 struct TsEngine {
-    // 固定长度数组 `[RwLock<TsShard>; 32]` 内联存放，零间接寻址；
+    // 固定长度数组 `[RwLock<TsShard>; 32]` 内联存放，不需要额外的间接寻址；
     // parking_lot::RwLock 比标准库读写锁更小且无毒化（poisoning）开销。
     shards: [RwLock<TsShard>; TS_SHARDS],
     label_index: RwLock<InvertedLabelIndex>,
@@ -247,7 +271,7 @@ impl TsEngine {
             let lbls = series_labels.unwrap_or_default();
             persist_sealed_chunk(base_port, key, series_ret, &lbls, &chunk);
         }
-        // 递归将闭合的降采样桶写入目标 rollup 时间线（分片锁已释放，绝不死锁）。
+        // 递归将闭合的降采样桶写入目标 rollup 时间线（分片锁已释放，不会死锁）。
         for (dest_key, b_ts, b_val) in rollups {
             let empty = BTreeMap::new();
             self.upsert_sample(base_port, &dest_key, b_ts, b_val, 0, &empty);
@@ -287,7 +311,7 @@ pub fn collect_range_with_port(&self, base_port: u16, from_ms: u64, to_ms: u64) 
             continue;
         }
         // Rust 借用技巧：先在分支外声明未初始化的 `s3_owned`，
-        // 让冷读拉回的 Vec<u8> 生命周期覆盖后面的 `raw_bytes: &[u8]` 切片借用，热路径零拷贝！
+        // 让冷读拉回的 Vec<u8> 生命周期覆盖后面的 `raw_bytes: &[u8]` 切片借用，热路径不拷贝。
         let s3_owned;
         let raw_bytes: &[u8] = if !chunk.bytes.is_empty() {
             &chunk.bytes
@@ -329,7 +353,7 @@ fn append_obs_wal_record(base_port: u16, rec: &[u8]) {
     };
     // 懒打开并长期复用同一个 File 句柄，包一层 64 KiB BufWriter：
     // 把高频小 Span/Log 写入合并为整块 64 KiB 顺序 write() 系统调用，
-    // 实测吞吐可达 2.25M events/s，彻底消除每次 open/write 的内核开销。
+    // 实测吞吐可达 2.25M events/s，省掉了每次 open/write 的内核开销。
     if h.writer.is_none()
         && let Ok(f) = OpenOptions::new().create(true).append(true).open(&h.path)
     {
@@ -486,7 +510,7 @@ pub fn correlate_by_trace_id_for_port(
 **源码位置**：`src/observability/http.rs:L28-L74` & `L1012-L1042`
 
 ```rust
-// --- 1. 零外部依赖的 Protobuf 线协议零拷贝游标（src/observability/http.rs） ---
+// --- 1. 不依赖外部库、不拷贝数据的 Protobuf 解析游标（src/observability/http.rs） ---
 // 生命周期参数 `'a` 表明 `OtlpPb` 直接借用原始请求字节切片，不复制任何字节负载。
 struct OtlpPb<'a> {
     buf: &'a [u8],
@@ -521,7 +545,7 @@ impl<'a> OtlpPb<'a> {
         if self.pos + len > self.buf.len() {
             return Err("truncated otlp bytes".to_string());
         }
-        // 直接返回指向原缓冲区的子切片 &'a [u8]，递归解析嵌套消息零堆分配。
+        // 直接返回指向原缓冲区的子切片 &'a [u8]，递归解析嵌套消息不需要堆分配。
         let s = &self.buf[self.pos..self.pos + len];
         self.pos += len;
         Ok(s)
@@ -741,7 +765,7 @@ fn compute_histogram_quantile(phi: f64, buckets: &mut [(f64, f64)]) -> f64 {
 **源码位置**：`src/observability/grpc.rs:L114-L289` & `L566-L616`
 
 ```rust
-// --- 1. 零外部依赖的 HTTP/2 h2c 帧状态机（src/observability/grpc.rs 节选） ---
+// --- 1. 不依赖外部库的 HTTP/2 h2c 帧状态机（src/observability/grpc.rs 节选） ---
 async fn handle_h2_connection(base_port: u16, mut stream: monoio::net::TcpStream) {
     use monoio::io::AsyncWriteRentExt;
     let mut tmp = Vec::with_capacity(256);
@@ -825,7 +849,7 @@ fn dispatch_grpc_request(base_port: u16, stream_id: u32, path: &str, data: &[u8]
             raw_msg
         };
 
-        // 直接复用 HTTP 通道的零依赖 OTLP Protobuf 解析器入库，Traces/Logs/Metrics 三路合一。
+        // 直接复用 HTTP 通道的 OTLP Protobuf 解析器入库，Traces/Logs/Metrics 三路合一。
         let res = if path.contains("TraceService/Export") {
             super::http::ingest_otlp_traces_pb(msg, base_port)
         } else if path.contains("LogsService/Export") {
@@ -842,7 +866,7 @@ fn dispatch_grpc_request(base_port: u16, stream_id: u32, path: &str, data: &[u8]
 
 // --- 3. OnceLock 懒构建 HPACK Huffman Trie 与逐位解码（src/observability/grpc.rs） ---
 fn huffman_trie() -> &'static [HuffNode] {
-    // 首次解码时将 RFC 7541 ASCII 码表展开为紧凑扁平数组 Trie（u16 下标代替指针），后续全局零拷贝复用。
+    // 首次解码时将 RFC 7541 ASCII 码表展开为紧凑扁平数组 Trie（u16 下标代替指针），之后全局复用，不再拷贝。
     static TRIE: OnceLock<Vec<HuffNode>> = OnceLock::new();
     TRIE.get_or_init(|| {
         let mut nodes = vec![HuffNode { sym: None, children: [0, 0] }];
@@ -900,7 +924,7 @@ pub fn ingest_loki_push_pb(body: &[u8], base_port: u16) -> Result<usize, String>
     let raw = snappy_decode_block(body).unwrap_or_else(|_| body.to_vec());
     let mut r = OtlpPb::new(&raw);
     ...
-    // 复用 OtlpPb 零拷贝游标解出 Stream{ labels, entries: [{ Timestamp{seconds, nanos}, line }] }。
+    // 复用 OtlpPb 游标（不拷贝数据）解出 Stream{ labels, entries: [{ Timestamp{seconds, nanos}, line }] }。
     ts_ns = secs.saturating_mul(1_000_000_000).saturating_add(nanos);
     ...
 }

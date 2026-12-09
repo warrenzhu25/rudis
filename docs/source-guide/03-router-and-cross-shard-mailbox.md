@@ -136,12 +136,12 @@ pub fn push(&self, item: T) {
     let tail = self.tail.load(Ordering::Relaxed);
     // 用 Acquire 读消费者更新的 head，确保看到消费者已释放的槽位，不会覆盖未读数据。
     let head = self.head.load(Ordering::Acquire);
-    // tail/head 不取模而是用 wrapping_add 单调递增，tail.wrapping_sub(head) 天然算出当前长度。
+    // tail/head 不取模而是用 wrapping_add 单调递增，tail.wrapping_sub(head) 就是当前长度。
     if !self.has_overflow.load(Ordering::Acquire) && tail.wrapping_sub(head) < self.capacity {
         unsafe {
             *self.buffer[tail & self.mask].get() = Some(item);
         }
-        // Release 写 tail 构成「交接棒」：保证上面的数据写入绝不会重排到 tail 更新之后。
+        // Release 写 tail 构成「交接棒」：保证上面的数据写入不会被重排到 tail 更新之后。
         self.tail.store(tail.wrapping_add(1), Ordering::Release);
     } else {
         // 环满或已有溢出项时走慢路径：确保所有进 overflow 的消息严格晚于环内消息，维持 FIFO。
@@ -174,7 +174,7 @@ pub fn send(&self, msg: crate::shard::ShardMessage) -> Result<(), SendError> {
     // 单靠 Release/Acquire 可能因 CPU Store Buffer 导致双方都读到旧值，必须用 SeqCst 强制全局全序。
     std::sync::atomic::fence(Ordering::SeqCst);
     if self.target_sleeping.0.load(Ordering::SeqCst) {
-        // 目标核真正休眠时才敲门铃；忙时零系统调用直接返回。
+        // 目标核真正休眠时才敲门铃；忙时直接返回，不发起系统调用。
         self.target_notify.ring();
     }
     Ok(())
@@ -189,7 +189,7 @@ pub fn send(&self, msg: crate::shard::ShardMessage) -> Result<(), SendError> {
 pub async fn get_checked(&self, key: Bytes) -> Result<Option<Bytes>, &'static str> {
     let target = self.target_shard(&key);
     if target == self.shard_id {
-        // 本地快路径：直接操作本核 ShardDb，零跨核、零原子同步。
+        // 本地快路径：直接操作本核 ShardDb，不跨核，也没有原子同步。
         self.get_local_checked(&key).await
     } else {
         // 从本核本地对象池借出可复用的 Arc<FastGetDescriptor>（内部用 Arc::get_mut 安全重置），
@@ -284,7 +284,7 @@ pub fn finish(&self, val: Option<Bytes>) {
             self.acquire_mget_descriptor(total_keys, num_remote_shards, notify_tx.clone());
 
         for (target_shard, batch) in remote_batches.iter_mut().enumerate().take(self.num_shards) {
-            // std::mem::take 零拷贝搬出桶内 Vec，原地留一个空 Vec（不分配内存）。
+            // std::mem::take 不拷贝地搬出桶内 Vec，原地留一个空 Vec（不分配内存）。
             let items = std::mem::take(batch);
             if !items.is_empty() {
                 let msg = ShardMessage::ScatterMget {
@@ -348,7 +348,7 @@ pub async fn wait_completed(&self, spin_iters: usize, notify_rx: &flume::Receive
         }
         // CAS（compare_exchange）尝试把状态从 RUNNING 切为 SLEEPING：
         // - 若成功：说明远端尚未全部完成，安全挂起等待 notify_rx；
-        // - 若失败：说明就在刚才这一瞬间最后一个远端核已把状态改成 COMPLETED，直接返回绝不丢唤醒。
+        // - 若失败：说明就在刚才最后一个远端核已把状态改成 COMPLETED，直接返回，不会丢失唤醒。
         if self
             .state
             .compare_exchange(
@@ -375,7 +375,7 @@ pub async fn write_mget_resp_atomic(&self, keys: Vec<Bytes>, out: &mut Vec<u8>) 
     if self.num_shards <= 1
         || keys.iter().skip(1).all(|k| Some(self.target_shard(k)) == first)
     {
-        // 所有 Key 都在同一个核上：单核顺序执行天然满足原子性，直接跳过 Seqlock。
+        // 所有 Key 都在同一个核上：单核顺序执行本身就满足原子性，直接跳过 Seqlock。
         if let Some(inflight) = self.begin_mget_resp(keys, out).await {
             self.finish_mget_resp(inflight, out).await;
         }
@@ -439,8 +439,8 @@ pub async fn write_mget_resp_atomic(&self, keys: Vec<Bytes>, out: &mut Vec<u8>) 
 // --- 1. src/router.rs —— 无目录嵌套的平级子模块拆分 ---
 // Rust 默认要求子模块放在 `router/persistence.rs` 子目录下；
 // 用 `#[path = "..."]` 属性可直接把平级文件声明为 `router` 的子模块：
-// 子模块天然拥有访问父模块 `Router` 私有字段的权限，且可以直接写 `impl Router { ... }`，
-// 外部调用者仍通过 `router.spill_local(...)` / `router.publish(...)` 调用，零 API 破坏。
+// 子模块本来就能访问父模块 `Router` 私有字段的权限，且可以直接写 `impl Router { ... }`，
+// 外部调用者仍通过 `router.spill_local(...)` / `router.publish(...)` 调用，对外 API 不变。
 #[path = "router_persistence.rs"]
 mod persistence;
 #[path = "router_pubsub_search.rs"]

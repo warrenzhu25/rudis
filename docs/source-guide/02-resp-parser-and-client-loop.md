@@ -244,7 +244,7 @@ impl<F: std::future::Future> std::future::Future for ClientScope<F> {
     ) -> std::task::Poll<F::Output> {
         let this = &mut *self;
         // 每次恢复执行该连接前，把它的 RESP3 / DB / ClientID / ACL 用户名换入 thread_local!；
-        // 离开 poll 时立刻换回原值，保证同核并发的数百条连接绝不串台。
+        // 离开 poll 时立刻换回原值，保证同一个核上的几百条连接不会互相串数据。
         this.locals.swap_with_thread();
         let res = this.inner.as_mut().poll(cx);
         this.locals.swap_with_thread();
@@ -344,7 +344,7 @@ if let Some((mut target, key_hash)) = target_shard_and_hash_of_cmd(&cmd, router.
                         break 'local;
                     }
                     Ok(None) => {
-                        // 如果 Key 已被分层存储换出到磁盘，绝不在持有 RefCell 可变借用时 .await 读盘，
+                        // 如果 Key 已被分层存储换出到磁盘，不能在持有 RefCell 可变借用时 .await 读盘，
                         // 而是先登记到 local_cold_gets，等循环结束 drop(local_db) 后统一异步回捞。
                         let is_tiered = local_db.tier_manager.is_some()
                             && local_db.table.is_tiered(key).is_some();
@@ -392,7 +392,7 @@ pub(crate) async fn flush_remote_batches_for(
 ) {
     // 取出本核响应槽位数组的裸指针：每个远端分片只写自己负责的互不重叠下标 slot，
     // 避免远端再新建 Vec<CompactResp> 返回后本核二次搬运。
-    // 注意：该裸指针安全性依赖外层绝不中途取消（drop）此 Future。
+    // 注意：该裸指针安全性依赖外层不会中途取消（drop）此 Future。
     let resp_base_ptr = responses.as_mut_ptr();
     let mut pending = crate::shardset::ShardSet::new();
 
@@ -403,7 +403,7 @@ pub(crate) async fn flush_remote_batches_for(
             let responder = &responders[target_shard];
             responder.prepare(resp_base_ptr, responses.len());
             // 从对象池借一只空 Vec 换入 remote_batches[target_shard]：
-            // std::mem::replace 可以在不产生空洞的前提下，零拷贝把原 Vec 所有权移进跨核消息。
+            // std::mem::replace 可以不拷贝数据，直接把原 Vec 的所有权移进跨核消息。
             let next_items = items_pool.pop().unwrap_or_else(|| Vec::with_capacity(64));
             let msg = ShardMessage::Batch {
                 db: CURRENT_DB.get(),
@@ -438,7 +438,7 @@ pub(crate) async fn flush_remote_batches_for(
         std::hint::spin_loop();
     }
 
-    // 自旋未等到的分片转入异步挂起等待，绝不长时间空转浪费 CPU。
+    // 自旋未等到的分片转入异步挂起等待，不长时间空转占用 CPU。
     while let Some(target_shard) = pending.first() {
         let responder = &responders[target_shard];
         if let Some(mut recycled_items) = responder.wait_take().await {

@@ -215,9 +215,9 @@ impl Drop for CompactStr {
 **源码位置**：`src/table.rs:L434-L453` & `src/table/flat.rs:L367-L410`
 
 ```rust
-// 「零 unsafe SIMD」技巧：对定长 16 字节数组写极简循环，
+// 不写 unsafe 的 SIMD 技巧：对定长 16 字节数组写极简循环，
 // LLVM 自动向量化器会把它精准编译为 x86 SSE2 的 pcmpeqb + pmovmskb 指令，
-// 既享受 16 路并行指纹比对，又保持 100% Safe Rust。
+// 既能 16 路并行比较指纹，又全部是 Safe Rust。
 #[inline(always)]
 fn probe_group_match_or_empty(group: &[u8; GROUP_SIZE], tag: u8) -> (u16, u16) {
     let mut match_mask = 0u16;
@@ -327,7 +327,7 @@ fn split_or_grow_segment(&mut self, mut dir_idx: usize, mut seg_id: usize, mixed
         let mut seg_one = RawSegment::new(SEG_CAP, d + 1);
         let bit_shift = SEG_SHIFT + (d as usize);
 
-        // 先按新的第 d 位统计两边数量，精确预分配 Arena（零多余内存浪费）。
+        // 先按新的第 d 位统计两边数量，精确预分配 Arena（不多分配内存）。
         let moved: Vec<(RudisEntry, u16, u64)> = self.segments[seg_id]
             .drain_entries()
             .map(|(entry, acc)| (entry, acc, mix_hash(hash_key(&entry.key))))

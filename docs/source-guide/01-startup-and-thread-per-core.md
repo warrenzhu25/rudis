@@ -168,12 +168,12 @@ Rudis 的整体架构是“每核一线程、互不共享数据”（Thread-per-
 // --- 单连接 Panic 隔离包装器 ---
 pub struct CatchUnwind<F> {
     // Pin<Box<F>> 把任意异步 Future 装箱并固定到堆内存，地址永不移动。
-    // 这样 CatchUnwind<F> 自身天然满足 Unpin，轮询时无需手写 unsafe 的 pin 投影。
+    // 这样 CatchUnwind<F> 自身就满足 Unpin，轮询时无需手写 unsafe 的 pin 投影。
     inner: Pin<Box<F>>,
 }
 
 // 每次事件循环 poll 该连接任务时，用 catch_unwind 拦住 panic：
-// 单个客户端触发异常只会返回 Err 并断开自己，绝不击穿整个 Shard 线程。
+// 单个客户端触发异常只会返回 Err 并断开这一条连接，不会让整个 Shard 线程崩溃。
 
 // --- 启动加载线程向 Shard 线程零拷贝移交数据库 ---
 struct LoadedDb(ShardDb);
@@ -263,7 +263,7 @@ async fn accept_polling(
     stop: fn() -> bool,
 ) -> Option<Accepted> {
     // 关键细节：用 std::pin::pin! 把 listener.accept() 钉在循环外的当前栈帧上，
-    // 每次超时只退出 timeout，绝不 Drop 掉在途的 io_uring accept 请求。
+    // 每次超时只退出 timeout，不会 Drop 掉在途的 io_uring accept 请求。
     // 否则在内核恰好完成握手而取消竞态失败时，会静默丢弃已建连接并泄漏 fd。
     let mut accept = std::pin::pin!(listener.accept());
     loop {

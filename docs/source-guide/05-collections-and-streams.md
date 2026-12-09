@@ -147,7 +147,7 @@ pub fn moves(&self, page: usize) -> impl Iterator<Item = (H, H, &[u8])> + '_ {
 
 ```rust
 // 用 2 变体枚举 + 泛型 Inner<H> 做静态单态化分发，再配合 macro_rules! with! 去重，
-// 相比 Box<dyn Trait> 零虚表开销、零堆装箱，且稳态下每个索引槽仅占 4 字节（u32）。
+// 相比 Box<dyn Trait>，没有虚表调用，也不需要堆上装箱，且稳态下每个索引槽仅占 4 字节（u32）。
 enum Repr {
     Narrow(Inner<u32>),
     Wide(Inner<u64>),
@@ -228,7 +228,7 @@ fn insert(&mut self, f: &[u8], v: &[u8]) -> Result<bool, ()> {
         run.insert(pos, h);
         // 永不翻倍扩容的 512 B 定长 Run：
         // 每段预分配 128 个 u32 = 512 B；插满第 128 项立刻一分为二（63 + 65），
-        // 既有极佳的 L1 缓存局部性，又彻底杜绝 VecDeque 翻倍扩容浪费内存。
+        // L1 缓存局部性好，也不会像 VecDeque 那样因翻倍扩容浪费内存。
         if run.len() > CHUNK_MAX {
             let mut tail = Self::new_run();
             tail.extend(run.range(CHUNK_MAX / 2..));
@@ -241,7 +241,7 @@ fn insert(&mut self, f: &[u8], v: &[u8]) -> Result<bool, ()> {
         if let Some(h) = self.find(member) {
             let old = self.entry(h).0.0;
             if old.total_cmp(&score) != Ordering::Equal {
-                // 分数更新零页分配：先摘掉有序句柄 -> 原地覆写页内前 8 字节 score -> 重新插入有序段，
+                // 更新分数不分配新页：先摘掉有序句柄 -> 原地覆写页内前 8 字节 score -> 重新插入有序段，
                 // 全程不分配新页、连 dict 哈希表都不用动！
                 self.unplace(h);
                 self.store.get_mut(h)[..8].copy_from_slice(&score.to_le_bytes());
@@ -279,7 +279,7 @@ fn insert(&mut self, f: &[u8], v: &[u8]) -> Result<bool, ()> {
     ) -> Result<usize, &'static str> {
         let max_entries = crate::connection::HASH_MAX_ENTRIES.load(atomic::Ordering::Relaxed);
         let max_value = crate::connection::HASH_MAX_VALUE.load(atomic::Ordering::Relaxed);
-        // 零成本快路径守卫：只要当前 DB 没人用过 HEXPIRE，完全跳过字段过期表。
+        // 快路径检查：只要当前 DB 没人用过 HEXPIRE，完全跳过字段过期表。
         if !self.hash_field_expires.is_empty() {
             // 先把已过期字段摘除（确保覆盖已过期字段时 added 正确计为 1），再移除本次覆写字段的旧 TTL。
             self.purge_expired_hash_fields(key);
@@ -314,7 +314,7 @@ fn insert(&mut self, f: &[u8], v: &[u8]) -> Result<bool, ()> {
                                 added += 1;
                             }
                         }
-                        // 超出条目数或字段/值长度阈值：原地无缝晋升为 Box<PackedHash>。
+                        // 超出条目数或字段/值长度阈值：原地升级为 Box<PackedHash>。
                         if pairs.len() > max_entries
                             || fields
                                 .iter()

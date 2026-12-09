@@ -18,33 +18,45 @@
 
 ## 一、文件职责与完整流程
 
-Rudis 的运维自治层横跨**启动前、运行中、排障时**三个阶段。各模块之间通过全局 `OnceLock` 不可变快照与轻量原子变量解耦，做到对核心读写热路径**零锁、零额外开销**。
+运维自治这一层覆盖三个阶段：**启动前**（自动配置）、**运行中**（自动调优与灰故障自愈）、**排障时**（诊断工具）。模块之间通过全局的只读快照（`OnceLock`）和简单的原子变量交换信息，对核心读写路径不加锁，开销可以忽略。
 
-### 1. `src/autoconfig.rs` 做了什么？
+### 1. `src/autoconfig.rs`：根据硬件决定资源规划
 
-`src/autoconfig.rs` 负责把宿主机与容器的硬件拓扑翻译成最适合 Thread-per-Core 架构的资源规划，并在运行期提供跨核迁移能力：
+把宿主机和容器的硬件情况，换算成适合“每核一线程”的资源规划，并在运行时提供把 Shard 迁到别的核的能力。
 
-1. **硬件拓扑与容器配额探测**：启动时先调高 `RLIMIT_NOFILE` 避免高并发 `accept` 报 `EMFILE`，再结合当前进程的 CPU 亲和掩码，依次读取 `/sys/devices/system/cpu/*/topology`、`/sys/devices/system/node/node*/cpulist`、`/proc/interrupts`、`/proc/meminfo` 以及 cgroup v2/v1 的内存与 CPU 配额。Rudis 按 `(package_id, core_id)` 将超线程（SMT）归并为独立的 `PhysicalCore`（取最小逻辑核作代表），因为两个 Shard 绑在同一物理核的两个超线程上会争抢 ALU 与 L1/L2 缓存，导致严重尾延迟抖动。
-2. **IRQ 预留与三阶 NUMA 紧凑绑核**：网卡和 NVMe 硬件中断默认常集中在 CPU 0 或少数队列核。`compute_auto_config` 按硬件中断计数降序挑出最吵的 1–4 个物理核预留给内核网络栈，随后按三阶优先级选核——只要单个 NUMA 节点装得下所有 Shard，就全部紧凑绑进该节点以消除跨 Socket 远程内存惩罚；装不下则按节点整块填满；若用户显式要求超出物理核数的线程，才依次回退使用预留 IRQ 核和 SMT 兄弟核。同时计算推荐的 `maxmemory` 预算（70%/80%/85%）与 `tcp_backlog`，写入全局无锁 `OnceLock<AutoConfigPlan>`。
-3. **本地内存策略与在线迁核接口**：每个 Shard 线程启动后，先通过 `SYS_gettid` 把自己的内核线程 ID 与初始核号登记到全局 `SHARD_PINS`，并调用 `SYS_set_mempolicy(MPOL_PREFERRED)` 优先在本地 NUMA 节点分配内存。运行期一旦触发吵闹邻居避让，Shard 0 可直接调用 `migrate_shard_to_cpu` 通过 `sched_setaffinity(tid, ...)` 把受影响的 Shard 无侵入挪到干净空闲核上，无需停服或重建事件循环。
+1. **探测硬件拓扑和容器配额。**
+   - 先调高 `RLIMIT_NOFILE`，避免连接多时 `accept` 报 `EMFILE`。
+   - 结合进程当前的 CPU 亲和掩码，依次读取 `/sys/devices/system/cpu/*/topology`、`/sys/devices/system/node/node*/cpulist`、`/proc/interrupts`、`/proc/meminfo`，以及 cgroup v2/v1 的内存和 CPU 配额。
+   - 按 `(package_id, core_id)` 把同一物理核上的超线程（SMT）合并成一个 `PhysicalCore`（以编号最小的逻辑核为代表）。原因是两个 Shard 如果绑在同一物理核的两个超线程上，会争用 ALU 和 L1/L2 缓存，尾延迟抖动很严重。
+2. **给中断预留核，按 NUMA 紧凑地选核。** 网卡和 NVMe 的硬件中断通常集中在 CPU 0 或少数几个核上。`compute_auto_config` 的做法：
+   - 按 `/proc/interrupts` 里的中断次数从多到少，挑出最“吵”的 1–4 个物理核，留给内核网络栈；
+   - 然后按三级优先级选核：一个 NUMA 节点放得下所有 Shard，就全放在这个节点上，避免跨 CPU 插槽访问远端内存；放不下，就一个节点一个节点地填满；只有用户明确要求的线程数超过物理核数时，才依次用上预留给中断的核和超线程兄弟核。
+   - 同时算出建议的 `maxmemory`（物理内存的 70%/80%/85%）和 `tcp_backlog`，存进全局只读的 `OnceLock<AutoConfigPlan>`。
+3. **本地内存策略，以及在线迁核。** 每个 Shard 线程启动后，用 `SYS_gettid` 取得自己的内核线程 ID，连同初始核号登记到全局 `SHARD_PINS`；再调用 `SYS_set_mempolicy(MPOL_PREFERRED)`，让内存优先从本地 NUMA 节点分配。运行中如果需要躲开“吵闹的邻居”，Shard 0 可以调用 `migrate_shard_to_cpu`，通过 `sched_setaffinity(tid, ...)` 把受影响的 Shard 挪到一个干净的空闲核上，不需要停服，也不用重建事件循环。
 
-### 2. `src/autotune.rs` 做了什么？
+### 2. `src/autotune.rs`：自动调优与灰故障自愈
 
-`src/autotune.rs` 跑在 Shard 0 的每秒后台定时器里，提供自监控、闭环参数调优、慢查询诊断和灰故障自愈四大能力：
+运行在 Shard 0 的每秒定时任务里，提供四项能力：自监控、闭环调参、慢查询诊断、灰故障自愈。
 
-1. **三段式每秒闭环与亚兆级有界存储**：工作模式通过 `#[repr(u8)]` 枚举存在全局 `AtomicU8` 中（`Off` / `Observe` / `Suggest` / `Auto`），`Off` 模式下只需一次 `Relaxed` 原子读直接返回。每秒 `tick_1s` 严格分三步：先在**锁外**采集原子计数器与 `/proc/stat`、`/proc/pressure/io`；再拿 `STATE` 锁做差分与决策；最后**显式释放锁**再执行外部副作用（踢副本、迁核、写入内置 `TS.*` 时序键），彻底杜绝跨模块锁序死锁。所有历史数据全用固定容量 `VecDeque` 封顶（3,600 条秒级 + 1,440 条分钟级降采样 + 256 告警 + 256 调优记录 + 128 慢诊断），常驻内存严格控制在亚兆级。
-2. **三类灰故障自动识别与自愈**：
-   - **慢副本保护主库**：平时仅在输出缓冲 ≥ 75% 时发告警；当主库内存压力 ≥ 85% 且最慢副本输出缓冲 ≥ 70%（或积压 ≥ 16 MiB 且 ACK 滞后 ≥ 5 秒）持续 3 秒时，精准只断开这一个最慢副本保住主库与健康副本。
-   - **慢磁盘自动降级**：结合 AOF 单次 `fsync >= 100ms` 与 Linux 内核 IO PSI `avg10 >= 20%` 双信号，持续 3 秒后自动开启 `no-appendfsync-on-rewrite`，避免重写刷盘拖垮前台写延迟。
-   - **吵闹邻居在线避让**：解析 `/proc/stat` 追踪每核虚拟化 `steal%`，单核持续 5 秒 ≥ 15% 发告警、≥ 20% 且存在健康空闲核（`steal <= 5%` 且至少干净 10%）时，在单次 tick 最多迁 1 核、单核 60 秒冷却的护栏下触发 `migrate_shard_to_cpu`。
-3. **五项闭环调优与零热路径慢查询诊断**：在 `Suggest`/`Auto` 模式下，围绕热点缓存（`hot-key-cache`）、热点槽均衡（`hot-slot-rebalance`）、跨核自旋（`cross-shard-spin`）、字符串压缩（`string-compression`）和分层卸载阈值做带迟滞与冷却的闭环调整。慢查询根因分类器只挂在 `slowlog` 慢日志旁路触发（零热路径开销），可自动归因 7 类常见根因并给出操作建议，同时提供 `AUTOTUNE` 命令族、JSON 报告和 Prometheus `/metrics` 导出。
+1. **每秒一轮，分三步；历史数据有上限。**
+   - 工作模式是 `Off` / `Observe` / `Suggest` / `Auto` 之一，存在一个全局的 `AtomicU8` 里。`Off` 时只做一次 `Relaxed` 原子读就返回。
+   - 每秒的 `tick_1s` 严格分三步：先在**不持锁**的情况下采集原子计数器和 `/proc/stat`、`/proc/pressure/io`；再拿 `STATE` 锁计算差值、做决策；最后**先释放锁**，再执行对外的动作（断开从库、迁核、写内置的 `TS.*` 时序数据）。这样就不会和其他模块的锁形成循环等待。
+   - 所有历史数据都用固定容量的 `VecDeque` 保存：3,600 条秒级数据、1,440 条分钟级数据、256 条告警、256 条调优记录、128 条慢查询诊断。常驻内存不到 1 MB。
+2. **自动识别和处理三类灰故障。**
+   - **慢从库拖累主库**：平时只在从库输出缓冲达到上限的 75% 时告警。当主库内存使用 ≥ 85%，并且最慢的从库输出缓冲 ≥ 70%（或积压 ≥ 16 MiB 且 ACK 落后 ≥ 5 秒），这种状态持续 3 秒，就只断开这一个最慢的从库，保护主库和其他健康的从库。
+   - **磁盘变慢**：同时看两个信号——AOF 单次 `fsync` ≥ 100 毫秒，以及内核 IO PSI 的 `avg10` ≥ 20%。持续 3 秒后，自动开启 `no-appendfsync-on-rewrite`，避免 AOF 重写时的刷盘拖慢前台写入。
+   - **吵闹的邻居（CPU steal）**：从 `/proc/stat` 计算每个核的虚拟化 `steal%`。某个核连续 5 秒 ≥ 15% 时告警；≥ 20% 并且存在健康的空闲核（`steal <= 5%`，且比当前核至少低 10 个百分点）时，调用 `migrate_shard_to_cpu` 迁移。护栏是：每轮最多迁一个核，同一个核 60 秒内不再迁。
+3. **五项闭环调参，以及只在慢日志路径上运行的慢查询诊断。**
+   - 在 `Suggest`/`Auto` 模式下，带迟滞和冷却时间地调整五项参数：热点 key 缓存（`hot-key-cache`）、热点槽均衡（`hot-slot-rebalance`）、跨核自旋（`cross-shard-spin`）、字符串压缩（`string-compression`），以及分层存储的卸载阈值。
+   - 慢查询根因分类只在命令进入 `slowlog` 时才运行，不影响正常命令。它能归纳出 7 类常见原因并给出操作建议。
+   - 对外提供 `AUTOTUNE` 命令族、JSON 报告，以及 Prometheus `/metrics` 指标。
 
-### 3. `src/doctor.rs` 做了什么？
+### 3. `src/doctor.rs`：诊断工具
 
-`src/doctor.rs` 在 `main.rs` 早期直接分流执行并退出，不启动 `monoio` 也不依赖外部 Redis 客户端库，确保在故障或极简容器环境里秒级可用：
+`main.rs` 一开始就把这类子命令分流出来，执行完直接退出。它不启动 `monoio`，也不依赖任何外部 Redis 客户端库，所以在出故障的机器或极简的容器里也能马上用。
 
-1. **`rudis doctor` 环境与在线体检**：检查宿主机 OS/CPU、内核 `io_uring` 可用性、`RLIMIT_NOFILE` 软上限、`vm.overcommit_memory` 与透明大页（THP）配置；除非传入 `--no-connect`，否则通过标准库 `TcpStream` 发送 RESP2 `PING` / `INFO` / `SLOWLOG LEN` 探测在线实例健康度。
-2. **`rudis support-bundle` 一键诊断包导出**：采集宿主机信息、`INFO ALL`、`SLOWLOG GET 20`、`LATENCY LATEST` 与 `CONFIG GET *`，经 `redact_config_output` 脱敏密码与 S3 URI 后写入单一诊断文件，方便离线排障。
+1. **`rudis doctor`：检查环境和在线实例。** 检查操作系统和 CPU、内核是否支持 `io_uring`、`RLIMIT_NOFILE` 的软上限、`vm.overcommit_memory` 和透明大页（THP）的设置。除非指定 `--no-connect`，还会用标准库的 `TcpStream` 发送 RESP2 的 `PING`、`INFO`、`SLOWLOG LEN`，检查在线实例的健康状况。
+2. **`rudis support-bundle`：一键导出诊断包。** 收集宿主机信息、`INFO ALL`、`SLOWLOG GET 20`、`LATENCY LATEST` 和 `CONFIG GET *`，经过 `redact_config_output` 把密码和 S3 URI 脱敏后，写进一个诊断文件，便于离线排查。
 
 ### 核心函数定位表
 
@@ -108,7 +120,7 @@ Rudis 的运维自治层横跨**启动前、运行中、排障时**三个阶段�
         .iter()
         .find(|(_, cpus)| cpus.len() >= num_shards)
     {
-        // 第一优先级（100% NUMA 局部性）：单节点装得下所有 Shard，彻底避免跨 Socket 远程访存。
+        // 第一优先级（完全 NUMA 本地）：一个节点装得下所有 Shard，就不会跨 Socket 访问远端内存。
         pinned_cpus.extend_from_slice(&best_node_cpus[..num_shards]);
     } else {
         // 第二优先级：跨节点整块紧凑填充，最大化核间缓存亲和。
@@ -199,7 +211,7 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
 ```rust
         // 灰故障 #1：慢副本外科手术式断连保护主库
         // 仅当主库内存压力 >= 85% 且最差副本输出缓冲 >= 70%（或积压 >= 16MiB 且 ACK 滞后 >= 5s）时计数；
-        // 内存充裕时绝不误杀副本，只发告警。
+        // 内存充裕时不会断开副本，只发告警。
         let threatens_master = sample.maxmemory_bytes > 0
             && sample.mem_pressure_permille >= 850
             && (worst.obuf_pct >= 70
@@ -374,7 +386,7 @@ fn send_resp_command(addr: &str, args: &[&str]) -> Result<String, String> {
             Err(e) => return Err(format!("read: {}", e)),
         }
     }
-    // from_utf8_lossy 容忍二进制/非 UTF-8 响应字节，绝不因编码异常 panic。
+    // from_utf8_lossy 容忍二进制/非 UTF-8 响应字节，不会因编码异常 panic。
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
