@@ -1278,7 +1278,7 @@ python3 scripts/soak_ha.py
 
 | 设计维度 | Redis / Valkey | Dragonfly | Rudis（`src/scripting.rs`） |
 | :--- | :--- | :--- | :--- |
-| **Lua VM 归属** | 主线程 1 个全局 Lua 5.1 VM | 每核独立 VM；跨核脚本走全局协调屏障 | **每核 1 个私有 Lua 5.1 VM**（零全局 VM 锁） |
+| **Lua VM 归属** | 主线程 1 个全局 Lua 5.1 VM | 每核独立 VM；跨核脚本走全局协调屏障 | **每核 1 个私有 Lua 5.4 VM**（带 Lua 5.1 兼容层，没有全局 VM 锁） |
 | **单核 `EVAL`** | 与所有其他命令串行排队 | 归属核本地执行 | **100% 归属核本地执行**，随物理核线性扩展 |
 | **跨核 `EVAL`** | 单线程天然原子 | 跨核全局屏障 | **无护航 VLL**（`ShardTxLock` / `KeyTxLocksGuard`，**89.0K ops/s**） |
 | **沙箱加固** | 基础移除 `os`/`io` | 基础沙箱 | 严格沙箱：剥离 `os`/`io`/`debug`/`dofile`/`loadfile`，强制指令与内存上限、隔离 panic |

@@ -16,7 +16,10 @@
 
 理解三合一引擎，还需要掌握两个业界标准协议概念：
 - **OpenTelemetry（OTLP）**：云原生事实标准的遥测采集协议，允许应用或 Collector 用同一套 HTTP/gRPC 接口同时发送 Metrics（`/v1/metrics`）、Logs（`/v1/logs`）和 Traces（`/v1/traces`）。
-- **PromQL / LogQL / Tempo API**：Grafana 生态查三类数据的标准接口——Prometheus 查指标（支持 `rate()` 算每秒速率、`sum by (service)` 分组、`=~` 正则筛选）、Loki 查日志（`{service="checkout"} |= "exhausted"`）、Tempo 查调用链（`/api/traces/{trace_id}`）。
+- **PromQL / LogQL / Tempo API**：Grafana 生态里查这三类数据的标准接口：
+  - Prometheus 查指标（`rate()` 算每秒速率、`sum by (service)` 分组、`=~` 正则筛选）；
+  - Loki 查日志（`{service="checkout"} |= "exhausted"`）；
+  - Tempo 查调用链（`/api/traces/{trace_id}`）。
 
 ---
 
@@ -43,9 +46,9 @@
 
 在设计三合一之前，我们认真评估过要不要把 **Apache DataFusion** 直接嵌进 Rudis 主进程。从第一性原理出发，我们最终选择了**「主进程保持纯原生实时引擎，重型 SQL/OLAP 未来用独立解耦进程 `rudis-olap` 读冷 Parquet」**，原因有三：
 
-1. **运行时基因冲突**：Rudis 的核心建立在严格单线程的 **`monoio`（`io_uring`）** 之上，而 DataFusion 深度绑定多线程工作窃取的 **`tokio`**。硬塞进同一进程意味着同时运行两套异步调度器，还会额外引入上百个 Arrow/Parquet 依赖 crate，显著拉长编译时间并膨胀二进制体积。
+1. **运行时不兼容**：Rudis 的核心建立在单线程的 **`monoio`**（`io_uring`）上，而 DataFusion 深度依赖多线程、工作窃取的 **`tokio`**。放进同一个进程，就要同时运行两套异步调度器，还要多引入上百个 Arrow/Parquet 相关的 crate，编译时间和二进制体积都会明显增加。
 2. **区分「排障联动」与「报表分析」**：
-   - **95% 的线上实时排障**，关联键是完全固定的——要么按 **`trace_id`** 穿透「慢 Trace → 同 `trace_id` 报错日志 → 同服务同时间窗指标」，要么按 `(service, 时间窗)` 筛选慢请求。这类固定索引联动用原生 Rust 写只需几十微秒，根本不需要 SQL 语法解析器与物理计划优化器；
+   - **绝大多数线上实时排障**，关联的键是固定的：要么按 **`trace_id`** 一路查下去（慢 Trace → 同一 `trace_id` 的报错日志 → 同一服务同一时间段的指标），要么按 `(service, 时间窗)` 筛选慢请求。这种固定索引之间的关联，直接用 Rust 写只要几十微秒，不需要 SQL 解析器和查询优化器；
    - **5% 的事后自由报表**（例如跨 7 天全量日志里某个临时 JSON 字段与 Trace 标签做任意 `GROUP BY` + 非等值时间范围 `JOIN`），才是 DataFusion/Spark 这种重型 OLAP 引擎的真正战场，更适合由独立冷查询节点去扫 S3 Parquet。
 
 ---
@@ -70,7 +73,7 @@
 
 ### 4.1 为什么 Traces + Logs 按 `trace_id` 同分片，而 Metrics 按 `series_key` 独立分片？
 
-- **Traces + 带 `trace_id` 的 Logs 同分片**：一条请求穿过多个微服务产生的全部 Span 和日志共享同一个随机 UUID `trace_id`。按 `hash(trace_id) % 32` 归置后，**查一条完整调用链 + 所有关联日志 100% 命中单个分片（零跨核）**，而且 UUID 天然均匀分布，绝对不会制造热点。
+- **Trace 和带 `trace_id` 的日志放在同一个分片**：一个请求经过多个微服务产生的所有 Span 和日志，都带着同一个随机的 `trace_id`。按 `hash(trace_id) % 32` 放置后，**查一条完整调用链加上它的所有日志，只需访问一个分片，不用跨核**。`trace_id` 是随机生成的，分布均匀，不会形成热点。
 - **Metrics 保持按 `series_key` 独立分片**：监控指标属于长时间连续序列，不属于某一条 `trace_id`。如果把某个核心服务的 Metrics、Logs、Traces 全按 `service` 硬绑到同一个分片，大流量服务会立刻把单核打爆，同时还会把跨多服务的调用链拆散到多个核上。
 
 ### 4.2 核心源码精读（`src/observability/mod.rs`）
@@ -138,8 +141,8 @@ pub fn correlate_by_trace_id(trace_id: &str, metric_window_pad_ms: u64) -> Corre
 
 真实生产环境里的 OpenTelemetry SDK 与 Collector 通常通过 **gRPC（`:4317`）** 或 **HTTP Protobuf（`application/x-protobuf`）+ Gzip 压缩 + Chunked 分块传输**发送遥测数据：
 
-- **纯 Rust OTLP HTTP（`src/observability/http.rs`）**：零重量级依赖的 OTLP Protobuf 解码器直接覆盖 `ExportTraceServiceRequest`、`ExportLogsServiceRequest` 与 `ExportMetricsServiceRequest`，同时支持 `flate2` `Content-Encoding: gzip` 解压与 RFC 7230 `Transfer-Encoding: chunked` 解帧。
-- **纯 Rust OTLP gRPC（`--otlp-grpc-port 4317`，`src/observability/grpc.rs`）**：**零外部 gRPC/tonic/h2 crate 依赖**，用纯 Rust 实现完整的 **RFC 7540 HTTP/2 `h2c`** 帧协议引擎、**RFC 7541 HPACK**（含静态表、动态表与 Huffman 前缀树解码）以及 `grpc-encoding: gzip` 解压，直接承接 Traces / Logs / Metrics 的标准 OTLP gRPC `Export` 调用。
+- **纯 Rust 的 OTLP HTTP（`src/observability/http.rs`）**：自己实现的 OTLP Protobuf 解码器，不依赖大型库，支持 `ExportTraceServiceRequest`、`ExportLogsServiceRequest` 和 `ExportMetricsServiceRequest`；也支持 `Content-Encoding: gzip`（用 `flate2` 解压）和 RFC 7230 的 `Transfer-Encoding: chunked`。
+- **纯 Rust 的 OTLP gRPC（`--otlp-grpc-port 4317`，`src/observability/grpc.rs`）**：**不依赖 gRPC/tonic/h2 等 crate**，自己实现了 **RFC 7540 HTTP/2 `h2c`** 的帧处理、**RFC 7541 HPACK** 头部压缩（静态表、动态表和 Huffman 解码）以及 `grpc-encoding: gzip` 解压，可以直接接收 Trace、日志、指标三类标准的 OTLP gRPC `Export` 调用。
 
 整条 HTTP 与 gRPC 双写入链路均已通过官方 **OpenTelemetry Go SDK `v1.48.0`**（含 `otlptracegrpc v1.48.0` 及全部三类 HTTP Exporter）端到端实测验证，开箱即用。
 
@@ -149,7 +152,7 @@ pub fn correlate_by_trace_id(trace_id: &str, metric_window_pad_ms: u64) -> Corre
 
 1. **常驻 `64 KiB BufWriter<File>` 缓冲 WAL（99.8× 写入加速）**：
    - 初版 Observability WAL 在每次写入 Span/Log 时都会重新 `open()` + `write()` + `close()` 文件，高频写入下大量时间消耗在内核文件描述符开关上，吞吐停留在约 22.5K events/s；
-   - 改为每个实例常驻一个 **`64 KiB` 容量的 `BufWriter<File>`** 顺序追加 `OBSS`（Span）与 `OBSL`（Log）二进制记录，并在进程优雅停机时调用 `flush_obs_wal` 统一落盘后，持久化写入吞吐直接跃升至 **2.25M events/s（99.8× 加速）**，重启时按序重放自动恢复热内存视图。
+   - 改成每个实例常驻一个 **64 KiB 的 `BufWriter<File>`**，按顺序追加 `OBSS`（Span）和 `OBSL`（日志）二进制记录，正常停机时调用 `flush_obs_wal` 统一写盘。持久化写入吞吐提高到 **2.25M events/s（快了 99.8 倍）**。重启时按顺序回放，恢复内存里的热数据。
 2. **TTL 过期淘汰（GC）与容量水位控制**：
    - 通过环境变量 **`RUDIS_OBS_RETENTION_SECS`**（默认 `86400` 秒，即 24 小时）以及每分片 Trace/Log 上限定期清理过期数据，防止长运行进程内存无限膨胀。
 3. **S3 `OBSB` 冷归档与透明回读**：
@@ -158,16 +161,19 @@ pub fn correlate_by_trace_id(trace_id: &str, metric_window_pad_ms: u64) -> Corre
 
 ### 4.5 零依赖对接 Grafana 全家桶与业界标准 `/metrics` 命名
 
-在同一个 `--metrics-port` HTTP 服务与 `--otlp-grpc-port 4317` 上，我们用纯 Rust 补齐了三类生态接口（`src/observability/http.rs`、`src/observability/grpc.rs` 与 `src/timeseries/http.rs`）：
-- **Grafana Prometheus 数据源**：提供 `/api/v1/labels`、`/api/v1/label/<name>/values`、`/api/v1/series` 元数据端点，并内置递归下降 PromQL AST（CNCF `23/23` 全部通过，覆盖 `rate()`、`histogram_quantile()`、二元算术、`by`/`without`、`topk`/`bottomk`、`offset` 与子查询）。
+在 `--metrics-port` 的 HTTP 服务和 `--otlp-grpc-port 4317` 上，我们用纯 Rust 实现了三类生态接口（`src/observability/http.rs`、`src/observability/grpc.rs`、`src/timeseries/http.rs`）：
+- **Grafana 的 Prometheus 数据源**：提供 `/api/v1/labels`、`/api/v1/label/<name>/values`、`/api/v1/series` 这些元数据接口，内置递归下降的 PromQL 解析器（`prometheus/compliance` 的 23 类查询全部通过，包括 `rate()`、`histogram_quantile()`、二元运算、`by`/`without`、`topk`/`bottomk`、`offset` 和子查询）。
 - **Grafana Loki 数据源（Snappy Protobuf + LogQL 管道 + Token 倒排索引）**：
   - `POST /loki/api/v1/push` 自动识别 JSON 与 `application/x-protobuf`（原生解析 `logproto.PushRequest` 并用纯 Rust Snappy 解压），Promtail 与 Grafana Alloy 零配置直连；
   - `GET /loki/api/v1/query_range` 支持完整的 **LogQL 链式管道**（`|=`、`!=`、`| json`、`| logfmt`、`| k="v"`）以及 `count_over_time(...[5m])` / `rate(...[5m])` 指标矩阵查询；
   - 每个分片维护 **Token 倒排索引（Token Inverted Index）**，关键词全文检索复杂度从全量扫描降为 **`O(命中数)`**。
 - **Grafana Tempo 数据源（TraceQL + 自动 RED 与 Service Graph 指标）**：
   - 除 `GET /api/traces/{trace_id}` 精确查链（含 S3 冷回读）与参数筛选外，新增 **TraceQL** 查询解析器（`GET /api/search?q={ ... }`）；
-  - Span 写入时自动向内置 TSDB 派生 **RED 指标**（`traces_spanmetrics_calls_total`、`traces_spanmetrics_duration_milliseconds_bucket`）与**服务拓扑图指标**（`traces_service_graph_request_total{client,server}`），直接驱动 Grafana Tempo Service Graph 视图。
-- **对齐上游标准的 Prometheus `/metrics` 命名（`src/telemetry.rs`）**：为了能直接复用开源社区现成的 Grafana 监控大盘与告警规则，Rudis 将内置自监控指标全面对齐上游命名规范——Kafka 指标采用 `kafka_server_*`（如 `kafka_server_brokertopicmetrics_messagesin_total`）、TSDB 指标采用 `prometheus_tsdb_*`（如 `prometheus_tsdb_head_samples_appended_total`、`prometheus_tsdb_s3_cold_reads_total`）、可观测性管道指标采用 `otelcol_*`（如 `otelcol_receiver_accepted_spans_total`、`otelcol_exporter_s3_cold_reads_total`）。
+  - 写入 Span 时，自动在内置的 TSDB 里生成 **RED 指标**（`traces_spanmetrics_calls_total`、`traces_spanmetrics_duration_milliseconds_bucket`）和**服务调用关系指标**（`traces_service_graph_request_total{client,server}`），Grafana Tempo 的 Service Graph 视图可以直接使用。
+- **`/metrics` 的指标名与上游一致（`src/telemetry.rs`）**：为了能直接用社区现成的 Grafana 仪表盘和告警规则，Rudis 的自监控指标采用上游项目的命名：
+  - Kafka 指标用 `kafka_server_*`（如 `kafka_server_brokertopicmetrics_messagesin_total`）；
+  - TSDB 指标用 `prometheus_tsdb_*`（如 `prometheus_tsdb_head_samples_appended_total`、`prometheus_tsdb_s3_cold_reads_total`）；
+  - 可观测性管道指标用 `otelcol_*`（如 `otelcol_receiver_accepted_spans_total`、`otelcol_exporter_s3_cold_reads_total`）。
 
 ---
 
@@ -219,7 +225,7 @@ cargo run --release --example obs_bench
 
 ### 6.1 官方 OpenTelemetry SDK 端到端实测
 
-我们直接使用官方 **OpenTelemetry Go SDK `v1.48.0`** 的全部三类 HTTP Exporter（`otlptracehttp`、`otlpmetrichttp`、`otlploghttp`）以及 gRPC Exporter（**`otlptracegrpc v1.48.0`**）对 Rudis 进行了端到端实测，覆盖 HTTP 原始非压缩模式、SDK 默认开启的 **`Content-Encoding: gzip` + `Transfer-Encoding: chunked`** 模式，以及标准 **gRPC `h2c`（`:4317`）** 传输链路，确保真实业务代码与 K8s Collector 接入零魔改。
+我们用官方 **OpenTelemetry Go SDK `v1.48.0`** 的三个 HTTP Exporter（`otlptracehttp`、`otlpmetrichttp`、`otlploghttp`）和 gRPC Exporter（**`otlptracegrpc v1.48.0`**）对 Rudis 做了端到端测试，覆盖了不压缩的 HTTP、SDK 默认的 **`Content-Encoding: gzip` 加 `Transfer-Encoding: chunked`**，以及标准的 **gRPC `h2c`（`:4317`）**。业务代码和 K8s 里的 Collector 不需要做特殊修改就能接入。
 
 ### 6.2 与 Grafana 全家桶及 OpenObserve 对比
 

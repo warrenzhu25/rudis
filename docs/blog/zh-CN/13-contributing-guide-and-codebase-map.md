@@ -10,7 +10,7 @@
 
 ## 1. 背景：如何快速上手一个系统级 Rust 数据库仓库？
 
-前十二篇讲的是 Rudis **为什么**这样设计——从 thread-per-core `io_uring` 引擎、紧凑内存结构、无 `fork()` 快照、在线集群扩缩容、NVMe/S3 分层、全文与 HNSW 向量引擎、原生 Kafka 网关，到自动驾驶式运维、Kubernetes Operator 与五层验证金字塔。这最后一篇面向真正准备动手改代码的你。
+前十二篇讲的是 Rudis **为什么**这样设计：每核一线程的 `io_uring` 引擎、紧凑的内存结构、不用 `fork()` 的快照、集群在线扩缩容、NVMe/S3 分层、全文检索与 HNSW 向量引擎、原生 Kafka 网关、自动调优运维、Kubernetes Operator，以及五层验证体系。这一篇写给准备动手改代码的人。
 
 直接空降一个体量不小的系统级 Rust 仓库往往容易迷路：不知道一条命令怎么从网卡走到哈希表，不清楚新增一条命令要改哪些地方，也不确定哪些“看起来无害”的写法会踩到性能或安全红线。这篇终章给你三件趁手的工具：**一条命令的全链路心智模型**、**完整模块速查地图**，以及**端到端新增命令清单与五条工程红线**。
 
@@ -71,11 +71,11 @@
 
 沿着这条链路记住七个关键节点：
 1. **单核连接循环（`src/connection/client_loop.rs`）**：每条连接归属接入核心的 `monoio`（单线程 `io_uring` 异步运行时）任务，全程不跨线程迁移。
-2. **零拷贝解析（`src/resp.rs`、`src/resp/`）**：将 **RESP2/RESP3**（Redis 线协议第 2/3 版，RESP3 原生支持 Map、Set、浮点数与带类型 Null）或 Memcached 报文切片解析为统一的命令枚举，尽量复用读缓冲区字节（`Bytes` 引用计数切片，免拷贝）。
-3. **流水线聚合（`src/connection/squash.rs`）**：当客户端使用 **Pipeline**（在单条连接上连续发多条命令而不逐条等待回复）时，聚合器会检查屏障命令（如事务 `MULTI`/`EXEC`、阻塞 `BLPOP`、`SUBSCRIBE`、`WAIT`），把其余普通命令按目标分片折叠成批，摊薄跨核通信。
+2. **解析，尽量不拷贝（`src/resp.rs`、`src/resp/`）**：把 **RESP2/RESP3**（Redis 协议的第 2、3 版；RESP3 原生支持 Map、Set、浮点数和带类型的 Null）或 Memcached 的报文解析成统一的命令结构，尽量直接引用读缓冲区里的字节（`Bytes` 是带引用计数的切片，不需要拷贝）。
+3. **合并 pipeline（`src/connection/squash.rs`）**：客户端使用 **pipeline**（在一条连接上连续发送多条命令，不等每条的回复）时，先找出必须单独处理的“屏障”命令（如 `MULTI`/`EXEC`、阻塞的 `BLPOP`、`SUBSCRIBE`、`WAIT`），其余普通命令按目标分片合并成批，减少跨核通信的次数。
 4. **分片路由与跨核协调（`src/router.rs`）**：算出 key 的哈希与归属分片；本核命令直接同步执行，远端命令通过无锁单生产者/单消费者环形通道发送，多键写由 **Seqlock**（一种让读者无需加互斥锁、只需比对版本号即可检测并发写并重试的无锁协调机制）守护一致性。
 5. **分片执行与存储（`src/shard.rs` → `src/table.rs`）**：每个核心独占自己的 `RudisFlatTable` 哈希表，彻底告别互斥锁与伪共享。
-6. **确定性持久化与复制（`src/aof/encode.rs`、`src/aof.rs`、`src/replication.rs`）**：所有写命令必须先转换为**确定性**状态变更（例如把相对过期时间转成绝对时间戳、把随机弹出转成精确删除），再写进 **AOF（追加持久化日志）**与副本复制流，保证主从与重启后状态分毫不差。
+6. **确定性的持久化与复制（`src/aof/encode.rs`、`src/aof.rs`、`src/replication.rs`）**：写命令先改写成**确定性**的状态变更（例如相对过期时间改成绝对时间戳，随机弹出改成删除某个具体元素），再写进 **AOF**（追加日志）和复制流。这样从节点和重启后的状态才会和主节点一致。
 7. **紧凑响应与批量回写（`CompactResp` → `src/connection/resp_write.rs`）**：短响应直接内联在固定大小的栈信封里零堆分配返回，最后由单次 `io_uring` 系统调用批量刷回客户端。
 
 ---
@@ -109,7 +109,7 @@
 在 Rudis 里新增任何一条命令，都会按顺序经过同样的六个检查点：
 
 1. **线协议解析（`src/resp.rs`、`src/resp/`）**：在 `enum Command` 中添加新变体并接入解析器。在入口处严格校验参数个数与类型，错误信息前缀须与上游 Redis 保持逐字一致——官方 TCL 测试套件和主流 SDK 会直接按前缀断言报错文本。
-2. **元数据、Key 规格与 ACL（`src/connection/cmd_meta.rs`、`src/command_info.rs`、`src/acl_categories.rs`）**：补齐单键/多键提取逻辑，驱动分片路由和按 key 的 **ACL（访问控制列表）** 权限校验；核对命令标志位（`readonly`、`write`、`fast`、`noscript`）。
+2. **元数据、key 规格和 ACL（`src/connection/cmd_meta.rs`、`src/command_info.rs`、`src/acl_categories.rs`）**：写好从命令里取出 key 的逻辑（单 key 或多 key），分片路由和按 key 的 **ACL**（访问控制列表）权限检查都依赖它；核对命令的标志位（`readonly`、`write`、`fast`、`noscript`）。
 3. **路由与执行（`src/router.rs`、`src/shard.rs`、`src/table.rs`）**：
    - *单键命令*：按 key 哈希路由到归属分片并在对应数据结构模块实现，同时确认是否属于 `squash.rs` 中的特殊屏障命令；
    - *无键管理/集群命令*：在本地连接命令或集群模块处理；
@@ -126,7 +126,7 @@
 
 1. **绝不阻塞分片事件循环**：每个分片线程在单一异步事件循环上同时服务成百上千条连接。在分片任务里调用标准库的同步休眠、阻塞网络或同步磁盘读写，会直接卡死整个核心上的所有客户端。务必使用异步接口，或像 S3 上传那样交给独立后台线程池。
 2. **每处 `unsafe` 必须写明安全证明**：整个代码库强制启用了“禁止无注释 `unsafe` 块”编译规则，每处 `unsafe` 都必须附带 `// SAFETY:` 说明不变量。凡涉及底层紧凑内存布局的改动，必须跑通 **Miri**（Rust 官方未定义行为检测解释器）校验脚本。
-3. **守住编译期结构体尺寸红线**：核心内存条目与跨核响应结构体都受编译期尺寸断言保护。每条哈希表条目只要悄悄膨胀一点，在千万级 key 规模下就会白白吃掉数十 MB 内存；跨核响应信封一旦超过单条 **CPU Cache Line**（CPU 每次从主存加载到缓存的最小搬运单位），每次跨核通信就会多付一倍缓存行搬运代价。
+3. **不要突破编译期的结构体大小断言**：核心的内存条目和跨核响应结构体都有编译期的大小断言。哈希表的每个条目哪怕只大几个字节，上千万个 key 就会多占几十 MB 内存；跨核响应一旦超过一条 **CPU 缓存行**（CPU 从内存加载到缓存的最小单位，通常 64 字节），每次跨核通信就要多搬一条缓存行。
 4. **绝不用跳过清单遮盖真实 Bug**：`scripts/tcl_skips/` 只允许记录有清晰架构理由的上游差异（如无 `fork()`），绝不允许为了省事跳过已支持功能的失败用例。
 5. **单次提交只做一件事**：遵循 **Conventional Commits**（约定式提交规范，如 `feat:`、`fix:`、`perf:` 前缀），并配合预推脚本逐提交验证，保证日后二分排查（`git bisect`）干净利落。
 
@@ -169,7 +169,7 @@ bash scripts/ci_local.sh --pre-push origin/main HEAD
 
 *提示：使用 `scripts/ci_local.sh` 时，每个测试二进制会自动包裹在独立的 **Linux 网络命名空间**（`unshare -rn`，免 root 为每个进程隔离 `localhost` 端口）中安全并行。*
 
-准备好认领第一个 Issue 了吗？欢迎逛逛 GitHub 上的 [`good first issue`](https://github.com/warrenzhu25/rudis/labels/good%20first%20issue) 与 [`help wanted`](https://github.com/warrenzhu25/rudis/labels/help%20wanted)——提交 PR 后自动化预审与 CI 会立即帮你完成验证。
+想找第一个 Issue，可以看看 GitHub 上的 [`good first issue`](https://github.com/warrenzhu25/rudis/labels/good%20first%20issue) 和 [`help wanted`](https://github.com/warrenzhu25/rudis/labels/help%20wanted) 标签。提交 PR 后，自动预审和 CI 会运行验证。
 
 ---
 
