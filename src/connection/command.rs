@@ -1025,7 +1025,7 @@ pub(super) async fn execute_command_inner(
             false
         }
         Command::TimeSeries { cmd, args } => {
-            crate::timeseries::run(cmd, &args, out);
+            crate::timeseries::run_for_port(router.base_port, cmd, &args, out);
             false
         }
         cmd @ Command::Tier(..) => server::exec_tier(cmd, router, out).await,

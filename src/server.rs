@@ -602,6 +602,17 @@ pub fn run_shard_worker(
         if kafka_port.is_some() {
             crate::kafka::log::recover_shard_wal_on_shard(base_port, shard_id);
         }
+        if shard_id == 0 {
+            let dir = crate::config::data_dir(base_port);
+            crate::timeseries::enable_ts_wal(base_port, dir);
+            let recovered_ts = crate::timeseries::recover_ts_wal(base_port);
+            if recovered_ts > 0 {
+                crate::log_notice!(
+                    "Recovered {} Gorilla time-series chunk(s) from TS WAL",
+                    recovered_ts
+                );
+            }
+        }
         let kafka_listeners: Vec<monoio::net::TcpListener> = if let Some(kp) = kafka_port {
             let bind_kp = if crate::kafka::is_kafka_per_shard_ports(base_port) && num_shards > 1 {
                 kp + shard_id as u16
@@ -3340,6 +3351,9 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
 
         // 6. Drain, then sync the AOF for the last time.
         drain_clients(&client_registry).await;
+        if shard_id == 0 {
+            crate::timeseries::flush_all_active_to_wal(base_port);
+        }
         crate::shutdown::mark_shard_drained();
         let deadline = std::time::Instant::now() + crate::shutdown::SHARD_BARRIER_TIMEOUT;
         while !crate::shutdown::all_shards_drained(num_shards)

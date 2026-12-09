@@ -1,184 +1,237 @@
 > **语言：** [English](../09-pubsub-streams-and-kafka-gateway.md) | **中文**
 
-# 第 9 篇：消息与流处理 — Thread-per-Core Pub/Sub、Streams 与原生 Kafka `9092`（分块 NVMe/S3 分层）
+# 第 9 篇：消息与流处理 — Thread-per-Core Pub/Sub、Streams 与原生 Kafka 网关
 
 *《[Rudis 内部原理](README.md)》系列第 9 篇。*
 
-现代后端往往要同时维护两套有状态消息集群：用 Redis/Valkey 跑亚毫秒级 Pub/Sub 与 Streams，再额外维护一套 Kafka、Redpanda 或 Apache Iggy 承接持久化分区日志。但揭开底层看，**Rudis 跑的本就是与 Apache Iggy / Redpanda 同源的 shared-nothing、thread-per-core `monoio`（`io_uring`）运行时**（基于 Linux 异步 I/O 环形队列接口的 Rust 异步运行时）——自带 **`SO_REUSEPORT`** 入口（允许每个核心在同一端口直接 `accept` 连接，消除中心接入瓶颈）、原生流引擎（`RudisStream`）、零自旋 **`BlockHub`** 长轮询唤醒（每 shard 的异步等待注册表，用协程而非 OS 线程挂起阻塞读请求）以及 **`O_DIRECT`** NVMe 分层存储（绕过操作系统 page cache 的直通磁盘 I/O）。
+---
 
-本篇将 **内存 Pub/Sub（1→100 扇出 `9.27M deliv/s`，4 核 `1.88M ops/s`）**、**持久化 Pub/Sub（`645K ops/s`，`20.2 MB` ΔRSS）**、**Redis Streams（`1.41M ops/s` `XADD`）**与**原生 Kafka `9092` 网关 + Apache Iggy 风格不可变分块 NVMe/S3 分层**串成一条完整技术主线——在同配置 4 核压测中，Rudis 在 **Produce（`1.33M msgs/s`，`1.14×`）与 Fetch（`1.55M msgs/s`，`1.63×`）上双杀官方 Apache Iggy `v0.10.0`**，同时 **RSS 内存低 `5.1×–8.4×`**。
+## 1. 背景扫盲：Redis Pub/Sub、Redis Streams 与 Kafka 到底有什么区别？
+
+现代后端经常同时运维两套有状态消息系统：一边用 Redis/Valkey 跑亚毫秒级实时通知，另一边再维护一套 Kafka 或 Redpanda 集群承接持久化事件流。在深入 Rudis 的架构之前，先用大白话理清这三种消息模型的本质区别：
+
+1. **Redis Pub/Sub（发布/订阅 — 发完即忘的“广播电台”）**：
+   - 发布者往某个频道（channel）喊一嗓子，此刻在线的订阅者立刻收到；**不落盘、不持久化、没有历史回放**。如果某个消费者重启了三秒钟，这三秒的消息就永远丢了。它最适合实时状态推送、聊天室广播、缓存失效通知。
+2. **Redis Streams（流 — 轻量级持久化日志）**：
+   - 本质是一条只追加的有序日志，每条消息带有时间戳加序号组成的唯一 ID，支持按范围回放，也支持简单的消费者组（`XREADGROUP`）和消息确认（`XACK`）。但传统 Redis 把整条 Stream 塞在内存里，数据一多就容易触发 OOM，也不具备 Kafka 生态庞大的客户端、连接器与分区协议。
+3. **Kafka Topic / Partition / Consumer Group（分区持久化日志 + 协同消费）**：
+   - Kafka 把一个主题（Topic）水平切分成多个**分区（Partition）**，每个分区是一条严格有序、持久化到磁盘的追加日志，每条消息有一个单调递增的整数编号叫 **Offset（偏移量）**。
+   - **Consumer（消费者）**按 Offset 拉取数据，想从头重放只需把 Offset 拨回零；**Consumer Group（消费组）**把同一组里的多个消费者协调起来，让每个分区在同一时刻只被组内一个消费者处理，实现水平扩展；当有消费者加入或宕机时，触发 **Rebalance（重平衡）**，重新分配分区归属。
+
+### 传统 Kafka 的核心痛点与竞品演进
+
+Apache Kafka 奠定了现代流处理的工业标准，但在中小规模或极致低延迟场景下，传统 Kafka 集群的痛点同样突出：
+
+- **JVM GC 停顿与高内存税**：Kafka 运行在 Java 虚拟机上，堆内存与操作系统页缓存（Page Cache）并存，垃圾回收（GC）停顿容易拉高尾延迟，空载进程内存占用动辄数百 MB 到数 GB。
+- **重运维与多组件依赖**：早期需要额外部署 ZooKeeper，即便切到 KRaft 模式，部署、监控、调优一整套独立集群对服务级事件总线而言依然过重。
+- **Rebalance 停顿（Stop-the-World）**：经典消费组协议在成员滚动升级或网络抖动时会短暂暂停全组消费，重新分配分区。
+- **热分区与单机多核跨核转发税**：即使换成现代 C++/Rust 引擎，如果在单机多核上把所有 Kafka 客户端都接入同一个监听端口，入口核心收到请求后往往还要跨核转发给分区真正所在的 CPU 核心，大包和高并发下跨核拷贝与唤醒会吃掉可观吞吐；而朴素哈希映射又可能因为**生日悖论**把多个热分区撞到同一个核上。
+
+下面把消息与流领域四款代表性引擎放在一起对比：
+
+| 对比维度 | Apache Kafka | Redpanda | Apache Iggy | Rudis（原生 Kafka `9092`） |
+|---|---|---|---|---|
+| **实现语言与运行时** | Java / JVM（GC 停顿） | C++ / Seastar（thread-per-core） | Rust / `monoio`（thread-per-core） | **Rust / `monoio`（`io_uring` thread-per-core）** |
+| **定位与生态** | 大规模分布式流平台 | Kafka 线协议兼容替代品 | 高性能自研二进制协议流引擎 | **Redis + Kafka 双协议融合单二进制** |
+| **存储与冷热分层** | 本地磁盘段 + 分层插件 | 本地盘 + 对象存储分层 | 不可变分段 WAL 落盘 | **热内存尾 +「WAL 即冷段」NVMe + 原生 S3 归档** |
+| **单机多核路由** | 线程池共享 broker | 每核分片内部转发 | 分片本地日志 | **每核虚拟 Broker（`--kafka-per-shard-ports`）零跨核直连** |
+| **Redis 实时互通** | 无（需独立集群） | 无（需独立集群） | 无（需独立集群） | **与 Redis Streams 共享底层数据，6379/9092 实时互通** |
+
+Rudis 跑的本就是与 Redpanda / Apache Iggy 同源的 shared-nothing、thread-per-core 架构（基于 Linux `io_uring` 异步 I/O 环形队列的 Rust 运行时 `monoio`）。既然底层基因一致，我们在同一个二进制里同时打通了内存 Pub/Sub、持久化 Pub/Sub、Redis Streams 和原生 Kafka `9092` 协议网关。
 
 ---
 
-## 1. 背景：为什么多核消息扇出与持久化日志很难兼得
+## 2. 架构设计：Pub/Sub、Streams 与原生 Kafka 网关
 
-把实时消息与流日志搬进 shared-nothing 多核架构，会立刻撞上两道硬墙：
+### 2.1 Thread-per-Core Pub/Sub：分段无锁存在位图（`src/pubsub.rs`）
 
-1. **跨 Shard Pub/Sub 扇出难题：** 单线程 Redis 里 `PUBLISH` 只需查一张全局订阅表。但在 $N$ 核 shared-nothing 架构中，发布者在 Shard 0，订阅者却散落在 Shard 3 和 Shard 7。若每次发布都无条件广播到全部 $N$ 核，吞吐会随核数增长崩塌；若退回全局 `RwLock<HashMap>`，又会在每次命令上引发跨核缓存行抖动。
-2. **整 Key 分层不适配追加日志：** 普通 KV 的 NVMe 分层把整个 key 当作单个对象下沉。但对追加写入的 Stream 或 Kafka 分区而言，要么整条日志永远赖在内存里直到 OOM，要么下沉后下一次 `XADD`/`Produce` 就被迫把整条日志重新读回内存。
+在多核 shared-nothing 架构里，`PUBLISH` 面临一个经典难题：发布者在 Shard 0，订阅者却可能散落在 Shard 3 和 Shard 7。如果每次发布都广播给全部核心，吞吐会随核数增长而崩塌；如果用全局读写锁（`RwLock`）保护一张公共订阅表，又会在热路径上引发跨核缓存行抖动。
 
-Rudis 的解法分别是**分段无锁存在位图 + 流水线合并（squash）**，以及**不可变分块 NVMe/S3 分层日志**。
-
----
-
-## 2. 架构设计：Pub/Sub、Streams、Kafka `9092` 与分块分层
-
-### 2.1 Thread-per-Core Pub/Sub 与分片 Pub/Sub（`src/pubsub.rs`、`src/router.rs`）
-
-每个 shard 的订阅表（线程局部的 `PubSubHub`，分别保存精确频道、通配符模式与分片频道）**100% 线程局部（`RefCell`，零锁）**。为了让发布者跳过根本没有订阅者的 shard，Rudis 维护一张极小的**分段原子存在位图（presence bitmask）**——由一组 64 位整数组成，若第 `i` 个 shard 在某哈希分段下存在活跃订阅者，则对应第 `i` 位为 `1`，发布者只需一次原子读即可跳过所有空闲核心：
+Rudis 的解法是：每个核心的订阅表保持纯本地无锁（`RefCell`，Rust 单线程运行时借用检查，零互斥锁），再额外维护一组极小的**分段原子存在位图（presence bitmask）**——本质是一组 64 位整数，如果第 `i` 个核在某个哈希分段下有订阅者，对应第 `i` 位就是 `1`。发布者只需做一次普通原子读，就能精准跳过所有空闲核心，只往真正有订阅者的核心发送跨核消息：
 
 ```text
 PUBLISH "orders:us" payload   （到达 Shard 0）
    │
-   ├── 1. 对频道哈希 -> stripe = hash("orders:us") & (STRIPES - 1)
-   ├── 2. 1 次原子读 u64: mask = CHANNEL_PRESENCE[stripe] | PATTERN_PRESENCE
-   │      假设 mask = 0b0000_1000_0001  （仅 Shard 0 和 Shard 7 有订阅者！）
+   ├── 1. 计算频道哈希分段：stripe = hash("orders:us") & (STRIPES - 1)
+   ├── 2. 一次原子读 u64：mask = CHANNEL_PRESENCE[stripe] | PATTERN_PRESENCE
+   │      假设 mask = 0b0000_1000_0001  （仅 Shard 0 和 Shard 7 有订阅者）
    ├── 3. Shard 0 本地直接投递（Bytes 引用计数零拷贝）
-   └── 4. 仅向 Shard 7 发送 SPSC 邮箱消息！
-          （Shard 1–6 全程零唤醒！）
+   └── 4. 仅向 Shard 7 发送 SPSC 无锁邮箱消息
+          （Shard 1–6 全程零唤醒）
 ```
 
-（跨核投递走无锁单生产者/单消费者 **SPSC 邮箱**环形队列。）对于 **Redis 7 分片 Pub/Sub（`SPUBLISH` / `SSUBSCRIBE`）**——把每个频道严格绑定到单个集群哈希槽（`CRC16(channel) % 16384`）而非全局广播——消息点对点直达**唯一归属 shard**，零位图扫描、零 `PSUBSCRIBE` 干扰。
+对于 Redis 7 引入的**分片 Pub/Sub（`SPUBLISH` / `SSUBSCRIBE`）**，每个频道直接绑定到唯一哈希槽，消息点对点直达归属核心，连位图扫描都省了。
 
-### 2.2 `io_uring` 上的 Redis Streams（`src/table.rs`、`src/block.rs`）
+### 2.2 `io_uring` 上的 Redis Streams 与零自旋唤醒（`src/block.rs`）
 
-每条 Stream key 归属唯一 shard，非阻塞 `XADD`/`XRANGE`/`XACK`/`XCLAIM` 全程在归属核无锁执行。阻塞式 `XREAD BLOCK` / `XREADGROUP BLOCK` 在 **`BlockHub`**（每 shard 的长轮询等待表）注册轻量异步通知句柄后，以 Monoio 协程挂起在各自的 `io_uring` 环上（**零 OS 线程开销**）。一旦 `XADD` 写入新条目，归属 shard 在微秒级精准唤醒等待协程。
+每条 Stream key 归属唯一核心，非阻塞的 `XADD` / `XRANGE` / `XACK` 全程在本地无锁执行。阻塞读取（`XREAD BLOCK` / `XREADGROUP BLOCK`）则在每核私有的 **`BlockHub`**（异步等待注册表）挂起一个轻量 `monoio` 协程，不占用操作系统线程也不轮询空转；一旦新消息写入，归属核心立即精准唤醒等待协程。
 
-### 2.3 原生 Kafka `9092` 网关与 Redis Stream 实时互通（`src/kafka/`）
+### 2.3 原生 Kafka `9092` 网关与双协议互通（`src/kafka/`）
 
-```mermaid
-flowchart LR
-    KC["Kafka 客户端 (9092)<br/>Produce / Fetch / Consumer Groups"] --> KGW["Kafka 二进制网关<br/>Per-Shard SO_REUSEPORT"]
-    RC["Redis 客户端 (6379)<br/>XADD / XREAD / XRANGE / XLEN"] --> RGW["RESP2/3 网关<br/>Per-Shard SO_REUSEPORT"]
-    KGW -->|"__kafka:{topic}:{partition}"| SHARD["归属 Rudis Shard（单核无锁）"]
-    RGW --> SHARD
-    SHARD --> TAIL["热内存尾部（RudisStream）"]
-    SHARD -->|"封存 >= 256 KB"| NVME["O_DIRECT NVMe 分层（ShardTierManager）"]
-    NVME -->|"异步 PutObject"| S3["S3 / MinIO / R2 归档"]
-    SHARD <-->|"max_wait_ms / XREAD BLOCK"| HUB["BlockHub（零自旋唤醒）"]
-```
-
-- **分区到 Shard 确定性绑定：** 每个 Kafka `(topic, partition)` 映射为 Stream key `__kafka:{topic}:{partition}`，该分区的所有 `Produce`、`Fetch`、`ListOffsets` 全部落在同一核无锁执行。
-- **$O(1)$ Offset 映射：** Kafka 整数 offset（`0, 1, 2, ...`）直接映射为合法的 Redis `StreamId { ms: 0, seq: offset + 1 }`（`0-1`、`0-2`…），范围读取直接走 `BTreeMap::range`。
-- **零自旋长轮询：** 带 `max_wait_ms > 0`（Kafka 协议等待新消息到达的长轮询超时参数）的 Kafka `Fetch` 直接复用 `BlockHub`，无论是 Kafka `Produce` 还是 Redis `XADD` 追加新消息都能瞬间唤醒等待中的消费者。
-- **双协议实时互通与 `ConsumerGroup` 支持：** 9092 端口写入的消息可立刻在 6379 端口用 `XLEN`/`XRANGE` 读取；Kafka **`ConsumerGroup`（消费者组）**协议——负责在多个消费者之间分配分区并持久化消费进度（`FindCoordinator`、`JoinGroup`、`SyncGroup`、`Heartbeat`、`LeaveGroup`、`OffsetCommit`、`OffsetFetch`）——把 offset 存成标准 KV key（`__kafka_offset:{group}:{topic}:{partition}`），天然继承 RDB、AOF 与主从复制。**Kafka `RecordBatch v2`**（Kafka 标准线缆与落盘二进制容器，将多条消息与帧头、起始 `base_offset` 和校验和打包在一起）编解码与 **Castagnoli `CRC32C`** 校验全部原生 Rust 实现，零外部 Kafka crate 依赖。
-
-### 2.4 不可变分块 NVMe 与 S3 分层（Streams / Kafka / 持久化 Pub/Sub）
-
-借鉴 Apache Iggy 的分段日志模型，Rudis 的流引擎（`RudisStream`）将日志拆为两层：
-
-- **热内存尾部（`entries`）：** 仅最新写入驻留 DRAM。
-- **已封存冷分块（`sealed_chunks`）：** 活跃尾部达到 `stream_chunk_bytes`（默认 `256 KB`）时，排空最旧条目编码为紧凑不可变分块，经每 shard 的 NVMe 分层管理器（`ShardTierManager::stash_record`）异步写入 `io_uring` `O_DIRECT` 4 KB 对齐 extent（附 XXH3-64 校验和）。
-- **透明冷读与空间回收：** Kafka `Fetch`（二分查找每个冷分块的 `first_offset`）和 Redis `XRANGE`/`XLEN` 透明拼接 NVMe 冷分块与热尾部。过期清理通过 Linux 原地打洞系统调用 `fallocate(FALLOC_FL_PUNCH_HOLE)` 回收本地磁盘块，并在开启 `--s3-snapshot-uri` 时异步触发 S3 `DELETE`。**持久化 Pub/Sub** 直接复用同一套分块 NVMe 引擎，实现低内存持久化发布。
-
----
-
-## 3. 性能优化实战：`perf` 与热路径逐项攻坚
-
-### 3.1 Pub/Sub 流水线合并（`6740198`）
-
-优化前，Rudis 在无订阅者 `PUBLISH` 上已达 `3.38M ops/s`，但 **1→100 扇出**仅 `2.66M deliv/s`（落后 Dragonfly 的 `6.14M`），**64ch/64sub `PUBLISH`** 仅 `394K ops/s`。
-
-`perf record -e task-clock:u` 揪出元凶：**超过 22% CPU** 耗在跨线程 `flume` 响应通道与 `io_uring` 事件循环挂起（`IoUringDriver::inner_park`）。原来 `PUBLISH` 和 `SPUBLISH` 尚未接入 Rudis 的流水线合批层（`src/connection/squash.rs`，按目标 shard 聚合流水线命令），导致 P8/P16 流水线里的每条 `PUBLISH` 都在逐条走跨核 `flume` 往返，未能合并为单次跨核批消息（`ShardMessage::Batch`），订阅端 socket 也无法合并写入。
+Rudis 用纯 Rust 原生实现了 Kafka 二进制线协议、**`RecordBatch v2`**（Kafka 将多条消息打包传输与落盘的标准二进制帧格式）编解码以及 **Castagnoli `CRC32C`** 硬件校验，不依赖任何外部 Kafka 库：
 
 ```text
-优化前（未合并的 P8/P16 PUBLISH 流水线）：
-  发布连接 ──► cmd 1 ──► Router::publish ──► flume send/await（每条唤醒一次）
-          ──► cmd 2 ──► Router::publish ──► flume send/await（22% CPU 烧在 flume！）
-
-优化后（合并进 remote_batches + BatchResponder）：
-  发布连接 ──► [cmd 1..16] ──► squash.rs 按 presence_table 分组目标 shard
-                           ──► 每个活跃 shard 仅 1 个 ShardMessage::Batch
-                           ──► 无锁 BatchResponder + 订阅端合并为 1 次 io_uring write！
+  Kafka 客户端 (9092)                       Redis 客户端 (6379)
+  Produce / Fetch / ConsumerGroup           XADD / XREAD / XRANGE / XLEN
+          │                                         │
+          ▼                                         ▼
+  Kafka 二进制网关                           RESP2/3 网关
+  (支持每核虚拟 Broker 直连)                 (每核 SO_REUSEPORT)
+          │                                         │
+          └──────► 统一映射到 "__kafka:{topic}:{partition}" ◄──────┘
+                                   │
+                                   ▼
+                        归属 Rudis Shard（单核无锁）
+                        ├── 热内存尾部（最新写入）
+                        ├── 不可变 WAL / NVMe 冷段（O_DIRECT / pread）
+                        ├── 异步 S3 / MinIO / R2 归档
+                        └── BlockHub（同时唤醒 Kafka 长轮询与 XREAD BLOCK）
 ```
 
-将 `Publish` / `Spublish` 接入 `squash.rs` 及其无锁 `BatchResponder`，并把连接 ID 与 RESP3 协议判断提至订阅者循环外后，**1→100 扇出暴涨 `3.48×` 至 `9.27M deliv/s`**（端到端 p99.9 延迟骤降 `−37.5%` 至 **`564 µs`**），**64ch/64sub `PUBLISH` 提升 `2.56×` 至 `1.01M ops/s`**，**`SPUBLISH` 提升 `2.15×` 至 `1.06M ops/s`**。
-
-### 3.2 Kafka `9092`、持久化 Pub/Sub 与 S3 热路径优化
-
-在与官方 Apache Iggy `v0.10.0` 对标压测过程中，我们定位并完成了六项核心热路径优化（覆盖 Kafka 编解码、冷读、S3 归档内存以及 WAL 落盘持久性）：
-
-| 优化项 | 指标 | 优化前 | 优化后 | 提升 |
-|---|---|---:|---:|---:|
-| **1. 批量时间戳缓存**（`src/kafka/mod.rs`） | Produce (K msgs/s) | 662 | **967** | **+46.0%** |
-| | Produce P99 (ms) | 3.69 | **0.91** | **−75.4%** |
-| **2. `pread` 文件句柄缓存 + 4 槽分块 LRU**（`tiering.rs`） | 冷 Fetch (K msgs/s) | 604 | **773** | **+28.0%** |
-| | 冷 Fetch P50 (ms) | 5.51 | **4.55** | **−17.4%** |
-| **3. 硬件 SSE4.2 CRC32C + 零拷贝组帧**（`protocol.rs`） | Produce (M msgs/s) | 0.966 | **1.33** | **+37.6%** |
-| | Fetch (M msgs/s) | 0.956 | **1.55** | **+61.9%** |
-| **4. 持久化 Pub/Sub 并行跨核扇出**（`squash.rs`） | Durable `PUBLISH` (K ops/s) | 435 | **645** | **+48.2%** |
-| | Durable `PUBLISH` P99 (ms) | 8.38 | **4.51** | **−46.2%** |
-| **5. 4 Worker 并行 S3 上传池**（`s3.rs`） | NVMe + S3 ΔRSS (MB) | 26.3 | **8.91** | **−66.1%** |
-| | NVMe + S3 P99 (ms) | 2.92 | **2.27** | **−22.4%** |
-| **6. Raw RecordBatch v2 +「WAL 即冷段」**（`log.rs`，`wal=none → write`） | Produce (M msgs/s) | 1.33 | **3.00** | **2.26×** |
-| | Fetch (M msgs/s) | 1.55 | **3.63** | **2.34×** |
-
-这些优化在 Kafka 热路径上环环相扣：
-
-- **零拷贝解析与硬件校验：** 批量时间戳缓存消除了逐条取系统时钟的开销；每 shard 缓存 `pread()` 文件句柄（`pread` 是按显式偏移读取文件的 POSIX 系统调用，无需移动共享文件游标也无需加锁）替代了反复 `open()`/`close()`；零拷贝切片（`Bytes::slice_ref`，直接引用网络收包缓冲区而不重新分配）与硬件 **SSE4.2 `CRC32C`** 指令（`_mm_crc32_u64`）消除了逐条拷贝与软件校验瓶颈。
-- **Raw `RecordBatch v2` 直通 +「WAL 即冷段」（`src/kafka/log.rs`）：** **WAL（预写日志，Write-Ahead Log）** 是磁盘上的追加式持久化日志——在 `write` 模式下通过单次向量写系统调用 `writev()`（一次把帧头与载荷合并写出，免拷贝）刷进 OS page cache（进程崩溃不丢数据，对齐 Apache Iggy 默认模式）；在 `fdatasync` 模式下每批额外执行 `fdatasync()` 强制落盘到物理 SSD（机器断电不丢数据）。Rudis 不再把每条 Kafka 消息拆包再二次编码写入分层文件，而是只做一次 `CRC32C` 校验，原地回填 8 字节 **`base_offset`**（该批次的起始分区偏移，位于帧头 `[0..8]`，恰好落在 CRC 覆盖范围 `[21..]` 之外，校验和无需重算），单次 `writev()` 写入每分片 WAL；热尾超限时直接把内存字节淘汰为 24 字节 WAL 指针（**`WalBatchRef`**，记录文件偏移与长度），**零二次写盘**；冷读直接通过 `pread()` 透传 socket；重启自动扫描恢复并截断断电撕裂尾帧。
-- **主流第三方 SDK 与生产级运维能力：** 默认开箱即用的 Go Kafka SDK `franz-go v1.22.4` 零特殊参数全链路通过，涵盖 **KIP-511** `ApiVersions` 协商、**`InitProducerId`**、LZ4 压缩、**KIP-345** 静态成员（`group.instance.id` 滚动重启零 Rebalance）+ `cooperative-sticky` 优先协商，以及 Kafka 4.0 **KIP-848** 服务端协调 `ConsumerGroupHeartbeat`（API Key 68）。每分片滚动 WAL（默认 `64 MiB`）封存后自动异步归档 S3 并落盘冷段清单，支持 `retention_bytes` 无写放大 `unlink` 回收与 `KDEL` 删除墓碑（重启防复活）、单帧多分区并行跨核扇出（$O(1)$ RTT），以及不可变冷段无锁跨核直读（读热点扇出线性扩展到全核）。
+这一设计带来几个天然优势：
+- **常数时间 Offset 映射**：Kafka 整数 Offset 直接映射为合法的 Redis Stream ID，范围查询直接复用有序索引。
+- **双协议实时互通**：9092 端口写入的 Kafka 消息，6379 端口立刻就能用 `XLEN`/`XRANGE` 查到；Kafka 长轮询（`max_wait_ms`）直接复用 `BlockHub`，无论是 Kafka `Produce` 还是 Redis `XADD` 都能瞬间唤醒消费者。
+- **完整消费组与主流 SDK 兼容**：消费组协议（`FindCoordinator`、`JoinGroup`、`SyncGroup`、`Heartbeat`、`OffsetCommit` 等）把进度存成标准 KV 键，自动继承 RDB/AOF 与主从复制。主流 Go SDK `franz-go` 开箱即用，支持 **KIP-345 静态成员**（滚动重启免 Rebalance 停顿）、`cooperative-sticky` 渐进式重平衡，以及 Kafka 4.0 **KIP-848** 服务端协调心跳。
 
 ---
 
-## 4. 经验总结与权衡
+## 3. 核心演进：从单端口转发到零跨核虚拟 Broker 与「WAL 即冷段」
 
-1. **分段存在位图以极低误报换取零锁。** 两个不相关频道偶尔可能哈希到同一位，最多多做一次空操作检查，**绝不丢消息**（零漏报）。
-2. **批合并永远胜过单条微调。** 无论是 Pub/Sub 流水线合并（`3.48×` 扇出）还是 Kafka 原地组帧（`+61.9%` Fetch），最大收益都来自跨批次摊薄系统调用、跨核唤醒与内存分配。
-3. **Kafka 网关的适用边界与「WAL 即冷段」复盘：** Rudis 原生 Kafka `9092` 网关面向单节点及主从复制的 Redis+Kafka 融合场景，不追求替代数百 TB 级别的多节点 Raft/KRaft 分布式集群。初版 WAL 在 4 KB 大包持久写上曾落后 Iggy `1.47×`（`196K` vs. `288K msgs/s`），根因是同一份大包先写 WAL 又封段进 `O_DIRECT` 分层文件造成了双写放大；将 WAL 直接统一为冷段（24 字节 `WalBatchRef` + 直接 `pread`，零二次写盘）后，4 KB 持久写 Produce 直接暴涨 **`+85.6%`** 达 `364K msgs/s`（与 Iggy 持平），同时总 RSS 压低至 **`28.0 MB`**（比 Iggy 低 `9.20×`）。对于服务级或边缘侧事件总线，Rudis 已能将两套集群直接收敛为一个二进制。
-4. **跨分片 `XREAD BLOCK` 的取舍：** 阻塞监听跨 shard 的多条 Stream 时，会在涉及的 shard 上各挂一个轻量等待句柄并在首次唤醒时取消其余句柄——以极小的登记开销换取独立 Stream 的全核并行吞吐。
+把双协议跑通只是起点。我们在与 Apache Iggy 和主流内存引擎对标压测时，顺着 `perf` 火焰图攻克了三道硬骨头。
+
+### 3.1 Pub/Sub 流水线合并（Squashing）
+
+早期高扇出 Pub/Sub 压测里，火焰图显示大量 CPU 浪费在跨线程通道与事件循环挂起上。原因是 `PUBLISH` 和 `SPUBLISH` 当时尚未接入 Rudis 的流水线聚合器（`src/connection/squash.rs`），客户端流水线里的每条发布命令都在逐条做跨核往返，订阅端也没办法合并回包。
+
+把 `PUBLISH` / `SPUBLISH` 接入聚合器后，同一批流水线命令会按存在位图归组，向每个活跃核心只发一条批量消息，订阅端也合并成单次 `io_uring` 写回，扇出吞吐与尾延迟立刻迎来质的飞跃。
+
+### 3.2 Raw `RecordBatch v2` 直通与「WAL 即冷段」（`src/kafka/log.rs`）
+
+普通 KV 的 NVMe 分层是把整个 key 当作单个对象下沉，但追加日志如果也这么做，要么整条日志永远赖在内存里直到 OOM，要么下沉后下一次追加又得把整条日志读回内存。
+
+更隐蔽的坑出在大包持久写上：初版我们为 Kafka 既写了 **WAL（Write-Ahead Log，预写日志，用于进程崩溃或断电后恢复数据）**，又在内存尾部满时把旧数据重新打包封存进 `O_DIRECT`（绕过操作系统页缓存的直通磁盘 I/O）分层文件——同一份大包写了两次盘，造成严重的**双写放大**。
+
+最终我们落地了**「Raw RecordBatch 直通 + WAL 即冷段」**设计：
+1. **零拆包、原地回填**：收到 Kafka 客户端发来的 `RecordBatch v2` 字节帧后，只用 CPU 的 **SSE4.2 硬件 `CRC32C`** 指令校验一次完整性，再利用 Kafka 协议帧头里 8 字节 `base_offset` 恰好落在 CRC 校验范围之外的特性，零拷贝原地回填起始偏移量，完全无需重算校验和，也不拆包再重组。
+2. **单次向量写落盘**：通过单次 `writev()`（POSIX 向量写系统调用，一次把帧头与载荷合并写出，免拷贝）追加进分片滚动 WAL（支持 `none` 纯内存、`write` 刷进操作系统页缓存防止进程崩溃丢数、`fdatasync` 每批强刷物理盘防止整机断电丢数）。
+3. **淘汰即降级为指针，零二次写盘**：当热内存尾部超出水位时，直接释放载荷字节，只在内存里留下一个 24 字节的 `WalBatchRef` 指针（记录文件偏移和长度）。冷读时直接通过缓存文件句柄调用 `pread()`（按显式偏移读取文件的无锁系统调用）把原始字节透传给 socket；滚动封存的旧段则由 4 线程并行上传池异步归档到 S3，过期时直接 `unlink` 整段回收空间，零写放大。
+
+### 3.3 最新突破：`--kafka-per-shard-ports` 零跨核直连与确定性分区放置
+
+做到「WAL 即冷段」后，单机 4 核、8 核压测暴露出最后一层隐形天花板：
+
+1. **单端口跨核转发税**：所有 Kafka 客户端都连向同一个 `9092` 端口，Linux 内核通过 `SO_REUSEPORT` 把连接随机落在某个核心上，但该连接读写的分区往往归属另一个核心。结果绝大多数请求都必须走一遍跨核通道拷贝与唤醒，在 4 KB 大包和高核数下开销尤为显著。
+2. **生日悖论导致的分区热点**：早期把 `__kafka:{topic}:{partition}` 直接做通用哈希映射分片。按照概率论的**生日悖论**，把 4 个分区随机哈希到 4 个核上，大概率会出现某个核挤了 2–3 个分区、另一个核彻底空转的偏斜。
+
+我们用一套极其简洁的组合拳彻底消灭了这两笔开销：
+
+- **确定性轮询分区放置（`src/router.rs`）**：对 Kafka 分区键改用 `(hash(topic) + partition) % num_shards`。同一个多分区 Topic 的所有分区严格均匀铺满全部物理核，彻底告别生日悖论热点；同时不同单分区 Topic 仍由 `hash(topic)` 均匀打散到各核。
+- **每核虚拟 Broker 直连（`--kafka-per-shard-ports`）**：开启该开关后，每个核心 `i` 监听专属端口 `kafka_port + i` 作为一个虚拟 Broker（`node_id = i`）。当标准 Kafka 客户端首次握手拉取 `Metadata` 时，Rudis 返回全部 `N` 个虚拟 Broker，并把每个分区的 `leader_id` 精确填成该分区归属的核心编号。任何标准 Kafka SDK 拿到元数据后，都会**自动把每个分区的读写连接直连到对应的归属核心端口**——客户端零改动、服务端零跨核转发！
+
+```rust
+// src/router.rs — 确定性轮询分区放置：既消除单 Topic 生日悖论热点，又打散多 Topic
+#[inline(always)]
+fn kafka_partition_shard(key: &[u8], num_shards: usize) -> Option<usize> {
+    if !key.starts_with(b"__kafka:") {
+        return None;
+    }
+    let rest = &key[8..];
+    let colon = rest.iter().rposition(|&b| b == b':')?;
+    let topic = &rest[..colon];
+    let part_bytes = &rest[colon + 1..];
+    // 解析十进制分区号（无堆分配）
+    let mut part: usize = 0;
+    for &b in part_bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        part = part.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+    }
+    // 同一 Topic 的分区从 hash(topic) 起依次轮询铺满所有核心
+    let base = shard_of_hash(crate::table::hash_key(topic), num_shards);
+    Some((base + part) % num_shards)
+}
+```
+
+```text
+开启 --kafka-per-shard-ports 后（以 4 核、起始端口 9092 为例）：
+
+  Kafka 客户端 ──(1) Metadata 请求──► 任意端口 (9092)
+               ◄─(2) 返回 4 个虚拟 Broker (9092..9095)
+                     + 每个分区的 leader_id = 归属核编号
+
+  (3) 客户端自动按 leader_id 零跨核直连：
+      Partition 0 ──► 127.0.0.1:9092 (Core 0 本地无锁执行 + 本地 WAL)
+      Partition 1 ──► 127.0.0.1:9093 (Core 1 本地无锁执行 + 本地 WAL)
+      Partition 2 ──► 127.0.0.1:9094 (Core 2 本地无锁执行 + 本地 WAL)
+      Partition 3 ──► 127.0.0.1:9095 (Core 3 本地无锁执行 + 本地 WAL)
+```
+
+---
+
+## 4. 工程教训与坦诚权衡
+
+1. **分段存在位图以极低误报换取零锁**：不同频道偶尔可能哈希到同一位，最坏情况只是多做一次空检查，绝不会漏投消息。
+2. **批合并与零跨核直连永远胜过单条微调**：无论是 Pub/Sub 流水线合并、Raw RecordBatch 直通，还是每核虚拟 Broker 直连，真正拉开数量级差距的都是消灭系统调用、消除双写和绕开跨核转发。
+3. **原生 Kafka 网关的适用边界**：Rudis 的原生 Kafka 网关面向单节点及主从复制的 Redis + Kafka 融合场景（如服务级事件总线、边缘节点、实时特征流），不追求替代数百 TB 级的多节点分布式 Raft/KRaft 集群。
+4. **每核虚拟端口的部署权衡**：开启 `--kafka-per-shard-ports` 需要防火墙或容器开放连续的 `N` 个端口（`kafka_port .. kafka_port + N - 1`）；在端口受限的环境里，仍可随时使用默认单端口 `9092` 模式，协议与功能完全一致。
 
 ---
 
 ## 5. 基准测试与复现
 
-全部 4 核 Kafka、Pub/Sub 与 Streams 数据来自 `docs/benchmarks/results/kafka_pubsub_iggy_s3_results.json`（32 物理核 Linux VM，服务端绑定 4 物理核，客户端绑定独立核）；8 核扇出数据来自 `docs/benchmarks/pubsub.md`。
+### 5.1 测试环境与口径
 
-### 5.1 Rudis Kafka（`9092`）vs. 官方 Apache Iggy `v0.10.0`（同口径持久性对测，4 核，4 分区）
+| 配置项 | 参数 |
+|---|---|
+| 硬件环境 | 32 物理核 Linux 虚拟机，服务端与压测客户端绑定互不重叠的独占物理核 |
+| WAL 持久性口径 | `wal=write`（单次 `writev()` 写入 OS 页缓存，进程崩溃不丢数据，与 Apache Iggy `v0.10.0` 默认 WAL 模式同口径）；另附 `wal=none` 纯内存与 `wal=fsync` 每批落盘对比 |
+| 负载规格 | 小消息：`256 B`（100 条/批）；大消息冷盘 NVMe 回放：`4 KB`（50 条/批，约 245 MB 原始载荷） |
 
-**场景 A — 小消息（`200K × 256 B`，100 条/批，同口径 WAL 持久性对比）：**
+### 5.2 4 核 Kafka 压测：单端口 vs. 每核虚拟 Broker vs. Apache Iggy `v0.10.0`
 
-| 引擎与模式 | Produce (M msgs/s) | Produce 带宽 (MB/s) | Produce P50 (ms) | Fetch (M msgs/s) | Fetch 带宽 (MB/s) | Fetch P50 (ms) | RSS (MB) | Fetch 提升 |
+**场景 A — 小消息（4 核，4 分区，256 B，`wal=write` 同口径对比）：**
+
+| 引擎与模式 | Produce (M msgs/s) | Produce P50 (ms) | Fetch (M msgs/s) | Fetch P50 (ms) | 相对单端口 | 相对 Iggy |
+|---|---:|---:|---:|---:|---:|---:|
+| **Rudis（`--kafka-per-shard-ports`，`wal=write`）** | **3.96** | **0.076** | **3.88** | **0.061** | **1.48× Produce** | **2.81× / 3.88×** |
+| Rudis（单端口 `9092`，`wal=write`） | 2.68–3.00 | 0.114 | 3.63 | 0.072 | 1.00× | 2.13× / 3.63× |
+| Rudis（单端口 `9092`，`wal=fsync` 每批落盘） | 2.58 | 0.115 | 2.91 | 0.110 | — | 1.84× / 2.90× |
+| Apache Iggy `v0.10.0`（默认 WAL） | 1.41 | — | 1.00 | — | — | 1.00× |
+
+**场景 B — 大消息冷盘 NVMe 回放（4 核，4 分区，4 KB，`wal=write`）：**
+
+| 引擎与模式 | Produce (K msgs/s) | Produce 带宽 (GB/s) | Produce P99 (ms) | Fetch (K msgs/s) | Fetch 带宽 (GB/s) | Fetch P99 (ms) | 相对单端口 | 相对 Iggy |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Rudis 0.2.0（`wal=none`）** | 1.93 | 471 | **0.078** | 2.22 | 543 | 0.099 | 56.1 | **2.22×** |
-| **Rudis 0.2.0（`wal=write`，对齐 Iggy）** | **3.00** | **732** | 0.114 | **3.63** | **886** | **0.072** | 26.8 | **3.63×** |
-| **Rudis 0.2.0（`wal=fsync`，每批落盘）** | 2.58 | 631 | 0.115 | 2.91 | 710 | 0.110 | **26.6** | **2.90×** |
-| **Apache Iggy `v0.10.0`（默认 WAL）** | 1.41 | 360 | — | 1.00 | 256 | — | 250 | 1.00× |
+| **Rudis（`--kafka-per-shard-ports`，`wal=write`）** | **725** | **2.83** | **0.447** | **1,150** | **4.47** | **0.292** | **1.84× / 1.57×** | **2.11× / 4.02×** |
+| Rudis（单端口 `9092`，`wal=write`） | 398 | 1.55 | ~0.90 | 601–732 | 2.35 | ~0.58 | 1.00× | 1.16× / 2.11× |
+| Apache Iggy `v0.10.0`（默认 WAL） | 343 | 1.40 | — | 285 | 1.17 | — | — | 1.00× |
 
-在对齐 OS 缓存 WAL 持久性（`--kafka-wal-sync write`）后，Rudis 领先 Apache Iggy `v0.10.0` **Produce `2.13×`**、**Fetch `3.63×`**，且总 RSS 低 **`9.33×`**。即便开启最严苛的每批 `fdatasync()` + 崩溃恢复（`--kafka-wal-sync fsync`），Rudis 依然以 **Produce `1.84×` / Fetch `2.90×`** 跑赢 Iggy 的默认 WAL 模式。
+*注：开启每核虚拟 Broker 后，4 KB 冷盘 NVMe 回放的 Produce 与 Fetch P99 尾延迟双双减半（0.447 ms / 0.292 ms）；在 4 核 245 MB 原始载荷下，Rudis 稳态 RSS 仅 **30.8 MB**（Apache Iggy 为 **209 MB**，内存低 **6.79×**）；开启 S3 4-Worker 并行归档后，并发上传 424 个分块（62.4 MB）时增量 RSS 仅 **8.91 MB**。*
 
-**场景 B — 大消息与冷盘 NVMe 回放（`60K × 4 KB` ≈ `245 MB` 原始载荷，50 条/批）：**
+### 5.3 8 核扩展性对比（8 核，8 分区，256 B）
 
-| 引擎与模式 | Produce (K msgs/s) | Produce 带宽 (GB/s) | Produce P50 (ms) | 冷 Fetch (K msgs/s) | Fetch 带宽 (GB/s) | Fetch P50 (ms) | RSS (MB) | Fetch 提升 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Rudis 0.2.0（`wal=none`）** | 275 | 1.07 | **0.287** | 367 | 1.43 | 0.268 | 67.7 | **1.29×** |
-| **Rudis 0.2.0（`wal=write`，零拷贝 WAL 即冷段）** | **398** | **1.55** | 0.417 | **601** | **2.35** | **0.255** | **30.8** | **2.11×** |
-| **Apache Iggy `v0.10.0`（默认 WAL）** | 343 | 1.40 | — | 285 | 1.17 | — | 209 | 1.00× |
+| 模式（`--kafka-per-shard-ports`） | Produce (M msgs/s) | Produce 相对单端口 | Fetch (M msgs/s) | Fetch 带宽 (GB/s) | Fetch 相对单端口 |
+|---|---:|---:|---:|---:|---:|
+| **Rudis 8 核（`wal=write`）** | **7.05** | **1.38×** | **11.06** | **2.70** | **1.49×** |
+| **Rudis 8 核（`wal=none`）** | **9.03** | **2.01×** | **12.34** | **3.01** | **1.80×** |
 
-结合零拷贝 `Bytes::try_into_mut()` 原地回填 `base_offset` 与「WAL 即冷段」消除双写后，Rudis 在 4 KB 持久写 Produce 上**反超 Apache Iggy `v0.10.0` `1.16×`（`398K` vs. `343K msgs/s`）**，冷盘 Fetch 领先 **`2.11×`（`2.35` vs. `1.17 GB/s`）**，且 245 MB 全量数据仅占 **`30.8 MB` RSS（内存低 `6.79×`）**！
+### 5.4 Pub/Sub、持久化 Pub/Sub 与 Redis Streams 对比
 
-开启 S3 归档（`nvme_plus_s3_4_workers`）后，Rudis 仍维持 **`439K msgs/s`**（p50 `0.66 ms`、p99 `2.27 ms`），并发上传 424 个分块（`62.4 MB`）且 `ΔRSS` 仅 **`8.91 MB`**。
+**4 核（64 频道/流，128 B，`memtier -t 4 -c 16 -P 16`）：**
 
-### 5.2 内存 Pub/Sub、持久化 Pub/Sub 与 Streams（4 核，64 频道/流，128 B）
-
-| 负载与指标（`memtier` `-t 4 -c 16 -P 16`） | Rudis 0.1.0 | Valkey 9.2 | Dragonfly v2.1 | 提升（对比 Valkey） |
+| 负载与指标 | Rudis | Valkey 9.2 | Dragonfly v2.1 | 相对 Valkey |
 |---|---:|---:|---:|---:|
 | **内存 `PUBLISH` (M ops/s)** | **1.88** | 1.20 | 1.72 | **1.57×** |
 | **内存 `PUBLISH` P99 (ms)** | **1.15** | 2.13 | 1.34 | **−46.0%** |
-| **持久化 `PUBLISH` (K ops/s)** | **645** | 不支持 | 不支持 | — |
-| **持久化 `PUBLISH` P99 (ms)** | **4.51** | 不支持 | 不支持 | — |
-| **持久化 `PUBLISH` ΔRSS (MB)** | **20.2** | 不支持 | 不支持 | — |
+| **持久化 `PUBLISH` (K ops/s / ΔRSS)** | **645 / 20.2 MB** | 不支持 | 不支持 | — |
 | **Stream `XADD` (K ops/s)** | **983** | 488 | 943 | **2.01×** |
-| **Stream `XADD` ΔRSS (MB)** | — | 434 | 830 | — |
 
-持久化 `PUBLISH` 在 6 秒内将 **3.87M 条消息**落盘 NVMe，仅消耗 **`20.2 MB` ΔRSS**——内存比 Valkey `XADD` 低 **`21.5×`**，比 Dragonfly `XADD` 低 **`41.2×`**。
+**8 核 Pub/Sub 扇出与 Streams：**
 
-### 5.3 8 核 Pub/Sub 扇出与 Streams（`docs/benchmarks/pubsub.md`、`subsystems.md`）
-
-| 负载（8 物理核） | Rudis 0.1.0 | Valkey 8.1.9 | Dragonfly v1.39 | 提升（对比 Valkey） |
+| 负载（8 物理核） | Rudis | Valkey 8.1.9 | Dragonfly v1.39 | 相对 Valkey |
 |---|---:|---:|---:|---:|
 | **无订阅者 `PUBLISH`，P16 (M ops/s)** | **3.55** | 0.854 | 1.82 | **4.16×** |
-| **1→100 扇出，P8 (K ops/s)** | **104** | 34.9 | 63.1 | **2.98×** |
 | **1→100 扇出投递，P8 (M deliv/s)** | **9.27** | 3.10 | 6.25 | **2.99×** |
 | **1→100 端到端 P99.9 延迟 (ms)** | **0.564** | 0.961 | 1.07 | **−41.3%** |
 | **64ch/64sub `PUBLISH`，P16 (M ops/s)** | **1.01** | 0.558 | 0.481 | **1.81×** |
@@ -186,15 +239,15 @@ flowchart LR
 | **Streams `XADD`，P16 (M ops/s)** | **1.41** | 0.322 | 1.13 | **4.38×** |
 | **Streams `XREAD`，P16 (M ops/s)** | **0.894** | 0.189 | 0.250 | **4.73×** |
 
-### 本地复现
+### 5.5 本地复现
 
 ```bash
 cargo build --release --example kafka_bench
-# 启动 Rudis：Redis (6379) + Kafka (9092) + 同口径 WAL 持久性 + NVMe 分块分层
-./target/release/rudis --threads 4 --kafka-port 9092 --kafka-wal-sync write --dir /mnt/nvme/rudis --aof false
+# 启动 Rudis：开启每核虚拟 Broker + 同口径 WAL 持久性 + NVMe 分块分层
+./target/release/rudis --threads 4 --kafka-port 9092 --kafka-per-shard-ports --kafka-wal-sync write --dir /mnt/nvme/rudis --aof false
 # 运行原生 Rust Kafka Produce + Fetch 压测（4 分区 x 500 批 x 100 条 x 256 B）
 ./target/release/examples/kafka_bench 127.0.0.1:9092 4 500 100 256
-# 运行 4 KB 冷盘 NVMe 回放压测（约 245 MB 原始载荷）
+# 运行 4 KB 冷盘 NVMe 回放压测
 ./target/release/examples/kafka_bench 127.0.0.1:9092 4 300 50 4096
 # 运行 Pub/Sub 扇出压测
 python3 scripts/benchmark_pubsub.py
@@ -202,4 +255,4 @@ python3 scripts/benchmark_pubsub.py
 
 ---
 
-[← 第 8 篇：全文检索与 HNSW 向量引擎](08-search-and-hnsw-vector-engine.md) | [系列目录](README.md) | [第 10 篇：自适应调优与灰故障自愈 →](10-autotune-and-gray-failure-self-healing.md)
+*上一篇：[第 8 篇：全文检索、HNSW 向量图、向量量化与 `perf` 性能攻坚](08-search-and-hnsw-vector-engine.md) · [返回系列目录](README.md) · 下一篇：[第 10 篇：自动驾驶式运维 — 硬件自动配置、`AUTOTUNE` 与云上灰故障自愈](10-autotune-and-gray-failure-self-healing.md)*

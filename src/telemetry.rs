@@ -531,18 +531,79 @@ pub async fn serve_metrics(router: Rc<crate::router::Router>, listener: monoio::
 async fn serve_metrics_conn(router: &crate::router::Router, mut stream: monoio::net::TcpStream) {
     use monoio::io::{AsyncReadRent, AsyncWriteRentExt};
     let mut request = Vec::new();
-    let mut buf = vec![0u8; 1024];
-    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+    let mut buf = vec![0u8; 4096];
+    let mut header_end = None;
+    while header_end.is_none() {
         let (res, b) = stream.read(buf).await;
         buf = b;
         match res {
             Ok(0) | Err(_) => return,
             Ok(n) => request.extend_from_slice(&buf[..n]),
         }
+        if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(pos + 4);
+            break;
+        }
         if request.len() > METRICS_MAX_REQUEST {
             return;
         }
     }
+    let hdr_end = header_end.unwrap();
+    let headers_str = String::from_utf8_lossy(&request[..hdr_end]).to_string();
+    let first_line = headers_str.lines().next().unwrap_or("");
+    let mut line_parts = first_line.split_whitespace();
+    let method = line_parts.next().unwrap_or("");
+    let path_and_query = line_parts.next().unwrap_or("");
+
+    // Check if this is a TSDB HTTP API request (Prometheus Remote Write / InfluxDB Line Protocol / PromQL query).
+    let is_ts_route = matches!(
+        (method, path_and_query.split('?').next().unwrap_or("")),
+        ("POST", "/api/v1/write")
+            | ("POST", "/api/v2/write")
+            | ("POST", "/write")
+            | ("GET", "/api/v1/query")
+            | ("GET", "/api/v1/query_range")
+    );
+    if is_ts_route {
+        let content_len: usize = headers_str
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        if content_len > 16 * 1024 * 1024 {
+            let _ = stream
+                .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec())
+                .await;
+            return;
+        }
+        let mut body = request[hdr_end..].to_vec();
+        while body.len() < content_len {
+            let (res, b) = stream.read(buf).await;
+            buf = b;
+            match res {
+                Ok(0) | Err(_) => return,
+                Ok(n) => body.extend_from_slice(&buf[..n]),
+            }
+        }
+        body.truncate(content_len);
+        if let Some(resp) = crate::timeseries::http::try_handle_ts_http(
+            method,
+            path_and_query,
+            &headers_str,
+            &body,
+            router.base_port,
+        ) {
+            let _ = stream.write_all(resp).await;
+            return;
+        }
+    }
+
     let wants_metrics = request.starts_with(b"GET /metrics");
     let (used, shard_keys) = if wants_metrics {
         // Per-command stats are buffered per shard; merge them first.

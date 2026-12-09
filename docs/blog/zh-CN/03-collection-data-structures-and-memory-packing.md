@@ -6,148 +6,169 @@
 
 ---
 
-## 1. 背景：小对象密度与大集合扩展性的钢丝
+## 1. 背景：在小对象密度与大集合扩展性之间走钢丝
 
-在[第 2 篇](02-storage-engine-and-memory.md)里，我们拆解了 `RudisFlatTable` 如何用可扩展哈希与 40 字节 `RudisEntry` 让顶层键空间既快又紧凑。但真实生产远不止 `GET` 和 `SET`：业务缓存和队列塞满了**小字符串**（UUID、十六进制摘要、短 Token）、带字段级 TTL 的 **Hash**、有界队列 **List**、**Set**、**Sorted Set（ZSet）**、**阻塞弹出**与 **`SORT`**，以及越来越多的 **JSON 文档**与**概率过滤器**。
+在[第 2 篇](02-storage-engine-and-memory.md)里，我们拆解了顶层哈希表如何用可扩展哈希与 40 字节条目做到又快又省内存。但真实业务远不止简单的键值读写：线上缓存里塞满了短字符串（UUID、十六进制摘要、短 Token）、带字段级过期时间的 **Hash**（哈希对象）、消息队列 **List**（双端列表）、去重集合 **Set**、排行榜 **Sorted Set（ZSet，有序集合）**，以及越来越多的 **JSON 文档**与**概率过滤器**。
 
-每一种集合数据结构都是在两股相反力量间走钢丝：
-1. **小对象密度**：千万级 10 字段 Hash、20 元素 List 或 64 B 字符串中，多套一层 `Box`、一次 `Vec` 倍增或踩中 **jemalloc 分档（size class）** 边界（分配器会把每次堆申请向上取整到固定规格，浪费多余尾部），都会让内存暴涨 20%–50%。
-2. **大集合扩展性**：单个 Hash、Set 或 ZSet 膨胀到几十万成员时，`HSET`、`SPOP`、`ZADD` 绝不能退化成 `O(N)` 延迟悬崖。
+每一种集合数据结构都必须在两股相反的力量间走钢丝：
+
+1. **小对象密度**：生产环境里常常同时存在数百万个只有十来个字段的小 Hash 或小 List。在这种规模下，哪怕每个对象多套一层堆指针（Rust 里的 `Box`）、触发一次动态数组翻倍，或者不小心越过 `jemalloc` 分档边界（内存分配器把申请向上取整到固定规格档位），都会让总内存成本飙升。
+2. **大集合扩展性**：一旦某个热门 Hash、Set 或排行榜膨胀到几十万成员，如果仍然沿用线性扫描的紧凑数组，单次读写立刻会退化成耗时毫秒级的性能悬崖，拖垮同核上的所有连接。
+
+Redis 和 Valkey 的经典解法是「双层编码切换」：小集合用连续紧凑的字节数组 **`listpack`** 存放，超过阈值后自动升级为哈希表或跳表；而 JSON 和概率过滤器则以外部 C 模块（`RedisJSON`、`RedisBloom`）形式挂载，引入了跨语言调用（**FFI**）边界和额外的持久化适配成本。
+
+Rudis 延续了「小对象紧凑、大对象可扩展」的哲学，但针对 Rust 的内存模型与无锁多核架构做了三处深度改造：用多字母表位压缩进一步压榨短字符串，用分页内存池 `PageStore` 承接大集合并保持低碎片，并把 JSON 与概率结构原生编译进核心引擎。
 
 ---
 
-## 2. 架构与数据结构
+## 2. 架构设计：分层编码与分页内存池
 
-### 2.1 多字母表位压缩小字符串（`CompactStr`，`src/compact.rs`）
+### 2.1 多字母表位压缩小字符串（`CompactStr`）
 
-`RudisValue`（Rudis 统一的值枚举，`src/table.rs:1381`）与 **`CompactStr`**（Rudis 字符串值结构，`src/compact.rs:713`）在编译期均锁死在 **16 字节**（1 B 标签 + 15 B 负载）。通过**位压缩（bit-packing）**——把受限字符集中的每个字符压进 4–7 比特而非完整的 8 比特字节——Rudis 最多能**零堆分配直接内联** 30 个字符：
+Rudis 的字符串值结构 `CompactStr`（`src/compact.rs`）在编译期锁死为 16 字节（1 字节编码标签 + 15 字节载荷）。常规思路下，15 字节空间最多只能直接内联 15 个字节的短字符串。
 
-| 编码层级 | 长度 (B) | 位宽 (bit/字符) | 字符集与说明 | 堆分配 |
-| :--- | :--- | :--- | :--- | :--- |
-| 内联原始 (`Inline15`) | `0..=15` | 8 | 任意二进制字节 | **0 B** |
-| 内联 7-bit (`Packed17`) | `16..=17` | 7 | 全 ASCII（`0x00..=0x7F`），64 位寄存器并行打包（SWAR） | **0 B** |
-| 内联 6-bit (`Packed6A`/`6B`) | `18..=20` | 6 | 字母数字 + `:-` 或 `_.` | **0 B** |
-| 内联 5-bit (`Packed5A`/`5B`) | `21..=24` | 5 | 十六进制/ISO 时间戳，或小写 + `:-_./ ` | **0 B** |
-| 内联 4-bit (`Packed4`) | `25..=30` | 4 | 小写十六进制 `0-9a-f` | **0 B** |
-| 堆上位压缩 (`HeapPacked*`) | `25..=255` | 4–7 | 仅在压缩后落入**更小一级 jemalloc 档位**时启用 | 紧凑堆块 |
-| 自适应 LZF (`HeapCompressed`) | `256..=16 MiB` | LZF | 可选（`string-compression yes` 或 `AUTOTUNE`）；需省 `>= 20%` 且跨档位 | 压缩堆块 |
-| 原始堆 / 共享 (`Heap`/`Shared`) | 任意 / `>= 256` | 8 | `Shared(Box<Bytes>)` 首次读取惰性晋升以支持零拷贝回包 | 原始字节 |
+但线上大量短字符串（如十六进制哈希、UUID、时间戳、纯 ASCII 标识）根本用不满每个字节的 8 个比特。Rudis 通过**位压缩（bit-packing）**——把受限字符集中的每个字符压进 4 到 7 个比特，再借用 **SWAR**（SIMD Within A Register，在单个普通 64 位整数寄存器内通过位移并行打包多字节）高效编解码——把零堆分配内联上限一路推到了 30 个字符：
 
-### 2.2 Hash：`SmallHash` → 基于 `PageStore` 的 `PackedHash`（`src/smallhash.rs`、`src/packedhash.rs`）
+| 编码层级 | 长度范围 (B) | 单字符位宽 (bit) | 适用字符集与策略 | 堆分配 |
+|---|---:|---:|---|---|
+| 内联原始（`Inline15`） | `0..=15` | 8 | 任意二进制字节 | 0 |
+| 内联 7-bit（`Packed17`） | `16..=17` | 7 | 全 ASCII，SWAR 寄存器并行打包 | 0 |
+| 内联 6-bit（`Packed6A`/`6B`） | `18..=20` | 6 | 字母数字加常用符号 | 0 |
+| 内联 5-bit（`Packed5A`/`5B`） | `21..=24` | 5 | 十六进制 / ISO 时间戳或小写路径字符 | 0 |
+| 内联 4-bit（`Packed4`） | `25..=30` | 4 | 小写十六进制 `0-9a-f` | 0 |
+| 堆上位压缩（`HeapPacked*`） | `25..=255` | 4–7 | 仅当压缩后能掉进更小 jemalloc 档位时启用 | 紧凑堆块 |
+| 自适应 LZF（`HeapCompressed`） | `256..=16 MiB` | LZF | 可选开启，仅在显著省内存且跨档位时生效 | 压缩堆块 |
+| 原始堆 / 共享（`Heap`/`Shared`） | 任意 | 8 | 大值首次读取惰性晋升为 `Bytes` 零拷贝共享 | 原始字节 |
 
-遵循 `hash-max-listpack-entries`（默认 **512**）与 `hash-max-listpack-value`（默认 **64 B**）两层切换：
+### 2.2 Hash、List、Set 与 ZSet 的双层演化
 
-- **小 Hash 层（`SmallHash`，Rudis 的单块紧凑小哈希）**：仅持一个 8 B 裸指针（`NonNull<u8>`），指向单次精确堆分配 `[count: u32][len: u32][pairs...]`（每对用 **varint** 变长整数——小长度仅占 1 B——编码为 `[varint flen][field][varint vlen][value]`）。去掉 `Box<Vec<...>>` 省下 32 B 与一次指针跳转，5 B field + 5 B value 总计 **12 B**。
-- **大 Hash 层（`PackedHash`，Rudis 的分页大哈希）**：打包进 4 KiB **`PageStore`**（Rudis 的分页内存池，`src/pagestore.rs:21`）页，由 `hashbrown::HashTable<H>` 存放 4 B `u32` 句柄（`page << 12 | offset`，超过 $2^{20}$ 页自动升级 `u64`），第 0 页直接内联。等长 `HSET` 原地覆写；半页失效时 `PageStore::compact` 原地紧缩并重指桶。
-- **零开销字段 TTL（`HEXPIRE` / `HPEXPIRE` / `HTTL` / `HPERSIST`）**：存放在稀疏侧表（`hash_field_expires`）。无字段 TTL 的 Hash 付 0 字节，读取仅一次 `is_empty()` 短路，过期触发标准 `hexpired`/`del` 键空间通知。
+每种集合都由一个轻量小对象层和一个可扩展大对象层组成，大对象层统一复用 Rudis 自研的 4 KiB 分页内存池 **`PageStore`**（`src/pagestore.rs`）——把零散成员打包塞进定长内存页，仅用 4 字节整数句柄（页号 + 页内偏移）索引，既避免了每个成员单独向分配器申请小堆块产生的碎片，又能在一页空洞过多时原地紧缩回收：
 
-### 2.3 List：`PackedList` 与 `SmallCollectionArena`（`src/packedlist.rs`、`src/allocator.rs`）
-
-相比 `VecDeque<Bytes>` 每元素 32 B 句柄，**`PackedList`**（Rudis 的分块双端列表）采用针对 jemalloc 调优的 `VecDeque<Chunk>`：
+- **Hash（`SmallHash` → `PackedHash`）**：小 Hash 仅持有一个 8 字节裸指针（Rust `NonNull<u8>`），指向单次精确分配的连续内存块，字段与值长度采用 **varint**（变长整数，小长度仅占 1 字节）编码，彻底去掉 `Box<Vec<...>>` 的双层间接跳转；超过阈值后升级为基于 `PageStore` 的分页哈希表。此外，字段级过期时间（`HEXPIRE` 等）存放在独立的稀疏侧表中，普通 Hash 零额外字节开销，读取时仅需一次判空即可短路。
+- **List（`PackedList`）**：没有采用为每个元素存一份大句柄的双端队列，而是把短元素连续打包进精确卡在 4 KiB 档位的分块里，头部预留增长空隙支持 O(1) 两端入队出队，每条元素首尾都带变长长度标记以支持双向遍历；超长元素则直接存为零拷贝共享 `Bytes`。
 
 ```text
 PackedList { chunks: VecDeque<Chunk>, len: usize }
-  ├── Chunk::Packed(Vec<u8>)   // <= 63 B 短元素，最大 4,092 B 负载 + 4 B 头 = 精确 4,096 B
-  │     [count: u16][head: u16][ ... 头部预留空隙 ... ][len][bytes][rev_len][len][bytes][rev_len]
-  │                                                    ▲ buf[head..]
-  └── Chunk::Big(Bytes)        // > 63 B 长元素：直接零拷贝共享 Bytes
+  ├── Chunk::Packed(Vec<u8>)   // 短元素打包块：4 字节头 + 载荷，整块精确对齐 4 KiB 档位
+  │     [count][head][ ... 头部预留空隙 ... ][len][bytes][rev_len][len][bytes][rev_len]
+  │                                          ▲ 队头从这里开始，LPUSH 向前写、LPOP 向后移
+  └── Chunk::Big(Bytes)        // 长元素：直接零拷贝共享引用计数缓冲
 ```
 
-每条短元素编码为 `[varint len][bytes][reversed varint len]`，支持两端 O(1) 遍历；`LPUSH` 写向 `head` 前空隙，`LPOP` 前移 `head`。4 B 头嵌在 `Vec<u8>` 内部让 `Chunk::Packed` 保持 24 B（免装箱放入 32 B 枚举），满块精确卡在 **4,096 B**（避开 5,120 B 进位）。
+- **Set（`SmallSetEntry` → `Box<PackedSet>`）**：小集合用紧凑数组存成员并缓存 64 位哈希值做整数预过滤；超过上限后升级为分页集合 `PackedSet`，用 4 字节句柄索引 `PageStore`。
+- **Sorted Set / ZSet（`PackedZSet` → `Box<ZIndex>`）**：小 ZSet 按 `(分数, 成员)` 严格升序压进单块连续内存；大 ZSet 在 `PageStore` 中只存**唯一一份**成员与分数拷贝，外部挂两套轻量的 4 字节句柄索引——一套哈希表做 O(1) 查分，一套两级有序句柄段（每段精确对齐 512 字节 jemalloc 档位）做范围查询与排名跳跃，改分时原地更新分数并只挪动 4 字节句柄。
 
-### 2.4 Set：`SmallSetEntry` → `Box<PackedSet>`（`src/table/set.rs`、`src/packedset.rs`）
+### 2.3 跨分片阻塞队列与原生 Rust 扩展
 
-在 `SMALL_SET_LIMIT = 64` 处晋升：
+- **无锁快路径的阻塞中心（`BlockHub`）**：所有阻塞命令（`BLPOP`、`BZPOPMIN`、`XREAD BLOCK` 等）由每端口 `BlockHub` 协调。无等待者时，推入命令只需做一次最轻量的 `Relaxed` 原子读即可确认没人等待，完全不碰互斥锁；有等待者时按先进先出顺序精准唤醒；在集群模式下，如果哈希槽被迁走，会立刻以 `-MOVED` 唤醒阻塞客户端，杜绝永久死等。
+- **原生内建的 JSON 与概率结构**：Rudis 将 `JSON.*`、**布隆过滤器**（`BF.*`，紧凑去重判存在）、**布谷鸟过滤器**（`CF.*`，支持删除的概率过滤器）、**Count-Min Sketch**（`CMS.*`，流式频次估算）与 **Top-K**（`TOPK.*`，热项追踪）直接用纯 Rust 编译进核心引擎，无需外部 C 模块与 FFI 胶水层，天然支持快照、复制与在线槽迁移，同时内置了递归深度上限与恶意大容量参数校验以防拒绝服务攻击。
+
+---
+
+## 3. 核心优化：对齐分配器与消灭热路径临时分配
+
+在把集合结构跑起来之后，我们针对内存效率与热点 CPU 开销做了三项关键打磨：
+
+1. **分段扩容直接对齐 jemalloc 档位**：第 2 篇里我们把哈希分段扩容改成了固定步长，但实测发现固定步长仍会申请出尴尬的字节数，被分配器向上取整后每段浪费数 KB 尾部空间。改为先选定目标 jemalloc 阶梯档位，再反算出能严丝合缝塞进去的最大条目数，直接切掉了可观的物理内存浪费。
+2. **零堆分配的 `HGETALL` 与原地重打包**：旧版 `HGETALL` 返回一个小 Hash 时，会先分配外层结果数组再把每个字段和值逐一拷贝进临时 `Bytes`；改造为流式序列化后，直接把底层切片写进连接输出缓冲，实现全程零堆分配。同理，读取堆上位压缩字符串时直接解码进发送缓冲，等长覆盖写时原地重打包，绕开频繁的内存申请与释放。
+3. **空集合外壳池化复用**：对于高频创建又清空的短生命周期队列，清空后不立刻归还堆内存，而是回收到本分片私有的 `SmallCollectionArena` 复用池，减少分配器抖动。
+
+---
+
+## 4. 两个深度工程教训
+
+### 教训 1：Rust 枚举体积膨胀陷阱，一次装箱砍掉近三成 ZSet 内存
+
+在 Rust 中，一个 `enum`（枚举）占用的内存大小等于它**最大那个变体**的大小。初版设计时，我们把小集合的紧凑数组和大集合的完整索引结构体直接塞进了同一个枚举里：
 
 ```rust
+// src/table/set.rs — 必须用 Box 把大变体搬到堆上，锁死枚举本体体积
 pub enum RudisSet {
-    Small(Vec<SmallSetEntry>),               // <= 64 成员：{ hash: u64, member: CompactKey }
-    Full(Box<crate::packedset::PackedSet>),  // > 64 成员：加 Box 将 RudisSet 锁在 24 B
+    // 小集合变体：本体只需 24 字节（Vec 的指针、长度、容量）
+    Small(Vec<SmallSetEntry>),
+    // 大集合变体：如果不加 Box，整个枚举会被 PackedSet 撑大到数百字节，
+    // 导致每一个只有 3 个成员的小集合都白白背负一个巨大的空壳！
+    Full(Box<crate::packedset::PackedSet>),
 }
 ```
 
-`Small` 缓存 64 位 `hash` 做整数预过滤；`Full` 将成员打包进 `PageStore` 并以 4 B `u32` 句柄索引。
+在给 `RudisSet::Full` 和 `RudisZSet::Full` 套上 `Box`（8 字节堆指针）之前，系统里每一个只有十几二十个成员的小 ZSet，都平白背着一个两百多字节的 `ZIndex` 空壳。把大变体装箱把枚举压回紧凑尺寸，再配合单块连续的 `PackedZSet` 替换掉分散的元组数组，直接让小 ZSet 的内存占用断崖式下降，一举追平 Dragonfly。
 
-### 2.5 Sorted Set（ZSet）：`PackedZSet` → `Box<ZIndex>`（`src/packedzset.rs`、`src/zindex.rs`）
+### 教训 2：`PackedSet::spop` 从 0 号桶重扫引发的尾延迟悬崖
 
-- **小 ZSet 层（`PackedZSet`，Rudis 的单块连续有序集合，`<= 128` 项且成员 `<= 64 B`）**：按 `(score, member)` 严格升序压进单块连续缓冲：`[score: 8 B f64 LE][mlen: varint][member: mlen bytes]`。20 个 16 B 成员仅占 **500 B**（精确落入 512 B 档位）。
-- **大 ZSet 层（`ZIndex`，Rudis 的单拷贝大有序集合索引）**：每条 `(score, member)` 在 `PageStore<H>` 中**只存一份**，配两套 4 B 句柄索引：哈希表支持 O(1) `ZSCORE`，两级有序句柄段（每段最多 127 个句柄，预分配 128 × `u32` = 精确 **512 B** jemalloc 档位）支持范围查询。`ZADD` 改分原地写 8 B 并只挪 4 B 句柄，`ZPOPMIN`/`ZPOPMAX` O(1)，`ZRANK`/`ZRANGE` 按段跳跃 `O(len / 127)`。
+在排空二十万成员大集合的压测中，连续调用 `SPOP` 居然把同核其他客户端的尾延迟拉爆到了毫秒级。排查发现，每次 `SPOP` 都在底层开放寻址哈希表里傻傻地从 **0 号桶**重新往后找存活元素——随着前半张表被不断挖空，后续每次弹出都要白白扫过十几万个空槽！
 
-### 2.6 跨分片阻塞唤醒（`BlockHub`）与 `SORT`（`src/block.rs`、`src/connection/command/keys.rs`）
+修复只需要在 `PackedSet` 上记录一个持久化游标 `pop_cursor`，每次从上次停下的位置继续往后扫，到表尾再回绕：
 
-所有阻塞命令（`BLPOP`/`BRPOP`/`BLMPOP`、`BLMOVE`、`BZPOPMIN`/`BZPOPMAX`、`XREAD BLOCK`）由每端口 **`BlockHub`**（Rudis 的阻塞等待注册表）统一协调：
-- **无阻塞零锁快路径**：检查是否存在等待者仅需一次最轻量的 `Relaxed` 原子读（无内存屏障），空闲时 `LPUSH`/`RPUSH`/`ZADD`/`XADD` 完全不碰互斥锁。
-- **FIFO 唤醒与跨分片 `BLMOVE`**：等待者挂入按 `(db_idx, key)` 组织的 `flume`（Rust 多生产者通道库）通道；跨分片 `BLMOVE` 先预留元素再唤醒客户端在双分片锁下原子搬运。
-- **集群槽迁移防死等（`unblock_lost_slots`）**：槽位迁走时立刻以 `-MOVED` 唤醒阻塞客户端，杜绝 `timeout = 0` 永久挂起。
+```rust
+// src/packedset.rs — 持久化扫描游标，把排空大集合从 O(N²) 降为均摊 O(N)
+fn next_occupied_bucket(&mut self, table_len: usize) -> Option<usize> {
+    for _ in 0..table_len {
+        let idx = self.pop_cursor;
+        // 游标向前推进并在表尾回绕，避免下次从已经挖空的 0 号桶重头再扫
+        self.pop_cursor = (idx + 1) % table_len;
+        if self.is_occupied(idx) {
+            return Some(idx);
+        }
+    }
+    None
+}
+```
 
-`SORT` / `SORT_RO` 统一支持 List、Set、ZSet，完整实现集群槽校验、`BY` 字符串/Hash 模式解析、数值/`ALPHA` 排序、`LIMIT`、多 `GET` 投影与原子 `STORE`。
-
-### 2.7 原生 Rust JSON 与概率数据结构（`src/json.rs`、`src/probabilistic.rs`）
-
-在 Redis 生态里，`JSON.*`、**布隆过滤器**（`BF.*`，无假阴性的紧凑成员检测结构）、**布谷鸟过滤器**（`CF.*`，支持删除的概率成员过滤器）、**Count-Min Sketch**（`CMS.*`，流式频次估算结构）与 **Top-K**（`TOPK.*`，有界内存热项追踪器）是**外部 C 模块**（`RedisJSON`、`RedisBloom`），带来 **FFI**（跨语言调用接口）开销与额外持久化适配。Rudis 将它们**原生编译进 Rust 核心引擎**：
-- **零模块边界**：直接存于 `LocalDb`，原生支持 RDB/AOF、`PSYNC2` / `DFLY FLOW` 复制与 `ASM` 在线槽迁移。
-- **抗恶意输入加固**：`JSON.*` 强制 128 层路径段数与递归深度上限防止栈溢出 DoS；概率结构提前校验容量与误判率边界，防止恶意参数触发数 GB OOM。
-- **取舍**：内置编译使二进制略增 ~2 MB；需要严格标准 Redis 命令面时可通过 `--enable-experimental-commands no` 关闭。
-
----
-
-## 3. 瓶颈与优化
-
-1. **分段扩容函数 `RawSegment::grow_arena` 的 jemalloc 分档精确对齐（`src/table.rs:2111-2136`）**：该函数负责扩容哈希分段的稠密条目数组。固定步长常向 jemalloc 申请尴尬字节数（如 25,000 B），被向上取整到 28 KiB/32 KiB 造成**每段高达 8 KiB 尾部浪费**。将目标字节数直接对齐到 jemalloc 档位（512 B / 2 KiB / 4 KiB / 8 KiB 阶梯）再除以 `40`（`size_of::<RudisEntry>()`），使 64 B ASCII 字符串 **ΔPSS**（加载数据后进程实际新增的按比例分摊物理内存）从 `139 B/key` 降至 **`118 B/key`（−15.4%）**。
-2. **零分配 `HGETALL` 与 `CompactStr` 直写 RESP**：
-   - 旧 `HGETALL` 返回 10 字段 Hash 需 **41 次堆分配**（1 个 `Vec` + 20 个 `Bytes` 拷贝 + 临时缓冲）；流式序列化函数（`write_hgetall_resp`）直接写出借用的 `&[u8]` 切片，实现 **0 堆分配**。
-   - `GET` 命中堆上位压缩字符串时由 `write_resp_bulk` 直接解码写入连接发送缓冲；`SET` 等长覆写由 `try_overwrite_in_place` 原地重打包，零 `malloc`/`free`。
-3. **`PackedList` 精确预分配与 `SmallCollectionArena` 回收**：两端写入辅助函数为单块批量写入精确预分配；清空集合时外壳回收到分片私有的 **`SmallCollectionArena`**（空集合外壳复用池），避免高频队列撞击分配器。
+加上这几行代码后，排空整张大集合只需线性扫过一遍哈希表，尾延迟悬崖彻底消失。
 
 ---
 
-## 4. 深度工程教训
+## 5. 基准测试与坦诚权衡
 
-### 教训 1：Rust 枚举膨胀与 `PackedZSet`（ZSet ΔPSS 直降 −28.5%）
+### 5.1 测试环境与配置
 
-Rust 枚举体积由**最大变体**决定。给 `RudisSet::Full` 和 `RudisZSet::Full` 装箱之前，每个 3 元素小 Set 或 20 元素小 ZSet 都背负着完整的 `size_of::<ZIndex>()`（~256 B）空壳！装箱 `Full(Box<ZIndex>)` 将 `RudisZSet` 压回 **32 B**，叠加用连续 `PackedZSet`（500 B）替代 `Vec<(OrderedScore, CompactKey)>`（1,024 B），把 50K×20 ZSet ΔPSS 从 `48.0 MB` 砍到 **`34.3 MB`（−28.5%）**，追平 Dragonfly v2.1（`33.9 MB`）。
+| 配置项 | 参数 |
+|---|---|
+| 硬件规格 | 32 物理核 Linux 虚拟机 |
+| 内存计量方式 | 独立冷启动进程、关闭持久化，待 jemalloc 脏页衰减后读取 Linux `/proc/<pid>/smaps_rollup` 的 **ΔPSS**（按比例分摊的新增物理内存） |
+| 对比版本 | Rudis vs. Valkey 9.2 vs. Dragonfly v2.1 |
 
-### 教训 2：`PackedSet::spop` 的 1.50 ms p99 尾延迟悬崖
+### 5.2 小字符串 ΔPSS 对比（500K Keys，4 分片）
 
-压测中用 `SPOP 200` 排空 200K 成员 Set 时，同核其他客户端的 p99 飙升至 **1.50 ms**。根因是每次 `SPOP` 都从开放寻址表的 0 号桶重头扫过已被挖空的前半张表！引入持久化扫描游标（`pop_cursor`，`src/packedset.rs:30, 108-120`）后，整个排空过程大约只扫描表一遍。
+| 负载类型 | Rudis (B/key) | Valkey 9.2 (B/key) | Dragonfly v2.1 (B/key) | Rudis 编码方式 | 相对 Valkey |
+|---|---:|---:|---:|---|---:|
+| `15 B ASCII` | **69.6** | — | — | 原始内联（0 堆分配） | — |
+| `30 B hex` | **69.4** | — | — | 4-bit 内联（0 堆分配） | — |
+| `32 B hex` | **86.0** | — | — | 4-bit 堆压缩（16 B 档） | — |
+| `48 B ASCII` | 103 | **102** | — | 7-bit 堆压缩 | +1.0% |
+| `64 B ASCII` | 118 | **117** | 119 | 7-bit 堆压缩 | +1.0% |
+| `64 B hex` | **103** | 117 | — | 4-bit 堆压缩（32 B 档） | **−12.2%** |
 
----
+### 5.3 全量集合 ΔPSS 对比（8 线程）
 
-## 5. 基准测试、坦诚权衡与复现
+完整数据见 [`docs/benchmarks/memory_footprint.md`](../../benchmarks/memory_footprint.md)。
 
-测试环境：**32 物理核 Linux 虚拟机**（独立冷启动进程、关闭持久化、jemalloc dirty-page decay 后采集 Linux `/proc/<pid>/smaps_rollup` 的 ΔPSS）：
+| 场景 | 净负载 (MB) | Rudis (MB) | Valkey 9.2 (MB) | Dragonfly v2.1 (MB) | 相对 Valkey | 相对 Dragonfly |
+|---|---:|---:|---:|---:|---:|---:|
+| `200K Strings × 1 KiB` | 197 | 217 | 254 | **193**\* | **−14.8%** | +12.4% |
+| `100K Hashes × 10 字段` | 39.0 | 53.2 | **47.1** | 51.9 | +12.9% | +2.4% |
+| `50K ZSets × 20 成员` | 23.3 | 34.3 | **23.5** | 33.9 | +46.0% | +1.2% |
+| `50K Lists × 20 元素` | 30.9 | 48.3 | **38.7** | 51.9 | +24.8% | **−7.0%** |
 
-### 5.1 小字符串 ΔPSS（500K Keys，4 分片）
+*\* `1 KiB` 场景写入全同字符触发了 Dragonfly 内联压缩；面对不可压缩随机 `1 KiB` 数据时，Dragonfly 回到 `1.0×` 以上，Rudis 稳定在 `1.10×`。*
 
-| 负载（500K keys） | Rudis (B/key) | Valkey 9.2 (B/key) | Dragonfly v2.1 (B/key) | 编码方式 | vs. Valkey |
-| :--- | ---: | ---: | ---: | :--- | ---: |
-| **15 B ASCII** | **69.6** | — | — | 内联（0 堆分配） | — |
-| **30 B hex** | **69.4** | — | — | 4-bit 内联（0 堆分配） | — |
-| **32 B hex** | **86.0** | — | — | 4-bit 堆压缩（16 B 档） | — |
-| **48 B ASCII** | **103** | 102 | — | 7-bit 堆压缩 | +1.0% |
-| **64 B ASCII** | **118** | 117 | 119 | 7-bit 堆压缩 | +1.0% |
-| **64 B hex** | **103** | 117 | — | 4-bit 堆压缩（32 B 档） | **−12.2%** |
+### 5.4 关键优化量化收益
 
-*（64 B ASCII 在 `grow_arena` 档位对齐后由 139 B/key 降至 118 B/key；64 B hex 比 Valkey 9.2 省 14.2 B/key。）*
+| 优化项 | 优化前 | 优化后 | 改善幅度 |
+|---|---:|---:|---:|
+| `grow_arena` 分档对齐（`64 B ASCII` ΔPSS） | 139 B/key | **118 B/key** | **−15.4%** |
+| `RudisZSet::Full` 装箱 + `PackedZSet`（`50K×20` ZSet） | 48.0 MB | **34.3 MB** | **−28.5%** |
+| 流式 `HGETALL`（10 字段 Hash 堆分配次数） | 41 次 | **0 次** | **−100%** |
+| `PackedSet::spop` 持久化游标（200K Set 排空同核 P99） | 1.50 ms 尖峰 | 线性均摊 | 消除尾延迟悬崖 |
 
-### 5.2 全量集合 ΔPSS（8 线程，[`docs/benchmarks/memory_footprint.md`](../../benchmarks/memory_footprint.md)）
+### 5.5 坦诚权衡：Valkey 至今占优势的三个结构原因
 
-| 场景 | 净负载 (MB) | Rudis (MB) | Valkey 9.2 (MB) | Dragonfly v2.1 (MB) | vs. Valkey | vs. Dragonfly |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **200K Strings × 1 KiB** | 197 | 217 | 254 | **193**\* | **−14.8%** | +12.4% |
-| **100K Hashes × 10 字段** | 39.0 | 53.2 | **47.1** | 51.9 | +12.9% | +2.4% |
-| **50K ZSets × 20 成员** | 23.3 | 34.3 | **23.5** | 33.9 | +46.0% | +1.2% |
-| **50K Lists × 20 元素** | 30.9 | 48.3 | **38.7** | 51.9 | +24.8% | **−7.0%** |
+1. **`listpack` 变长整数分数编码**：在小 ZSet 场景下，Valkey 用变长整数压缩小分数，极致紧凑；Rudis 选择保留定长 8 字节双精度浮点（`f64`），换取无分支快速比较与精确浮点往返。
+2. **单表融合对象 vs. 每分片结构余量**：Valkey 9.2 把元数据融合进单张全局表里；Rudis 在每个分片保留了少量分段与外壳复用池余量，换取了无锁多核扩展与无 `fork()` 快照能力。
+3. **纯整数 Set 尚未特化**：Rudis 暂未针对纯整数集合单独实现紧凑有序整数数组（`intset`），在全整数集合上牺牲了少许内存以保持集合代码路径统一。
 
-*\* 1 KiB 场景写入全同字符 `"v" * 1024`，触发 Dragonfly 内联压缩；面对不可压缩随机 1 KiB 数据时 Dragonfly 回到 1.0× 以上，Rudis 稳定 1.10×。*
-
-### 坦诚权衡：Valkey 至今占优势的三个结构原因
-
-1. **`listpack`（Valkey 用于小集合的紧凑字节数组）变长整数编码**：在 `50K ZSets × 20`（**23.5 MB** vs. Rudis **34.3 MB**）中，Valkey 用 1–4 B 编码小整数分数；Rudis 保留定长 8 B `f64` 换取无分支比较与精确浮点往返。
-2. **单表 `kvobj`（Valkey 融合键/值的对象头）vs. 每分片段余量**：Valkey 9.2 将元数据融合进单张全局表；Rudis 付出少量每分片 `RawSegment` + `SmallCollectionArena` 余量，换取无锁多核扩展与无 `fork()` 快照。
-3. **纯整数 Set**：Rudis 暂未特化 `intset`（Redis 专为纯整数集合设计的有序数组），在 100% 整数 Set 上牺牲少许内存换取统一的集合操作路径。
-
-### 本地复现
+### 5.6 本地复现
 
 ```bash
 cargo build --release
@@ -157,4 +178,4 @@ python3 scripts/benchmark_subsystems.py
 
 ---
 
-*上一篇：[第 2 篇：存储引擎揭秘 — DashTable、40 字节条目与每字节内存攻坚](02-storage-engine-and-memory.md) · [返回系列目录](README.md) · 下一篇：[第 4 篇：无 `fork()` 持久化、并行复制与零停机在线迁移](04-persistence-replication-and-zero-downtime-migration.md)*
+*上一篇：[第 2 篇：存储引擎揭秘 — DashTable、40 字节条目与每字节内存攻坚](02-storage-engine-and-memory.md) · [返回系列目录](README.md) · 下一篇：[第 4 篇：无 `fork()` 持久化、双通道复制与零停机迁移](04-persistence-replication-and-zero-downtime-migration.md)*

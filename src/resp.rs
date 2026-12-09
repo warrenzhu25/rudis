@@ -3624,8 +3624,24 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             cmd: "TS.CREATE",
             args: args[1..].to_vec(),
         })),
+        "TS.ALTER" => Ok(Some(Command::TimeSeries {
+            cmd: "TS.ALTER",
+            args: args[1..].to_vec(),
+        })),
         "TS.ADD" => Ok(Some(Command::TimeSeries {
             cmd: "TS.ADD",
+            args: args[1..].to_vec(),
+        })),
+        "TS.MADD" => Ok(Some(Command::TimeSeries {
+            cmd: "TS.MADD",
+            args: args[1..].to_vec(),
+        })),
+        "TS.CREATERULE" => Ok(Some(Command::TimeSeries {
+            cmd: "TS.CREATERULE",
+            args: args[1..].to_vec(),
+        })),
+        "TS.DELETERULE" => Ok(Some(Command::TimeSeries {
+            cmd: "TS.DELETERULE",
             args: args[1..].to_vec(),
         })),
         "TS.GET" => Ok(Some(Command::TimeSeries {

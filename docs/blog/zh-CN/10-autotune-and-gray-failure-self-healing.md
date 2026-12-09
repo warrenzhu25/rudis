@@ -4,126 +4,125 @@
 
 *《[Rudis 内部原理](README.md)》系列第 10 篇。*
 
-大多数内存数据库默认自带保守的单核配置（`maxmemory 0`、不绑核、不感知 NUMA、没有内置自监控），默认假设背后有一支专职 SRE 团队逐台调优。在现代多路 Linux 虚拟机或 Kubernetes Pod 上，这种假设会在两个阶段失效：
+---
 
-1. **Day-0 启动误配：** 把两个分片线程绑到同一物理核的 **SMT**（Simultaneous Multithreading，同步多线程/超线程，即两个逻辑核共享同一物理核的执行单元）兄弟线程上会让吞吐腰斩；把 Shard 0 盲绑到网卡 **IRQ**（硬件中断）核上会拉爆长尾延迟；忽略 Linux **cgroup v2** 的 `memory.max`（Docker/Kubernetes 施加的容器内存上限）会导致容器静默 OOM Kill。
-2. **Day-2 云上灰故障：** 进程活着、`/healthz` 返回 `200 OK`，但一个卡死的 Replica 输出缓冲区正在把主节点拖向 OOM，或者同宿主机吵闹邻居抢走了单个分片 30% 的 CPU，又或者云盘抖动把 `fsync`（将数据刷入物理磁盘的系统调用）拖慢到 200 ms。
+## 1. 背景：为什么内存数据库在云上最怕“默认配置”和“灰故障”？
 
-Rudis 直接在二进制中内嵌了一套**自动驾驶式运维层**——涵盖启动期硬件自动配置（`src/autoconfig.rs`，在拉起分片前探测宿主机与容器拓扑）、内置 `TS.*` 自监控（`src/timeseries.rs`，内置时序存储引擎）、闭环 `AUTOTUNE`（`src/autotune.rs`，后台自调优控制器）、零热路径开销慢查询根因诊断（`src/slowlog.rs`，慢命令记录与根因分类器），以及三大零配置云上灰故障保护机制。
+大多数传统内存数据库出厂时都带着一套非常保守的默认配置：不限制内存上限、不绑定 CPU 核心、不感知多路服务器的内存架构，也不带内置自监控。这背后的隐含前提是——团队里有一支专职 SRE 会为每台机器逐项调优。
+
+但在现代多核云服务器与 Kubernetes 容器环境里，这套假设会在两个阶段接连失效：
+
+1. **Day-0 启动误配**：
+   - 把两个工作线程绑到同一物理核的 **SMT（同步多线程 / 超线程）**兄弟逻辑核上，会共享执行单元导致吞吐大打折扣；
+   - 把主工作核盲目绑到网卡 **IRQ（硬件中断）**最繁忙的核上，网络收包中断会不断打断命令执行，拉爆长尾延迟；
+   - 忽略容器 **cgroup（Linux 控制组，Docker/K8s 用来限制容器 CPU 与内存配额的内核机制）**的内存上限，按宿主机总内存估算容量，最终导致容器被内核静默 OOM 杀掉。
+2. **Day-2 云上“灰故障”（Gray Failure）**：
+   - 灰故障指的是“进程还活着、健康检查依然返回正常，但系统某个局部已经在拖垮全局”。典型例子包括：一个网络卡死的从节点（Replica）输出缓冲区越积越大，把主节点拖向 OOM；同宿主机上的“吵闹邻居”租户抢走了某一个虚拟核的大片算力；或者云盘突发抖动把磁盘刷盘（`fsync`）拖慢成百上千毫秒。
+
+下面对比传统人工运维模式与 Rudis 内置自动驾驶运维层的差异：
+
+| 运维维度 | 传统 Redis / Valkey | Dragonfly | Rudis（内置自动驾驶运维层） |
+|---|---|---|---|
+| **硬件拓扑与绑核** | 需手工配置 `taskset` 与 `numactl` | 需手工指定线程与亲和性 | **启动期自动探测** SMT、NUMA、IRQ 核与 cgroup 限额 |
+| **开箱即用自监控** | 依赖外部 Exporter + Prometheus | 依赖外部 Prometheus 采集 | **内置 `TS.*` 时序指标键** + 原生 `/metrics` |
+| **慢查询诊断** | 只记录命令与耗时，人工猜根因 | 记录慢日志 | **零热路径开销根因自动分类** + 结构化 JSON 诊断报告 |
+| **云上灰故障自愈** | 需外部告警 + 人工介入或脚本 | 需外部运维体系介入 | **零配置三大自愈保护**：慢副本保主、CPU Steal 迁核、慢盘降级 |
 
 ---
 
-## 1. 架构：从设计上保证零热路径开销
+## 2. 架构设计：从第一性原理保证“热路径零开销”
 
-在亚毫秒级数据库内嵌入自监控与自愈系统，第一条铁律是**热路径零开销**。Rudis 通过将全部运维逻辑隔离到请求热路径之外来保证这一点：
+在亚毫秒级数据库里嵌入自监控与自愈系统，第一条铁律是**绝不能拖慢正常请求的执行路径**。Rudis 把全部运维逻辑严格隔离在三条“旁路”上：
 
-```mermaid
-flowchart LR
-    BOOT["启动拓扑探测 (src/autoconfig.rs)<br/>SMT / NUMA / /proc/interrupts / cgroup v1&v2"] --> PIN["物理核隔离绑定<br/>MPOL_PREFERRED + 预留 IRQ 核"]
-    TICK["Shard 0 1s 后台心跳 (src/autotune.rs)<br/>环形缓冲 (<512 KiB) + /proc/stat + IO PSI"] --> TS["内置 TS.* 指标键 (src/timeseries.rs)<br/>+ Prometheus /metrics"]
-    TICK --> LOOP["闭环 AUTOTUNE<br/>off | observe | suggest | auto"]
-    TICK --> GRAY["三大灰故障自愈保护<br/>慢副本 | CPU Steal | 慢磁盘"]
-    SLOW["仅慢路径执行 (耗时 >= slowlog 阈值)<br/>快命令 0 ns 开销"] --> DIAG["AUTOTUNE DIAGNOSE 与 REPORT JSON"]
+```text
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ 阶段 A：启动期一次性探测（src/autoconfig.rs）                        │
+  │   扫描 SMT / NUMA / /proc/interrupts / cgroup v1&v2                 │
+  │   ──► 隔离绑定物理核 + 预留网卡 IRQ 核 + 推导安全 maxmemory          │
+  └─────────────────────────────────────────────────────────────────────┘
+
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ 阶段 B：Shard 0 后台每秒心跳（src/autotune.rs，固定小环形缓冲）       │
+  │   采集内部统计 + /proc/stat + Linux IO PSI                          │
+  │   ├──► 写入内置 TS.* 指标键（src/timeseries.rs）与 Prometheus        │
+  │   ├──► 闭环 AUTOTUNE（off | observe | suggest | auto）              │
+  │   └──► 三大零配置灰故障自愈保护（慢副本 / CPU Steal / 慢磁盘）        │
+  └─────────────────────────────────────────────────────────────────────┘
+
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ 阶段 C：仅慢命令触发（src/slowlog.rs，快命令 0 开销）                 │
+  │   耗时越过慢日志阈值时归因分类 ──► AUTOTUNE DIAGNOSE / REPORT JSON  │
+  └─────────────────────────────────────────────────────────────────────┘
 ```
 
-整套运维层遵循四条严格边界：
-1. **零误判：** 所有告警与自动动作均采用多秒**迟滞（hysteresis）**（要求异常持续数秒而非单次毛刺才触发动作）与多信号联合门控，瞬时波动绝不会触发踢副本或迁核。
-2. **保主优先：** 当单个慢副本或慢磁盘威胁节点稳定性时，只精准隔离或降级故障组件。
-3. **零手工配置：** 灰故障保护直接复用现有配置（`maxmemory`、`client-output-buffer-limit` 与 `autoconfig` 允许的 `cpuset`——即操作系统或容器允许进程使用的 CPU 核集合），不新增运维负担。
-4. **内存严格封顶：** 内部 1 秒粒度（3,600 点 = 1 小时）与 1 分钟降采样（1,440 点 = 24 小时）环形缓冲区总计 **< 512 KiB**。
+整套系统严守四条工程边界：
+1. **多秒迟滞，拒绝误判**：所有告警与自动动作都采用多秒**迟滞（Hysteresis，要求异常持续若干秒而非单次毛刺才触发）**与多信号联合门控，瞬时波动绝不会触发踢副本或迁核。
+2. **保主优先**：当某个慢副本或慢磁盘威胁节点稳定时，只精准隔离或降级故障组件，绝不连累健康节点。
+3. **零新增配置负担**：灰故障保护直接复用现有配置（如 `maxmemory`、副本输出缓冲区上限与容器允许的 CPU 集合），开箱生效。
+4. **内存严格封顶**：内置 1 秒粒度（保留最近 1 小时）与 1 分钟降采样（保留最近 24 小时）的环形指标缓冲区体积严格封顶，不会随运行时间增长。
 
 ---
 
-## 2. 启动期硬件自动配置（`src/autoconfig.rs`）
+## 3. 核心模块拆解
 
-Rudis 默认开启 `--auto-configure`，由 `src/autoconfig.rs` 在拉起分片线程前自动探测宿主机与容器硬件拓扑，生成 `AutoConfigPlan`（最终的绑核、NUMA 与内存预算方案）：
+### 3.1 启动期硬件自动配置（`src/autoconfig.rs`）
+
+默认开启 `--auto-configure` 时，Rudis 会在拉起分片线程前自动扫描宿主机与容器环境，生成最优拓扑方案：
 
 | 探测维度 | 数据来源 | 自动动作 |
 |---|---|---|
-| **物理核 vs. SMT 超线程** | `/sys/devices/system/cpu/` + `sched_getaffinity` | 去重 SMT 兄弟线程，严格将每个分片绑到独立物理核，绝不让两个分片共享同一物理核。 |
-| **NUMA 亲和性** | NUMA 节点拓扑掩码 | 单 **NUMA**（Non-Uniform Memory Access，多路服务器中跨 CPU 节点访存比本地内存更慢）节点物理核充足时优先全部留在同一节点，并为每个分片设置 `MPOL_PREFERRED`（优先分配本地节点内存、不足时安全回退的 Linux 内存策略）。 |
-| **网卡 IRQ 核预留** | `/proc/interrupts` | 识别硬件/网卡中断最繁忙的核心并预留给 OS 与 SoftIRQ（内核延迟网络包处理），不再盲目把 Shard 0 绑到 CPU 0。 |
-| **容器 cgroup 限额** | cgroup v1 & v2（`cpu.max`、`memory.max`） | 计算 `effective_memory = min(host_ram, cgroup_ram)`，自动预留 OS 页缓存、分配器碎片与无 `fork()` CoW 余量后推导安全 `maxmemory`。 |
-| **内核网络与句柄限制** | `/proc/sys/net/core/somaxconn`、`RLIMIT_NOFILE` | 启用 `SO_INCOMING_CPU`（将每条连接路由到已接收其网络包的同一 CPU 核）、自动匹配 TCP backlog，对不安全的 `--threads`/`--maxmemory` 组合告警或修正，同时始终尊重用户显式合法参数。 |
+| **物理核 vs. 超线程** | `/sys/devices/system/cpu/` + 亲和性掩码 | 过滤掉超线程兄弟逻辑核，保证每个分片独占独立物理核。 |
+| **NUMA 内存亲和** | Linux **NUMA**（多路服务器跨 CPU 节点访存更慢的架构）拓扑 | 单节点物理核充足时优先全部留在同一节点，并设置本地优先内存分配策略（`MPOL_PREFERRED`）。 |
+| **网卡 IRQ 核预留** | `/proc/interrupts` | 识别硬件与网卡中断最繁忙的核心，预留给操作系统处理网络中断，不再盲目把 Shard 0 绑在 CPU 0。 |
+| **容器 cgroup 配额** | cgroup v1 与 v2（`cpu.max`、`memory.max`） | 取宿主机与容器内存的较小值，预留系统页缓存与分配器碎片余量后推导安全 `maxmemory`。 |
+| **网络与句柄上限** | 内核 `somaxconn` 与最大文件描述符限制 | 自动启用 `SO_INCOMING_CPU`（让连接落在接收其网络包的同一 CPU 核），并校验不安全的参数组合，同时始终尊重用户显式指定的合法参数。 |
+
+### 3.2 内置 `TS.*` 自监控、闭环 `AUTOTUNE` 与慢查询诊断
+
+- **开箱即用的时序自监控（`src/timeseries.rs`）**：运维人员不必为了回答“十分钟前缓存命中率为什么掉了”就先搭一套完整的 Prometheus + Grafana。Shard 0 的每秒心跳会把吞吐、内存压力、淘汰速率、命中率、连接数、慢查询增量与副本积压等核心指标直接写进内置的 RedisTimeSeries 键（支持 `TS.GET`、`TS.RANGE` 等标准命令），并同步暴露到 `/metrics`。
+- **四档渐进式闭环 `AUTOTUNE`（`src/autotune.rs`）**：提供 `off`、`observe`（默认只观测）、`suggest`（给出调优建议）与 `auto`（自动生效）四档模式。内置冷却期、吞吐/延迟劣化自动回滚与完整审计历史（`AUTOTUNE HISTORY`）。在 `auto` 模式下，可在热点倾斜时自动介入热点缓存与热槽均衡、动态调节跨分片邮箱自旋阈值、在内存吃紧时自动开启自适应 **LZF 字符串压缩**，以及随水位调节 NVMe 溢出积极度。
+- **零热路径开销的慢查询诊断（`src/slowlog.rs`）**：快路径命令完全不执行分类逻辑；只有耗时超过慢日志阈值的慢命令才会被打上明确根因标签（如全表扫描 `O_N_FULL_SCAN`、超大载荷、Lua 脚本耗时、跨分片多键、内存淘汰压力、高并发争用或操作系统事件循环停顿）。执行 `AUTOTUNE REPORT` 可一键导出包含硬件拓扑、近期趋势、活跃告警与根因分布的结构化 JSON 快照，既便于人工排障，也方便自动化诊断 Agent 直接消费。
+
+### 3.3 三大零配置云上灰故障自愈保护
+
+1. **慢副本背压 → 自动保主（Protect-Master）**：
+   - 后台每秒采样所有在线副本的输出缓冲区占比与确认延迟。当主节点内存还很健康时，即使出现慢副本也只发告警、绝不误踢；一旦主节点内存告急且最慢副本持续积压，Rudis 只精准断开**那一个最慢副本**（带防抖冷却），立刻释放输出缓冲区保住主节点，同时保持其余健康副本不受丝毫影响。
+2. **单核云宿主机 CPU Steal → 动态核避让**：
+   - **CPU Steal** 指云主机虚拟 CPU 因为宿主机虚拟化层把物理核分给了其他租户而被迫空等的时间比例。在 thread-per-core 引擎里，哪怕只有一个核遇到吵闹邻居，也会拖垮该分片上所有请求的长尾延迟。
+   - 后台每秒解析 `/proc/stat` 中各核的 steal 指标。若某分片绑定的核心持续遭遇严重 steal，且容器允许的 `cpuset` 中存在未分配的干净空闲核（避开中断预留核与其他分片核），Rudis 会调用 Linux 的 `sched_setaffinity` 系统调用将该分片平滑迁移到干净核上，并开启冷却防止来回乒乓。
+3. **慢磁盘与 Linux IO PSI → 自动降级**：
+   - **Linux PSI（Pressure Stall Information）**是内核暴露的“任务因等待磁盘 I/O 而停顿的时间占比”。后台同时监控 AOF 持久化日志的 `fsync` 峰值耗时与 `/proc/pressure/io`。一旦确认磁盘持续卡顿，Rudis 会触发告警并自动开启 `no-appendfsync-on-rewrite`，在后台日志重写期间保护前台请求的尾延迟。
 
 ---
 
-## 3. 内置 `TS.*` 自监控、闭环 `AUTOTUNE` 与零开销根因诊断
+## 4. 坦诚权衡与适用边界
 
-### 3.1 内置 `TS.*` 自监控指标（`src/timeseries.rs`）
-运维人员不应为了查一句*“10 分钟前缓存命中率怎么掉的”*就必须先搭一套 Prometheus + Grafana。Shard 0 每秒后台心跳会把 **10 项核心实时指标**（`rudis:metrics:ops_per_sec`、`mem_pressure_pct`、`evicted_per_sec`、`hit_ratio_pct`、`connected_clients`、`slowlog_delta`、`repl_max_obuf_pct`、`repl_max_ack_lag_s` 等）写入标准 RedisTimeSeries 键（支持 `TS.GET`、`TS.RANGE`、`TS.MGET`、`TS.MRANGE`、`TS.QUERYINDEX source=rudis`），并同步暴露到 Prometheus `/metrics`。
-
-### 3.2 闭环 `AUTOTUNE`（`src/autotune.rs`）
-`AUTOTUNE` 提供四档安全模式——`off | observe | suggest | auto`（默认 `observe`），内置迟滞判断、**30 s 冷却期**、吞吐/延迟劣化自动回滚以及完整审计日志（`AUTOTUNE HISTORY`）。
-
-在 `auto` 模式下，可安全动态调节五类运行时参数：
-- **`hot-key-cache` 与 `hot-slot-rebalance`：** 仅在持续热点倾斜时自动介入。
-- **`cross-shard-spin`：** 依据跨分片流量动态调整邮箱自旋阈值。
-- **`string-compression`：** 当内存压力达到 `maxmemory` 的 **`>= 80%`** 时自动开启自适应 LZF 压缩。
-- **`tiered-offload-threshold`：** 随内存水位自动调整 NVMe 溢出积极度。
-
-### 3.3 零开销 `AUTOTUNE DIAGNOSE` 与 `AUTOTUNE REPORT`
-`AUTOTUNE DIAGNOSE`（实时输出慢查询根因分类的命令）与 `AUTOTUNE REPORT`（一键导出结构化健康快照的命令）实现在 `src/slowlog.rs` + `src/autotune.rs` 中。分类逻辑**仅在慢路径执行**（`duration_us >= slowlog-log-slower-than`），对快命令 **0 ns 开销**。每条慢命令都会被归类到明确根因：
-
-- `O_N_FULL_SCAN`（如 `KEYS *`、无界 `HGETALL`/`SMEMBERS`）
-- `LARGE_BATCH_OR_PAYLOAD`
-- `LUA_SCRIPT_EXECUTION`
-- `MULTI_KEY_CROSS_SHARD`
-- `MEMORY_PRESSURE_EVICTION`
-- `HIGH_CONCURRENCY_CONTENTION`
-- `EVENT_LOOP_OR_OS_STALL`
-
-执行 `AUTOTUNE REPORT` 会返回单份结构化 JSON 快照，汇总硬件拓扑、60 秒趋势、活跃告警、调优历史与慢查询根因分布——既方便人工排障和面板展示，也天然适配自动化诊断 Agent。
+1. **自适应 LZF 压缩的 CPU 交换比**：在内存充裕时常开压缩并不划算，会增加一定的 CPU 编解码开销；因此 `AUTOTUNE` 只在内存压力触及高水位时才自动开启，用少量 CPU 换取大幅内存释放。
+2. **动态核避让的前提**：只有当容器或宿主机分配的 `cpuset` 里确实有富余的干净空闲核时，CPU Steal 避让才会执行迁核；如果所有允许的核心都已经被分片占满，Rudis 只会精确告警，绝不会抢占其他分片的核心。
+3. **慢磁盘降级的持久性权衡**：自动开启 `no-appendfsync-on-rewrite` 会在慢盘日志重写窗口内略微放宽宕机持久性保证，以换取前台服务不被磁盘拖死；对金融级强持久场景，可将 `AUTOTUNE` 保持在 `observe` 或 `suggest` 模式。
 
 ---
 
-## 4. 三大零配置云上灰故障自愈保护
+## 5. 实测数据与复现
 
-以下三大精准保护机制全部挂载在 Shard 0 的 1 秒后台心跳中，热路径零开销：
+### 5.1 自适应 LZF 字符串压缩实测（100,000 × ~1 KiB 真实 JSON，4 线程，Release 构建）
 
-### 4.1 慢副本背压 → 自动保主（Protect-Master）
-- **遥测：** `ReplicationHub::replica_health_snapshot()`（复制中枢中汇总各在线副本健康状态的接口）采样最慢在线副本的 `obuf_pct`（相对 `client-output-buffer-limit replica` 的输出缓冲区占比）与 `ack_lag_secs`，导出 `rudis:metrics:repl_max_obuf_pct` 与 `rudis:metrics:repl_max_ack_lag_s`。
-- **告警（`SLOW_REPLICA`）：** 连续 **5 秒**满足 `obuf_pct >= 75%` 或（`ack_lag >= 10 s` 且 `obuf >= 1 MiB`）时触发。
-- **保护动作：** 主节点内存健康（`< 85%`）时仅告警、绝不误踢副本；一旦主节点内存达到 **`>= 85%`** 且最慢副本连续 **3 秒**积压（`obuf_pct >= 70%` 或 `obuf >= 16 MiB && ack_lag >= 5 s`），Rudis 仅断开**那一个最慢副本**（带 **30 s 冷却期**），立即释放输出缓冲区，同时保持所有健康副本在线。
-
-### 4.2 单核云宿主机 CPU Steal → 动态核避让
-**CPU Steal** 指云主机虚拟 CPU 因宿主机 Hypervisor 将物理核调度给其他租户虚拟机而被迫等待的时间比例。在 thread-per-core 引擎中，单个吵闹邻居核心会直接打爆某一个分片的 p99 延迟，而其他分片依然空闲。
-- **遥测：** 每个分片启动时注册 Linux 内核 `tid`（线程 ID）与绑定核；`AUTOTUNE` 每秒解析 `/proc/stat` 中各核 `steal` jiffies（耗时约 5 µs）并导出 `rudis_autotune_cpu_max_steal_pct`。
-- **告警与避让（`NOISY_NEIGHBOR_CORE`）：** 连续 **5 s** `steal >= 15%` 时输出带精确 `shard_id` 与 `cpu_id` 的告警；达到 **`>= 20%` 持续 5 s** 时，若 Rudis 允许的 `cpuset` 内存在未分配的干净空闲核（排除 IRQ 预留核与其他分片占用核，且 `steal <= 5%`、至少干净 10%），则通过 `sched_setaffinity(2)`（将线程重新绑定到指定 CPU 核的 Linux 系统调用）仅迁移该分片，并启用 **60 s 防乒乓冷却**。
-
-### 4.3 慢磁盘 / AOF `fsync` 与 IO PSI → 自动降级
-**Linux PSI**（Pressure Stall Information，通过 `/proc/pressure/io` 暴露）用于衡量任务因等待磁盘 I/O 而停顿的时间占比。
-- **遥测：** 采集 `src/aof.rs`（Rudis 的 AOF 持久化日志写入模块）中 `file.sync_data()` 峰值耗时（`take_max_aof_fsync_ms`）与 Linux `/proc/pressure/io`（`some avg10` IO PSI）。
-- **保护动作（`SLOW_DISK_IO`）：** 连续 **3 秒**满足 `aof_fsync >= 100 ms` 或 `IO PSI >= 20%` 时，触发 `SLOW_DISK_IO` 告警并自动开启 `CONFIG SET no-appendfsync-on-rewrite yes`，在 AOF 重写期间保护前台 p99 延迟。
-
-三类灰故障指标均已预接入 `deploy/monitoring/prometheus-alerts.yaml`、Helm `PrometheusRule` 与 `deploy/monitoring/grafana-dashboard.json` 的 11–12 号面板。
-
----
-
-## 5. 实测数据
-
-### 自适应 LZF 字符串压缩（`100,000 × ~1 KiB` 真实 JSON，4 线程，Release 构建）
-
-| 模式 | `used_memory` (MiB) | RSS (MiB) | `SET 100K` (s) | `GET 10K` (ms) | 提升 |
+| 模式 | `used_memory` (MiB) | RSS (MiB) | `SET 100K` (s) | `GET 10K` (ms) | 相对基线变化 |
 |---|---:|---:|---:|---:|---|
 | `string-compression no`（默认） | 106 | 134 | 0.721 | 46.2 | 基线 |
-| `string-compression yes`（`auto` `>= 80%` RAM 触发） | **20.3** | **47.8** | 0.810 | 49.9 | **内存 −80.8%，RSS −64.4%** |
+| `string-compression yes`（`auto` 内存 >= 80% 触发） | **20.3** | **47.8** | 0.810 | 49.9 | **内存 −80.8%，RSS −64.4%，CPU +8–12%** |
 
-### 灰故障自愈验证（Release 集群实测）
+### 5.2 三大云上灰故障自愈实测（Release 集群验证）
 
-| 保护机制 | 注入故障 | 自动动作 | 响应耗时 (s) |
-|---|---|---|---:|
-| **慢副本保主** | 健康 + 卡死 TCP 副本，主节点内存 `>= 85%` | 仅断开慢副本；健康副本零影响 | **0.20–0.40** |
-| **单核 CPU Steal 避让** | 单分片 `>= 20%` steal，存在干净空闲核 | 通过 `sched_setaffinity(2)` 迁核（60 s 冷却） | **5.0** |
-| **慢磁盘自动降级** | `aof_fsync >= 100 ms` 或 IO PSI `>= 20%` | 触发 `SLOW_DISK_IO`；开启 `no-appendfsync-on-rewrite yes` | **3.0** |
+| 保护机制 | 触发条件与注入故障 | 自动动作 | 响应耗时 (s) | 冷却期 (s) |
+|---|---|---|---:|---:|
+| **慢副本保主** | 主节点内存 >= 85%，健康副本 + 卡死 TCP 副本持续积压 3 s | 仅断开最慢副本；健康副本零影响 | **0.20–0.40** | 30 |
+| **单核 CPU Steal 避让** | 单分片核心持续 5 s `steal >= 20%`，且存在干净空闲核（`<= 5%`） | 通过 `sched_setaffinity(2)` 迁核 | **5.0** | 60 |
+| **慢磁盘自动降级** | 持续 3 s `aof_fsync >= 100 ms` 或 IO PSI `>= 20%` | 触发 `SLOW_DISK_IO`；开启 `no-appendfsync-on-rewrite yes` | **3.0** | — |
 
----
+*注：内部自监控环形缓冲区总内存严格封顶在 `< 512 KiB`；三类灰故障指标均已预接入 `deploy/monitoring/prometheus-alerts.yaml` 与 Grafana 仪表盘。*
 
-## 6. 权衡取舍、局限与复现方式
-
-- **自适应 LZF 的 CPU 代价：** 开启 `string-compression yes` 会对可压缩负载的 `SET`/`GET` 增加约 **8–12% CPU** 开销——在内存吃紧（`>= 80%`）时性价比极高，内存充裕时则无需常开。
-- **CPU Steal 迁核前提：** 动态核避让依赖 `cpuset` 内存在未分配的干净空闲核；若所有允许的核心均已被分片占满，Rudis 仅告警而不会抢占其他分片的核心。
-- **慢磁盘持久性权衡：** 自动开启 `no-appendfsync-on-rewrite yes` 会略微放宽慢盘 AOF 重写期间的宕机持久性窗口，以换取前台 p99 延迟可控。
+### 5.3 本地复现
 
 ```bash
 cargo build --release
@@ -136,4 +135,4 @@ cargo test --test e2e_replication test_slow_replica_protect_master_keeps_healthy
 
 ---
 
-*上一篇：[第 9 篇：Pub/Sub、Streams 与原生 Kafka 网关](09-pubsub-streams-and-kafka-gateway.md) | 下一篇：[第 11 篇：云原生 Rudis — 零依赖 S3、Kubernetes Operator 与一键开发者体验](11-cloud-native-s3-k8s-operator-and-dx.md) | [系列目录](README.md)*
+*上一篇：[第 9 篇：消息与流处理 — Thread-per-Core Pub/Sub、Streams 与原生 Kafka 网关](09-pubsub-streams-and-kafka-gateway.md) · [返回系列目录](README.md) · 下一篇：[第 11 篇：云原生 Rudis — 零依赖 S3、Kubernetes Operator 与一键开发者体验](11-cloud-native-s3-k8s-operator-and-dx.md)*

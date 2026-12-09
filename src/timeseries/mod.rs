@@ -1,0 +1,1729 @@
+//! Sharded, Gorilla-compressed, persistent Time-Series engine (`TS.*`) +
+//! built-in self-monitoring metrics store + Prometheus/InfluxDB HTTP adapters.
+//!
+//! Architecture:
+//! - **32 lock-striped shards** (`TS_SHARDS = 32`) hashed by series key for
+//!   concurrent multi-core writes without a single global write lock.
+//! - **Gorilla compression** (Delta-of-Delta timestamps + XOR IEEE-754 `f64`)
+//!   sealing every 256 samples into immutable compressed chunks (~1.3–2.2 B/sample,
+//!   8×–12× smaller than raw 16 B/sample).
+//! - **Inverted Label Index** (`(label_k, label_v) -> BTreeSet<String>`) for
+//!   O(matched) `TS.MGET` / `TS.MRANGE` / `TS.QUERYINDEX` / PromQL queries.
+//! - **Streaming Compaction Rules** (`TS.CREATERULE` / `TS.DELETERULE`) for
+//!   automatic downsampling into rollup series.
+//! - **Chunked Binary WAL Persistence** (`rudis_ts_wal_{port}.log`) + startup
+//!   recovery (`recover_ts_wal`) + optional S3 cold chunk archival.
+
+pub mod gorilla;
+pub mod http;
+
+use bytes::Bytes;
+use parking_lot::RwLock;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const TS_SHARDS: usize = 32;
+const CHUNK_SAMPLES: usize = 256;
+const MAX_CHUNKS_PER_SERIES: usize = 4_096; // >1M compressed samples per series in RAM
+const SELF_METRICS_RETENTION_MS: u64 = 3_600_000; // 1 hour at 1s resolution
+const TS_WAL_MAGIC: &[u8; 4] = b"TSCH";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sample {
+    pub ts_ms: u64,
+    pub value: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SealedTsChunk {
+    pub min_ts: u64,
+    pub max_ts: u64,
+    pub count: usize,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompactionRule {
+    pub dest_key: String,
+    pub agg: Aggregation,
+    pub bucket_ms: u64,
+    // Running accumulator for the current open bucket.
+    pub cur_bucket_ts: Option<u64>,
+    pub cur_sum: f64,
+    pub cur_min: f64,
+    pub cur_max: f64,
+    pub cur_first: f64,
+    pub cur_last: f64,
+    pub cur_count: u64,
+}
+
+impl CompactionRule {
+    fn new(dest_key: String, agg: Aggregation, bucket_ms: u64) -> Self {
+        Self {
+            dest_key,
+            agg,
+            bucket_ms,
+            cur_bucket_ts: None,
+            cur_sum: 0.0,
+            cur_min: f64::INFINITY,
+            cur_max: f64::NEG_INFINITY,
+            cur_first: 0.0,
+            cur_last: 0.0,
+            cur_count: 0,
+        }
+    }
+
+    /// Feeds one sample; returns `Some((bucket_ts, aggregated_value))` whenever a bucket closes
+    /// (plus updates the running bucket).
+    fn observe(&mut self, ts_ms: u64, value: f64) -> Option<(u64, f64)> {
+        let bucket_ts = (ts_ms / self.bucket_ms) * self.bucket_ms;
+        match self.cur_bucket_ts {
+            Some(prev_b) if bucket_ts > prev_b && self.cur_count > 0 => {
+                let val = self.current_value();
+                self.reset_bucket(bucket_ts, value);
+                Some((prev_b, val))
+            }
+            Some(prev_b) if bucket_ts == prev_b => {
+                self.cur_sum += value;
+                self.cur_min = self.cur_min.min(value);
+                self.cur_max = self.cur_max.max(value);
+                self.cur_last = value;
+                self.cur_count += 1;
+                None
+            }
+            None => {
+                self.reset_bucket(bucket_ts, value);
+                None
+            }
+            Some(_) => None, // Out-of-order older than active bucket: ignore in streaming rule
+        }
+    }
+
+    fn reset_bucket(&mut self, bucket_ts: u64, value: f64) {
+        self.cur_bucket_ts = Some(bucket_ts);
+        self.cur_sum = value;
+        self.cur_min = value;
+        self.cur_max = value;
+        self.cur_first = value;
+        self.cur_last = value;
+        self.cur_count = 1;
+    }
+
+    fn current_value(&self) -> f64 {
+        match self.agg {
+            Aggregation::Avg => self.cur_sum / (self.cur_count.max(1) as f64),
+            Aggregation::Sum => self.cur_sum,
+            Aggregation::Min => self.cur_min,
+            Aggregation::Max => self.cur_max,
+            Aggregation::First => self.cur_first,
+            Aggregation::Last => self.cur_last,
+            Aggregation::Count => self.cur_count as f64,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Series {
+    pub retention_ms: u64,
+    pub labels: BTreeMap<String, String>,
+    pub sealed_chunks: VecDeque<SealedTsChunk>,
+    pub active: Vec<Sample>,
+    pub total_samples: usize,
+    pub rules: Vec<CompactionRule>,
+}
+
+impl Series {
+    pub fn new(retention_ms: u64, labels: BTreeMap<String, String>) -> Self {
+        Self {
+            retention_ms,
+            labels,
+            sealed_chunks: VecDeque::new(),
+            active: Vec::with_capacity(64),
+            total_samples: 0,
+            rules: Vec::new(),
+        }
+    }
+
+    pub fn first_ts(&self) -> Option<u64> {
+        self.sealed_chunks
+            .front()
+            .map(|c| c.min_ts)
+            .or_else(|| self.active.first().map(|s| s.ts_ms))
+    }
+
+    pub fn last_sample(&self) -> Option<Sample> {
+        if let Some(&last) = self.active.last() {
+            return Some(last);
+        }
+        let chunk = self.sealed_chunks.back()?;
+        gorilla::decode_chunk(&chunk.bytes)?.into_iter().last()
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        let sealed: usize = self.sealed_chunks.iter().map(|c| c.bytes.len() + 32).sum();
+        sealed + self.active.len() * std::mem::size_of::<Sample>()
+    }
+
+    /// Appends a sample (preserving timestamp order), seals a Gorilla chunk when `active`
+    /// hits `CHUNK_SAMPLES`, applies retention trimming, and returns any newly sealed chunk
+    /// plus any compaction rule rollups to propagate.
+    pub fn push(&mut self, ts_ms: u64, value: f64) -> (Option<SealedTsChunk>, Vec<(String, u64, f64)>) {
+        // Insert into active buffer (or update if duplicate timestamp).
+        if let Some(last) = self.active.last_mut() {
+            if ts_ms == last.ts_ms {
+                last.value = value;
+            } else if ts_ms < last.ts_ms {
+                match self.active.binary_search_by_key(&ts_ms, |s| s.ts_ms) {
+                    Ok(idx) => self.active[idx].value = value,
+                    Err(idx) => {
+                        self.active.insert(idx, Sample { ts_ms, value });
+                        self.total_samples += 1;
+                    }
+                }
+            } else {
+                self.active.push(Sample { ts_ms, value });
+                self.total_samples += 1;
+            }
+        } else {
+            self.active.push(Sample { ts_ms, value });
+            self.total_samples += 1;
+        }
+
+        // Evaluate streaming compaction rules.
+        let mut rollups = Vec::new();
+        for rule in &mut self.rules {
+            if let Some((b_ts, b_val)) = rule.observe(ts_ms, value) {
+                rollups.push((rule.dest_key.clone(), b_ts, b_val));
+            }
+        }
+
+        // Seal active buffer into a Gorilla-compressed chunk once it reaches CHUNK_SAMPLES.
+        let mut newly_sealed = None;
+        if self.active.len() >= CHUNK_SAMPLES {
+            let encoded = gorilla::encode_chunk(&self.active);
+            let chunk = SealedTsChunk {
+                min_ts: self.active.first().unwrap().ts_ms,
+                max_ts: self.active.last().unwrap().ts_ms,
+                count: self.active.len(),
+                bytes: encoded,
+            };
+            self.sealed_chunks.push_back(chunk.clone());
+            self.active.clear();
+            newly_sealed = Some(chunk);
+        }
+
+        // Retention trimming.
+        if self.retention_ms > 0
+            && let Some(newest) = self
+                .active
+                .last()
+                .map(|s| s.ts_ms)
+                .or_else(|| self.sealed_chunks.back().map(|c| c.max_ts))
+        {
+            let cutoff = newest.saturating_sub(self.retention_ms);
+            while let Some(front) = self.sealed_chunks.front() {
+                if front.max_ts < cutoff {
+                    let removed = self.sealed_chunks.pop_front().unwrap();
+                    self.total_samples = self.total_samples.saturating_sub(removed.count);
+                } else {
+                    break;
+                }
+            }
+            if !self.active.is_empty() && self.active[0].ts_ms < cutoff {
+                let before = self.active.len();
+                self.active.retain(|s| s.ts_ms >= cutoff);
+                self.total_samples = self.total_samples.saturating_sub(before - self.active.len());
+            }
+        }
+        while self.sealed_chunks.len() > MAX_CHUNKS_PER_SERIES {
+            if let Some(removed) = self.sealed_chunks.pop_front() {
+                self.total_samples = self.total_samples.saturating_sub(removed.count);
+            }
+        }
+
+        (newly_sealed, rollups)
+    }
+
+    pub fn collect_range(&self, from_ms: u64, to_ms: u64) -> Vec<Sample> {
+        let mut out = Vec::new();
+        for chunk in &self.sealed_chunks {
+            if chunk.max_ts < from_ms || chunk.min_ts > to_ms {
+                continue;
+            }
+            if let Some(decoded) = gorilla::decode_chunk(&chunk.bytes) {
+                for s in decoded {
+                    if s.ts_ms >= from_ms && s.ts_ms <= to_ms {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        for &s in &self.active {
+            if s.ts_ms >= from_ms && s.ts_ms <= to_ms {
+                out.push(s);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aggregation {
+    Avg,
+    Sum,
+    Min,
+    Max,
+    First,
+    Last,
+    Count,
+}
+
+impl Aggregation {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "avg" => Some(Self::Avg),
+            "sum" => Some(Self::Sum),
+            "min" => Some(Self::Min),
+            "max" => Some(Self::Max),
+            "first" => Some(Self::First),
+            "last" => Some(Self::Last),
+            "count" => Some(Self::Count),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Avg => "avg",
+            Self::Sum => "sum",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::First => "first",
+            Self::Last => "last",
+            Self::Count => "count",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum LabelFilter {
+    Eq(String, String),
+    Neq(String, String),
+    Exists(String),
+    NotExists(String),
+}
+
+impl LabelFilter {
+    pub fn parse(expr: &str) -> Result<Self, String> {
+        if let Some((k, v)) = expr.split_once("!=") {
+            if k.is_empty() {
+                return Err("ERR TSDB: invalid filter".to_string());
+            }
+            if v.is_empty() {
+                Ok(Self::Exists(k.to_string()))
+            } else {
+                Ok(Self::Neq(k.to_string(), v.to_string()))
+            }
+        } else if let Some((k, v)) = expr.split_once('=') {
+            if k.is_empty() {
+                return Err("ERR TSDB: invalid filter".to_string());
+            }
+            if v.is_empty() {
+                Ok(Self::NotExists(k.to_string()))
+            } else {
+                Ok(Self::Eq(k.to_string(), v.to_string()))
+            }
+        } else {
+            Err(format!("ERR TSDB: invalid filter '{}'", expr))
+        }
+    }
+
+    pub fn matches(&self, labels: &BTreeMap<String, String>) -> bool {
+        match self {
+            Self::Eq(k, v) => labels.get(k).is_some_and(|val| val == v),
+            Self::Neq(k, v) => labels.get(k).is_none_or(|val| val != v),
+            Self::Exists(k) => labels.contains_key(k),
+            Self::NotExists(k) => !labels.contains_key(k),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 32-Shard Striped Store + Inverted Label Index
+// ---------------------------------------------------------------------------
+
+struct TsShard {
+    series: HashMap<String, Series>,
+}
+
+impl TsShard {
+    fn new() -> Self {
+        Self {
+            series: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct InvertedLabelIndex {
+    all_keys: BTreeSet<String>,
+    by_pair: HashMap<(String, String), BTreeSet<String>>,
+    by_key: HashMap<String, BTreeSet<String>>,
+}
+
+impl InvertedLabelIndex {
+    fn index_series(&mut self, key: &str, labels: &BTreeMap<String, String>) {
+        self.all_keys.insert(key.to_string());
+        for (k, v) in labels {
+            self.by_pair
+                .entry((k.clone(), v.clone()))
+                .or_default()
+                .insert(key.to_string());
+            self.by_key
+                .entry(k.clone())
+                .or_default()
+                .insert(key.to_string());
+        }
+    }
+
+    fn update_labels(
+        &mut self,
+        key: &str,
+        old_labels: &BTreeMap<String, String>,
+        new_labels: &BTreeMap<String, String>,
+    ) {
+        for (k, v) in old_labels {
+            if let Some(set) = self.by_pair.get_mut(&(k.clone(), v.clone())) {
+                set.remove(key);
+            }
+            if let Some(set) = self.by_key.get_mut(k) {
+                set.remove(key);
+            }
+        }
+        self.index_series(key, new_labels);
+    }
+
+    /// Returns candidate series keys matching positive filters via posting-list intersection,
+    /// then applies any negative filters (`Neq` / `NotExists`).
+    fn query(&self, filters: &[LabelFilter]) -> Vec<String> {
+        let mut positive: Option<BTreeSet<String>> = None;
+        for f in filters {
+            let set_opt = match f {
+                LabelFilter::Eq(k, v) => self.by_pair.get(&(k.clone(), v.clone())),
+                LabelFilter::Exists(k) => self.by_key.get(k),
+                LabelFilter::Neq(_, _) | LabelFilter::NotExists(_) => continue,
+            };
+            let Some(set) = set_opt else {
+                return Vec::new();
+            };
+            positive = Some(match positive {
+                None => set.clone(),
+                Some(cur) => cur.intersection(set).cloned().collect(),
+            });
+            if positive.as_ref().is_some_and(|s| s.is_empty()) {
+                return Vec::new();
+            }
+        }
+
+        let mut candidates = positive.unwrap_or_else(|| self.all_keys.clone());
+        for f in filters {
+            match f {
+                LabelFilter::Neq(k, v) => {
+                    if let Some(excluded) = self.by_pair.get(&(k.clone(), v.clone())) {
+                        candidates.retain(|key| !excluded.contains(key));
+                    }
+                }
+                LabelFilter::NotExists(k) => {
+                    if let Some(excluded) = self.by_key.get(k) {
+                        candidates.retain(|key| !excluded.contains(key));
+                    }
+                }
+                LabelFilter::Eq(_, _) | LabelFilter::Exists(_) => {}
+            }
+        }
+        candidates.into_iter().collect()
+    }
+}
+
+struct TsEngine {
+    shards: [RwLock<TsShard>; TS_SHARDS],
+    label_index: RwLock<InvertedLabelIndex>,
+}
+
+impl TsEngine {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(TsShard::new())),
+            label_index: RwLock::new(InvertedLabelIndex::default()),
+        }
+    }
+
+    #[inline]
+    fn shard_idx(key: &str) -> usize {
+        (crate::table::hash_key(key.as_bytes()) as usize) & (TS_SHARDS - 1)
+    }
+
+    fn upsert_sample(
+        &self,
+        base_port: u16,
+        key: &str,
+        ts_ms: u64,
+        value: f64,
+        retention_ms: u64,
+        labels: &BTreeMap<String, String>,
+    ) {
+        let idx = Self::shard_idx(key);
+        let (is_new, newly_sealed, rollups, series_labels, series_ret) = {
+            let mut sh = self.shards[idx].write();
+            let is_new = !sh.series.contains_key(key);
+            let s = sh
+                .series
+                .entry(key.to_string())
+                .or_insert_with(|| Series::new(retention_ms, labels.clone()));
+            let (sealed, rollups) = s.push(ts_ms, value);
+            let sl = if sealed.is_some() {
+                Some(s.labels.clone())
+            } else {
+                None
+            };
+            (is_new, sealed, rollups, sl, s.retention_ms)
+        };
+
+        if is_new {
+            self.label_index.write().index_series(key, labels);
+        }
+
+        if let Some(chunk) = newly_sealed
+            && base_port > 0
+        {
+            let lbls = series_labels.unwrap_or_default();
+            persist_sealed_chunk(base_port, key, series_ret, &lbls, &chunk);
+        }
+
+        for (dest_key, b_ts, b_val) in rollups {
+            let empty = BTreeMap::new();
+            self.upsert_sample(base_port, &dest_key, b_ts, b_val, 0, &empty);
+        }
+    }
+}
+
+static ENGINE: OnceLock<TsEngine> = OnceLock::new();
+
+fn engine() -> &'static TsEngine {
+    ENGINE.get_or_init(TsEngine::new)
+}
+
+// ---------------------------------------------------------------------------
+// Chunked Binary WAL Persistence + Startup Recovery + Optional S3 Archive
+// ---------------------------------------------------------------------------
+
+static TS_WAL_FILES: OnceLock<RwLock<HashMap<u16, PathBuf>>> = OnceLock::new();
+static TS_WAL_WRITE_LOCK: OnceLock<parking_lot::Mutex<()>> = OnceLock::new();
+
+pub fn enable_ts_wal(base_port: u16, dir: PathBuf) {
+    let path = dir.join(format!("rudis_ts_wal_{}.log", base_port));
+    TS_WAL_FILES
+        .get_or_init(|| RwLock::new(HashMap::new()))
+        .write()
+        .insert(base_port, path);
+}
+
+fn wal_path_for(base_port: u16) -> Option<PathBuf> {
+    TS_WAL_FILES
+        .get()
+        .and_then(|m| m.read().get(&base_port).cloned())
+}
+
+fn encode_wal_record(
+    key: &str,
+    retention_ms: u64,
+    labels: &BTreeMap<String, String>,
+    chunk: &SealedTsChunk,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64 + key.len() + chunk.bytes.len());
+    buf.extend_from_slice(TS_WAL_MAGIC);
+    buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    buf.extend_from_slice(key.as_bytes());
+    buf.extend_from_slice(&retention_ms.to_le_bytes());
+    buf.extend_from_slice(&(labels.len() as u32).to_le_bytes());
+    for (k, v) in labels {
+        buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        buf.extend_from_slice(k.as_bytes());
+        buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        buf.extend_from_slice(v.as_bytes());
+    }
+    buf.extend_from_slice(&chunk.min_ts.to_le_bytes());
+    buf.extend_from_slice(&chunk.max_ts.to_le_bytes());
+    buf.extend_from_slice(&(chunk.count as u32).to_le_bytes());
+    buf.extend_from_slice(&(chunk.bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&chunk.bytes);
+    buf
+}
+
+fn persist_sealed_chunk(
+    base_port: u16,
+    key: &str,
+    retention_ms: u64,
+    labels: &BTreeMap<String, String>,
+    chunk: &SealedTsChunk,
+) {
+    if let Some(path) = wal_path_for(base_port) {
+        let rec = encode_wal_record(key, retention_ms, labels, chunk);
+        let _guard = TS_WAL_WRITE_LOCK
+            .get_or_init(|| parking_lot::Mutex::new(()))
+            .lock();
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = f.write_all(&rec);
+        }
+    }
+    // Non-blocking background S3 cold archive if `--s3-snapshot-uri` is configured.
+    let _ = crate::s3::enqueue_chunk_upload(
+        base_port,
+        &format!("ts_{}", key),
+        chunk.min_ts,
+        chunk.bytes.clone(),
+    );
+}
+
+/// Flushes all active in-memory sample buffers into the TS WAL file (e.g. on shutdown or explicit flush).
+pub fn flush_all_active_to_wal(base_port: u16) -> usize {
+    let Some(path) = wal_path_for(base_port) else {
+        return 0;
+    };
+    let mut records = Vec::new();
+    let mut flushed = 0usize;
+    let eng = engine();
+    for shard in &eng.shards {
+        let sh = shard.read();
+        for (key, s) in &sh.series {
+            if s.active.is_empty() {
+                continue;
+            }
+            let encoded = gorilla::encode_chunk(&s.active);
+            let chunk = SealedTsChunk {
+                min_ts: s.active.first().unwrap().ts_ms,
+                max_ts: s.active.last().unwrap().ts_ms,
+                count: s.active.len(),
+                bytes: encoded,
+            };
+            records.extend_from_slice(&encode_wal_record(key, s.retention_ms, &s.labels, &chunk));
+            flushed += s.active.len();
+        }
+    }
+    if !records.is_empty() {
+        let _guard = TS_WAL_WRITE_LOCK
+            .get_or_init(|| parking_lot::Mutex::new(()))
+            .lock();
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = f.write_all(&records);
+            let _ = f.sync_data();
+        }
+    }
+    flushed
+}
+
+/// Replays `rudis_ts_wal_{base_port}.log` on startup, restoring all persisted Gorilla chunks.
+pub fn recover_ts_wal(base_port: u16) -> usize {
+    let Some(path) = wal_path_for(base_port) else {
+        return 0;
+    };
+    let Ok(mut f) = File::open(&path) else {
+        return 0;
+    };
+    let mut data = Vec::new();
+    if f.read_to_end(&mut data).is_err() {
+        return 0;
+    }
+
+    let mut pos = 0usize;
+    let mut recovered_chunks = 0usize;
+    let eng = engine();
+
+    while pos + 8 <= data.len() {
+        if &data[pos..pos + 4] != TS_WAL_MAGIC {
+            break;
+        }
+        pos += 4;
+        let read_u32 = |d: &[u8], p: &mut usize| -> Option<u32> {
+            if *p + 4 > d.len() {
+                return None;
+            }
+            let v = u32::from_le_bytes(d[*p..*p + 4].try_into().ok()?);
+            *p += 4;
+            Some(v)
+        };
+        let read_u64 = |d: &[u8], p: &mut usize| -> Option<u64> {
+            if *p + 8 > d.len() {
+                return None;
+            }
+            let v = u64::from_le_bytes(d[*p..*p + 8].try_into().ok()?);
+            *p += 8;
+            Some(v)
+        };
+        let Some(klen) = read_u32(&data, &mut pos) else {
+            break;
+        };
+        if pos + klen as usize > data.len() {
+            break;
+        }
+        let key = String::from_utf8_lossy(&data[pos..pos + klen as usize]).to_string();
+        pos += klen as usize;
+
+        let Some(retention_ms) = read_u64(&data, &mut pos) else {
+            break;
+        };
+        let Some(label_cnt) = read_u32(&data, &mut pos) else {
+            break;
+        };
+        let mut labels = BTreeMap::new();
+        let mut ok = true;
+        for _ in 0..label_cnt {
+            let (Some(lk), Some(lv)) = (
+                read_u32(&data, &mut pos).and_then(|l| {
+                    let end = pos + l as usize;
+                    if end > data.len() {
+                        return None;
+                    }
+                    let s = String::from_utf8_lossy(&data[pos..end]).to_string();
+                    pos = end;
+                    Some(s)
+                }),
+                read_u32(&data, &mut pos).and_then(|l| {
+                    let end = pos + l as usize;
+                    if end > data.len() {
+                        return None;
+                    }
+                    let s = String::from_utf8_lossy(&data[pos..end]).to_string();
+                    pos = end;
+                    Some(s)
+                }),
+            ) else {
+                ok = false;
+                break;
+            };
+            labels.insert(lk, lv);
+        }
+        if !ok {
+            break;
+        }
+        let (Some(min_ts), Some(max_ts), Some(count), Some(blen)) = (
+            read_u64(&data, &mut pos),
+            read_u64(&data, &mut pos),
+            read_u32(&data, &mut pos),
+            read_u32(&data, &mut pos),
+        ) else {
+            break;
+        };
+        if pos + blen as usize > data.len() {
+            break;
+        }
+        let bytes = data[pos..pos + blen as usize].to_vec();
+        pos += blen as usize;
+
+        let idx = TsEngine::shard_idx(&key);
+        let is_new = {
+            let mut sh = eng.shards[idx].write();
+            let is_new = !sh.series.contains_key(&key);
+            let s = sh
+                .series
+                .entry(key.clone())
+                .or_insert_with(|| Series::new(retention_ms, labels.clone()));
+            s.sealed_chunks.push_back(SealedTsChunk {
+                min_ts,
+                max_ts,
+                count: count as usize,
+                bytes,
+            });
+            s.total_samples += count as usize;
+            is_new
+        };
+        if is_new {
+            eng.label_index.write().index_series(&key, &labels);
+        }
+        recovered_chunks += 1;
+    }
+
+    recovered_chunks
+}
+
+pub fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn ingest_labeled_sample(
+    base_port: u16,
+    key: &str,
+    ts_ms: u64,
+    value: f64,
+    retention_ms: u64,
+    labels: &BTreeMap<String, String>,
+) {
+    engine().upsert_sample(base_port, key, ts_ms, value, retention_ms, labels);
+}
+
+pub fn query_matching_series(
+    filters: &[LabelFilter],
+    from_ms: u64,
+    to_ms: u64,
+    agg: Option<(Aggregation, u64)>,
+) -> Vec<(String, BTreeMap<String, String>, Vec<Sample>)> {
+    let eng = engine();
+    let keys = eng.label_index.read().query(filters);
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        let idx = TsEngine::shard_idx(&key);
+        let sh = eng.shards[idx].read();
+        if let Some(s) = sh.series.get(&key) {
+            let samples = query_range_samples(s, from_ms, to_ms, agg, None, false);
+            out.push((key, s.labels.clone(), samples));
+        }
+    }
+    out
+}
+
+/// Feeds one 1-second Rudis self-monitoring snapshot into built-in labeled
+/// RedisTimeSeries keys (`rudis:metrics:*`).
+pub fn record_self_metrics(ts_ms: u64, sample: &crate::autotune::MetricSample) {
+    let total_lookups = sample
+        .keyspace_hits_delta
+        .saturating_add(sample.keyspace_misses_delta);
+    let hit_ratio_pct = if total_lookups > 0 {
+        (sample.keyspace_hits_delta as f64) * 100.0 / (total_lookups as f64)
+    } else {
+        100.0
+    };
+
+    let entries: [(&str, &str, f64); 15] = [
+        (
+            "rudis:metrics:ops_per_sec",
+            "ops_per_sec",
+            sample.ops_per_sec as f64,
+        ),
+        (
+            "rudis:metrics:used_memory_bytes",
+            "used_memory_bytes",
+            sample.used_memory_bytes as f64,
+        ),
+        (
+            "rudis:metrics:maxmemory_bytes",
+            "maxmemory_bytes",
+            sample.maxmemory_bytes as f64,
+        ),
+        (
+            "rudis:metrics:mem_pressure_pct",
+            "mem_pressure_pct",
+            sample.mem_pressure_permille as f64 / 10.0,
+        ),
+        (
+            "rudis:metrics:evicted_per_sec",
+            "evicted_per_sec",
+            sample.evicted_delta as f64,
+        ),
+        (
+            "rudis:metrics:expired_per_sec",
+            "expired_per_sec",
+            sample.expired_delta as f64,
+        ),
+        (
+            "rudis:metrics:hit_ratio_pct",
+            "hit_ratio_pct",
+            hit_ratio_pct,
+        ),
+        (
+            "rudis:metrics:connected_clients",
+            "connected_clients",
+            sample.connected_clients as f64,
+        ),
+        (
+            "rudis:metrics:slowlog_delta",
+            "slowlog_delta",
+            sample.slowlog_delta as f64,
+        ),
+        (
+            "rudis:metrics:rejected_connections_delta",
+            "rejected_connections_delta",
+            sample.rejected_connections_delta as f64,
+        ),
+        (
+            "rudis:metrics:repl_max_ack_lag_s",
+            "repl_max_ack_lag_s",
+            sample.repl_max_ack_lag_secs as f64,
+        ),
+        (
+            "rudis:metrics:repl_max_obuf_pct",
+            "repl_max_obuf_pct",
+            sample.repl_max_obuf_pct as f64,
+        ),
+        (
+            "rudis:metrics:cpu_max_steal_pct",
+            "cpu_max_steal_pct",
+            sample.cpu_max_steal_pct as f64,
+        ),
+        (
+            "rudis:metrics:aof_fsync_ms",
+            "aof_fsync_ms",
+            sample.aof_fsync_ms as f64,
+        ),
+        (
+            "rudis:metrics:io_psi_pct",
+            "io_psi_pct",
+            sample.io_psi_permille as f64 / 10.0,
+        ),
+    ];
+
+    let eng = engine();
+    for (key, metric_name, val) in entries {
+        let mut labels = BTreeMap::new();
+        labels.insert("__name__".to_string(), format!("rudis_{}", metric_name));
+        labels.insert("source".to_string(), "rudis".to_string());
+        labels.insert("category".to_string(), "self_metrics".to_string());
+        labels.insert("metric".to_string(), metric_name.to_string());
+        eng.upsert_sample(0, key, ts_ms, val, SELF_METRICS_RETENTION_MS, &labels);
+    }
+}
+
+pub fn query_range_samples(
+    series: &Series,
+    from_ms: u64,
+    to_ms: u64,
+    agg: Option<(Aggregation, u64)>,
+    count: Option<usize>,
+    reverse: bool,
+) -> Vec<Sample> {
+    let mut raw = series.collect_range(from_ms, to_ms);
+
+    if let Some((agg_kind, bucket_ms)) = agg
+        && bucket_ms > 0
+        && !raw.is_empty()
+    {
+        let mut buckets: BTreeMap<u64, Vec<f64>> = BTreeMap::new();
+        for s in raw {
+            let bucket_ts = (s.ts_ms / bucket_ms) * bucket_ms;
+            buckets.entry(bucket_ts).or_default().push(s.value);
+        }
+        raw = buckets
+            .into_iter()
+            .filter_map(|(ts_ms, vals)| {
+                if vals.is_empty() {
+                    return None;
+                }
+                let value = match agg_kind {
+                    Aggregation::Avg => vals.iter().sum::<f64>() / vals.len() as f64,
+                    Aggregation::Sum => vals.iter().sum(),
+                    Aggregation::Min => vals.iter().copied().fold(f64::INFINITY, f64::min),
+                    Aggregation::Max => vals.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    Aggregation::First => vals[0],
+                    Aggregation::Last => *vals.last().unwrap(),
+                    Aggregation::Count => vals.len() as f64,
+                };
+                Some(Sample { ts_ms, value })
+            })
+            .collect();
+    }
+
+    if reverse {
+        raw.reverse();
+    }
+    if let Some(n) = count {
+        raw.truncate(n);
+    }
+    raw
+}
+
+fn parse_ts_bound(arg: &Bytes, is_end: bool) -> Result<u64, String> {
+    let s = std::str::from_utf8(arg).map_err(|_| "ERR TSDB: invalid timestamp".to_string())?;
+    if s == "-" && !is_end {
+        return Ok(0);
+    }
+    if s == "+" && is_end {
+        return Ok(u64::MAX);
+    }
+    s.parse::<u64>()
+        .map_err(|_| "ERR TSDB: invalid timestamp".to_string())
+}
+
+fn write_bulk_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(format!("${}\r\n", s.len()).as_bytes());
+    out.extend_from_slice(s.as_bytes());
+    out.extend_from_slice(b"\r\n");
+}
+
+pub fn format_f64(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{:.6}", v)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+fn write_sample(out: &mut Vec<u8>, s: Sample) {
+    out.extend_from_slice(b"*2\r\n");
+    out.extend_from_slice(format!(":{}\r\n", s.ts_ms).as_bytes());
+    write_bulk_str(out, &format_f64(s.value));
+}
+
+fn write_labels(out: &mut Vec<u8>, labels: &BTreeMap<String, String>) {
+    out.extend_from_slice(format!("*{}\r\n", labels.len()).as_bytes());
+    for (k, v) in labels {
+        out.extend_from_slice(b"*2\r\n");
+        write_bulk_str(out, k);
+        write_bulk_str(out, v);
+    }
+}
+
+/// Executes RedisTimeSeries-compatible `TS.*` commands.
+pub fn run(cmd_name: &str, args: &[Bytes], out: &mut Vec<u8>) {
+    run_for_port(0, cmd_name, args, out);
+}
+
+pub fn run_for_port(base_port: u16, cmd_name: &str, args: &[Bytes], out: &mut Vec<u8>) {
+    match cmd_name {
+        "TS.CREATE" => exec_create(args, out),
+        "TS.ALTER" => exec_alter(args, out),
+        "TS.ADD" => exec_add(base_port, args, out),
+        "TS.MADD" => exec_madd(base_port, args, out),
+        "TS.CREATERULE" => exec_createrule(args, out),
+        "TS.DELETERULE" => exec_deleterule(args, out),
+        "TS.GET" => exec_get(args, out),
+        "TS.RANGE" => exec_range(args, false, out),
+        "TS.REVRANGE" => exec_range(args, true, out),
+        "TS.MGET" => exec_mget(args, out),
+        "TS.MRANGE" => exec_mrange(args, out),
+        "TS.QUERYINDEX" => exec_queryindex(args, out),
+        "TS.INFO" => exec_info(args, out),
+        _ => out.extend_from_slice(
+            format!("-ERR unknown TimeSeries command '{}'\r\n", cmd_name).as_bytes(),
+        ),
+    }
+}
+
+fn parse_create_options(
+    args: &[Bytes],
+    mut idx: usize,
+) -> Result<(u64, BTreeMap<String, String>), String> {
+    let mut retention_ms = 0u64;
+    let mut labels = BTreeMap::new();
+    while idx < args.len() {
+        let tok = String::from_utf8_lossy(&args[idx]).to_ascii_uppercase();
+        match tok.as_str() {
+            "RETENTION" => {
+                idx += 1;
+                if idx >= args.len() {
+                    return Err("ERR TSDB: missing RETENTION value".to_string());
+                }
+                retention_ms = std::str::from_utf8(&args[idx])
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or_else(|| "ERR TSDB: invalid RETENTION value".to_string())?;
+                idx += 1;
+            }
+            "LABELS" => {
+                idx += 1;
+                while idx + 1 < args.len() {
+                    let k = String::from_utf8_lossy(&args[idx]).to_string();
+                    let v = String::from_utf8_lossy(&args[idx + 1]).to_string();
+                    labels.insert(k, v);
+                    idx += 2;
+                }
+                if idx < args.len() {
+                    return Err("ERR TSDB: odd number of LABELS arguments".to_string());
+                }
+            }
+            "DUPLICATE_POLICY" | "ENCODING" | "CHUNK_SIZE" => {
+                idx += 2;
+            }
+            _ => {
+                return Err(format!("ERR TSDB: unknown option '{}'", tok));
+            }
+        }
+    }
+    Ok((retention_ms, labels))
+}
+
+fn exec_create(args: &[Bytes], out: &mut Vec<u8>) {
+    if args.is_empty() {
+        out.extend_from_slice(b"-ERR wrong number of arguments for 'ts.create' command\r\n");
+        return;
+    }
+    let key = String::from_utf8_lossy(&args[0]).to_string();
+    let (retention_ms, labels) = match parse_create_options(args, 1) {
+        Ok(v) => v,
+        Err(e) => {
+            out.extend_from_slice(format!("-{}\r\n", e).as_bytes());
+            return;
+        }
+    };
+    let eng = engine();
+    let idx = TsEngine::shard_idx(&key);
+    {
+        let mut sh = eng.shards[idx].write();
+        if sh.series.contains_key(&key) {
+            out.extend_from_slice(b"-ERR TSDB: key already exists\r\n");
+            return;
+        }
+        sh.series
+            .insert(key.clone(), Series::new(retention_ms, labels.clone()));
+    }
+    eng.label_index.write().index_series(&key, &labels);
+    out.extend_from_slice(b"+OK\r\n");
+}
+
+fn exec_alter(args: &[Bytes], out: &mut Vec<u8>) {
+    if args.is_empty() {
+        out.extend_from_slice(b"-ERR wrong number of arguments for 'ts.alter' command\r\n");
+        return;
+    }
+    let key = String::from_utf8_lossy(&args[0]).to_string();
+    let (retention_ms, labels) = match parse_create_options(args, 1) {
+        Ok(v) => v,
+        Err(e) => {
+            out.extend_from_slice(format!("-{}\r\n", e).as_bytes());
+            return;
+        }
+    };
+    let eng = engine();
+    let idx = TsEngine::shard_idx(&key);
+    let old_labels = {
+        let mut sh = eng.shards[idx].write();
+        let Some(s) = sh.series.get_mut(&key) else {
+            out.extend_from_slice(b"-ERR TSDB: the key does not exist\r\n");
+            return;
+        };
+        if retention_ms > 0 {
+            s.retention_ms = retention_ms;
+        }
+        if !labels.is_empty() {
+            let old = std::mem::replace(&mut s.labels, labels.clone());
+            Some(old)
+        } else {
+            None
+        }
+    };
+    if let Some(old) = old_labels {
+        eng.label_index.write().update_labels(&key, &old, &labels);
+    }
+    out.extend_from_slice(b"+OK\r\n");
+}
+
+fn exec_add(base_port: u16, args: &[Bytes], out: &mut Vec<u8>) {
+    if args.len() < 3 {
+        out.extend_from_slice(b"-ERR wrong number of arguments for 'ts.add' command\r\n");
+        return;
+    }
+    let key = String::from_utf8_lossy(&args[0]).to_string();
+    let ts_str = String::from_utf8_lossy(&args[1]);
+    let ts_ms = if ts_str == "*" {
+        unix_now_ms()
+    } else {
+        match ts_str.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                out.extend_from_slice(b"-ERR TSDB: invalid timestamp\r\n");
+                return;
+            }
+        }
+    };
+    let value: f64 = match std::str::from_utf8(&args[2])
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+    {
+        Some(v) => v,
+        None => {
+            out.extend_from_slice(b"-ERR TSDB: invalid value\r\n");
+            return;
+        }
+    };
+    let (retention_ms, labels) = match parse_create_options(args, 3) {
+        Ok(v) => v,
+        Err(e) => {
+            out.extend_from_slice(format!("-{}\r\n", e).as_bytes());
+            return;
+        }
+    };
+
+    engine().upsert_sample(base_port, &key, ts_ms, value, retention_ms, &labels);
+    out.extend_from_slice(format!(":{}\r\n", ts_ms).as_bytes());
+}
+
+fn exec_madd(base_port: u16, args: &[Bytes], out: &mut Vec<u8>) {
+    if args.is_empty() || !args.len().is_multiple_of(3) {
+        out.extend_from_slice(b"-ERR wrong number of arguments for 'ts.madd' command\r\n");
+        return;
+    }
+    let count = args.len() / 3;
+    out.extend_from_slice(format!("*{}\r\n", count).as_bytes());
+    let empty = BTreeMap::new();
+    let eng = engine();
+    for chunk in args.as_chunks::<3>().0 {
+        let key = String::from_utf8_lossy(&chunk[0]);
+        let ts_str = String::from_utf8_lossy(&chunk[1]);
+        let ts_ms = if ts_str == "*" {
+            unix_now_ms()
+        } else {
+            match ts_str.parse::<u64>() {
+                Ok(v) => v,
+                Err(_) => {
+                    out.extend_from_slice(b"-ERR TSDB: invalid timestamp\r\n");
+                    continue;
+                }
+            }
+        };
+        let Some(value) = std::str::from_utf8(&chunk[2])
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+        else {
+            out.extend_from_slice(b"-ERR TSDB: invalid value\r\n");
+            continue;
+        };
+        eng.upsert_sample(base_port, &key, ts_ms, value, 0, &empty);
+        out.extend_from_slice(format!(":{}\r\n", ts_ms).as_bytes());
+    }
+}
+
+fn exec_createrule(args: &[Bytes], out: &mut Vec<u8>) {
+    // TS.CREATERULE sourceKey destKey AGGREGATION aggregationType bucketDuration
+    if args.len() < 5 {
+        out.extend_from_slice(b"-ERR wrong number of arguments for 'ts.createrule' command\r\n");
+        return;
+    }
+    let src = String::from_utf8_lossy(&args[0]).to_string();
+    let dst = String::from_utf8_lossy(&args[1]).to_string();
+    if !String::from_utf8_lossy(&args[2]).eq_ignore_ascii_case("AGGREGATION") {
+        out.extend_from_slice(b"-ERR TSDB: expected AGGREGATION keyword\r\n");
+        return;
+    }
+    let agg_str = String::from_utf8_lossy(&args[3]);
+    let Some(agg) = Aggregation::parse(&agg_str) else {
+        out.extend_from_slice(format!("-ERR TSDB: unknown aggregation '{}'\r\n", agg_str).as_bytes());
+        return;
+    };
+    let Some(bucket_ms) = std::str::from_utf8(&args[4])
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&b| b > 0)
+    else {
+        out.extend_from_slice(b"-ERR TSDB: invalid bucketDuration\r\n");
+        return;
+    };
+    let eng = engine();
+    let dst_idx = TsEngine::shard_idx(&dst);
+    if !eng.shards[dst_idx].read().series.contains_key(&dst) {
+        out.extend_from_slice(b"-ERR TSDB: destination key does not exist\r\n");
+        return;
+    }
+    let src_idx = TsEngine::shard_idx(&src);
+    let mut sh = eng.shards[src_idx].write();
+    let Some(s) = sh.series.get_mut(&src) else {
+        out.extend_from_slice(b"-ERR TSDB: source key does not exist\r\n");
+        return;
+    };
+    if s.rules.iter().any(|r| r.dest_key == dst) {
+        out.extend_from_slice(b"-ERR TSDB: compaction rule already exists\r\n");
+        return;
+    }
+    s.rules.push(CompactionRule::new(dst, agg, bucket_ms));
+    out.extend_from_slice(b"+OK\r\n");
+}
+
+fn exec_deleterule(args: &[Bytes], out: &mut Vec<u8>) {
+    if args.len() != 2 {
+        out.extend_from_slice(b"-ERR wrong number of arguments for 'ts.deleterule' command\r\n");
+        return;
+    }
+    let src = String::from_utf8_lossy(&args[0]);
+    let dst = String::from_utf8_lossy(&args[1]);
+    let eng = engine();
+    let src_idx = TsEngine::shard_idx(&src);
+    let mut sh = eng.shards[src_idx].write();
+    let Some(s) = sh.series.get_mut(src.as_ref()) else {
+        out.extend_from_slice(b"-ERR TSDB: the key does not exist\r\n");
+        return;
+    };
+    let before = s.rules.len();
+    s.rules.retain(|r| r.dest_key != dst.as_ref());
+    if s.rules.len() == before {
+        out.extend_from_slice(b"-ERR TSDB: compaction rule does not exist\r\n");
+    } else {
+        out.extend_from_slice(b"+OK\r\n");
+    }
+}
+
+fn exec_get(args: &[Bytes], out: &mut Vec<u8>) {
+    if args.len() != 1 {
+        out.extend_from_slice(b"-ERR wrong number of arguments for 'ts.get' command\r\n");
+        return;
+    }
+    let key = String::from_utf8_lossy(&args[0]);
+    let eng = engine();
+    let idx = TsEngine::shard_idx(&key);
+    let sh = eng.shards[idx].read();
+    let Some(s) = sh.series.get(key.as_ref()) else {
+        out.extend_from_slice(b"-ERR TSDB: the key does not exist\r\n");
+        return;
+    };
+    if let Some(last) = s.last_sample() {
+        write_sample(out, last);
+    } else {
+        out.extend_from_slice(b"*0\r\n");
+    }
+}
+
+fn parse_range_modifiers(
+    args: &[Bytes],
+    mut idx: usize,
+) -> Result<
+    (
+        Option<(Aggregation, u64)>,
+        Option<usize>,
+        bool,
+        Vec<LabelFilter>,
+    ),
+    String,
+> {
+    let mut agg = None;
+    let mut count = None;
+    let mut with_labels = false;
+    let mut filters = Vec::new();
+
+    while idx < args.len() {
+        let tok = String::from_utf8_lossy(&args[idx]).to_ascii_uppercase();
+        match tok.as_str() {
+            "AGGREGATION" => {
+                if idx + 2 >= args.len() {
+                    return Err(
+                        "ERR TSDB: AGGREGATION requires type and bucketDuration".to_string()
+                    );
+                }
+                let kind_str = String::from_utf8_lossy(&args[idx + 1]);
+                let kind = Aggregation::parse(&kind_str)
+                    .ok_or_else(|| format!("ERR TSDB: unknown aggregation '{}'", kind_str))?;
+                let bucket_ms = std::str::from_utf8(&args[idx + 2])
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&b| b > 0)
+                    .ok_or_else(|| "ERR TSDB: invalid bucketDuration".to_string())?;
+                agg = Some((kind, bucket_ms));
+                idx += 3;
+            }
+            "COUNT" => {
+                if idx + 1 >= args.len() {
+                    return Err("ERR TSDB: COUNT requires a number".to_string());
+                }
+                let n = std::str::from_utf8(&args[idx + 1])
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .ok_or_else(|| "ERR TSDB: invalid COUNT".to_string())?;
+                count = Some(n);
+                idx += 2;
+            }
+            "WITHLABELS" => {
+                with_labels = true;
+                idx += 1;
+            }
+            "FILTER" => {
+                idx += 1;
+                while idx < args.len() {
+                    let expr = String::from_utf8_lossy(&args[idx]);
+                    filters.push(LabelFilter::parse(&expr)?);
+                    idx += 1;
+                }
+            }
+            _ => {
+                return Err(format!("ERR TSDB: unexpected argument '{}'", tok));
+            }
+        }
+    }
+    Ok((agg, count, with_labels, filters))
+}
+
+fn exec_range(args: &[Bytes], reverse: bool, out: &mut Vec<u8>) {
+    if args.len() < 3 {
+        out.extend_from_slice(b"-ERR wrong number of arguments for 'ts.range' command\r\n");
+        return;
+    }
+    let key = String::from_utf8_lossy(&args[0]);
+    let from_ms = match parse_ts_bound(&args[1], false) {
+        Ok(v) => v,
+        Err(e) => {
+            out.extend_from_slice(format!("-{}\r\n", e).as_bytes());
+            return;
+        }
+    };
+    let to_ms = match parse_ts_bound(&args[2], true) {
+        Ok(v) => v,
+        Err(e) => {
+            out.extend_from_slice(format!("-{}\r\n", e).as_bytes());
+            return;
+        }
+    };
+    let (agg, count, _, _) = match parse_range_modifiers(args, 3) {
+        Ok(v) => v,
+        Err(e) => {
+            out.extend_from_slice(format!("-{}\r\n", e).as_bytes());
+            return;
+        }
+    };
+    let eng = engine();
+    let idx = TsEngine::shard_idx(&key);
+    let sh = eng.shards[idx].read();
+    let Some(s) = sh.series.get(key.as_ref()) else {
+        out.extend_from_slice(b"-ERR TSDB: the key does not exist\r\n");
+        return;
+    };
+    let samples = query_range_samples(s, from_ms, to_ms, agg, count, reverse);
+    out.extend_from_slice(format!("*{}\r\n", samples.len()).as_bytes());
+    for smp in samples {
+        write_sample(out, smp);
+    }
+}
+
+fn exec_mget(args: &[Bytes], out: &mut Vec<u8>) {
+    let (_, _, with_labels, filters) = match parse_range_modifiers(args, 0) {
+        Ok(v) => v,
+        Err(e) => {
+            out.extend_from_slice(format!("-{}\r\n", e).as_bytes());
+            return;
+        }
+    };
+    if filters.is_empty() {
+        out.extend_from_slice(b"-ERR TSDB: MGET requires FILTER\r\n");
+        return;
+    }
+    let eng = engine();
+    let keys = eng.label_index.read().query(&filters);
+    let mut rows = Vec::with_capacity(keys.len());
+    for k in keys {
+        let idx = TsEngine::shard_idx(&k);
+        let sh = eng.shards[idx].read();
+        if let Some(s) = sh.series.get(&k) {
+            rows.push((k, s.labels.clone(), s.last_sample()));
+        }
+    }
+    out.extend_from_slice(format!("*{}\r\n", rows.len()).as_bytes());
+    for (k, labels, last) in rows {
+        out.extend_from_slice(b"*3\r\n");
+        write_bulk_str(out, &k);
+        if with_labels {
+            write_labels(out, &labels);
+        } else {
+            out.extend_from_slice(b"*0\r\n");
+        }
+        if let Some(smp) = last {
+            write_sample(out, smp);
+        } else {
+            out.extend_from_slice(b"*0\r\n");
+        }
+    }
+}
+
+fn exec_mrange(args: &[Bytes], out: &mut Vec<u8>) {
+    if args.len() < 4 {
+        out.extend_from_slice(b"-ERR wrong number of arguments for 'ts.mrange' command\r\n");
+        return;
+    }
+    let from_ms = match parse_ts_bound(&args[0], false) {
+        Ok(v) => v,
+        Err(e) => {
+            out.extend_from_slice(format!("-{}\r\n", e).as_bytes());
+            return;
+        }
+    };
+    let to_ms = match parse_ts_bound(&args[1], true) {
+        Ok(v) => v,
+        Err(e) => {
+            out.extend_from_slice(format!("-{}\r\n", e).as_bytes());
+            return;
+        }
+    };
+    let (agg, count, with_labels, filters) = match parse_range_modifiers(args, 2) {
+        Ok(v) => v,
+        Err(e) => {
+            out.extend_from_slice(format!("-{}\r\n", e).as_bytes());
+            return;
+        }
+    };
+    if filters.is_empty() {
+        out.extend_from_slice(b"-ERR TSDB: MRANGE requires FILTER\r\n");
+        return;
+    }
+    let eng = engine();
+    let keys = eng.label_index.read().query(&filters);
+    let mut rows = Vec::with_capacity(keys.len());
+    for k in keys {
+        let idx = TsEngine::shard_idx(&k);
+        let sh = eng.shards[idx].read();
+        if let Some(s) = sh.series.get(&k) {
+            let samples = query_range_samples(s, from_ms, to_ms, agg, count, false);
+            rows.push((k, s.labels.clone(), samples));
+        }
+    }
+    out.extend_from_slice(format!("*{}\r\n", rows.len()).as_bytes());
+    for (k, labels, samples) in rows {
+        out.extend_from_slice(b"*3\r\n");
+        write_bulk_str(out, &k);
+        if with_labels {
+            write_labels(out, &labels);
+        } else {
+            out.extend_from_slice(b"*0\r\n");
+        }
+        out.extend_from_slice(format!("*{}\r\n", samples.len()).as_bytes());
+        for smp in samples {
+            write_sample(out, smp);
+        }
+    }
+}
+
+fn exec_queryindex(args: &[Bytes], out: &mut Vec<u8>) {
+    if args.is_empty() {
+        out.extend_from_slice(b"-ERR wrong number of arguments for 'ts.queryindex' command\r\n");
+        return;
+    }
+    let mut filters = Vec::with_capacity(args.len());
+    for a in args {
+        let expr = String::from_utf8_lossy(a);
+        match LabelFilter::parse(&expr) {
+            Ok(f) => filters.push(f),
+            Err(e) => {
+                out.extend_from_slice(format!("-{}\r\n", e).as_bytes());
+                return;
+            }
+        }
+    }
+    let keys = engine().label_index.read().query(&filters);
+    out.extend_from_slice(format!("*{}\r\n", keys.len()).as_bytes());
+    for k in keys {
+        write_bulk_str(out, &k);
+    }
+}
+
+fn exec_info(args: &[Bytes], out: &mut Vec<u8>) {
+    if args.len() != 1 {
+        out.extend_from_slice(b"-ERR wrong number of arguments for 'ts.info' command\r\n");
+        return;
+    }
+    let key = String::from_utf8_lossy(&args[0]);
+    let eng = engine();
+    let idx = TsEngine::shard_idx(&key);
+    let sh = eng.shards[idx].read();
+    let Some(s) = sh.series.get(key.as_ref()) else {
+        out.extend_from_slice(b"-ERR TSDB: the key does not exist\r\n");
+        return;
+    };
+    let first_ts = s.first_ts().unwrap_or(0);
+    let last_ts = s.last_sample().map(|x| x.ts_ms).unwrap_or(0);
+    let chunk_count = s.sealed_chunks.len() + usize::from(!s.active.is_empty());
+    out.extend_from_slice(b"*16\r\n");
+    write_bulk_str(out, "totalSamples");
+    out.extend_from_slice(format!(":{}\r\n", s.total_samples).as_bytes());
+    write_bulk_str(out, "memoryUsage");
+    out.extend_from_slice(format!(":{}\r\n", s.memory_bytes()).as_bytes());
+    write_bulk_str(out, "firstTimestamp");
+    out.extend_from_slice(format!(":{}\r\n", first_ts).as_bytes());
+    write_bulk_str(out, "lastTimestamp");
+    out.extend_from_slice(format!(":{}\r\n", last_ts).as_bytes());
+    write_bulk_str(out, "retentionTime");
+    out.extend_from_slice(format!(":{}\r\n", s.retention_ms).as_bytes());
+    write_bulk_str(out, "chunkCount");
+    out.extend_from_slice(format!(":{}\r\n", chunk_count).as_bytes());
+    write_bulk_str(out, "labels");
+    write_labels(out, &s.labels);
+    write_bulk_str(out, "rules");
+    out.extend_from_slice(format!("*{}\r\n", s.rules.len()).as_bytes());
+    for r in &s.rules {
+        out.extend_from_slice(b"*3\r\n");
+        write_bulk_str(out, &r.dest_key);
+        out.extend_from_slice(format!(":{}\r\n", r.bucket_ms).as_bytes());
+        write_bulk_str(out, r.agg.as_str());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_series_retention_and_aggregation() {
+        let mut s = Series::new(10_000, BTreeMap::new());
+        for i in 0..15u64 {
+            s.push(1_000 + i * 1_000, (i * 10) as f64);
+        }
+        assert_eq!(s.first_ts().unwrap(), 5_000);
+        assert_eq!(s.last_sample().unwrap().ts_ms, 15_000);
+
+        let agg = query_range_samples(
+            &s,
+            5_000,
+            15_000,
+            Some((Aggregation::Avg, 5_000)),
+            None,
+            false,
+        );
+        assert_eq!(agg.len(), 3);
+        assert!((agg[0].value - 60.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_self_metrics_ingestion_and_queryindex() {
+        let sample = crate::autotune::MetricSample {
+            ts_unix: 1_700_000_010,
+            ops_per_sec: 123_456,
+            used_memory_bytes: 512 * (1 << 20),
+            maxmemory_bytes: 1024 * (1 << 20),
+            mem_pressure_permille: 500,
+            evicted_delta: 0,
+            expired_delta: 12,
+            keyspace_hits_delta: 900,
+            keyspace_misses_delta: 100,
+            slowlog_len: 1,
+            connected_clients: 42,
+            max_clients: 10_000,
+            slowlog_delta: 0,
+            rejected_connections_delta: 0,
+            repl_max_ack_lag_secs: 0,
+            repl_max_obuf_pct: 0,
+            cpu_max_steal_pct: 0,
+            aof_fsync_ms: 0,
+            io_psi_permille: 0,
+        };
+        record_self_metrics(sample.ts_unix * 1000, &sample);
+
+        let mut out = Vec::new();
+        run(
+            "TS.QUERYINDEX",
+            &[Bytes::from_static(b"source=rudis")],
+            &mut out,
+        );
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.contains("rudis:metrics:ops_per_sec"));
+        assert!(resp.contains("rudis:metrics:mem_pressure_pct"));
+        assert!(resp.contains("rudis:metrics:hit_ratio_pct"));
+    }
+
+    #[test]
+    fn test_compaction_rule_and_madd() {
+        let mut out = Vec::new();
+        run(
+            "TS.CREATE",
+            &[Bytes::from_static(b"ts_rule_src")],
+            &mut out,
+        );
+        out.clear();
+        run(
+            "TS.CREATE",
+            &[Bytes::from_static(b"ts_rule_dst")],
+            &mut out,
+        );
+        out.clear();
+        run(
+            "TS.CREATERULE",
+            &[
+                Bytes::from_static(b"ts_rule_src"),
+                Bytes::from_static(b"ts_rule_dst"),
+                Bytes::from_static(b"AGGREGATION"),
+                Bytes::from_static(b"avg"),
+                Bytes::from_static(b"10000"),
+            ],
+            &mut out,
+        );
+        assert_eq!(out, b"+OK\r\n");
+
+        // Feed 3 samples in bucket 10_000 (10, 20, 30 -> avg 20) + 1 sample in bucket 20_000 to close bucket 10_000.
+        out.clear();
+        run(
+            "TS.MADD",
+            &[
+                Bytes::from_static(b"ts_rule_src"),
+                Bytes::from_static(b"10000"),
+                Bytes::from_static(b"10"),
+                Bytes::from_static(b"ts_rule_src"),
+                Bytes::from_static(b"12000"),
+                Bytes::from_static(b"20"),
+                Bytes::from_static(b"ts_rule_src"),
+                Bytes::from_static(b"15000"),
+                Bytes::from_static(b"30"),
+                Bytes::from_static(b"ts_rule_src"),
+                Bytes::from_static(b"20000"),
+                Bytes::from_static(b"99"),
+            ],
+            &mut out,
+        );
+        assert!(String::from_utf8(out.clone()).unwrap().starts_with("*4\r\n"));
+
+        out.clear();
+        run("TS.GET", &[Bytes::from_static(b"ts_rule_dst")], &mut out);
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.contains(":10000\r\n"));
+        assert!(resp.contains("$2\r\n20\r\n"));
+    }
+
+    #[test]
+    fn test_prometheus_remote_write_and_influx_line_protocol() {
+        // Build a minimal Prometheus WriteRequest protobuf:
+        // TimeSeries { Label(__name__=cpu_usage), Label(host=node1), Sample(value=72.5, ts=1700000000000) }
+        fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn pb_bytes(out: &mut Vec<u8>, field: u64, data: &[u8]) {
+            pb_varint(out, (field << 3) | 2);
+            pb_varint(out, data.len() as u64);
+            out.extend_from_slice(data);
+        }
+        let mut lbl1 = Vec::new();
+        pb_bytes(&mut lbl1, 1, b"__name__");
+        pb_bytes(&mut lbl1, 2, b"prom_cpu_test");
+        let mut lbl2 = Vec::new();
+        pb_bytes(&mut lbl2, 1, b"host");
+        pb_bytes(&mut lbl2, 2, b"web1");
+        let mut smp = Vec::new();
+        pb_varint(&mut smp, (1 << 3) | 1);
+        smp.extend_from_slice(&72.5f64.to_bits().to_le_bytes());
+        pb_varint(&mut smp, 2 << 3);
+        pb_varint(&mut smp, 1_700_000_000_000);
+        let mut ts = Vec::new();
+        pb_bytes(&mut ts, 1, &lbl1);
+        pb_bytes(&mut ts, 1, &lbl2);
+        pb_bytes(&mut ts, 2, &smp);
+        let mut req = Vec::new();
+        pb_bytes(&mut req, 1, &ts);
+
+        let compressed = http::snappy_compress_literals(&req);
+        let n = http::ingest_prometheus_remote_write(&compressed, true, 0).unwrap();
+        assert_eq!(n, 1);
+
+        let json = http::handle_prom_query_http("/api/v1/query?query=prom_cpu_test{host=\"web1\"}", false).unwrap();
+        assert!(json.contains("\"72.5\""));
+
+        // InfluxDB Line Protocol test
+        let line = "influx_mem,region=us-east used_mb=512.5,free_mb=128i 1700000005000\n";
+        let m = http::ingest_influx_line_protocol(line, "ms", 0).unwrap();
+        assert_eq!(m, 2);
+        let json2 = http::handle_prom_query_http(
+            "/api/v1/query?query=influx_mem_used_mb{region=\"us-east\"}",
+            false,
+        )
+        .unwrap();
+        assert!(json2.contains("\"512.5\""));
+    }
+}
