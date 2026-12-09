@@ -3072,21 +3072,33 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                     let _listening = crate::shutdown::ListeningSocket::register(
                         std::os::unix::io::AsRawFd::as_raw_fd(&kafka_listener),
                     );
-                    loop {
-                        match kafka_listener.accept().await {
+                    while let Some(res) = accept_until_shutdown(&kafka_listener).await {
+                        match res {
                             Ok((stream, client_addr)) => {
                                 let router_clone = r.clone();
                                 monoio::spawn(async move {
-                                    crate::kafka::handle_kafka_connection(
-                                        stream,
-                                        router_clone,
-                                        client_addr,
-                                        kp,
+                                    if let Err(payload) = catch_unwind_async(
+                                        crate::kafka::handle_kafka_connection(
+                                            stream,
+                                            router_clone,
+                                            client_addr,
+                                            kp,
+                                        ),
                                     )
-                                    .await;
+                                    .await
+                                    {
+                                        crate::log_warning!(
+                                            "[Shard {}] Kafka connection panicked: {}",
+                                            shard_id,
+                                            crate::log::panic_message(&payload)
+                                        );
+                                    }
                                 });
                             }
                             Err(e) => {
+                                if accept_error_ends_listener(&e) {
+                                    break;
+                                }
                                 crate::log_warning!(
                                     "[Shard {}] Kafka accept error: {}",
                                     shard_id,

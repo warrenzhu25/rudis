@@ -1626,14 +1626,21 @@ pub(crate) async fn execute_commands_squashed_inner(
         }
     }
 
-    // 4. Sum multi-key DEL/EXISTS from their per-key slots, then gather the
-    //    cross-shard MSETs dispatched in step 1. Folded MGET arrays are
-    //    written straight from their per-key slots in step 5.
+    // 4. Sum multi-key DEL/EXISTS/TOUCH and cross-shard PUBLISH integer replies
+    //    from their per-key/per-shard slots, then gather cross-shard MSETs.
     for (idx, start, len) in folded_int_sums.drain(..) {
         let mut sum = 0i64;
         for slot in &responses[start..start + len] {
-            if slot.as_slice() == b":1\r\n" {
+            let bytes = slot.as_slice();
+            if bytes == b":1\r\n" {
                 sum += 1;
+            } else if bytes.len() > 3
+                && bytes[0] == b':'
+                && bytes.ends_with(b"\r\n")
+                && let Ok(s) = std::str::from_utf8(&bytes[1..bytes.len() - 2])
+                && let Ok(v) = s.parse::<i64>()
+            {
+                sum += v;
             }
         }
         responses[idx] = match sum {

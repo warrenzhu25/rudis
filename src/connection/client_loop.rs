@@ -613,10 +613,18 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
                 // 2. Commands that hand the connection to a dedicated loop (pub/sub,
                 // replica stream, DFLY flow) never reach execute_command, so AUTH and
                 // ACL must be enforced here before switching modes.
-                while has_special && let Some(idx) = commands.iter().position(is_mode_switch_cmd) {
+                // Never preempt an active MULTI transaction (or a batch containing MULTI).
+                while has_special
+                    && !in_multi
+                    && let Some(idx) = commands.iter().position(is_mode_switch_cmd)
+                {
+                    if commands[..idx].iter().any(|c| matches!(c, Command::Multi)) {
+                        break;
+                    }
+                    let mut should_quit = false;
                     for c in commands.drain(..idx) {
                         set_exec_argv(argvs.pop_front().and_then(|a| a.0));
-                        let _ = execute_command(
+                        if execute_command(
                             c,
                             &router,
                             client_id,
@@ -626,7 +634,18 @@ pub(crate) async fn handle_client_loop<T: crate::transport::ClientTransport>(
                             &mut authenticated,
                             &mut auth_user,
                         )
-                        .await;
+                        .await
+                        {
+                            should_quit = true;
+                            break;
+                        }
+                    }
+                    if should_quit {
+                        if !out_buf.is_empty() {
+                            let write_chunk = std::mem::take(&mut out_buf);
+                            let _ = transport.write_all(write_chunk).await.0;
+                        }
+                        return;
                     }
                     if let Some(err) =
                         mode_switch_denied(&commands[0], router.port, authenticated, &auth_user)
@@ -1323,6 +1342,7 @@ pub(crate) async fn run_pubsub_loop<T: crate::transport::ClientTransport>(
             unregister_global_client(self.router.port, self.client_id);
             unregister_monitor_client(self.router.port, self.client_id);
             unregister_client_tracking(self.router.port, self.client_id);
+            unwatch_keys(self.router.port, self.client_id);
             self.router.pubsub.borrow_mut().remove_client_with_presence(
                 self.client_id,
                 Some((self.router.shard_id, &self.router.presence_table)),

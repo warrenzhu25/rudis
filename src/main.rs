@@ -162,12 +162,16 @@ const RUDIS_FLAGS: &[(&str, bool)] = &[
     ("idle-poll-us", true),
     ("tls-port", true),
     ("kafka-port", true),
+    ("kafka-wal-sync", true),
     ("s3-snapshot-uri", true),
     ("durable-pubsub-prefix", true),
     ("tls-cert-file", true),
     ("tls-key-file", true),
     ("cluster-enabled", true),
     ("enable-experimental-commands", true),
+    ("cross-shard-strict", true),
+    ("dual-channel-replication-enabled", true),
+    ("repl-rdb-channel", true),
     ("metrics-port", true),
     ("metrics-bind", true),
     ("help", false),
@@ -746,7 +750,7 @@ fn main() {
         "pinned to CPU cores"
     };
     log_notice!("============================================================");
-    log_notice!("  rudis v0.1.0 (Redis in Rust)");
+    log_notice!("  rudis v{} (Redis in Rust)", env!("CARGO_PKG_VERSION"));
     log_notice!("  Architecture: Multi-threaded Shared-Nothing (Thread-per-Core)");
     // The driver monoio actually picked: it falls back to epoll where
     // io_uring is unavailable (an old kernel, or a seccomp profile such as

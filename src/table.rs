@@ -4382,6 +4382,7 @@ impl RudisTable {
                         min_ttl = Some(exp);
                         best_slot = Some(idx);
                     }
+                    checked += 1;
                 } else if by_age {
                     // Sampled LRU / LFU (as Redis): evict the least
                     // recently / least frequently accessed sampled key.

@@ -347,24 +347,36 @@ impl ShardTxLock {
         };
         struct CancelGuard<'a> {
             lock: &'a ShardTxLock,
-            rx: &'a flume::Receiver<()>,
+            rx: Option<flume::Receiver<()>>,
             id: u64,
             acquired: bool,
         }
         impl Drop for CancelGuard<'_> {
             fn drop(&mut self) {
-                if !self.acquired && self.rx.try_recv().is_ok() {
+                if self.acquired {
+                    return;
+                }
+                // Drop `rx` while holding `waiters.lock()` so `release_with_id`
+                // can never race between `try_recv()` and `rx` disconnecting.
+                let got_ownership = {
+                    let _q = self.lock.waiters.lock();
+                    let rx = self.rx.take();
+                    let got = rx.as_ref().is_some_and(|r| r.try_recv().is_ok());
+                    drop(rx);
+                    got
+                };
+                if got_ownership {
                     self.lock.release_with_id(self.id);
                 }
             }
         }
         let mut guard = CancelGuard {
             lock: self,
-            rx: &rx,
+            rx: Some(rx),
             id,
             acquired: false,
         };
-        let _ = rx.recv_async().await;
+        let _ = guard.rx.as_ref().unwrap().recv_async().await;
         guard.acquired = true;
     }
 
