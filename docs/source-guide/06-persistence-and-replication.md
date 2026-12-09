@@ -1,6 +1,13 @@
 # 第 6 章：持久化与主从复制
 
-> **本章阅读目标**：先用纯文字把 `src/redis_rdb.rs`、`src/aof.rs` 和 `src/replication.rs` 在无 `fork()` 架构下的完整持久化与主从复制链路彻底讲清楚，再精选 5 段最核心的真实源码，通过行内中文注释把实现逻辑与 Rust 系统编程惯用法一并讲透。
+> **本章回答的问题**
+>
+> 1. 不用 `fork()`，怎样生成一致的 RDB 快照？
+> 2. `appendfsync always` 下 AOF 怎样做组提交？AOF 重写怎样不阻塞服务？
+> 3. 主从全量同步怎样按核并行？之后的增量复制（`PSYNC2`）怎样衔接？
+> 4. 从 Valkey/Redis 在线迁移时，收到的 RDB 怎样边收边分发给各个核？
+>
+> **配套阅读**：建议先读[博客第 4 篇](../blog/zh-CN/04-persistence-replication-and-zero-downtime-migration.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
 > **涉及源码**：
 > - `src/redis_rdb.rs`（约 4,250 行）：Redis/Valkey RDB v1–v12 与 DUMP 编解码、LZF/listpack/ziplist 解析、异步让出式加载、`StreamingRdbDemuxer` 零解压流式按核分发
@@ -49,25 +56,25 @@
 | `src/redis_rdb.rs:L2692-L2771` | `load_file_async_with_crc` | 异步分步加载（每 128 键 / 1 MB CRC 让出），支持副本边服务边加载 |
 | `src/redis_rdb.rs:L2850-L3050` | `StreamingRdbDemuxer::feed` | 边收 TCP 流边按 `target_shard(key)` 切出原始 RDB 记录，零解压并增量算 CRC64 |
 | `src/aof.rs:L548-L596` | `AofWriter::sync_durable` | `appendfsync always` 组提交：写缓冲、等在途块、`sync_data()`、检测重写换文件 |
-| `src/aof.rs:L616-L685` | `AofWriter::write_through` | `everysec`/`no` 写穿捷径：无在途块时直接同步 `pwrite` 进页缓存 |
-| `src/aof.rs:L880-L1049` | `rewrite_shard_aof_live` | 无 Fork 增量 AOF 重写入口：构建分片 `AofImage` 并交后台线程写 RDB Preamble |
+| `src/aof.rs:L616-L647` | `AofWriter::write_through` | `everysec`/`no` 写穿捷径：无在途块时直接同步 `pwrite` 进页缓存 |
+| `src/aof.rs:L880-L906` | `rewrite_shard_aof_live` | 无 Fork 增量 AOF 重写入口：构建分片 `AofImage` 并交后台线程写 RDB Preamble |
 | `src/aof.rs:L1207-L1344` | `catch_up_and_swap` | 增量追尾、离核预 `fsync`、单核无命令穿插临界 `rename` 与 `AofWriter` 切换 |
 | `src/aof.rs:L1574-L1652` | `MappedFile` | `mmap(PROT_READ, MAP_PRIVATE)` + `MADV_SEQUENTIAL` 只读文件映射 |
-| `src/replication.rs:L2303-L2346` | `arm_full_sync` / `finish_full_sync` | 无 Fork 每核全量快照切点管理与乱序区间 `psync_holes` 登记 |
+| `src/replication.rs:L2303-L2338` | `arm_full_sync` / `finish_full_sync` | 无 Fork 每核全量快照切点管理与乱序区间 `psync_holes` 登记 |
 | `src/replication.rs:L2658-L2693` | `try_partial_resync` | PSYNC2 部分重同步判定（校验 `replid`、积压范围与 `psync_holes`） |
 | `src/replication.rs:L2727-L2949` | `deliver` / `append_locked` | 主节点复制分发核心：锁内定序写 backlog 与副本缓冲，锁外唤醒写协程 |
-| `src/replication.rs:L5008-L5328` | `RdbSpool` | 全量同步 RDB 接收器：统一封装 `Streaming`/`Memfd`/`File`/`Memory` 四种后端 |
-| `src/replication.rs:L5885-L6098` | `run_shard_dfly_flow` | 单核原生 `DFLY FLOW` 协程：在本核 `io_uring` 建连、收块、装载并消费增量流 |
+| `src/replication.rs:L5001-L5346` | `RdbSpool` | 全量同步 RDB 接收器：统一封装 `Streaming`/`Memfd`/`File`/`Memory` 四种后端 |
+| `src/replication.rs:L5908-L6121` | `run_shard_dfly_flow` | 单核原生 `DFLY FLOW` 协程：在本核 `io_uring` 建连、收块、装载并消费增量流 |
 
 ---
 
 ## 二、核心源码精读
 
-下面精选本章最关键的 5 段真实代码。所有业务逻辑与 Rust 关键语法均以中文注释直接写在对应代码旁，无需来回翻页对照。
+下面是本章最关键的 5 段代码。片段是节选：中文注释为讲解所加，`// ...` 表示省略，个别地方把几行合成一行；以“源码位置”所指的仓库代码为准。
 
 ### 片段 1：`StreamingRdbDemuxer::feed` — 零解压按核切流与半包恢复
 
-**源码位置**：`src/redis_rdb.rs:L2987-L3049`
+**源码位置**：`src/redis_rdb.rs:L2969-L3036`
 
 ```rust
                 t => match r.string() {
@@ -137,7 +144,7 @@
 
 ### 片段 2：`AofWriter::sync_durable` — `appendfsync always` 组提交与防换文件漏刷
 
-**源码位置**：`src/aof.rs:L548-L596`
+**源码位置**：`src/aof.rs:L527-L594`
 
 ```rust
     // 参数是单线程引用计数 + 内部可变性容器 Rc<RefCell<Self>>：
@@ -201,7 +208,7 @@
 
 ### 片段 3：`catch_up_and_swap` — 无阻塞 AOF 重写的离核预刷与无锁临界切换
 
-**源码位置**：`src/aof.rs:L1258-L1340`
+**源码位置**：`src/aof.rs:L1258-L1342`
 
 ```rust
         // 当旧 AOF 尚未拷贝的尾部缩到 1 MiB（TAIL_SYNC_BYTES）以内时，准备进入临界切换：
@@ -268,7 +275,7 @@
 
 ### 片段 4：`ReplicationHub::finish_full_sync` — 无 Fork 切点收口与 `psync_holes` 保护
 
-**源码位置**：`src/replication.rs:L2317-L2346`
+**源码位置**：`src/replication.rs:L2317-L2337`
 
 ```rust
     pub fn finish_full_sync(&self, id: u64) -> (String, u64, Vec<u8>) {
@@ -309,7 +316,7 @@
 
 ### 片段 5：`RdbSpool::in_memory` — Linux `memfd_create` 零盘内存文件与所有权移交
 
-**源码位置**：`src/replication.rs:L5074-L5095`
+**源码位置**：`src/replication.rs:L5082-L5107`
 
 ```rust
     fn in_memory(header: RdbLen) -> Self {
@@ -339,23 +346,7 @@
 
 ---
 
-## 三、代码审计记录与验证命令
-
-### 1. 审计发现与处理状态
-
-| 状态 | 位置 | 问题摘要 |
-|---|---|---|
-| **高危待修** | `src/replication.rs:L5547-L5617`, `L7358-L7395` | `SideReader` 缺少 `Drop` 实现：若双通道同步在 `.await` 处被取消或 panic，后台线程仍可能对已关闭/复用的裸 `fd` 调用 `poll`/`read`，存在 Use-After-Close 竞态 |
-| **高危待修** | `src/replication.rs:L6233`, `L6441`, `L6027-L6096` | `DFLY FLOW` 结束快照时硬编码偏移 `0` 且稳态不推进 `master_repl_offset`；断开回退标准 PSYNC2 时可能触发 `+CONTINUE` 重放已进快照的非幂等写命令 |
-| **中高危待修** | `src/aof.rs:L478-L499` | `AofWriter::chunk_written` 在多块并发在途且较早块写失败（如 `ENOSPC`）时，若后续块成功可能静默丢弃失败块并误清 `-MISCONF`，导致 AOF 出现数据空洞 |
-| **中高危待修** | `src/replication.rs:L6392-L6408` | 异构核数 `DFLY FLOW` 丢弃了 `demux.feed` 的 `Ok(StreamDemuxStatus::FallbackRequired)` 返回值，遇到 `rudis-ext` 扩展记录时会静默截断后续键 |
-| **中危待修** | `src/replication.rs:L6031-L6096`, `L6468-L6545` | `DFLY FLOW` 稳态 `s.read().await` 未包 `repl-timeout` 且无 `shutdown(SHUT_RDWR)` 中断句柄，`REPLICAOF NO ONE` 后主库空闲时流任务会挂起泄漏 |
-| **低中危待修** | `src/redis_rdb.rs:L2886-L2901`, `src/replication.rs:L5168-L5180` | `StreamingRdbDemuxer` 漏处理 Redis 7.0 RC 的 `OP_FUNCTION_PRE_GA`（246），且 `RdbSpool` 在 `OP_EOF` 之后静默忽略尾部脏字节 |
-| **低危待清理** | `src/aof.rs:L1530-L1539`, `L1010-L1033` | `APPENDFSYNC_ALWAYS_ANY` 切离 `always` 后永不清零，残留跨核原子加开销；`rewrite_live_inner` 有两处 `.expect()` 可改为返回 `Fallback` 错误 |
-
-> **核查备注**：`src/redis_rdb.rs:L677-L689` 中 `lp_backlen_size()` 使用 `< 16383` / `< 2097151` / `< 268435455`（而非 `<=`），这是刻意复刻 Redis/Valkey `listpack.c::lpEncodeBacklen` 的二进制兼容行为，并非越界缺陷。
-
-### 2. 验证命令
+## 三、动手验证
 
 ```bash
 # 1. RDB 编解码、LZF/listpack/ziplist、异常输入防 panic 与 StreamingRdbDemuxer 测试
@@ -370,3 +361,21 @@ cargo test --lib replication::tests
 # 4. 聚焦流式 RDB 与不支持模块跳过测试
 cargo test --lib rdb_skip_unsupported_modules_flag_controls_module2_and_aux
 ```
+
+---
+
+## 附：本章代码审计记录
+
+初读可以跳过。这里记录的是逐行审计时发现的问题及处理结果，方便以后追溯；表中行号是审计当时的位置，之后可能已经变化。
+
+| 状态 | 位置 | 问题摘要 |
+|---|---|---|
+| **高危待修** | `src/replication.rs:L5547-L5617`, `L7358-L7395` | `SideReader` 缺少 `Drop` 实现：若双通道同步在 `.await` 处被取消或 panic，后台线程仍可能对已关闭/复用的裸 `fd` 调用 `poll`/`read`，存在 Use-After-Close 竞态 |
+| **高危待修** | `src/replication.rs:L6233`, `L6441`, `L6027-L6096` | `DFLY FLOW` 结束快照时硬编码偏移 `0` 且稳态不推进 `master_repl_offset`；断开回退标准 PSYNC2 时可能触发 `+CONTINUE` 重放已进快照的非幂等写命令 |
+| **中高危待修** | `src/aof.rs:L478-L499` | `AofWriter::chunk_written` 在多块并发在途且较早块写失败（如 `ENOSPC`）时，若后续块成功可能静默丢弃失败块并误清 `-MISCONF`，导致 AOF 出现数据空洞 |
+| **中高危待修** | `src/replication.rs:L6392-L6408` | 异构核数 `DFLY FLOW` 丢弃了 `demux.feed` 的 `Ok(StreamDemuxStatus::FallbackRequired)` 返回值，遇到 `rudis-ext` 扩展记录时会静默截断后续键 |
+| **中危待修** | `src/replication.rs:L6031-L6096`, `L6468-L6545` | `DFLY FLOW` 稳态 `s.read().await` 未包 `repl-timeout` 且无 `shutdown(SHUT_RDWR)` 中断句柄，`REPLICAOF NO ONE` 后主库空闲时流任务会挂起泄漏 |
+| **低中危待修** | `src/redis_rdb.rs:L2886-L2901`, `src/replication.rs:L5168-L5180` | `StreamingRdbDemuxer` 漏处理 Redis 7.0 RC 的 `OP_FUNCTION_PRE_GA`（246），且 `RdbSpool` 在 `OP_EOF` 之后静默忽略尾部脏字节 |
+| **低危待清理** | `src/aof.rs:L1530-L1539`, `L1010-L1033` | `APPENDFSYNC_ALWAYS_ANY` 切离 `always` 后永不清零，残留跨核原子加开销；`rewrite_live_inner` 有两处 `.expect()` 可改为返回 `Fallback` 错误 |
+
+> **核查备注**：`src/redis_rdb.rs:L677-L689` 中 `lp_backlen_size()` 使用 `< 16383` / `< 2097151` / `< 268435455`（而非 `<=`），这是刻意复刻 Redis/Valkey `listpack.c::lpEncodeBacklen` 的二进制兼容行为，并非越界缺陷。

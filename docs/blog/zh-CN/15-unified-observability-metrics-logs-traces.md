@@ -2,6 +2,8 @@
 
 *《[Rudis 内部原理](README.md)》系列第 15 篇。*
 
+> 对照代码阅读：源码导读[第 11 章](../../source-guide/11-timeseries-tsdb-and-unified-observability.md) · [术语表](../../source-guide/glossary.md)
+
 ---
 
 ## 1. 背景与核心概念扫盲

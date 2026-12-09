@@ -4,6 +4,8 @@
 
 *《[Rudis 内部原理](README.md)》系列第 7 篇。*
 
+> 对照代码阅读：源码导读[第 8 章](../../source-guide/08-nvme-tiering-s3-and-kafka-gateway.md) · [术语表](../../source-guide/glossary.md)
+
 ---
 
 ## 1. 背景：为什么纯内存扛不住，以及为什么不能靠 OS Swap
@@ -43,7 +45,7 @@
                   非阻塞 io_uring O_DIRECT 读请求
                         │
                         ▼ 本核私有 NVMe 文件
-                    ├── SmallBins（<= 2 KiB 小冷值打包进 4 KiB 对齐页）
+                        ├── SmallBins（<= 2 KiB 小冷值打包进 4 KiB 对齐页）
                     └── Direct Extents（> 2 KiB 大值 / 1–4 MiB KV-Cache 直接多页落盘）
                         │
                         ▼ io_uring 完成返回（等待期间同核其他热连接照常高速服务）

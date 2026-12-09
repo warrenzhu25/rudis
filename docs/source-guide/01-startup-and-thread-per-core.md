@@ -1,10 +1,18 @@
 # 第 1 章：进程启动与 Thread-per-Core 架构全景
 
-> **本章阅读目标**：先用纯文字把 `src/main.rs` 和 `src/server.rs` 的完整启动与运行流程彻底讲清楚，再精选 5 段最核心的源码，通过行内中文注释把实现逻辑与 Rust 语法一并讲透。
+> **本章回答的问题**
+>
+> 1. 进程启动后，`main` 按什么顺序合并参数、探测硬件，并拉起 N 个 Shard 线程？
+> 2. 为什么一个 Shard 线程崩溃，要让整个进程退出？
+> 3. 每个 Shard 如何建起自己的 `io_uring` 事件循环？建不起来时怎样退回 epoll？
+> 4. 新连接怎样被接入、在核之间重新分配？跨核消息在哪里被消费？
+>
+> **配套阅读**：建议先读[博客第 1 篇](../blog/zh-CN/01-thread-per-core-and-io-uring.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
 > **涉及源码**：
-> - `src/main.rs`（约 1,000 行）：进程入口、参数与配置合并、硬件拓扑探测、全局子系统初始化、Shard 线程编排与退出监督
-> - `src/server.rs`（约 4,160 行）：单个 Shard 核的完整生命周期、异步运行时构建、启动期数据加载、跨核邮箱消费、连接接入与均衡、优雅停机
+> - `src/main.rs`（约 1,090 行）：进程入口、参数与配置合并、硬件拓扑探测、全局子系统初始化、Shard 线程编排与退出监督
+> - `src/server.rs`（约 2,180 行）：单个 Shard 核的完整生命周期、异步运行时构建、启动期数据加载、连接接入与均衡、优雅停机
+> - `src/server_mailbox.rs`（约 2,800 行）：跨核邮箱消费循环 `spawn_mailbox_worker`，按消息类型分发执行（原先写在 `run_shard_worker` 里，现已拆成独立文件）
 
 ---
 
@@ -31,7 +39,7 @@ Rudis 采用 **Multi-threaded Shared-Nothing（Thread-per-Core）** 架构：每
 3. **后台独立线程加载 RDB/AOF**：如果磁盘上有持久化文件，本核不会在事件循环里同步读盘（那样会让客户端连不上），而是派生一个临时加载线程去解析 RDB/AOF。加载期间，本核事件循环照常响应客户端并返回标准的 `-LOADING` 提示。加载完成后，临时线程把构建好的数据库通过 `LoadedDb` 零拷贝移交回 Shard 线程，同时把加载期间分配的净内存字节数一并过户到 Shard 线程名下（保证内存统计准确），全部 Shard 完成后统一结束 `-LOADING` 窗口。
 4. **并发拉起核内协作式后台任务**：利用 `monoio::spawn` 在本核单线程事件循环里挂起多类定时与常驻协程：每 100 毫秒做一次内存统计、主动过期清理与热点均衡（Shard 0 额外跑自动调优）；每 20 毫秒和 2 秒驱动分层存储把冷数据落盘 NVMe 并回收磁盘空洞；Shard 0 额外承接 Metrics HTTP、Unix Socket、Cluster 总线、后台快照调度和 `SIGTERM` 监听。
 5. **跨核邮箱消费与客户端连接接入**：有两个核心常驻循环并行运转：
-   - **跨核邮箱循环**：先异步等待首条跨核消息到达，一旦被唤醒就用非阻塞 `try_recv` 连续批量排空队列，把复制流刷新和 AOF 刷盘摊销到整批消息上。为了防止跨核流量把本核自己的 TCP 客户端饿死，每连续处理 64 条消息就主动让出一次调度权。如果此时有慢 Lua 脚本超时挂起，邮箱会只放行控制面消息、阻塞数据读写，保护脚本原子性。
+   - **跨核邮箱循环**（`src/server_mailbox.rs` 的 `spawn_mailbox_worker`）：先异步等待首条跨核消息到达，一旦被唤醒就用非阻塞 `try_recv` 连续批量排空队列，把复制流刷新和 AOF 刷盘摊销到整批消息上。为了防止跨核流量把本核自己的 TCP 客户端饿死，每连续处理 64 条消息就主动让出一次调度权。如果此时有慢 Lua 脚本超时挂起，邮箱会只放行控制面消息、阻塞数据读写，保护脚本原子性。
    - **连接接入与再均衡循环**：为了避开 `io_uring` 取消 `accept` 时的内核竞态丢连接问题，Rudis 把 `accept` Future 钉在栈上反复轮询停机标志，绝不中途取消。接到新连接后，先做保护模式检查和 `TCP_NODELAY` / `TCP_QUICKACK` 调优；单机模式下如果本核连接数偏高，会把裸文件描述符通过跨核邮箱移交给最空闲的核领养，弥补内核 `SO_REUSEPORT` 哈希不均的问题。承接连接的协程都会套上 `CatchUnwind` 隔离单个连接的 panic，确保异常连接只断自己、不拖垮整核。
 6. **优雅停机**：收到 `SHUTDOWN` 或 `SIGTERM` 后，主监听循环退出，本核对所有已连接客户端执行 `shutdown(SHUT_RD)` 停止接收新请求并等待在途命令写完响应，经过全核屏障同步后再把 AOF 刷盘落稳，最后安全退出线程。
 
@@ -39,25 +47,26 @@ Rudis 采用 **Multi-threaded Shared-Nothing（Thread-per-Core）** 架构：每
 
 | 位置 | 符号 | 职责 |
 |---|---|---|
-| `src/main.rs:L183-L229` | `split_redis_server_args` | 拆分 `redis-server` 风格位置参数与 Rudis 原生 CLI 标志 |
-| `src/main.rs:L241-L948` | `main` | 进程初始化、硬件探测、端口预检、创建邮箱网格、派生并监督所有 Shard 线程 |
-| `src/server.rs:L11-L32` | `CatchUnwind` | 捕获单连接异步任务内的 panic，隔离故障不拖垮整核 |
-| `src/server.rs:L48-L61` | `supervise_shard` | 监控单核异常退出，触发进程级 Fail-Fast 重启 |
-| `src/server.rs:L215-L248` | `LoadedDb` / `StartupLoaded` | 将加载线程构建的 `ShardDb` 与内存记账安全移交给 Shard 线程 |
-| `src/server.rs:L490-L505` | `shard_uring_builder` | 探测 Linux 5.19+ `io_uring` 协作任务标志并缓存结果 |
-| `src/server.rs:L507-L3337` | `run_shard_worker` | 单个 Shard 核的完整生命周期入口 |
-| `src/server.rs:L3543-L3557` | `accept_polling` | 固定 `accept()` Future 轮询停机，避免 `io_uring` 取消竞态丢连接 |
-| `src/server.rs:L3560-L3710` | `accept_loop` | 接收连接、保护模式拦截、TCP 调优、跨核连接再均衡与任务派发 |
+| `src/main.rs:L207-L253` | `split_redis_server_args` | 拆分 `redis-server` 风格位置参数与 Rudis 原生 CLI 标志 |
+| `src/main.rs:L265-L1039` | `main` | 进程初始化、硬件探测、端口预检、创建邮箱网格、派生并监督所有 Shard 线程 |
+| `src/server.rs:L13-L17` | `CatchUnwind` | 捕获单连接异步任务内的 panic，隔离故障不拖垮整核 |
+| `src/server.rs:L49-L62` | `supervise_shard` | 监控单核异常退出，触发进程级 Fail-Fast 重启 |
+| `src/server.rs:L216-L249` | `LoadedDb` / `StartupLoaded` | 将加载线程构建的 `ShardDb` 与内存记账安全移交给 Shard 线程 |
+| `src/server.rs:L491-L506` | `shard_uring_builder` | 探测 Linux 5.19+ `io_uring` 协作任务标志并缓存结果 |
+| `src/server.rs:L508-L1359` | `run_shard_worker` | 单个 Shard 核的完整生命周期入口 |
+| `src/server_mailbox.rs:L21-L2800` | `spawn_mailbox_worker` | 跨核邮箱消费循环：批量排空、防饥饿让步、脚本挂起时只放行控制面消息 |
+| `src/server.rs:L1565-L1579` | `accept_polling` | 固定 `accept()` Future 轮询停机，避免 `io_uring` 取消竞态丢连接 |
+| `src/server.rs:L1582-L1725` | `accept_loop` | 接收连接、保护模式拦截、TCP 调优、跨核连接再均衡与任务派发 |
 
 ---
 
 ## 二、核心源码精读
 
-下面精选本章最关键的 5 段真实代码。所有业务逻辑与 Rust 关键语法均以中文注释直接写在对应代码旁，无需来回翻页对照。
+下面是本章最关键的 5 段代码。片段是节选：中文注释为讲解所加，`// ...` 表示省略，个别地方把几行合成一行；以“源码位置”所指的仓库代码为准。
 
 ### 片段 1：创建无锁跨核网格与 32 MiB 栈的 Shard 线程
 
-**源码位置**：`src/main.rs:L890-L939`
+**源码位置**：`src/main.rs:L981-L1029`
 
 ```rust
     // 提前创建 N×N 的无锁跨核通信网格：每个核一启动就握有直达其他所有核的发送端，
@@ -123,7 +132,7 @@ Rudis 采用 **Multi-threaded Shared-Nothing（Thread-per-Core）** 架构：每
 
 ### 片段 2：安全跨线程移交非 `Send` 的 `ShardDb` 与单连接 Panic 隔离
 
-**源码位置**：`src/server.rs:L11-L32` & `src/server.rs:L215-L248`
+**源码位置**：`src/server.rs:L13-L16` & `src/server.rs:L216-L248`
 
 ```rust
 // --- 单连接 Panic 隔离包装器 ---
@@ -162,7 +171,7 @@ struct StartupLoaded {
 
 ### 片段 3：`io_uring` 特性探测与 `epoll` 自动降级
 
-**源码位置**：`src/server.rs:L490-L505` & `src/server.rs:L531-L555`
+**源码位置**：`src/server.rs:L491-L503` & `src/server.rs:L532-L553`
 
 ```rust
 fn shard_uring_builder() -> io_uring::Builder {
@@ -215,7 +224,7 @@ fn shard_uring_builder() -> io_uring::Builder {
 
 ### 片段 4：`accept_polling` 防 `io_uring` 丢连接与跨核连接移交
 
-**源码位置**：`src/server.rs:L3543-L3557` & `src/server.rs:L3632-L3678`
+**源码位置**：`src/server.rs:L1565-L1576` & `src/server.rs:L1647-L1689`
 
 ```rust
 async fn accept_polling(
@@ -285,7 +294,7 @@ async fn accept_polling(
 
 ### 片段 5：跨核邮箱的批处理、防饥饿让步与脚本原子性保护
 
-**源码位置**：`src/server.rs:L908-L940` & `src/server.rs:L2927-L2948`
+**源码位置**：`src/server_mailbox.rs:L44-L73, L2779-L2793`
 
 ```rust
         // 每个 Shard 核常驻一个跨核邮箱消费协程；
@@ -345,20 +354,7 @@ async fn accept_polling(
 
 ---
 
-## 三、代码审计记录与验证命令
-
-### 1. 审计发现与处理状态
-
-| 状态 | 位置 | 问题摘要 |
-|---|---|---|
-| **已修复** | `src/main.rs:L147-L175` | `RUDIS_FLAGS` 曾漏登记 `--kafka-wal-sync`、`--cross-shard-strict` 等 4 个参数，导致命令行传参被误剥离；已补齐并加单测锁死 |
-| **已修复** | `src/server.rs:L3075-L3097` | Kafka 监听循环曾缺少停机退出判断与 `catch_unwind_async` 隔离；已与 TCP/TLS 对齐 |
-| **已修复** | `src/main.rs:L509` | Cluster 端口 `port + 10000` 与 `port + num_shards - 1` 已加上 `checked_add` 上限校验 |
-| **已修复** | `src/server.rs:L2090-L2110` | `ShardMessage::Mget` 两处 `.unwrap()` 已改为安全 `let Some(key) = ...` 防御处理 |
-| **已修复** | `src/server.rs:L3245, L3678, L3895` | 已清理 `READY` 静态表项、移除重复 `unsafe TCP_NODELAY`、修正 Unix Socket 客户端 ID 位段与核号 |
-| **架构债** | `src/server.rs:L507-L3337` | `run_shard_worker` 单函数过长（约 2,830 行），建议将邮箱分发与批量快路径拆分为独立子模块 |
-
-### 2. 验证命令
+## 三、动手验证
 
 ```bash
 # 验证 src/main.rs 参数拆分与配置逻辑
@@ -373,3 +369,18 @@ cargo test --lib server::tests::test_dead_shard_is_fatal_unless_shutting_down
 cargo test --lib server::tests::test_accept_polling_never_loses_a_connection
 cargo test --lib server::tests::test_shard_thread_stack_size_supports_deep_frames
 ```
+
+---
+
+## 附：本章代码审计记录
+
+初读可以跳过。这里记录的是逐行审计时发现的问题及处理结果，方便以后追溯；表中行号是审计当时的位置，之后可能已经变化。
+
+| 状态 | 位置 | 问题摘要 |
+|---|---|---|
+| **已修复** | `src/main.rs:L147-L175` | `RUDIS_FLAGS` 曾漏登记 `--kafka-wal-sync`、`--cross-shard-strict` 等 4 个参数，导致命令行传参被误剥离；已补齐并加单测锁死 |
+| **已修复** | `src/server.rs:L3075-L3097` | Kafka 监听循环曾缺少停机退出判断与 `catch_unwind_async` 隔离；已与 TCP/TLS 对齐 |
+| **已修复** | `src/main.rs:L509` | Cluster 端口 `port + 10000` 与 `port + num_shards - 1` 已加上 `checked_add` 上限校验 |
+| **已修复** | `src/server.rs:L2090-L2110` | `ShardMessage::Mget` 两处 `.unwrap()` 已改为安全 `let Some(key) = ...` 防御处理 |
+| **已修复** | `src/server.rs:L3245, L3678, L3895` | 已清理 `READY` 静态表项、移除重复 `unsafe TCP_NODELAY`、修正 Unix Socket 客户端 ID 位段与核号 |
+| **已拆分** | `src/server_mailbox.rs` | `run_shard_worker` 曾长达约 2,830 行；跨核邮箱分发已拆到 `spawn_mailbox_worker`，`run_shard_worker` 现约 850 行 |

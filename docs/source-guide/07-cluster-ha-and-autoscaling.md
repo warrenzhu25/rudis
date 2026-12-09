@@ -1,6 +1,13 @@
 # 第 7 章：集群、选主与在线扩缩容
 
-> **本章阅读目标**：先用纯文字把 `src/cluster.rs` 和 `src/asm.rs` 的集群控制面、Gossip 故障检测、自动/手动选主、内置 Sentinel 以及 Atomic Slot Migration（ASM 原子槽迁移）全链路讲清楚，再精选 5 段最核心的真实源码，通过行内中文注释把分布式并发细节与 Rust 惯用法一并讲透。
+> **本章回答的问题**
+>
+> 1. 集群元数据怎样让各个核都能读到，又不需要加锁？
+> 2. 节点之间怎样通过 Gossip 发现故障、选出新主，又怎样避免脑裂？
+> 3. 原子槽迁移（ASM）怎样在多个核上分步拍快照，并控制发送速度？
+> 4. 迁移的最后一步怎样暂停写入、完成交接，保证不丢数据？
+>
+> **配套阅读**：建议先读[博客第 5 篇](../blog/zh-CN/05-cluster-ha-and-live-autoscaling.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
 > **涉及源码**：
 > - `src/cluster.rs`（约 5,440 行）：16384 哈希槽视图、Cluster Bus（`port + 10000` 明文/TLS）Gossip 心跳、`PFAIL`/`FAIL` 仲裁、纪元冲突裁决、自动/手动故障转移、内置 Sentinel 兼容发现（`cluster-replica-votes`）、持久化总线链路与分片 Pub/Sub
@@ -36,25 +43,25 @@ Rudis 的分布式集群采用**控制面与数据面分离**的线程模型：�
 | 位置 | 符号 | 职责 |
 |---|---|---|
 | `src/cluster.rs:L128-L134` | `ClusterNodeInfo::port_for_slot` | 计算目标槽在多核对端上的精确核端口，实现单跳重定向 |
-| `src/cluster.rs:L525-L552` | `has_active_cluster` | 基于 TLS + 世代号的无锁集群启用快判 |
+| `src/cluster.rs:L537-L552` | `has_active_cluster` | 基于 TLS + 世代号的无锁集群启用快判 |
 | `src/cluster.rs:L946-L1092` | `ClusterHub::claim_slots` | 按配置纪元裁决槽位归属、剥夺低纪元槽、自动追随新主或清理脏键 |
-| `src/cluster.rs:L1541-L1561` | `ClusterHub::ping_frame` | 组装 Gossip 心跳帧（刻意按「先纪元后槽位」顺序读，防反抢空槽） |
-| `src/cluster.rs:L3530-L3630` | `ClusterHub::start_election` | 副本自动故障转移：按偏移排名错峰退避、拉票、晋升并广播接管 |
-| `src/cluster.rs:L5273-L5304` | `update_cluster_state` | 少数派隔离（`cluster_down`）、`rejoin_delay` 与 16384 槽全覆盖检查 |
-| `src/cluster.rs:L5379-L5433` | `cluster_bus_tick` | 每 500ms 64 并发心跳扇出、`PFAIL`/`FAIL` 更新与自动选主触发 |
-| `src/asm.rs:L865-L963` | `run_trim_shard` | 写 `TRIMSLOTS RANGES` 并以协作式微批渐进删除已移交槽位的残留旧键 |
-| `src/asm.rs:L1819-L2093` | `run_migrate_source` | ASM 源端全流程：多核点快照、64 MiB 背压、写暂停排空与交接 |
-| `src/asm.rs:L2290-L2650` | `run_import` | ASM 目标端全流程：建连同步、回放快照与增量流、发 `PAUSE`、原子接管 |
+| `src/cluster.rs:L1540-L1572` | `ClusterHub::ping_frame` | 组装 Gossip 心跳帧（刻意按「先纪元后槽位」顺序读，防反抢空槽） |
+| `src/cluster.rs:L3512-L3723` | `ClusterHub::start_election` | 副本自动故障转移：按偏移排名错峰退避、拉票、晋升并广播接管 |
+| `src/cluster.rs:L5344-L5375` | `update_cluster_state` | 少数派隔离（`cluster_down`）、`rejoin_delay` 与 16384 槽全覆盖检查 |
+| `src/cluster.rs:L5392-L5504` | `cluster_bus_tick` | 每 500ms 64 并发心跳扇出、`PFAIL`/`FAIL` 更新与自动选主触发 |
+| `src/asm.rs:L844-L964` | `run_trim_shard` | 写 `TRIMSLOTS RANGES` 并以协作式微批渐进删除已移交槽位的残留旧键 |
+| `src/asm.rs:L1618-L2107` | `run_migrate_source` | ASM 源端全流程：多核点快照、64 MiB 背压、写暂停排空与交接 |
+| `src/asm.rs:L2161-L2243` | `run_import` | ASM 目标端全流程：建连同步、回放快照与增量流、发 `PAUSE`、原子接管 |
 
 ---
 
 ## 二、核心源码精读
 
-下面精选本章最关键的 5 段真实代码。所有分布式并发细节与 Rust 关键语法均以中文注释直接写在对应代码旁，无需来回翻页对照。
+下面是本章最关键的 5 段代码。片段是节选：中文注释为讲解所加，`// ...` 表示省略，个别地方把几行合成一行；以“源码位置”所指的仓库代码为准。
 
 ### 片段 1：`has_active_cluster` — 线程本地世代缓存消除跨核锁竞争
 
-**源码位置**：`src/cluster.rs:L525-L552`
+**源码位置**：`src/cluster.rs:L508-L568`
 
 ```rust
 // 全局世代号：每当有新 ClusterHub 注册进全局表，就原子加 1（Release）。
@@ -93,7 +100,7 @@ pub fn has_active_cluster(port: u16) -> bool {
 
 ### 片段 2：`ClusterHub::claim_slots` — 纪元裁决与防脑裂读取顺序
 
-**源码位置**：`src/cluster.rs:L946-L1006`
+**源码位置**：`src/cluster.rs:L946-L1004`
 
 ```rust
 pub fn claim_slots(&self, id: &str, epoch: Option<u64>, slots: Vec<(u16, u16)>) {
@@ -148,7 +155,7 @@ pub fn claim_slots(&self, id: &str, epoch: Option<u64>, slots: Vec<(u16, u16)>) 
 
 ### 片段 3：`cluster_bus_tick` — 作用域线程并发心跳扇出与故障转移触发
 
-**源码位置**：`src/cluster.rs:L5379-L5433`
+**源码位置**：`src/cluster.rs:L5450-L5499`
 
 ```rust
 // 每批最多 64 个对等节点并发发心跳，避免大集群瞬时开过多线程，也防止单个死节点拖慢整轮探测。
@@ -197,7 +204,7 @@ if should_elect && !hub.election_in_progress.swap(true, Ordering::SeqCst) {
 
 ### 片段 4：`run_migrate_source` — 多核协作点快照与 64 MiB 背压
 
-**源码位置**：`src/asm.rs:L1819-L1884`
+**源码位置**：`src/asm.rs:L1832-L1897`（节选，部分语句为便于阅读合并成一行）
 
 ```rust
 // pending 存放尚未拍完迁移槽点快照的 Shard 编号列表；轮询逐片拉取，绝不长时间锁死任何核。
@@ -238,7 +245,7 @@ while !pending.is_empty() {
 
 ### 片段 5：`run_migrate_source` 交接闭环 — 写暂停、排空在途写与防删键回流
 
-**源码位置**：`src/asm.rs:L2063-L2092`
+**源码位置**：`src/asm.rs:L2051-L2105`
 
 ```rust
 // 1. 收到目标端 PAUSE 后立刻关闭目标槽的写入门禁：新来的写请求将被挂起等待交接完成。
@@ -273,24 +280,7 @@ stream_ended = true;
 
 ---
 
-## 三、代码审计记录与验证命令
-
-### 1. 审计发现与处理状态
-
-| 状态 | 位置 | 问题摘要 |
-|---|---|---|
-| **高危待修** | `src/asm.rs:L1477-L1487`, `L1676`, `L2322` | `LinkShutdown::drop` 声明早于 `stream.into_split()`，按逆序析构时底层 `fd` 可能已被 `close()` 并被新连接复用，随后 `unsafe { libc::shutdown(self.0, SHUT_RDWR) }` 可能误杀无关连接 |
-| **高危待修** | `src/cluster.rs:L4816`, `L4843-L4845`, `L3560-L3562` | 投票纪元 `last_vote_epoch` 先 `load` 检查再 `store` 存在 TOCTOU 竞态，并发拉票时可能在同一纪元投出两票，破坏单纪元唯一选主不变量 |
-| **高危待修** | `src/cluster.rs:L1735-L1780` | `save_config_async` 与 `broadcast_config` 的 `fetch_add` + `store(2)` 状态机存在并发竞态，可能导致状态永久卡在 `2` 且无工作线程运行，后续异步落盘与广播全部静默跳过 |
-| **高危待修** | `src/cluster.rs:L4466-L4481` | 未认证 Cluster Bus 的 `PUB`/`SPUB` 帧长度校验 `ch_len + msg_len` 未用 `checked_add`，恶意超大长度可在 Debug 模式溢出 panic、Release 模式回绕绕过 64 MiB 上限并越界 panic |
-| **中危待修** | `src/cluster.rs:L822`, `L1788`, `L2111`, `L3071` | 4 处对端地址拼接绕过了 `peer_addr()`，纯 IPv6 或域名集群下会解析失败并静默丢弃 `FAIL`/`FAILOVER`/`MEET` 广播 |
-| **中危待修** | `src/cluster.rs:L597`, `L3855` | `port + 10000` 未检查 `u16` 溢出，监听端口 `> 55535` 时 Debug 模式 panic、Release 模式回绕到低端口 |
-| **中危待修** | `src/cluster.rs:L3674-L3688` | `cluster_reset` 未清空 `slot_states`、`forgotten`、`outbound_links`/`inbound_links` 与 `has_nodes`，且 `HARD` 重置未清零 `last_vote_epoch` |
-| **中危待优化** | `src/cluster.rs:L4127-L4136`, `L5361-L5378` | `cluster_bus_tick` 未复用持久链路且每次 TLS 拨号从磁盘重建 `rustls::ClientConfig`，大集群下带来额外磁盘与握手开销 |
-| **低危待清理** | `src/asm.rs:L891-L953` | `run_trim_shard` 硬编码最多扫描 4 轮，若期间哈希表重排导致仍有残余键，会静默退出并遗留孤儿 Key |
-| **低危待补齐** | `src/cluster.rs:L2030`, `L2805` | `CLUSTER INFO` 的消息收发计数与 `CLUSTER SHARDS` 的 `replication-offset` 仍硬编码为 `0` |
-
-### 2. 验证命令
+## 三、动手验证
 
 ```bash
 # 1. 运行集群核心单元测试（纪元冲突、选主、少数派隔离、域名宣告等）
@@ -307,3 +297,22 @@ cargo test --lib cluster::tests::test_election_needs_data_and_a_majority_of_mast
 cargo test --lib cluster::tests::test_a_master_in_a_minority_marks_the_cluster_down
 cargo test --lib cluster::tests::test_masters_with_the_same_config_epoch_break_the_tie
 ```
+
+---
+
+## 附：本章代码审计记录
+
+初读可以跳过。这里记录的是逐行审计时发现的问题及处理结果，方便以后追溯；表中行号是审计当时的位置，之后可能已经变化。
+
+| 状态 | 位置 | 问题摘要 |
+|---|---|---|
+| **高危待修** | `src/asm.rs:L1477-L1487`, `L1676`, `L2322` | `LinkShutdown::drop` 声明早于 `stream.into_split()`，按逆序析构时底层 `fd` 可能已被 `close()` 并被新连接复用，随后 `unsafe { libc::shutdown(self.0, SHUT_RDWR) }` 可能误杀无关连接 |
+| **高危待修** | `src/cluster.rs:L4816`, `L4843-L4845`, `L3560-L3562` | 投票纪元 `last_vote_epoch` 先 `load` 检查再 `store` 存在 TOCTOU 竞态，并发拉票时可能在同一纪元投出两票，破坏单纪元唯一选主不变量 |
+| **高危待修** | `src/cluster.rs:L1735-L1780` | `save_config_async` 与 `broadcast_config` 的 `fetch_add` + `store(2)` 状态机存在并发竞态，可能导致状态永久卡在 `2` 且无工作线程运行，后续异步落盘与广播全部静默跳过 |
+| **高危待修** | `src/cluster.rs:L4466-L4481` | 未认证 Cluster Bus 的 `PUB`/`SPUB` 帧长度校验 `ch_len + msg_len` 未用 `checked_add`，恶意超大长度可在 Debug 模式溢出 panic、Release 模式回绕绕过 64 MiB 上限并越界 panic |
+| **中危待修** | `src/cluster.rs:L822`, `L1788`, `L2111`, `L3071` | 4 处对端地址拼接绕过了 `peer_addr()`，纯 IPv6 或域名集群下会解析失败并静默丢弃 `FAIL`/`FAILOVER`/`MEET` 广播 |
+| **中危待修** | `src/cluster.rs:L597`, `L3855` | `port + 10000` 未检查 `u16` 溢出，监听端口 `> 55535` 时 Debug 模式 panic、Release 模式回绕到低端口 |
+| **中危待修** | `src/cluster.rs:L3674-L3688` | `cluster_reset` 未清空 `slot_states`、`forgotten`、`outbound_links`/`inbound_links` 与 `has_nodes`，且 `HARD` 重置未清零 `last_vote_epoch` |
+| **中危待优化** | `src/cluster.rs:L4127-L4136`, `L5361-L5378` | `cluster_bus_tick` 未复用持久链路且每次 TLS 拨号从磁盘重建 `rustls::ClientConfig`，大集群下带来额外磁盘与握手开销 |
+| **低危待清理** | `src/asm.rs:L891-L953` | `run_trim_shard` 硬编码最多扫描 4 轮，若期间哈希表重排导致仍有残余键，会静默退出并遗留孤儿 Key |
+| **低危待补齐** | `src/cluster.rs:L2030`, `L2805` | `CLUSTER INFO` 的消息收发计数与 `CLUSTER SHARDS` 的 `replication-offset` 仍硬编码为 `0` |

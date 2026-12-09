@@ -1,6 +1,13 @@
 # 第 2 章：RESP 协议解析、客户端连接循环与 Pipeline 合并（Squashing）
 
-> **本章阅读目标**：先用纯文字把 `src/resp.rs`、`src/connection/client_loop.rs` 和 `src/connection/squash.rs` 串联起的请求前端热路径彻底讲清楚，再精选 5 段最核心的源码，通过行内中文注释把业务逻辑与 Rust 语法一并讲透。
+> **本章回答的问题**
+>
+> 1. 一段 TCP 字节流怎样被解析成 `Command`，又怎样避免复制数据？
+> 2. 连接主循环如何批量读取、解析、执行和回包？
+> 3. pipeline 里的多条命令怎样按目标 Shard 合并成批量消息（squashing）？
+> 4. 命令的 key 在本核和在其他核时，执行路径有什么不同？
+>
+> **配套阅读**：建议先读[博客第 1 篇](../blog/zh-CN/01-thread-per-core-and-io-uring.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
 > **涉及源码**：
 > - `src/resp.rs`（约 4,500 行）：强类型 `Command` 枚举定义、RESP 数组 / 行内命令 / Memcached 文本协议解析、防内存钉死零拷贝切片与高频热命令直出
@@ -45,25 +52,25 @@
 
 | 位置 | 符号 | 职责 |
 |---|---|---|
-| `src/resp.rs:L435-L1983` | `Command` | 统一命令中间表示枚举，编译期强制约束 `<= 128` 字节 |
-| `src/resp.rs:L2200-L2262` | `RawArgv` | 面向 `MONITOR`/`SLOWLOG` 的零拷贝延迟切分原始参数 |
-| `src/resp.rs:L2267-L2304` | `parse_command_with_argv` | 协议解析总入口（分流 RESP 数组、Memcached 与行内命令） |
-| `src/resp.rs:L2497-L2978` | `parse_resp_array` | RESP 两阶段扫描、防内存钉死零拷贝抉择与高频热命令直出 |
-| `src/connection/client_loop.rs:L52-L97` | `ClientScope` / `ClientThreadLocals` | 协程 `poll` 前后自动交换线程局部变量，防多连接状态串台 |
-| `src/connection/client_loop.rs:L282-L1119` | `handle_client_loop` | 主连接循环：缓冲借用、批量解析、大包预分配、分流执行与限流写回 |
-| `src/connection/client_loop.rs:L1132-L1281` | `ConnScratch` / `recycle_conn_scratch` | 连接级读写缓冲与 `BatchResponder` 线程局部池化及防膨胀缩容 |
-| `src/connection/squash.rs:L89-L1699` | `execute_commands_squashed` | Pipeline 按分片合并引擎：本地直通、冷读解耦与多键折叠 |
-| `src/connection/squash.rs:L1831-L1895` | `flush_remote_batches_for` | 按活跃分片位图每核单次发批、跨线程直写响应槽与本核回收容器 |
+| `src/resp.rs:L440-L1987` | `Command` | 统一命令中间表示枚举，编译期强制约束 `<= 128` 字节 |
+| `src/resp.rs:L2207-L2269` | `RawArgv` | 面向 `MONITOR`/`SLOWLOG` 的零拷贝延迟切分原始参数 |
+| `src/resp.rs:L2273-L2279` | `parse_command_with_argv` | 协议解析总入口（分流 RESP 数组、Memcached 与行内命令） |
+| `src/resp.rs:L2503-L2984` | `parse_resp_array` | RESP 两阶段扫描、防内存钉死零拷贝抉择与高频热命令直出 |
+| `src/connection/client_loop.rs:L53-L97` | `ClientScope` / `ClientThreadLocals` | 协程 `poll` 前后自动交换线程局部变量，防多连接状态串台 |
+| `src/connection/client_loop.rs:L122-L1149` | `handle_client_loop` | 主连接循环：缓冲借用、批量解析、大包预分配、分流执行与限流写回 |
+| `src/connection/client_loop.rs:L1151-L1278` | `ConnScratch` / `recycle_conn_scratch` | 连接级读写缓冲与 `BatchResponder` 线程局部池化及防膨胀缩容 |
+| `src/connection/squash.rs:L90-L112` | `execute_commands_squashed` | Pipeline 按分片合并引擎：本地直通、冷读解耦与多键折叠 |
+| `src/connection/squash.rs:L1839-L1903` | `flush_remote_batches_for` | 按活跃分片位图每核单次发批、跨线程直写响应槽与本核回收容器 |
 
 ---
 
 ## 二、核心源码精读
 
-下面精选本章最关键的 5 段真实代码。所有业务逻辑与 Rust 关键语法均以中文注释直接写在对应代码旁，无需来回翻页对照。
+下面是本章最关键的 5 段代码。片段是节选：中文注释为讲解所加，`// ...` 表示省略，个别地方把几行合成一行；以“源码位置”所指的仓库代码为准。
 
 ### 片段 1：`Command` 的 128 字节缓存行约束与 `SmallVec` / `RawArgv` 设计
 
-**源码位置**：`src/resp.rs:L435-L440, L512-L548, L1983, L2200-L2204`
+**源码位置**：`src/resp.rs:L435-L440, L512-L548, L1983, L2200-L2204`（节选）
 
 ```rust
 #[derive(Debug, PartialEq, Clone)]
@@ -115,7 +122,7 @@ pub enum RawArgv {
 
 ### 片段 2：RESP 两阶段解析、「防内存钉死」零拷贝与热命令直出
 
-**源码位置**：`src/resp.rs:L2598-L2675`
+**源码位置**：`src/resp.rs:L2597-L2678`
 
 ```rust
     // 进入此处前，Pass 1 已只读扫完完整帧，并把 <= 16 个参数的 (起始偏移, 长度) 存入栈数组 offsets。
@@ -191,7 +198,7 @@ pub enum RawArgv {
 
 ### 片段 3：`ClientScope` 线程局部隔离与主循环批量解析、大包精确预分配
 
-**源码位置**：`src/connection/client_loop.rs:L79-L97` & `src/connection/client_loop.rs:L359-L458`
+**源码位置**：`src/connection/client_loop.rs:L79-L94` & `src/connection/client_loop.rs:L359-L436`
 
 ```rust
 // --- 协程级线程局部状态隔离 ---
@@ -281,7 +288,7 @@ while !buf.is_empty() {
 
 ### 片段 4：Pipeline 本地分片直通热路径与冷数据异步解耦
 
-**源码位置**：`src/connection/squash.rs:L407-L481`
+**源码位置**：`src/connection/squash.rs:L408-L480`
 
 ```rust
 // 路由阶段顺手算出 (目标分片, key_hash)，后面查表/写表直接复用该哈希，避免二次哈希计算。
@@ -345,7 +352,7 @@ if let Some((mut target, key_hash)) = target_shard_and_hash_of_cmd(&cmd, router.
 
 ### 片段 5：跨分片批量派发、零分配直写回槽与本核容器回收
 
-**源码位置**：`src/connection/squash.rs:L1831-L1895`
+**源码位置**：`src/connection/squash.rs:L1814-L1901`
 
 ```rust
 pub(crate) async fn flush_remote_batches_for(
@@ -419,21 +426,7 @@ pub(crate) async fn flush_remote_batches_for(
 
 ---
 
-## 三、代码审计记录与验证命令
-
-### 1. 审计发现与处理状态
-
-| 状态 | 位置 | 问题摘要 |
-|---|---|---|
-| **高危待修** | `src/connection/squash.rs:L1139-L1163, L1632-L1644` | Pipeline 中 `PUBLISH` 汇总复用 `folded_int_sums`，但汇总循环只统计 `== b":1\r\n"`，单分片订阅者 `>= 2` 时会被当成 `0` 忽略 |
-| **高危待修** | `src/connection/client_loop.rs:L616-L658` | `is_mode_switch_cmd` 检查早于 `has_tx` 且未判 `!in_multi`，`MULTI` 内或同批含 `SUBSCRIBE` 会绕过事务排队并丢弃事务态；且 `L619` 丢弃了 `quit` 返回值 |
-| **高危架构前提** | `src/connection/squash.rs:L1842-L1894` | `flush_remote_batches_for` 跨线程传递 `responses.as_mut_ptr()` 不具备取消安全性（外层若加 `timeout`/`select!` 会触发 UAF）；发送失败时 `responder.prepare` 未复位 |
-| **中危待修** | `src/resp.rs:L2502, L2550` / `L2208-L2232` | `parse_resp_array` 接受裸 `\n`，但 `RawArgv::frame_offsets` 只找 `\r\n` 且缺边界保护，导致裸 LF 帧在 `MONITOR`/`SLOWLOG` 中丢参数 |
-| **中危待修** | `src/resp.rs:L2513-L2517` | `*-` 开头的所有非法多批量长度（如 `*-abc\r\n`）被静默跳过，未返回 `Protocol error` |
-| **低危待修** | `src/connection/client_loop.rs:L735, L983-L1038` / `squash.rs:L1052` | Pub/Sub 退出漏调 `unwatch_keys`；输出硬限提前中断时 `tot_cmds` 虚高；慢路径本地写漏标 `has_local_writes` |
-| **维护陷阱** | `src/connection/squash.rs:L117` | `execute_commands_squashed_inner` 整函数禁用 `await_holding_refcell_ref` 警告，全靠人工 `drop(local_db)`，漏写会在并发重入时触发借用 panic |
-
-### 2. 验证命令
+## 三、动手验证
 
 ```bash
 # 1. RESP 解析器单元测试（含热路径、大帧分离、协议错误、边界长度）
@@ -452,3 +445,19 @@ cargo test --test test_cross_thread
 cargo test --test e2e_commands
 cargo test --test e2e_pubsub
 ```
+
+---
+
+## 附：本章代码审计记录
+
+初读可以跳过。这里记录的是逐行审计时发现的问题及处理结果，方便以后追溯；表中行号是审计当时的位置，之后可能已经变化。
+
+| 状态 | 位置 | 问题摘要 |
+|---|---|---|
+| **高危待修** | `src/connection/squash.rs:L1139-L1163, L1632-L1644` | Pipeline 中 `PUBLISH` 汇总复用 `folded_int_sums`，但汇总循环只统计 `== b":1\r\n"`，单分片订阅者 `>= 2` 时会被当成 `0` 忽略 |
+| **高危待修** | `src/connection/client_loop.rs:L616-L658` | `is_mode_switch_cmd` 检查早于 `has_tx` 且未判 `!in_multi`，`MULTI` 内或同批含 `SUBSCRIBE` 会绕过事务排队并丢弃事务态；且 `L619` 丢弃了 `quit` 返回值 |
+| **高危架构前提** | `src/connection/squash.rs:L1842-L1894` | `flush_remote_batches_for` 跨线程传递 `responses.as_mut_ptr()` 不具备取消安全性（外层若加 `timeout`/`select!` 会触发 UAF）；发送失败时 `responder.prepare` 未复位 |
+| **中危待修** | `src/resp.rs:L2502, L2550` / `L2208-L2232` | `parse_resp_array` 接受裸 `\n`，但 `RawArgv::frame_offsets` 只找 `\r\n` 且缺边界保护，导致裸 LF 帧在 `MONITOR`/`SLOWLOG` 中丢参数 |
+| **中危待修** | `src/resp.rs:L2513-L2517` | `*-` 开头的所有非法多批量长度（如 `*-abc\r\n`）被静默跳过，未返回 `Protocol error` |
+| **低危待修** | `src/connection/client_loop.rs:L735, L983-L1038` / `squash.rs:L1052` | Pub/Sub 退出漏调 `unwatch_keys`；输出硬限提前中断时 `tot_cmds` 虚高；慢路径本地写漏标 `has_local_writes` |
+| **维护陷阱** | `src/connection/squash.rs:L117` | `execute_commands_squashed_inner` 整函数禁用 `await_holding_refcell_ref` 警告，全靠人工 `drop(local_db)`，漏写会在并发重入时触发借用 panic |

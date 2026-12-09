@@ -4,6 +4,8 @@
 
 *《[Rudis 内部原理](README.md)》系列第 1 篇。*
 
+> 对照代码阅读：源码导读[第 1 章](../../source-guide/01-startup-and-thread-per-core.md)、[第 2 章](../../source-guide/02-resp-parser-and-client-loop.md)、[第 3 章](../../source-guide/03-router-and-cross-shard-mailbox.md) · [术语表](../../source-guide/glossary.md)
+
 ---
 
 ## 1. 背景：单线程天花板与多核扩展的三条路线
@@ -44,7 +46,7 @@ Rudis 启动时会为每个可用物理核创建一个专属工作线程并绑�
                     ┌─────────────┴─────────────┐
                     ▼                           ▼
          ┌──────────────────────┐    ┌──────────────────────┐
-         │ Core 0 (绑核)         │    │ Core 1 (绑核)         │
+         │ Core 0 (绑核)        │    │ Core 1 (绑核)        │
          │ Monoio io_uring loop │    │ Monoio io_uring loop │
          │ Rc<RefCell<LocalDb>> │    │ Rc<RefCell<LocalDb>> │
          │   ├─ RudisFlatTable  │◄──►│   ├─ RudisFlatTable  │
@@ -67,11 +69,11 @@ Rudis 启动时会为每个可用物理核创建一个专属工作线程并绑�
 ```text
 用户态 (Rudis Core i)                      Linux 内核
 ┌───────────────────────────┐              ┌───────────────────────────┐
-│ 将 read/write/accept 等    │  SQ (提交环)  │ 消费 SQE，异步执行         │
-│ 提交项 (SQE) 写入环形队列   ├─────────────►│ Socket I/O                │
+│ 将 read/write/accept 等   │  SQ (提交环) │ 消费 SQE，异步执行        │
+│ 提交项 (SQE) 写入环形队列 ├─────────────►│ Socket I/O                │
 │                           │              │                           │
-│ 直接在用户态收割完成结果    │  CQ (完成环)  │ 将完成事件 (CQE)           │
-│ (CQE)，无需额外系统调用     │◄─────────────┤ 写回环形队列               │
+│ 直接在用户态收割完成结果  │  CQ (完成环) │ 将完成事件 (CQE)          │
+│ (CQE)，无需额外系统调用   │◄─────────────┤ 写回环形队列              │
 └───────────────────────────┘              └───────────────────────────┘
 ```
 

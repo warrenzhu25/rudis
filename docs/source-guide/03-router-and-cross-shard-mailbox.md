@@ -1,6 +1,13 @@
 # 第 3 章：跨核路由（Router）与无锁邮箱（Mailbox）
 
-> **本章阅读目标**：先用纯文字把 `src/mailbox.rs`、`src/server_mailbox.rs` 和 `src/router.rs`（及其三个拆分子模块）的跨核通信全链路与模块化架构彻底讲清楚，再精选 6 段最核心的真实源码，通过行内中文注释把无锁并发逻辑、Rust 内存序、原子原语与模块拆分惯用法一并讲透。
+> **本章回答的问题**
+>
+> 1. 核与核之间的 SPSC 队列如何做到无锁？接收方怎样只在需要时被唤醒？
+> 2. 单键命令的 key 不在本核时，请求怎样转发、结果怎样取回？
+> 3. 跨核 `MGET` 怎样拆分、并行执行、再按原顺序汇总？
+> 4. 跨核多键读如何避免读到另一个 `MSET` 只写了一半的结果？
+>
+> **配套阅读**：建议先读[博客第 1 篇](../blog/zh-CN/01-thread-per-core-and-io-uring.md)、[博客第 6 篇](../blog/zh-CN/06-taming-skew-transactions-and-lua-sandbox.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
 > **涉及源码**：
 > - `src/mailbox.rs`（约 1,890 行）：全互联 `N × N` 单生产者单消费者无锁队列（`SpscQueue`）、按需唤醒门铃（`Doorbell`）、多等一信号（`AsyncToken`）及共享内存回包描述符（`FastGetDescriptor`、`ScatterMgetDescriptor`、`BatchResponder`）
@@ -55,18 +62,18 @@
 
 | 位置 | 符号 | 职责 |
 |---|---|---|
-| `src/mailbox.rs:L6-L23` | `CachePadded<T>` | 64 字节缓存行对齐包装器，消除多核伪共享 |
-| `src/mailbox.rs:L144-L215` | `Doorbell` | 三态原子门铃，替代 `flume` 节省 ~11% 跨核唤醒 CPU |
-| `src/mailbox.rs:L230-L363` | `ScatterMgetDescriptor` | 多核 `MGET` 共享结果槽、原子倒计时与单次唤醒握手 |
-| `src/mailbox.rs:L511-L588` | `FastGetDescriptor` | 单键跨核 `GET` 零分配共享内存回包描述符 |
-| `src/mailbox.rs:L653-L735` | `BatchResponder` | 批量跨核命令直写回槽与可取消三态 `claim` 状态机 |
-| `src/mailbox.rs:L884-L1005` | `SpscQueue<T>` | 无锁单生产者单消费者环形队列 + 严格 FIFO 溢出兜底 |
-| `src/mailbox.rs:L1060-L1243` | `ShardSender` / `ShardReceiver` / `create_shard_mesh` | `N × N` 全互联网格构建、Dekker 按需唤醒与 Round-Robin 消费 |
-| `src/server_mailbox.rs:L21-L75` | `spawn_mailbox_worker` | 每核跨核邮箱消费者：复制批合并、Lua 挂起门控与 `ShardMessage` 分发 |
+| `src/mailbox.rs:L8-L23` | `CachePadded<T>` | 64 字节缓存行对齐包装器，消除多核伪共享 |
+| `src/mailbox.rs:L145-L222` | `Doorbell` | 三态原子门铃，替代 `flume` 节省 ~11% 跨核唤醒 CPU |
+| `src/mailbox.rs:L230-L241` | `ScatterMgetDescriptor` | 多核 `MGET` 共享结果槽、原子倒计时与单次唤醒握手 |
+| `src/mailbox.rs:L511-L589` | `FastGetDescriptor` | 单键跨核 `GET` 零分配共享内存回包描述符 |
+| `src/mailbox.rs:L653-L671` | `BatchResponder` | 批量跨核命令直写回槽与可取消三态 `claim` 状态机 |
+| `src/mailbox.rs:L885-L897` | `SpscQueue<T>` | 无锁单生产者单消费者环形队列 + 严格 FIFO 溢出兜底 |
+| `src/mailbox.rs:L1061-L1243` | `ShardSender` / `ShardReceiver` / `create_shard_mesh` | `N × N` 全互联网格构建、Dekker 按需唤醒与 Round-Robin 消费 |
+| `src/server_mailbox.rs:L21-L2800` | `spawn_mailbox_worker` | 每核跨核邮箱消费者：复制批合并、Lua 挂起门控与 `ShardMessage` 分发 |
 | `src/router.rs:L1-L6` | `#[path = "..."] mod ...` | 无侵入挂载 `router_persistence` / `router_pubsub_search` / `router_tiering` 三个子模块 |
-| `src/router.rs:L298-L422` | `ShardTxLock` | 非阻塞 VLL 分片事务锁（无竞争单 CAS，冲突 FIFO 异步交接） |
-| `src/router.rs:L844-L907` | `Router` | 单核路由中枢、本地数据库句柄、发件箱与全套跨核对象池 |
-| `src/router.rs:L1106-L1222` | `XShardKeyWriteGuard` / `XShardKeyReadSnap` | 65,536 条带 Key 级 Seqlock 防跨核撕裂读写守卫 |
+| `src/router.rs:L298-L433` | `ShardTxLock` | 非阻塞 VLL 分片事务锁（无竞争单 CAS，冲突 FIFO 异步交接） |
+| `src/router.rs:L844-L903` | `Router` | 单核路由中枢、本地数据库句柄、发件箱与全套跨核对象池 |
+| `src/router.rs:L1106-L1243` | `XShardKeyWriteGuard` / `XShardKeyReadSnap` | 65,536 条带 Key 级 Seqlock 防跨核撕裂读写守卫 |
 | `src/router.rs:L2118-L2143` | `Router::get_checked` | 单键本地直通 vs 跨核 `FastGetDescriptor` 投递与回收 |
 | `src/router.rs:L2696-L2795` | `Router::begin_mget_resp` | 跨核 `MGET` 分桶并发派发 + 本地 Key 重叠执行 |
 | `src/router.rs:L2847-L2903` | `Router::write_mget_resp_atomic` | 8 次乐观 Seqlock 无锁读 + 冲突降级 VLL 锁防撕裂 |
@@ -75,11 +82,11 @@
 
 ## 二、核心源码精读
 
-下面精选本章最关键的 6 段真实代码。所有业务逻辑与 Rust 并发原语（原子内存序、`CachePadded`、`UnsafeCell`、`unsafe impl Sync`、RAII 守卫、`#[path = "..."]` 模块拆分）均以中文注释直接写在对应代码旁，无需来回翻页对照。
+下面是本章最关键的 6 段代码。片段是节选：中文注释为讲解所加，`// ...` 表示省略，个别地方把几行合成一行；以“源码位置”所指的仓库代码为准。
 
 ### 片段 1：无锁 `SpscQueue` 与 Dekker 屏障按需唤醒
 
-**源码位置**：`src/mailbox.rs:L884-L893, L926-L945, L979-L995, L1070-L1084`
+**源码位置**：`src/mailbox.rs:L884-L892, L927-L943, L968-L991, L1071-L1081`
 
 ```rust
 // #[repr(align(64))] 让整个队列按 64 字节缓存行对齐；
@@ -152,7 +159,7 @@ pub fn send(&self, msg: crate::shard::ShardMessage) -> Result<(), SendError> {
 
 ### 片段 2：单键跨核直通 `Router::get_checked` 与 `FastGetDescriptor`
 
-**源码位置**：`src/router.rs:L2118-L2143` & `src/mailbox.rs:L559-L588`
+**源码位置**：`src/router.rs:L2118-L2140` & `src/mailbox.rs:L559-L587`
 
 ```rust
 pub async fn get_checked(&self, key: Bytes) -> Result<Option<Bytes>, &'static str> {
@@ -186,7 +193,7 @@ pub async fn get_checked(&self, key: Bytes) -> Result<Option<Bytes>, &'static st
     }
 }
 
-// --- 配套的 FastGetDescriptor 等待与完成（src/mailbox.rs:L559-L588） ---
+// --- 配套的 FastGetDescriptor 等待与完成（src/mailbox.rs） ---
 pub async fn wait_done(&self, spin: usize) {
     for _ in 0..spin {
         if self.done.load(Ordering::Acquire) {
@@ -212,7 +219,7 @@ pub fn finish(&self, val: Option<Bytes>) {
 
 ### 片段 3：跨核 `MGET` Scatter-Gather 分发与本地并行重叠
 
-**源码位置**：`src/router.rs:L2730-L2795`
+**源码位置**：`src/router.rs:L2730-L2789`
 
 ```rust
         // 第 1 步：把所有 Key 按目标分片分桶，同时顺手保留本地 Key 的预计算 key_hash。
@@ -289,7 +296,7 @@ pub fn finish(&self, val: Option<Bytes>) {
 
 ### 片段 4：`ScatterMgetDescriptor` 三态无锁汇聚握手
 
-**源码位置**：`src/mailbox.rs:L329-L363`
+**源码位置**：`src/mailbox.rs:L330-L360`
 
 ```rust
 // 每个远端分片填完自己负责的槽位后调用一次：
@@ -336,7 +343,7 @@ pub async fn wait_completed(&self, spin_iters: usize, notify_rx: &flume::Receive
 
 ### 片段 5：跨核 `MGET` 防撕裂读（65,536 槽 Key-Striped Seqlock + VLL 降级）
 
-**源码位置**：`src/router.rs:L2847-L2903`
+**源码位置**：`src/router.rs:L2837-L2901`
 
 ```rust
 pub async fn write_mget_resp_atomic(&self, keys: Vec<Bytes>, out: &mut Vec<u8>) {
@@ -402,10 +409,10 @@ pub async fn write_mget_resp_atomic(&self, keys: Vec<Bytes>, out: &mut Vec<u8>) 
 
 ### 片段 6：`#[path = "..."]` 模块化拆分与 `spawn_mailbox_worker` 消费循环
 
-**源码位置**：`src/router.rs:L1-L6`、`src/router_tiering.rs:L1-L8` & `src/server_mailbox.rs:L21-L74`
+**源码位置**：`src/router.rs:L1-L6`、`src/router_tiering.rs:L1-L8` & `src/server_mailbox.rs:L21-L73`（节选）
 
 ```rust
-// --- 1. src/router.rs:L1-L6 —— 无目录嵌套的平级子模块拆分 ---
+// --- 1. src/router.rs —— 无目录嵌套的平级子模块拆分 ---
 // Rust 默认要求子模块放在 `router/persistence.rs` 子目录下；
 // 用 `#[path = "..."]` 属性可直接把平级文件声明为 `router` 的子模块：
 // 子模块天然拥有访问父模块 `Router` 私有字段的权限，且可以直接写 `impl Router { ... }`，
@@ -417,7 +424,7 @@ mod pubsub_search;
 #[path = "router_tiering.rs"]
 mod tiering;
 
-// --- 2. src/router_tiering.rs:L1-L8 —— 子模块内为父结构扩展固有方法 ---
+// --- 2. src/router_tiering.rs —— 子模块内为父结构扩展固有方法 ---
 use super::*;
 
 impl Router {
@@ -427,7 +434,7 @@ impl Router {
     ...
 }
 
-// --- 3. src/server_mailbox.rs:L21-L74 —— 独立编译单元中的跨核邮箱工作协程 ---
+// --- 3. src/server_mailbox.rs —— 独立编译单元中的跨核邮箱工作协程 ---
 // `pub(super)` 表示该函数只对父模块 `src/server.rs` 可见，不向 crate 其他模块暴露。
 // 注意参数大量使用 `Rc<RefCell<...>>`（单线程引用计数 + 运行时借用检查）而非 `Arc<Mutex<...>>`，
 // 因为每个 Shard 严格绑定在单个 OS 线程的 monoio 事件循环内，无需跨线程原子计数开销。
@@ -475,7 +482,7 @@ pub(super) fn spawn_mailbox_worker(
 
 ---
 
-## 三、验证命令
+## 三、动手验证
 
 ```bash
 # 1. 运行 mailbox 模块全部单元测试（含 SPSC 溢出保序、Doorbell 防丢唤醒、断连检测）

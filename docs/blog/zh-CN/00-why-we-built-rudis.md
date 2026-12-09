@@ -77,7 +77,7 @@
   - Valkey → Rudis 在线迁移（`201K` keys / `133 MB`，8 线程）：**0.201 s（659 MB/s）**，`REPLICAOF NO ONE` 提升耗时 **0.39 ms**（Dragonfly 为 `0.214 s` / `29.2 ms`），支持反向复制回滚。注意提升耗时不等于业务停顿：业务实际切换多久，取决于客户端或代理多快切到新地址；
   - 放大到 `501K` keys / `333 MB`：Dragonfly 纯批量导入略快 ~1.5%（`0.528 s` vs Rudis `0.536 s`），Rudis 的 `REPLICAOF NO ONE` 提升耗时更短（`0.23 ms` vs `20.5 ms`）；
   - Rudis → Rudis 原生 8 核并行 `DFLY FLOW`（`1M × 512 B` / `544 MiB`）：**0.690 s（790 MiB/s）**。
-- **深度阅读**：[第 4 篇：无 `fork()` 持久化、并行复制与零停机在线迁移](04-persistence-replication-and-zero-downtime-migration.md) | [零停机迁移手册](../migration-from-redis.md)
+- **深度阅读**：[第 4 篇：无 `fork()` 持久化、并行复制与零停机在线迁移](04-persistence-replication-and-zero-downtime-migration.md) | [零停机迁移手册](../../migration-from-redis.md)
 
 ---
 

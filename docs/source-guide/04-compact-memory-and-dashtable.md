@@ -1,12 +1,19 @@
 # 第 4 章：极致紧凑内存与 DashTable 可扩展哈希引擎
 
-> **本章阅读目标**：先用纯文字把 `src/compact.rs`、`src/table.rs`、`src/table/string.rs` 和 `src/shard.rs` 如何将单条 KV 压到 40 字节并实现无全局 Rehash 抖动的完整机制讲清楚，再精选 5 段最核心的源码，通过行内中文注释把内存布局与 Rust 底层语法一并讲透。
+> **本章回答的问题**
+>
+> 1. 一条 KV 记录怎样压进 40 字节？`CompactKey` 和 `CompactStr` 里分别存了什么？
+> 2. 堆上字符串的所有权如何手工管理，才不会重复释放？
+> 3. DashTable 如何只分裂一个段来扩容，避免整表 rehash 的停顿？
+> 4. 读路径怎样惰性删除过期 key？写路径怎样原地覆写、不重新分配内存？
+>
+> **配套阅读**：建议先读[博客第 2 篇](../blog/zh-CN/02-storage-engine-and-memory.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
 > **涉及源码**：
-> - `src/compact.rs`（约 2,100 行）：24 字节 `CompactKey`（含 40-bit 内联 TTL）、16 字节 `CompactStr`（多级位压缩、LZF 压缩、拆包胖指针、读时共享与原地覆写）
-> - `src/table.rs`（约 6,500 行）：40 字节 `RudisEntry`、DashTable 可扩展哈希引擎（`RudisFlatTable` / `RawSegment` / 分离式 Arena）、单段分裂与伙伴段缩容、`RudisTable` 过期与淘汰
-> - `src/table/string.rs`（约 700 行）：字符串读写热路径、惰性过期检查与读时零拷贝共享升级
-> - `src/shard.rs`（约 3,400 行）：单核私有 `ShardDb` 数据库包装、DB 0 内嵌零跳转、定时主动过期循环
+> - `src/compact.rs`（约 2,450 行）：24 字节 `CompactKey`（含 40-bit 内联 TTL）、16 字节 `CompactStr`（多级位压缩、LZF 压缩、拆包胖指针、读时共享与原地覆写）
+> - `src/table.rs`（约 5,590 行）：40 字节 `RudisEntry`、DashTable 可扩展哈希引擎（`RudisFlatTable` / `RawSegment` / 分离式 Arena）、单段分裂与伙伴段缩容、`RudisTable` 过期与淘汰
+> - `src/table/string.rs`（约 1,120 行）：字符串读写热路径、惰性过期检查与读时零拷贝共享升级
+> - `src/shard.rs`（约 7,600 行）：单核私有 `ShardDb` 数据库包装、DB 0 内嵌零跳转、定时主动过期循环
 
 ---
 
@@ -39,27 +46,28 @@
 
 | 位置 | 符号 | 职责 |
 |---|---|---|
-| `src/compact.rs:L60-L106` | `CompactKey` | 24 字节紧凑 Key，内置 40-bit 毫秒级 TTL 与 Niche 优化 |
-| `src/compact.rs:L711-L864` | `CompactStr` | 16 字节紧凑字符串，支持 4/5/6/7-bit 位压缩、LZF 与拆包胖指针 |
-| `src/compact.rs:L1381-L1424, L1682-L1726` | `from_box` / `take_box` / `Drop` | 拆包 `Box<[u8]>` 为 `(u32, NonNull<u8>)` 与 `ManuallyDrop` 防双重释放 |
+| `src/compact.rs:L61-L82` | `CompactKey` | 24 字节紧凑 Key，内置 40-bit 毫秒级 TTL 与 Niche 优化 |
+| `src/compact.rs:L711-L790` | `CompactStr` | 16 字节紧凑字符串，支持 4/5/6/7-bit 位压缩、LZF 与拆包胖指针 |
+| `src/compact.rs:L1381-L1387, L1408-L1424, L1682-L1726` | `from_box` / `take_box` / `Drop` | 拆包 `Box<[u8]>` 为 `(u32, NonNull<u8>)` 与 `ManuallyDrop` 防双重释放 |
 | `src/compact.rs:L1873-L1947` | `try_overwrite_in_place` | 等长堆字符串零 `malloc`/`free` 原地覆写 |
-| `src/table.rs:L1474-L1736` | `RudisValue` / `RudisEntry` | 嵌套 Niche 16 字节值枚举与严格 40 字节 KV 条目 |
-| `src/table.rs:L1859-L1867, L2387-L2432` | `probe_group_match_or_empty` / `RawSegment::find_entry` | 零 `unsafe` 自动向量化 16B 控制组探测与 4 槽 Stash 查找 |
-| `src/table.rs:L2037-L2059, L2711-L2737` | `RawSegment` / `RudisFlatTable` | 分离式 Arena（空槽仅 3B）与 DashTable 目录结构 |
-| `src/table.rs:L2874-L2974` | `RudisFlatTable::split_or_grow_segment` | 单段微秒级分裂、墓碑清理与目录翻倍 |
+| `src/table.rs:L49-L309` | `RudisValue` / `RudisEntry` | 嵌套 Niche 16 字节值枚举与严格 40 字节 KV 条目 |
+| `src/table.rs:L434-L442` | `probe_group_match_or_empty` | 零 `unsafe` 自动向量化 16B 控制组探测 |
+| `src/table/flat.rs:L367-L412` | `find_entry` | 段内控制组探测与 4 槽 Stash 查找 |
+| `src/table/flat.rs:L17-L39, L692-L1480` | `RawSegment` / `RudisFlatTable` | 分离式 Arena（空槽仅 3B）与 DashTable 目录结构 |
+| `src/table/flat.rs:L855-L955` | `RudisFlatTable::split_or_grow_segment` | 单段微秒级分裂、墓碑清理与目录翻倍 |
 | `src/table/string.rs:L13-L57` | `RudisTable::get_with_hash` | 字符串读热路径、惰性过期、大串读时共享升级与 LRU/LFU 更新 |
-| `src/table.rs:L4647-L4673, L6308-L6345` | `set_extended_with_hash` / `active_expire_cycle` | 原地覆写写路径与时间片受限的主动过期抽样循环 |
-| `src/shard.rs:L1167-L1235, L3291-L3317` | `ShardDb` / `switch_db_slow` / `active_expire_cycle` | 单核数据库封装、DB 0 零跳转内嵌与全库过期调度 |
+| `src/table.rs:L1734-L1773, L3408-L3445` | `set_extended_with_hash` / `active_expire_cycle` | 原地覆写写路径与时间片受限的主动过期抽样循环 |
+| `src/shard.rs:L1180-L5355, L1238-L1248, L3304-L3330` | `ShardDb` / `switch_db_slow` / `active_expire_cycle` | 单核数据库封装、DB 0 零跳转内嵌与全库过期调度 |
 
 ---
 
 ## 二、核心源码精读
 
-下面精选本章最关键的 5 段真实代码。所有内存布局技巧与 Rust 底层语法（Niche 优化、`const _: () = assert!`、`ManuallyDrop`、`NonNull<u8>`、自动向量化 SIMD、Rust 2024 `+ use<>` 生命周期捕获等）均以中文注释直接写在对应代码旁，无需来回翻页对照。
+下面是本章最关键的 5 段代码。片段是节选：中文注释为讲解所加，`// ...` 表示省略，个别地方把几行合成一行；以“源码位置”所指的仓库代码为准。
 
 ### 片段 1：编译期锁死 40 字节条目与嵌套 Niche 优化
 
-**源码位置**：`src/compact.rs:L60-L85` & `src/table.rs:L1474-L1498, L1731-L1736`
+**源码位置**：`src/compact.rs:L60-L85` & `src/table.rs:L49-L73, L305-L311`
 
 ```rust
 // --- 24 字节 CompactKey（src/compact.rs） ---
@@ -108,7 +116,7 @@ const _: () = assert!(std::mem::size_of::<RudisEntry>() == 40);
 
 ### 片段 2：`CompactStr` 拆包胖指针、`ManuallyDrop` 防双重释放与自定义 `Drop`
 
-**源码位置**：`src/compact.rs:L1381-L1424, L1682-L1726`
+**源码位置**：`src/compact.rs:L1381-L1420, L1682-L1724`
 
 ```rust
     // 为什么不直接存 Box<[u8]>？因为 Box<[u8]> 是 16B 胖指针，放进枚举加 1B tag 会膨胀到 24B！
@@ -172,7 +180,7 @@ impl Drop for CompactStr {
 
 ### 片段 3：零 `unsafe` 自动向量化 16 字节控制组与 Stash 探测
 
-**源码位置**：`src/table.rs:L1859-L1867, L2387-L2432`
+**源码位置**：`src/table.rs:L434-L453` & `src/table/flat.rs:L367-L410`
 
 ```rust
 // 「零 unsafe SIMD」技巧：对定长 16 字节数组写极简循环，
@@ -247,7 +255,7 @@ pub fn find_entry(&self, key: &[u8], h: u64) -> Option<(usize, &RudisEntry)> {
 
 ### 片段 4：DashTable 单段微秒级分裂与 Rust 2024 `+ use<>` 生命周期控制
 
-**源码位置**：`src/table.rs:L2178, L2874-L2974`
+**源码位置**：`src/table/flat.rs:L158, L855-L955`（节选）
 
 ```rust
 // Rust 2024 关键语法：fn drain_entries(&mut self) -> impl Iterator<Item = (RudisEntry, u16)> + use<>
@@ -326,7 +334,7 @@ fn split_or_grow_segment(&mut self, mut dir_idx: usize, mut seg_id: usize, mixed
 
 ### 片段 5：读路径惰性过期 + 读时共享升级，与写路径零分配原地覆写
 
-**源码位置**：`src/table/string.rs:L13-L57` & `src/table.rs:L4647-L4673`
+**源码位置**：`src/table/string.rs:L13-L54` & `src/table.rs:L1711-L1757`
 
 ```rust
 // --- 读热路径（src/table/string.rs） ---
@@ -402,19 +410,7 @@ if let Some(idx) = existing
 
 ---
 
-## 三、代码审计记录与验证命令
-
-### 1. 审计发现与处理状态
-
-| 状态 | 位置 | 问题摘要 |
-|---|---|---|
-| **高危待修** | `src/table.rs:L4378-L4385` | `try_evict_one_key_with` 的 `volatile-ttl` 分支遗漏 `checked += 1`，导致每次淘汰退化为遍历全表 `bound` 个槽位的 $O(N)$ 扫描 |
-| **中危待修** | `src/table.rs:L1786-L1788, L2908-L2934` | `fxhash::hash64` 无随机种子且单段分裂无 `global_depth` 上限，恶意同哈希 Key 可打爆目录并在 `d >= 54` 时触发移位溢出 |
-| **中危待修** | `src/table.rs:L2566-L2570, L2589-L2603` | `RawSegment::insert_at` 存在重复的不可达 Arena 扩容死代码分支，且该分支未将扩容字节计入 `grown` |
-| **低危待修** | `src/table.rs:L1180-L1203, L2552-L2554` | `decode_stream_chunk` 未校验上限直接 `Vec::with_capacity` 有损坏输入 OOM 风险；`find_or_prepare_insert_raw` 为 `pub` 但未守卫 `growth_left > 0` |
-| **已核验安全** | `src/compact.rs` / `src/table.rs` 全部 `unsafe` | 拆包指针、BMI2、`write_unaligned`、`Drop` 与 `clock_gettime` 逐一核验无 UB、无 Double-Free；仅 `HeapCompressed` 解压出错时静默返回空 `Vec` 需留意 |
-
-### 2. 验证命令
+## 三、动手验证
 
 ```bash
 # 1. 运行 CompactKey / CompactStr（4/5/6/7-bit 位压缩、BMI2 一致性、LZF、原地覆写）全部单元测试
@@ -432,3 +428,17 @@ cargo test --test e2e_memory
 # 5. 使用 Miri 检查 src/compact.rs 中的 unsafe 指针、对齐、Stacked Borrows 与内存泄漏
 cargo +nightly miri test --lib compact::tests
 ```
+
+---
+
+## 附：本章代码审计记录
+
+初读可以跳过。这里记录的是逐行审计时发现的问题及处理结果，方便以后追溯；表中行号是审计当时的位置，之后可能已经变化。
+
+| 状态 | 位置 | 问题摘要 |
+|---|---|---|
+| **高危待修** | `src/table.rs:L4378-L4385` | `try_evict_one_key_with` 的 `volatile-ttl` 分支遗漏 `checked += 1`，导致每次淘汰退化为遍历全表 `bound` 个槽位的 $O(N)$ 扫描 |
+| **中危待修** | `src/table.rs:L1786-L1788, L2908-L2934` | `fxhash::hash64` 无随机种子且单段分裂无 `global_depth` 上限，恶意同哈希 Key 可打爆目录并在 `d >= 54` 时触发移位溢出 |
+| **中危待修** | `src/table.rs:L2566-L2570, L2589-L2603` | `RawSegment::insert_at` 存在重复的不可达 Arena 扩容死代码分支，且该分支未将扩容字节计入 `grown` |
+| **低危待修** | `src/table.rs:L1180-L1203, L2552-L2554` | `decode_stream_chunk` 未校验上限直接 `Vec::with_capacity` 有损坏输入 OOM 风险；`find_or_prepare_insert_raw` 为 `pub` 但未守卫 `growth_left > 0` |
+| **已核验安全** | `src/compact.rs` / `src/table.rs` 全部 `unsafe` | 拆包指针、BMI2、`write_unaligned`、`Drop` 与 `clock_gettime` 逐一核验无 UB、无 Double-Free；仅 `HeapCompressed` 解压出错时静默返回空 `Vec` 需留意 |

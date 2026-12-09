@@ -4,6 +4,8 @@
 
 *《[Rudis 内部原理](README.md)》系列第 9 篇。*
 
+> 对照代码阅读：源码导读[第 8 章](../../source-guide/08-nvme-tiering-s3-and-kafka-gateway.md)、[第 5 章](../../source-guide/05-collections-and-streams.md) · [术语表](../../source-guide/glossary.md)
+
 ---
 
 ## 1. 背景扫盲：Redis Pub/Sub、Redis Streams 与 Kafka 到底有什么区别？

@@ -4,6 +4,8 @@
 
 *《[Rudis 内部原理](README.md)》系列第 3 篇。*
 
+> 对照代码阅读：源码导读[第 5 章](../../source-guide/05-collections-and-streams.md) · [术语表](../../source-guide/glossary.md)
+
 ---
 
 ## 1. 背景：在小对象密度与大集合扩展性之间走钢丝

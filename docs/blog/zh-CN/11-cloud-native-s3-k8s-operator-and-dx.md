@@ -4,6 +4,8 @@
 
 *《[Rudis 内部原理](README.md)》系列第 11 篇。*
 
+> 对照代码阅读：源码导读[第 8 章](../../source-guide/08-nvme-tiering-s3-and-kafka-gateway.md)、[第 10 章](../../source-guide/10-autoconfig-autotune-and-ops.md) · [术语表](../../source-guide/glossary.md)
+
 ---
 
 ## 1. 背景：为什么很多数据库一上云就变得臃肿难管？
@@ -34,19 +36,19 @@
   ┌─────────────────────────┐               ┌─────────────────────────────┐
   │ rudis doctor            │               │ Rudis K8s Operator (Go)     │
   │ rudis support-bundle    │               │ 单 CRD: kind: Rudis         │
-  │ docker-compose.dev.yml  │               │ 最高偏移量 REPLICAOF 选主    │
+  │ docker-compose.dev.yml  │               │ 最高偏移量 REPLICAOF 选主   │
   └───────────┬─────────────┘               └──────────────┬──────────────┘
               │                                            │ 协调 Pod 与角色标签
               ▼                                            ▼
         ┌───────────────────────────────────────────────────────────┐
-        │ Rudis 实例（6379 RESP + 9092 Kafka + 9121 Prometheus）     │
-        │ 最小权限 io_uring Seccomp 沙箱                             │
+        │ Rudis 实例（6379 RESP + 9092 Kafka + 9121 Prometheus）    │
+        │ 最小权限 io_uring Seccomp 沙箱                            │
         └────────────────────────────┬──────────────────────────────┘
                                      │ 冷启动 RDB 恢复 / 异步备份 / 冷分块归档与 GC
                                      ▼
         ┌───────────────────────────────────────────────────────────┐
-        │ 零依赖 AWS SigV4 S3 客户端（src/s3.rs，4 并发上传池）       │
-        │ 复用已有 ring + rustls 加密栈，零额外异步运行时             │
+        │ 零依赖 AWS SigV4 S3 客户端（src/s3.rs，4 并发上传池）     │
+        │ 复用已有 ring + rustls 加密栈，零额外异步运行时           │
         └────────────────────────────┬──────────────────────────────┘
                                      │ HTTPS / HTTP
                                      ▼

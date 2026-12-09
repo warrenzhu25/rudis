@@ -4,6 +4,8 @@
 
 *《[Rudis 内部原理](README.md)》系列第 4 篇。*
 
+> 对照代码阅读：源码导读[第 6 章](../../source-guide/06-persistence-and-replication.md) · [术语表](../../source-guide/glossary.md)
+
 ---
 
 ## 1. 背景：为什么 `fork()` 伤筋动骨，以及 `PSYNC2` 如何工作

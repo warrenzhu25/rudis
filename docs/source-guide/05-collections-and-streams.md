@@ -1,9 +1,15 @@
 # 第 5 章：紧凑集合数据结构与 Stream 引擎
 
-> **本章阅读目标**：先用纯文字把 `PageStore` 紧凑页引擎、Hash / List / Set / ZSet 四大集合的小大双态晋升机制，以及 Stream 消费者组 PEL / 幂等生产 / 裁剪的全流程彻底讲清楚，再精选 5 段最核心的源码，通过行内中文注释把数据结构设计与 Rust 语法一并讲透。
+> **本章回答的问题**
+>
+> 1. Hash、List、Set、ZSet 在元素少和元素多时各用什么结构？什么时候切换？
+> 2. `PageStore` 和 `ZIndex` 怎样代替传统的指针链表和跳表？
+> 3. Stream 的消费者组、PEL 和 `XREADGROUP` 是怎样实现的？
+>
+> **配套阅读**：建议先读[博客第 3 篇](../blog/zh-CN/03-collection-data-structures-and-memory-packing.md)、[博客第 9 篇](../blog/zh-CN/09-pubsub-streams-and-kafka-gateway.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
 > **涉及源码**：
-> - `src/pagestore.rs`（约 400 行）：大 Hash / Set / ZSet 共享的 4 KiB 紧凑页存储、窄/宽句柄抽象与两段式原地压缩
+> - `src/pagestore.rs`（约 470 行）：大 Hash / Set / ZSet 共享的 4 KiB 紧凑页存储、窄/宽句柄抽象与两段式原地压缩
 > - `src/smallhash.rs` & `src/packedhash.rs` & `src/table/hash.rs`（合计约 2,100 行）：8 字节单块堆内存 `SmallHash`、大 Hash 晋升与 Redis 7.4/8.0 字段级 TTL（`HEXPIRE`）
 > - `src/packedlist.rs` & `src/packedset.rs` & `src/packedzset.rs` & `src/zindex.rs`（合计约 1,700 行）：双向字节块 List、带游标防退化的 Set、以及取代跳表的分段有序句柄 `ZIndex`
 > - `src/table/stream.rs` & `src/table.rs`（Stream 相关部分）：`RudisStream` 活跃消息、双索引 PEL、`XREADGROUP CLAIM`、幂等生产（IDMP）与宏节点近似裁剪
@@ -44,25 +50,25 @@
 
 | 位置 | 符号 | 职责 |
 |---|---|---|
-| `src/pagestore.rs:L68-L190, L314-L363` | `Handle` / `PageStore<H>` / `moves` / `compact` | 4 KiB 紧凑页存储、窄/宽句柄抽象、惰性流式搬移与原地压缩 |
-| `src/smallhash.rs:L80-L215` | `SmallHash` | 8 字节单块堆内存 Hash（手工 4 字节对齐布局、零 `Vec` 容量浪费） |
-| `src/packedhash.rs:L59-L158, L212-L243` | `PackedHash` / `Inner<H>::insert` / `compact` | 窄/宽泛型 Hash、等长原地覆写、异常安全宽化与页压缩重指 |
-| `src/packedlist.rs:L29-L142, L213-L219` | `PackedList` / `Chunk` | 32 字节双态 List 块、前后双编码 varint 与前向空隙 `LPUSH` 优化 |
-| `src/packedset.rs:L23-L31, L112-L165` | `PackedSet` | 窄/宽泛型 Set 与 `pop_cursor` 游标（防连续 `SPOP` 尾延迟退化） |
-| `src/zindex.rs:L34-L183, L309-L348` | `ZIndex` / `lower_bound` / `place` / `insert` | 512 B 定长句柄分段队列取代跳表、零页分配原地改分与二分定位 |
-| `src/table/hash.rs:L27-L166` | `hset_single_field_with_hash` / `hset_slice_internal` | Hash 写入、字段级 TTL 清理、冷数据解冻与 `SmallHash` 原地晋升 |
-| `src/table/stream.rs:L1453-L1621` | `xreadgroup` | `CLAIM` 三段优先级抢占、新消息投递、PEL 更新与 `lag` 维护 |
-| `src/table.rs:L6436-L6520` | `xtrim` | 宏节点近似整块裁剪、精确裁剪与 `KeepRef`/`DelRef`/`Acked` 策略 |
+| `src/pagestore.rs:L68-L114, L183-L373, L314-L337, L341-L363` | `Handle` / `PageStore<H>` / `moves` / `compact` | 4 KiB 紧凑页存储、窄/宽句柄抽象、惰性流式搬移与原地压缩 |
+| `src/smallhash.rs:L86-L94` | `SmallHash` | 8 字节单块堆内存 Hash（手工 4 字节对齐布局、零 `Vec` 容量浪费） |
+| `src/packedhash.rs:L99-L129, L144-L158, L219-L225` | `PackedHash` / `Inner<H>::insert` / `compact` | 窄/宽泛型 Hash、等长原地覆写、异常安全宽化与页压缩重指 |
+| `src/packedlist.rs:L344-L348, L367-L757` | `PackedList` / `Chunk` | 32 字节双态 List 块、前后双编码 varint 与前向空隙 `LPUSH` 优化 |
+| `src/packedset.rs:L174-L293` | `PackedSet` | 窄/宽泛型 Set 与 `pop_cursor` 游标（防连续 `SPOP` 尾延迟退化） |
+| `src/zindex.rs:L94-L104, L112-L134, L160-L183, L316-L328` | `ZIndex` / `lower_bound` / `place` / `insert` | 512 B 定长句柄分段队列取代跳表、零页分配原地改分与二分定位 |
+| `src/table/hash.rs:L27-L198` | `hset_single_field_with_hash` / `hset_slice_internal` | Hash 写入、字段级 TTL 清理、冷数据解冻与 `SmallHash` 原地晋升 |
+| `src/table/stream.rs:L1387-L1669` | `xreadgroup` | `CLAIM` 三段优先级抢占、新消息投递、PEL 更新与 `lag` 维护 |
+| `src/table/stream.rs:L763-L798` | `xtrim` | 宏节点近似整块裁剪、精确裁剪与 `KeepRef`/`DelRef`/`Acked` 策略 |
 
 ---
 
 ## 二、核心源码精读
 
-下面精选本章最关键的 5 段真实代码。所有数据结构设计与 Rust 关键语法（`PhantomData<H>`、`std::iter::from_fn`、窄/宽静态分发宏、`hashbrown::HashTable` 字段拆分借用、`if let` 链、`partition_point` 与 `BTreeMap::range`）均以中文注释直接写在对应代码旁，无需来回翻页对照。
+下面是本章最关键的 5 段代码。片段是节选：中文注释为讲解所加，`// ...` 表示省略，个别地方把几行合成一行；以“源码位置”所指的仓库代码为准。
 
 ### 片段 1：`PageStore<H>` 紧凑页引擎与 `std::iter::from_fn` 两段式压缩
 
-**源码位置**：`src/pagestore.rs:L183-L190, L314-L363`
+**源码位置**：`src/pagestore.rs:L182-L189, L314-L345`
 
 ```rust
 #[derive(Clone, Debug)]
@@ -105,7 +111,7 @@ pub fn moves(&self, page: usize) -> impl Iterator<Item = (H, H, &[u8])> + '_ {
 
 ### 片段 2：`PackedHash` 窄/宽静态分发、字段拆分借用与异常安全更新
 
-**源码位置**：`src/packedhash.rs:L99-L158, L212-L225`
+**源码位置**：`src/packedhash.rs:L92-L139, L214-L215`
 
 ```rust
 // 用 2 变体枚举 + 泛型 Inner<H> 做静态单态化分发，再配合 macro_rules! with! 去重，
@@ -156,7 +162,7 @@ fn insert(&mut self, f: &[u8], v: &[u8]) -> Result<bool, ()> {
 
 ### 片段 3：`ZIndex` 512 B 定长句柄分段队列（取代跳表）与零页分配改分
 
-**源码位置**：`src/zindex.rs:L94-L183`
+**源码位置**：`src/zindex.rs:L94-L138`
 
 ```rust
     // 两级二分定位：先对 runs（每段尾元素）二分，再在命中段内二分，复杂度 O(log N)。
@@ -229,7 +235,7 @@ fn insert(&mut self, f: &[u8], v: &[u8]) -> Result<bool, ()> {
 
 ### 片段 4：Hash 写入、字段级 TTL 清理、冷数据解冻与 `SmallHash` 晋升
 
-**源码位置**：`src/table/hash.rs:L103-L166`
+**源码位置**：`src/table/hash.rs:L96-L159`
 
 ```rust
     pub(super) fn hset_slice_internal(
@@ -304,7 +310,7 @@ fn insert(&mut self, f: &[u8], v: &[u8]) -> Result<bool, ()> {
 
 ### 片段 5：`XREADGROUP` 的 `CLAIM` 三段优先级抢占与新消息投递
 
-**源码位置**：`src/table/stream.rs:L1453-L1545`
+**源码位置**：`src/table/stream.rs:L1453-L1557`
 
 ```rust
                 if id_str == ">" {
@@ -382,22 +388,7 @@ fn insert(&mut self, f: &[u8], v: &[u8]) -> Result<bool, ()> {
 
 ---
 
-## 三、代码审计记录与验证命令
-
-### 1. 审计发现与处理状态
-
-| 状态 | 位置 | 问题摘要 |
-|---|---|---|
-| **已修复** | `src/table/hash.rs:L27-L95` | `hset_single_field_with_hash` 曾遗漏 `hash_field_expires` 清理，导致覆盖带 TTL 字段后被旧 TTL 误删；已补齐与多字段路径一致的清理逻辑 |
-| **已修复** | `src/table/hash.rs:L1397-L1462` | `hgetdel` 删字段/删空 Hash 时曾漏清 `hash_field_expires` 与 `recycle_value`；已补齐清理与回收 |
-| **已修复** | `src/table/hash.rs:L529-L575` | `hpersist` 移除最后一个字段 TTL 后曾留下空内层 `HashMap` 拖慢全局 Hash 快路径；已补齐空表摘除 |
-| **高危待修** | `src/table/stream.rs:L978, L1087` / `keys.rs:L412, L470` | `XDELEX`/`XACKDEL` 对非 Stream 键吞掉 `WRONGTYPE` 返回 `-1`，且 `exec_xackdel` 漏调 `note_changes` |
-| **中危待修** | `src/table.rs:L36-L53` | `OrderedScore` 派生 `PartialEq`（`-0.0 == 0.0`）但 `Ord` 用 `total_cmp`（`-0.0 < 0.0`），违反 Rust `Ord` 契约，应归一化 `-0.0` |
-| **中危待修** | `src/table.rs:L1294-L1308` | `RudisStream::remove_entry_from_nodes` 对有序 `nodes` 做 $O(N)$ 线性扫描，应改为 `partition_point` + `binary_search` 降至 $O(\log N)$ |
-| **中危待修** | `src/table/hash.rs:L1174-L1195` / `stream.rs:L706, L1495` | 只读副本 `hlen` 未扣除 `replica_hidden_fields`；`XREAD`/`XREADGROUP` 的 `MAXSIZE` 判断未计入当前条 `entry_bytes` |
-| **已核验安全** | `src/smallhash.rs` 全部 `unsafe` | 本章所有底层容器中仅 `smallhash.rs` 含 `unsafe`，经核验 4B 对齐、`realloc` 与零初始化均无 UB（其余 8 个文件均为 100% Safe Rust） |
-
-### 2. 验证命令
+## 三、动手验证
 
 ```bash
 # 1. 验证底层页存储 PageStore（页压缩、当前页高换手、窄/宽句柄切换）
@@ -419,3 +410,20 @@ cargo test --lib table::tests
 # 5. 使用 Miri 对 src/smallhash.rs 的手写 NonNull<u8> + alloc/realloc/Drop 做严格内存安全检测
 cargo +nightly miri test --lib smallhash::tests
 ```
+
+---
+
+## 附：本章代码审计记录
+
+初读可以跳过。这里记录的是逐行审计时发现的问题及处理结果，方便以后追溯；表中行号是审计当时的位置，之后可能已经变化。
+
+| 状态 | 位置 | 问题摘要 |
+|---|---|---|
+| **已修复** | `src/table/hash.rs:L27-L95` | `hset_single_field_with_hash` 曾遗漏 `hash_field_expires` 清理，导致覆盖带 TTL 字段后被旧 TTL 误删；已补齐与多字段路径一致的清理逻辑 |
+| **已修复** | `src/table/hash.rs:L1397-L1462` | `hgetdel` 删字段/删空 Hash 时曾漏清 `hash_field_expires` 与 `recycle_value`；已补齐清理与回收 |
+| **已修复** | `src/table/hash.rs:L529-L575` | `hpersist` 移除最后一个字段 TTL 后曾留下空内层 `HashMap` 拖慢全局 Hash 快路径；已补齐空表摘除 |
+| **高危待修** | `src/table/stream.rs:L978, L1087` / `keys.rs:L412, L470` | `XDELEX`/`XACKDEL` 对非 Stream 键吞掉 `WRONGTYPE` 返回 `-1`，且 `exec_xackdel` 漏调 `note_changes` |
+| **中危待修** | `src/table.rs:L36-L53` | `OrderedScore` 派生 `PartialEq`（`-0.0 == 0.0`）但 `Ord` 用 `total_cmp`（`-0.0 < 0.0`），违反 Rust `Ord` 契约，应归一化 `-0.0` |
+| **中危待修** | `src/table.rs:L1294-L1308` | `RudisStream::remove_entry_from_nodes` 对有序 `nodes` 做 $O(N)$ 线性扫描，应改为 `partition_point` + `binary_search` 降至 $O(\log N)$ |
+| **中危待修** | `src/table/hash.rs:L1174-L1195` / `stream.rs:L706, L1495` | 只读副本 `hlen` 未扣除 `replica_hidden_fields`；`XREAD`/`XREADGROUP` 的 `MAXSIZE` 判断未计入当前条 `entry_bytes` |
+| **已核验安全** | `src/smallhash.rs` 全部 `unsafe` | 本章所有底层容器中仅 `smallhash.rs` 含 `unsafe`，经核验 4B 对齐、`realloc` 与零初始化均无 UB（其余 8 个文件均为 100% Safe Rust） |

@@ -1,11 +1,17 @@
 # 第 9 章：全文检索、HNSW 向量引擎与 Lua 5.4 沙箱
 
-> **本章阅读目标**：先用纯文字把 `src/search.rs`、`src/vector.rs` 和 `src/scripting.rs` 的完整索引、检索、SIMD 量化加速和 Lua 5.4 单核沙箱协作让出链路彻底讲清楚，再精选 5 段最核心的真实源码，通过行内中文注释把算法细节与 Rust 惯用法一并讲透。
+> **本章回答的问题**
+>
+> 1. 全文检索的查询树怎样求值？什么时候改用位图预过滤？
+> 2. HNSW 向量检索怎样用 SIMD 计算量化距离，搜索时又怎样预取缓存行？
+> 3. 每个核一个 Lua VM，怎样做沙箱隔离？慢脚本怎样主动让出 CPU？
+>
+> **配套阅读**：建议先读[博客第 8 篇](../blog/zh-CN/08-search-and-hnsw-vector-engine.md)、[博客第 6 篇](../blog/zh-CN/06-taming-skew-transactions-and-lua-sandbox.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
 > **涉及源码**：
-> - `src/search.rs`（约 3,000 行）：RediSearch 兼容 `FT.*` 全文倒排与 BM25 打分、`RangeTree` 数值区间、`TagIndex`、混合预过滤 KNN、RRF/Linear 双路融合与 `FT.AGGREGATE`
-> - `src/vector.rs`（约 3,600 行）：AVX-512F / AVX2+FMA 三级运行时 SIMD 距离核、HNSW 多层小世界图与 `FlatIndex`、SQ8/BIN/PQ 量化、Redis 8 `VSET FILTER` 与语义缓存
-> - `src/scripting.rs`（约 4,500 行）：基于 `mlua`（Lua 5.4）的每核复用虚拟机、四层安全沙箱、跨核 VLL 原子锁、`EVAL`/`FCALL` 与慢脚本协作式让出
+> - `src/search.rs`（约 4,640 行）：RediSearch 兼容 `FT.*` 全文倒排与 BM25 打分、`RangeTree` 数值区间、`TagIndex`、混合预过滤 KNN、RRF/Linear 双路融合与 `FT.AGGREGATE`
+> - `src/vector.rs`（约 4,200 行）：AVX-512F / AVX2+FMA 三级运行时 SIMD 距离核、HNSW 多层小世界图与 `FlatIndex`、SQ8/BIN/PQ 量化、Redis 8 `VSET FILTER` 与语义缓存
+> - `src/scripting.rs`（约 4,990 行）：基于 `mlua`（Lua 5.4）的每核复用虚拟机、四层安全沙箱、跨核 VLL 原子锁、`EVAL`/`FCALL` 与慢脚本协作式让出
 
 ---
 
@@ -40,26 +46,26 @@
 | 位置 | 符号 | 职责 |
 |---|---|---|
 | `src/search.rs:L1433`, `L1593` | `index_document_hook` / `index_json_document_hook` | `HSET`/`JSON.SET` 写旁路实时更新倒排、数值树、标签与向量索引 |
-| `src/search.rs:L2273-L2327` | `evaluate_ast`（AND 快速路径） | 按最短倒排链做 BM25 交集，避开中间冗余 HashMap |
-| `src/search.rs:L2613-L2648` | `execute_search`（混合 KNN） | `ADHOC_BF`（≤10%）与紧凑位图 HNSW 预过滤自适应切换与兜底 |
+| `src/search.rs:L2113-L2369` | `evaluate_ast`（AND 快速路径） | 按最短倒排链做 BM25 交集，避开中间冗余 HashMap |
+| `src/search.rs:L2740-L2904` | `execute_search`（混合 KNN） | `ADHOC_BF`（≤10%）与紧凑位图 HNSW 预过滤自适应切换与兜底 |
 | `src/vector.rs:L394-L440` | `dot_f32_u8_avx2` | AVX2+FMA 双累加链 SQ8 非对称点积（寄存器内零分配拓宽） |
-| `src/vector.rs:L1056-L1100` | `VisitedTable` | 线程局部代际（Epoch）数组，实现 HNSW $O(1)$ 零分配防重 |
+| `src/vector.rs:L1056-L1095` | `VisitedTable` | 线程局部代际（Epoch）数组，实现 HNSW $O(1)$ 零分配防重 |
 | `src/vector.rs:L1351-L1386` | `HnswIndex::node_vector_cow` | 通过 `Cow<'a, [f32]>` 零拷贝统一内存 FP32、量化与磁盘向量访问 |
-| `src/vector.rs:L2373-L2435` | `HnswIndex::search_layer_bitset` | Layer-0 位图预过滤双堆波束搜索与 `_mm_prefetch` 缓存行预取 |
-| `src/scripting.rs:L660-L701` | `install_script_hook` | 每 10k 指令检查超时让出与 `SCRIPT KILL`（防 `pcall` 吞错升级） |
+| `src/vector.rs:L2342-L2450` | `HnswIndex::search_layer_filtered_bitset` | Layer-0 位图预过滤双堆波束搜索与 `_mm_prefetch` 缓存行预取 |
+| `src/scripting.rs:L660-L702` | `install_script_hook` | 每 10k 指令检查超时让出与 `SCRIPT KILL`（防 `pcall` 吞错升级） |
 | `src/scripting.rs:L1748-L1772` | `VmLease` | RAII 借还单核复用 `ScriptVm`，异常展开自动清理 hook 与上下文 |
 | `src/scripting.rs:L2210-L2335` | `run_script_command` / `drive_script` | 跨核 VLL 加锁、协程驱动、保存 11 个 TLS 状态与协作让出 |
-| `src/scripting.rs:L2627-L2697` | `setup_redis_lua_env` | 构建只读代理元表、`rawset` 拦截与严格 `_G` 隔离环境 |
+| `src/scripting.rs:L2497-L2708` | `setup_redis_lua_env` | 构建只读代理元表、`rawset` 拦截与严格 `_G` 隔离环境 |
 
 ---
 
 ## 二、核心源码精读
 
-下面精选本章最关键的 5 段真实代码。所有算法细节与 Rust 关键语法均以中文注释直接写在对应代码旁，无需来回翻页对照。
+下面是本章最关键的 5 段代码。片段是节选：中文注释为讲解所加，`// ...` 表示省略，个别地方把几行合成一行；以“源码位置”所指的仓库代码为准。
 
 ### 片段 1：`evaluate_ast` 与混合 KNN — 最短倒排链交集与位图预过滤切换
 
-**源码位置**：`src/search.rs:L2273-L2327` & `src/search.rs:L2613-L2648`
+**源码位置**：`src/search.rs:L2275-L2327` & `src/search.rs:L2613-L2643`
 
 ```rust
             // --- 1. 纯词项 AND 查询快速路径：从最短倒排链起步做交集 ---
@@ -156,7 +162,7 @@
 
 ### 片段 2：`dot_f32_u8_avx2` — AVX2+FMA 双累加链 SQ8 非对称点积
 
-**源码位置**：`src/vector.rs:L394-L440`
+**源码位置**：`src/vector.rs:L375-L417`
 
 ```rust
 // 仅在 x86_64 架构编译；`#[target_feature]` 强制标记为 unsafe fn，
@@ -205,7 +211,7 @@ unsafe fn dot_f32_u8_avx2(query: &[f32], u8_data: &[u8]) -> f32 {
 
 ### 片段 3：`HnswIndex` Layer-0 位图预过滤波束搜索与缓存行预取
 
-**源码位置**：`src/vector.rs:L2373-L2435`
+**源码位置**：`src/vector.rs:L2373-L2426`
 
 ```rust
         // 借用线程局部代际防重表 HNSW_VISITED：每次查询只需 epoch += 1 即可 O(1) 清空，
@@ -318,7 +324,7 @@ unsafe fn dot_f32_u8_avx2(query: &[f32], u8_data: &[u8]) -> f32 {
 
 ### 片段 5：`install_script_hook` 与 `drive_script` — 慢脚本协作让出与防 `pcall` 吞错
 
-**源码位置**：`src/scripting.rs:L660-L701` & `src/scripting.rs:L2316-L2335`
+**源码位置**：`src/scripting.rs:L621-L701` & `src/scripting.rs:L2316-L2331`
 
 ```rust
 fn install_script_hook(
@@ -398,26 +404,7 @@ async fn drive_script(
 
 ---
 
-## 三、代码审计记录与验证命令
-
-### 1. 审计发现与处理状态
-
-| 状态 | 位置 | 问题摘要 |
-|---|---|---|
-| **P0 待修** | `src/scripting.rs:L3442-L3569`, `L4144`, `L4343` | `cmsgpack.unpack`（以及 `parse_resp3_value` / `parse_resp_element`）无递归深度上限，构造嵌套 `\x91` 可一键触发原生 Rust 栈溢出打崩进程；`parse_resp_element` 切片未校验剩余长度 |
-| **P0 待修** | `src/vector.rs:L1665-L1679`, `L2577-L2585`, `L2631-L2664` | `VectorMetric::L2` 在 HNSW 路径下混用「平方 L2」与「开方真实 L2」，导致 `rerank=false` 与 `FlatIndex` 距离量纲不一致，且 `range_filtered` 同一优先队列混装两种量纲 |
-| **P1 待修** | `src/vector.rs:L3078-L3088` | `FilterParser::parse_pow` 右结合递归遗漏 `enter_depth()`，构造 `1^1^1^...` 可绕过 `MAX_FILTER_DEPTH` 导致栈溢出 |
-| **P1 待修** | `src/scripting.rs:L1818-L1847`, `L2905-L2998` | 复用 `ScriptVm` 时未重置 `CJsonConfig`，任意脚本调用 `cjson.encode_max_depth(1)` 会永久污染同核后续所有脚本 |
-| **P1 待修** | `src/scripting.rs:L1416-L1428`, `L560-L585` | `FUNCTION LOAD` 500ms 超时未升级为逐指令 hook 可被 `pcall` 死循环绕过；`script_info` 在 `monoio` 核线程同步 `sleep(50us)` 忙等最长 1 秒 |
-| **P1 待优化** | `src/vector.rs:L911-L914`, `L1657-L1709` | PQ 乘积量化在 HNSW 遍历热路径未预计算并复用 `M × 256` ADC 距离表，每访问一个节点都重复建表 |
-| **P1 待修** | `src/vector.rs:L1351-L1369`, `L1411-L1439` | `TIERED` 向量模式每次按节点同步 `File::open` + `read_exact_at` 阻塞核线程，且 `.vtier` 临时文件只追加不回收、`HnswIndex` 缺 `Drop` 清理 |
-| **P1 架构债** | `src/search.rs:L1361-L1362`, `L1433-L1451`, `L1593-L1621` | 全局 `SEARCH_INDICES` 双层 `RwLock` 在检查 `on_type`/前缀前就抢写锁，多核并发写时串行化 |
-| **P2 待修** | `src/search.rs:L2185-L2195`, `src/vector.rs:L3153-L3167` | `@field:term` 未按字段分桶倒排可能跨字段误命中，`weight`/`timeout_ms` 未生效；`VSIM FILTER` 逐字节 `b as char` 会破坏非 ASCII UTF-8 字符串 |
-| **P2 待清理** | `src/scripting.rs:L3589-L3970`, `L2507-L2509` | `redis.call` 与 `redis.pcall` 复制粘贴约 180 行相同安全检查易漂移；系统时钟回拨早于 1970 年时 `.unwrap()` 会 panic |
-
-> **`unsafe` 专项核查备注**：`src/search.rs` 与 `src/scripting.rs` 为 100% Safe Rust；`src/vector.rs` 的全部 `unsafe` 集中在 SIMD 距离核与 `_mm_prefetch`，均受运行时 `is_x86_feature_detected!` 门控与 `a.len().min(b.len())` 边界约束，未发现越界或未定义行为。
-
-### 2. 验证命令
+## 三、动手验证
 
 ```bash
 # 1. 运行全文倒排、RangeTree、BM25、RRF/Linear 融合与 FT.AGGREGATE 单元测试
@@ -435,3 +422,24 @@ cargo test --test e2e_scripting
 # 5. 运行全文与向量/语义缓存端到端测试
 cargo test --test e2e_experimental
 ```
+
+---
+
+## 附：本章代码审计记录
+
+初读可以跳过。这里记录的是逐行审计时发现的问题及处理结果，方便以后追溯；表中行号是审计当时的位置，之后可能已经变化。
+
+| 状态 | 位置 | 问题摘要 |
+|---|---|---|
+| **P0 待修** | `src/scripting.rs:L3442-L3569`, `L4144`, `L4343` | `cmsgpack.unpack`（以及 `parse_resp3_value` / `parse_resp_element`）无递归深度上限，构造嵌套 `\x91` 可一键触发原生 Rust 栈溢出打崩进程；`parse_resp_element` 切片未校验剩余长度 |
+| **P0 待修** | `src/vector.rs:L1665-L1679`, `L2577-L2585`, `L2631-L2664` | `VectorMetric::L2` 在 HNSW 路径下混用「平方 L2」与「开方真实 L2」，导致 `rerank=false` 与 `FlatIndex` 距离量纲不一致，且 `range_filtered` 同一优先队列混装两种量纲 |
+| **P1 待修** | `src/vector.rs:L3078-L3088` | `FilterParser::parse_pow` 右结合递归遗漏 `enter_depth()`，构造 `1^1^1^...` 可绕过 `MAX_FILTER_DEPTH` 导致栈溢出 |
+| **P1 待修** | `src/scripting.rs:L1818-L1847`, `L2905-L2998` | 复用 `ScriptVm` 时未重置 `CJsonConfig`，任意脚本调用 `cjson.encode_max_depth(1)` 会永久污染同核后续所有脚本 |
+| **P1 待修** | `src/scripting.rs:L1416-L1428`, `L560-L585` | `FUNCTION LOAD` 500ms 超时未升级为逐指令 hook 可被 `pcall` 死循环绕过；`script_info` 在 `monoio` 核线程同步 `sleep(50us)` 忙等最长 1 秒 |
+| **P1 待优化** | `src/vector.rs:L911-L914`, `L1657-L1709` | PQ 乘积量化在 HNSW 遍历热路径未预计算并复用 `M × 256` ADC 距离表，每访问一个节点都重复建表 |
+| **P1 待修** | `src/vector.rs:L1351-L1369`, `L1411-L1439` | `TIERED` 向量模式每次按节点同步 `File::open` + `read_exact_at` 阻塞核线程，且 `.vtier` 临时文件只追加不回收、`HnswIndex` 缺 `Drop` 清理 |
+| **P1 架构债** | `src/search.rs:L1361-L1362`, `L1433-L1451`, `L1593-L1621` | 全局 `SEARCH_INDICES` 双层 `RwLock` 在检查 `on_type`/前缀前就抢写锁，多核并发写时串行化 |
+| **P2 待修** | `src/search.rs:L2185-L2195`, `src/vector.rs:L3153-L3167` | `@field:term` 未按字段分桶倒排可能跨字段误命中，`weight`/`timeout_ms` 未生效；`VSIM FILTER` 逐字节 `b as char` 会破坏非 ASCII UTF-8 字符串 |
+| **P2 待清理** | `src/scripting.rs:L3589-L3970`, `L2507-L2509` | `redis.call` 与 `redis.pcall` 复制粘贴约 180 行相同安全检查易漂移；系统时钟回拨早于 1970 年时 `.unwrap()` 会 panic |
+
+> **`unsafe` 专项核查备注**：`src/search.rs` 与 `src/scripting.rs` 为 100% Safe Rust；`src/vector.rs` 的全部 `unsafe` 集中在 SIMD 距离核与 `_mm_prefetch`，均受运行时 `is_x86_feature_detected!` 门控与 `a.len().min(b.len())` 边界约束，未发现越界或未定义行为。

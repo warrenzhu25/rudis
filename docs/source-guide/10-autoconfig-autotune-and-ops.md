@@ -1,10 +1,17 @@
 # 第 10 章：硬件自配置、Auto-Tune 闭环与灰故障自愈
 
-> **本章阅读目标**：先用纯文字把 `src/autoconfig.rs`、`src/autotune.rs` 和 `src/doctor.rs` 覆盖的启动期硬件探测绑核、运行期每秒闭环调优与三类灰故障自愈、以及 CLI 诊断工具链彻底讲清楚，再精选 5 段最核心的真实源码，通过行内中文注释把系统调用边界与 Rust 惯用法一并讲透。
+> **本章回答的问题**
+>
+> 1. 启动时怎样根据 CPU 拓扑、NUMA 和网卡中断决定 Shard 数量和绑核方案？
+> 2. 每秒一次的自动调优循环怎样采集、判断、执行动作，又为什么不在持锁时执行副作用？
+> 3. 慢副本、CPU steal、慢磁盘三种灰故障分别怎样检测和处理？
+> 4. `rudis doctor` 怎样探测实例，又怎样对输出的配置脱敏？
+>
+> **配套阅读**：建议先读[博客第 10 篇](../blog/zh-CN/10-autotune-and-gray-failure-self-healing.md)、[博客第 11 篇](../blog/zh-CN/11-cloud-native-s3-k8s-operator-and-dx.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
 > **涉及源码**：
 > - `src/autoconfig.rs`（约 850 行）：`/sys`、`/proc` 与 cgroup v1/v2 硬件探测、SMT 物理核去重与 NUMA 紧凑绑核规划、`MPOL_PREFERRED` 本地内存策略与运行期 `sched_setaffinity` 在线迁核
-> - `src/autotune.rs`（约 1,990 行）：1 秒/1 分钟有界环形缓冲区、10+ 类迟滞告警、`off/observe/suggest/auto` 闭环调优、慢查询零热路径根因分类、三类灰故障自愈与 `AUTOTUNE` 命令族 / Prometheus 导出
+> - `src/autotune.rs`（约 2,070 行）：1 秒/1 分钟有界环形缓冲区、10+ 类迟滞告警、`off/observe/suggest/auto` 闭环调优、慢查询零热路径根因分类、三类灰故障自愈与 `AUTOTUNE` 命令族 / Prometheus 导出
 > - `src/doctor.rs`（约 360 行）：`rudis doctor` 宿主机与在线实例体检、`rudis support-bundle` 诊断信息收集与敏感字段脱敏
 
 ---
@@ -48,23 +55,23 @@ Rudis 的运维自治层横跨**启动前、运行中、排障时**三个阶段�
 | `src/autoconfig.rs:L353-L531` | `compute_auto_config` | IRQ 核预留、三阶 NUMA 紧凑绑核、线程数与 `maxmemory` 预算规划 |
 | `src/autoconfig.rs:L556-L623` | `raise_nofile_limit` / `apply_numa_local_mempolicy` | 抬升 `RLIMIT_NOFILE`；为 Shard 设置 `MPOL_PREFERRED` NUMA 策略 |
 | `src/autoconfig.rs:L664-L745` | `register_shard_pin` / `migrate_shard_to_cpu` | `SYS_gettid` 登记 Shard 线程并支持 `sched_setaffinity` 在线迁核 |
-| `src/autotune.rs:L312-L420` | `tick_1s` | Shard 0 每秒闭环入口：锁外采集 → 锁内评估 → 锁外执行自愈与 TS 写入 |
-| `src/autotune.rs:L425-L888` | `ingest_and_evaluate` | 1s/1m 降采样、迟滞告警、慢副本/慢磁盘自愈与 5 项闭环调优 |
-| `src/autotune.rs:L892-L1065` | `parse_proc_stat_cpu_steal` / `evaluate_cpu_steal` | 解析 `/proc/stat` 计算每核 `steal%` 并触发吵闹邻居避让迁核 |
-| `src/autotune.rs:L1222-L1372` | `classify_slow_command` / `record_slow_diagnosis` | 挂在慢日志旁路的 7 类根因分类器（零热路径开销） |
-| `src/autotune.rs:L1407-L1712` | `render_json_report` / `run` | `AUTOTUNE REPORT` JSON 导出与 7 个 `AUTOTUNE` RESP2 子命令 |
+| `src/autotune.rs:L312-L421` | `tick_1s` | Shard 0 每秒闭环入口：锁外采集 → 锁内评估 → 锁外执行自愈与 TS 写入 |
+| `src/autotune.rs:L426-L893` | `ingest_and_evaluate` | 1s/1m 降采样、迟滞告警、慢副本/慢磁盘自愈与 5 项闭环调优 |
+| `src/autotune.rs:L897-L1073` | `parse_proc_stat_cpu_steal` / `evaluate_cpu_steal` | 解析 `/proc/stat` 计算每核 `steal%` 并触发吵闹邻居避让迁核 |
+| `src/autotune.rs:L1230-L1380` | `classify_slow_command` / `record_slow_diagnosis` | 挂在慢日志旁路的 7 类根因分类器（零热路径开销） |
+| `src/autotune.rs:L1415-L1720` | `render_json_report` / `run` | `AUTOTUNE REPORT` JSON 导出与 7 个 `AUTOTUNE` RESP2 子命令 |
 | `src/doctor.rs:L9-L227` | `run_doctor` / `run_support_bundle` | `rudis doctor` 宿主机/实例体检与 `rudis support-bundle` 导出 |
-| `src/doctor.rs:L273-L337` | `send_resp_command` / `redact_config_output` | 极简同步 TCP RESP2 探测与 `CONFIG GET *` 敏感配置脱敏 |
+| `src/doctor.rs:L273-L342` | `send_resp_command` / `redact_config_output` | 极简同步 TCP RESP2 探测与 `CONFIG GET *` 敏感配置脱敏 |
 
 ---
 
 ## 二、核心源码精读
 
-下面精选本章最关键的 5 段真实代码。所有运维算法细节与 Rust 系统编程语法均以中文注释直接写在对应代码旁，无需来回翻页对照。
+下面是本章最关键的 5 段代码。片段是节选：中文注释为讲解所加，`// ...` 表示省略，个别地方把几行合成一行；以“源码位置”所指的仓库代码为准。
 
 ### 片段 1：`compute_auto_config` — IRQ 核预留与三阶 NUMA 紧凑绑核
 
-**源码位置**：`src/autoconfig.rs:L388-L415` & `src/autoconfig.rs:L447-L474`
+**源码位置**：`src/autoconfig.rs:L388-L415` & `src/autoconfig.rs:L447-L474`（节选）
 
 ```rust
     // 1. 挑出最吵的硬件中断核（网卡/NVMe IRQ）让给内核：
@@ -187,7 +194,7 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
 
 ### 片段 3：`ingest_and_evaluate` — 慢副本保护主库与慢磁盘自动降级
 
-**源码位置**：`src/autotune.rs:L669-L741`
+**源码位置**：`src/autotune.rs:L662-L745`
 
 ```rust
         // 灰故障 #1：慢副本外科手术式断连保护主库
@@ -254,7 +261,7 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
 
 ### 片段 4：`evaluate_cpu_steal` 与 `migrate_shard_to_cpu` — 吵闹邻居四重护栏与在线迁核
 
-**源码位置**：`src/autotune.rs:L1006-L1064` & `src/autoconfig.rs:L721-L738`
+**源码位置**：`src/autotune.rs:L1013-L1069` & `src/autoconfig.rs:L713-L735`
 
 ```rust
     // 灰故障 #3：吵闹邻居（虚拟化 CPU Steal）四重护栏检测
@@ -303,7 +310,7 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
     }
     migration
 
-// --- 锁外执行跨线程无侵入迁核（src/autoconfig.rs:L721-L738）---
+// --- 锁外执行跨线程无侵入迁核（src/autoconfig.rs）---
         // 安全边界前置校验：进入 unsafe 调 C 宏 CPU_SET 前必须确保 target_cpu < CPU_SETSIZE，
         // 否则会越界写栈上的 cpu_set_t 位图导致未定义行为。
         if target_cpu >= libc::CPU_SETSIZE as usize {
@@ -328,7 +335,7 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
 
 ### 片段 5：`send_resp_command` 与 `redact_config_output` — 极简 RESP2 探测与脱敏
 
-**源码位置**：`src/doctor.rs:L273-L337`
+**源码位置**：`src/doctor.rs:L273-L341`
 
 ```rust
 // 刻意不拉起 monoio 也不引入外部 Redis 客户端库，用标准库同步 TcpStream 手拼 RESP2 请求，
@@ -404,24 +411,7 @@ pub fn redact_config_output(raw: &str) -> String {
 
 ---
 
-## 三、代码审计记录与验证命令
-
-### 1. 审计发现与处理状态
-
-| 状态 | 位置 | 问题摘要 |
-|---|---|---|
-| **高危待修** | `src/autotune.rs:L669-L699`, `L707-L738`, `L999-L1065` | 三类灰故障自愈均未检查 `mode`，在全局默认的只读 `Observe` 与 `Suggest` 模式下也会无条件踢副本、改 `no-appendfsync-on-rewrite` 或在线迁核，违背只读契约 |
-| **高危待修** | `src/doctor.rs:L286-L306` | `send_resp_command` 用 `if n < 4096 { break; }` 猜包边界，TCP 分包时会静默截断 `INFO ALL`/`CONFIG GET *`，恰好 4096 整数倍时会卡满 2 秒超时；且缺少 `AUTH`/TLS 支持 |
-| **高危待修** | `src/doctor.rs:L199-L203`, `L310-L337` | `support-bundle` 未对 `SLOWLOG GET 20` 里的 `AUTH`/`CONFIG SET` 凭据脱敏；`redact_config_output` 遇到 RESP 空串 `$-1` 会错位把下一个配置键名替换成 `<REDACTED>` |
-| **中危待修** | `src/autoconfig.rs:L126-L173` | cgroup 配额硬编码只读 `/sys/fs/cgroup/{memory.max,cpu.max}` 根路径，systemd 切片或 `cgroupns=host` 下会漏检子路径限制导致按整机内存算 `maxmemory` |
-| **中危待修** | `src/autotune.rs:L720-L737`, `L752-L886`, `L529-L551` | 除 `cross-shard-spin` 外其余调优项与 `no-appendfsync-on-rewrite` 均为单向开关无恢复回滚；`string-compression` 的 `>= 80%` 条件复用 `>= 85%` 的 `high_mem_streak`，导致 80%–84.9% 区间不可达 |
-| **中危待修** | `src/autotune.rs:L411-L416`, `L1033-L1056`, `L1181-L1188` | 踢副本/迁核先记 `APPLIED` 再执行且 `let _ =` 忽略失败返回值；迁核未优先同 NUMA 节点；`AUTOTUNE STATUS`/`REPORT` 读取启动期不可变 `STARTUP_PLAN`，迁核后仍显示旧核号 |
-| **低危待清理** | `src/autoconfig.rs:L270-L283`, `L601-L605`, `src/autotune.rs:L302-L307` | 部分 ARM64/虚拟化 `physical_package_id=-1` 回退为 `0` 可能误合并物理核；`apply_numa_local_mempolicy` 在 32 位 Linux 不可编译；冷却计时用墙钟 `SystemTime` 遇 NTP 回拨会静默屏蔽告警 |
-| **低危待清理** | `src/doctor.rs:L13-L36`, `L133`, `L261-L264`, `src/autotune.rs:L66` | `doctor` 有告警仍返回退出码 0 且吞掉未知参数；`AUTOTUNE_MODE`/`STATE` 未按 `base_port` 隔离；`autoconfig.rs` 与 `doctor.rs` 重复封装 `getrlimit(RLIMIT_NOFILE)` |
-
-> **安全性核查备注**：三个文件的非测试代码中实现了 **0 处 `.unwrap()` / `.expect()`**；`src/autotune.rs` 为 100% Safe Rust，其余 5 处 `unsafe`（`getrlimit`/`setrlimit`、`SYS_gettid`、`SYS_set_mempolicy`、`sched_setaffinity`）在 64 位 Linux 下均满足安全前置边界。
-
-### 2. 验证命令
+## 三、动手验证
 
 ```bash
 # 1. 运行硬件自配置模块全部单测
@@ -441,3 +431,22 @@ cargo test --lib autotune::tests::test_noisy_neighbor_steal_alert_and_core_avoid
 cargo test --lib autotune::tests::test_slow_disk_io_alert_and_auto_degradation
 cargo test --lib doctor::tests::test_redact_config_output
 ```
+
+---
+
+## 附：本章代码审计记录
+
+初读可以跳过。这里记录的是逐行审计时发现的问题及处理结果，方便以后追溯；表中行号是审计当时的位置，之后可能已经变化。
+
+| 状态 | 位置 | 问题摘要 |
+|---|---|---|
+| **高危待修** | `src/autotune.rs:L669-L699`, `L707-L738`, `L999-L1065` | 三类灰故障自愈均未检查 `mode`，在全局默认的只读 `Observe` 与 `Suggest` 模式下也会无条件踢副本、改 `no-appendfsync-on-rewrite` 或在线迁核，违背只读契约 |
+| **高危待修** | `src/doctor.rs:L286-L306` | `send_resp_command` 用 `if n < 4096 { break; }` 猜包边界，TCP 分包时会静默截断 `INFO ALL`/`CONFIG GET *`，恰好 4096 整数倍时会卡满 2 秒超时；且缺少 `AUTH`/TLS 支持 |
+| **高危待修** | `src/doctor.rs:L199-L203`, `L310-L337` | `support-bundle` 未对 `SLOWLOG GET 20` 里的 `AUTH`/`CONFIG SET` 凭据脱敏；`redact_config_output` 遇到 RESP 空串 `$-1` 会错位把下一个配置键名替换成 `<REDACTED>` |
+| **中危待修** | `src/autoconfig.rs:L126-L173` | cgroup 配额硬编码只读 `/sys/fs/cgroup/{memory.max,cpu.max}` 根路径，systemd 切片或 `cgroupns=host` 下会漏检子路径限制导致按整机内存算 `maxmemory` |
+| **中危待修** | `src/autotune.rs:L720-L737`, `L752-L886`, `L529-L551` | 除 `cross-shard-spin` 外其余调优项与 `no-appendfsync-on-rewrite` 均为单向开关无恢复回滚；`string-compression` 的 `>= 80%` 条件复用 `>= 85%` 的 `high_mem_streak`，导致 80%–84.9% 区间不可达 |
+| **中危待修** | `src/autotune.rs:L411-L416`, `L1033-L1056`, `L1181-L1188` | 踢副本/迁核先记 `APPLIED` 再执行且 `let _ =` 忽略失败返回值；迁核未优先同 NUMA 节点；`AUTOTUNE STATUS`/`REPORT` 读取启动期不可变 `STARTUP_PLAN`，迁核后仍显示旧核号 |
+| **低危待清理** | `src/autoconfig.rs:L270-L283`, `L601-L605`, `src/autotune.rs:L302-L307` | 部分 ARM64/虚拟化 `physical_package_id=-1` 回退为 `0` 可能误合并物理核；`apply_numa_local_mempolicy` 在 32 位 Linux 不可编译；冷却计时用墙钟 `SystemTime` 遇 NTP 回拨会静默屏蔽告警 |
+| **低危待清理** | `src/doctor.rs:L13-L36`, `L133`, `L261-L264`, `src/autotune.rs:L66` | `doctor` 有告警仍返回退出码 0 且吞掉未知参数；`AUTOTUNE_MODE`/`STATE` 未按 `base_port` 隔离；`autoconfig.rs` 与 `doctor.rs` 重复封装 `getrlimit(RLIMIT_NOFILE)` |
+
+> **安全性核查备注**：三个文件的非测试代码中实现了 **0 处 `.unwrap()` / `.expect()`**；`src/autotune.rs` 为 100% Safe Rust，其余 5 处 `unsafe`（`getrlimit`/`setrlimit`、`SYS_gettid`、`SYS_set_mempolicy`、`sched_setaffinity`）在 64 位 Linux 下均满足安全前置边界。

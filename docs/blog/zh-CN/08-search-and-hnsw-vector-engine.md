@@ -4,6 +4,8 @@
 
 *《[Rudis 内部原理](README.md)》系列第 8 篇。*
 
+> 对照代码阅读：源码导读[第 9 章](../../source-guide/09-search-vector-and-lua-sandbox.md) · [术语表](../../source-guide/glossary.md)
+
 ---
 
 ## 1. 背景：从关键词匹配到 AI 混合检索

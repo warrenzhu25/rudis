@@ -4,6 +4,8 @@
 
 *《[Rudis 内部原理](README.md)》系列第 12 篇。*
 
+> 不熟悉的名词查[术语表](../../source-guide/glossary.md)。
+
 ---
 
 ## 1. 背景：为什么测试 `io_uring` 多核数据库格外困难？
