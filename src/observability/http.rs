@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use super::{
-    LogRecord, SpanRecord, correlate_by_trace_id_for_port, get_trace_spans_for_port,
-    ingest_log_for_port, ingest_span_for_port, query_logs, search_traces,
+    LogRecord, SpanRecord, TraceQlFilter, correlate_by_trace_id_for_port, get_trace_spans_for_port,
+    ingest_log_for_port, ingest_span_for_port, query_logs, search_traces_traceql,
 };
 
 // ---------------------------------------------------------------------------
@@ -830,11 +830,278 @@ pub fn ingest_loki_push_json(body: &[u8], base_port: u16) -> Result<usize, Strin
     Ok(ingested)
 }
 
-/// `GET /loki/api/v1/query_range?query={service="api"} |= "timeout"`
+/// Pure-Rust Snappy block decompressor for Grafana Loki Protobuf Push (`logproto.PushRequest`).
+fn snappy_decode_block(src: &[u8]) -> Result<Vec<u8>, String> {
+    let mut pos = 0usize;
+    let mut out_len = 0usize;
+    let mut shift = 0u32;
+    loop {
+        if pos >= src.len() {
+            return Err("truncated snappy length".to_string());
+        }
+        let b = src[pos];
+        pos += 1;
+        out_len |= ((b & 0x7f) as usize) << shift;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        shift += 7;
+        if shift >= 35 {
+            return Err("snappy length overflow".to_string());
+        }
+    }
+    if out_len > 32 * 1024 * 1024 {
+        return Err("snappy output too large".to_string());
+    }
+    let mut out = Vec::with_capacity(out_len);
+    while pos < src.len() {
+        let tag = src[pos];
+        pos += 1;
+        match tag & 0x03 {
+            0 => {
+                let mut len = ((tag >> 2) as usize) + 1;
+                if len > 60 {
+                    let extra = len - 60;
+                    if pos + extra > src.len() {
+                        return Err("truncated snappy literal len".to_string());
+                    }
+                    let mut n = 0usize;
+                    for i in 0..extra {
+                        n |= (src[pos + i] as usize) << (8 * i);
+                    }
+                    pos += extra;
+                    len = n + 1;
+                }
+                if pos + len > src.len() {
+                    return Err("truncated snappy literal".to_string());
+                }
+                out.extend_from_slice(&src[pos..pos + len]);
+                pos += len;
+            }
+            kind => {
+                let (len, offset) = match kind {
+                    1 => {
+                        if pos >= src.len() {
+                            return Err("truncated snappy copy1".to_string());
+                        }
+                        let len = (((tag >> 2) & 0x07) as usize) + 4;
+                        let off = (((tag as usize) & 0xe0) << 3) | (src[pos] as usize);
+                        pos += 1;
+                        (len, off)
+                    }
+                    2 => {
+                        if pos + 2 > src.len() {
+                            return Err("truncated snappy copy2".to_string());
+                        }
+                        let len = ((tag >> 2) as usize) + 1;
+                        let off = u16::from_le_bytes([src[pos], src[pos + 1]]) as usize;
+                        pos += 2;
+                        (len, off)
+                    }
+                    _ => {
+                        if pos + 4 > src.len() {
+                            return Err("truncated snappy copy4".to_string());
+                        }
+                        let len = ((tag >> 2) as usize) + 1;
+                        let off = u32::from_le_bytes([
+                            src[pos],
+                            src[pos + 1],
+                            src[pos + 2],
+                            src[pos + 3],
+                        ]) as usize;
+                        pos += 4;
+                        (len, off)
+                    }
+                };
+                if offset == 0 || offset > out.len() {
+                    return Err("invalid snappy copy offset".to_string());
+                }
+                for _ in 0..len {
+                    let b = out[out.len() - offset];
+                    out.push(b);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Parses Grafana Loki `logproto.PushRequest` (Snappy-compressed or raw Protobuf).
+pub fn ingest_loki_push_pb(body: &[u8], base_port: u16) -> Result<usize, String> {
+    let raw = snappy_decode_block(body).unwrap_or_else(|_| body.to_vec());
+    let mut r = OtlpPb::new(&raw);
+    let mut ingested = 0usize;
+    while r.rem() > 0 {
+        let tag = r.varint()?;
+        if (tag >> 3) == 1 && (tag & 7) == 2 {
+            let st_bytes = r.bytes()?;
+            let mut sr = OtlpPb::new(st_bytes);
+            let mut labels_str = String::new();
+            let mut entries: Vec<(u64, String)> = Vec::new();
+            while sr.rem() > 0 {
+                let stag = sr.varint()?;
+                match (stag >> 3, stag & 7) {
+                    (1, 2) => labels_str = String::from_utf8_lossy(sr.bytes()?).to_string(),
+                    (2, 2) => {
+                        let eb = sr.bytes()?;
+                        let mut er = OtlpPb::new(eb);
+                        let (mut ts_ns, mut line) = (0u64, String::new());
+                        while er.rem() > 0 {
+                            let etag = er.varint()?;
+                            match (etag >> 3, etag & 7) {
+                                (1, 2) => {
+                                    // google.protobuf.Timestamp { int64 seconds = 1; int32 nanos = 2; }
+                                    let tb = er.bytes()?;
+                                    let mut tr = OtlpPb::new(tb);
+                                    let (mut secs, mut nanos) = (0u64, 0u64);
+                                    while tr.rem() > 0 {
+                                        let ttag = tr.varint()?;
+                                        match (ttag >> 3, ttag & 7) {
+                                            (1, 0) => secs = tr.varint()?,
+                                            (2, 0) => nanos = tr.varint()?,
+                                            (_, w) => tr.skip(w)?,
+                                        }
+                                    }
+                                    ts_ns =
+                                        secs.saturating_mul(1_000_000_000).saturating_add(nanos);
+                                }
+                                (2, 2) => line = String::from_utf8_lossy(er.bytes()?).to_string(),
+                                (_, w) => er.skip(w)?,
+                            }
+                        }
+                        entries.push((ts_ns, line));
+                    }
+                    (_, w) => sr.skip(w)?,
+                }
+            }
+            let mut attrs = BTreeMap::new();
+            let inner = labels_str
+                .trim()
+                .trim_start_matches('{')
+                .trim_end_matches('}');
+            for pair in inner.split(',') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    let kk = k.trim();
+                    let vv = v.trim().trim_matches('"');
+                    if !kk.is_empty() {
+                        attrs.insert(kk.to_string(), vv.to_string());
+                    }
+                }
+            }
+            let service = attrs
+                .get("service")
+                .or_else(|| attrs.get("service_name"))
+                .or_else(|| attrs.get("app"))
+                .cloned()
+                .unwrap_or_else(|| "unknown".to_string());
+            let severity = attrs
+                .get("level")
+                .or_else(|| attrs.get("severity"))
+                .cloned()
+                .unwrap_or_else(|| "INFO".to_string());
+            let trace_id = attrs.get("trace_id").cloned().unwrap_or_default();
+            let span_id = attrs.get("span_id").cloned().unwrap_or_default();
+            for (ts_ns, line) in entries {
+                ingest_log_for_port(
+                    base_port,
+                    LogRecord {
+                        ts_ns,
+                        service: service.clone(),
+                        severity: severity.clone(),
+                        trace_id: trace_id.clone(),
+                        span_id: span_id.clone(),
+                        body: line,
+                        attrs: attrs.clone(),
+                    },
+                );
+                ingested += 1;
+            }
+        } else {
+            r.skip(tag & 7)?;
+        }
+    }
+    Ok(ingested)
+}
+
+fn parse_duration_ns(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if let Some(v) = s.strip_suffix("ms") {
+        return v
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .map(|n| n.saturating_mul(1_000_000));
+    }
+    if let Some(v) = s.strip_suffix("us") {
+        return v
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .map(|n| n.saturating_mul(1_000));
+    }
+    if let Some(v) = s.strip_suffix("ns") {
+        return v.trim().parse::<u64>().ok();
+    }
+    if let Some(v) = s.strip_suffix('s') {
+        return v
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .map(|n| n.saturating_mul(1_000_000_000));
+    }
+    if let Some(v) = s.strip_suffix('m') {
+        return v
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .map(|n| n.saturating_mul(60_000_000_000));
+    }
+    if let Some(v) = s.strip_suffix('h') {
+        return v
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .map(|n| n.saturating_mul(3_600_000_000_000));
+    }
+    s.parse::<u64>().ok().map(|n| n.saturating_mul(1_000_000))
+}
+
+fn parse_logfmt_fields(line: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for tok in line.split_whitespace() {
+        if let Some((k, v)) = tok.split_once('=') {
+            out.insert(k.trim().to_string(), v.trim().trim_matches('"').to_string());
+        }
+    }
+    out
+}
+
+fn parse_json_fields(line: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(line) {
+        for (k, v) in map {
+            let s = match v {
+                Value::String(s) => s,
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                _ => continue,
+            };
+            out.insert(k, s);
+        }
+    }
+    out
+}
+
+/// `GET /loki/api/v1/query_range?query={service="api"} |= "timeout" | json | status="500"`
+/// Also supports LogQL metric queries: `count_over_time({service="api"} [5m])` and `rate({service="api"} [5m])`.
 fn handle_loki_query_range(path_and_query: &str) -> Result<String, String> {
     let qs = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
     let params = parse_query_params(qs);
-    let expr = params.get("query").map(String::as_str).unwrap_or("{}");
+    let raw_expr = params
+        .get("query")
+        .map(String::as_str)
+        .unwrap_or("{}")
+        .trim();
     let start_ns = params
         .get("start")
         .and_then(|s| s.parse::<u64>().ok())
@@ -848,18 +1115,37 @@ fn handle_loki_query_range(path_and_query: &str) -> Result<String, String> {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(100);
 
-    let mut filters = Vec::new();
-    let mut contains = None;
-    let (selector_part, pipe_part) = if let Some((l, r)) = expr.split_once("|=") {
-        (l.trim(), Some(r.trim().trim_matches('"')))
-    } else {
-        (expr.trim(), None)
-    };
-    if let Some(kw) = pipe_part
-        && !kw.is_empty()
+    // Detect metric wrapper: `count_over_time(<inner> [<window>])` or `rate(<inner> [<window>])`.
+    let (metric_fn, inner_expr, window_secs) = if let Some(rest) = raw_expr
+        .strip_prefix("count_over_time(")
+        .and_then(|s| s.strip_suffix(')'))
     {
-        contains = Some(kw.to_string());
-    }
+        let (inner, win_s) = strip_logql_range_bracket(rest);
+        (Some("count_over_time"), inner, win_s)
+    } else if let Some(rest) = raw_expr
+        .strip_prefix("rate(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let (inner, win_s) = strip_logql_range_bracket(rest);
+        (Some("rate"), inner, win_s)
+    } else {
+        (None, raw_expr, 60.0)
+    };
+
+    let mut filters = Vec::new();
+    let mut includes: Vec<String> = Vec::new();
+    let mut excludes: Vec<String> = Vec::new();
+    let mut parse_json = false;
+    let mut parse_logfmt = false;
+    let mut extracted_filters: Vec<(String, String, bool)> = Vec::new();
+
+    // Split `{selector}` from trailing LogQL pipeline stages.
+    let (selector_part, tail) = if let Some(rb) = inner_expr.find('}') {
+        (&inner_expr[..=rb], inner_expr[rb + 1..].trim())
+    } else {
+        (inner_expr, "")
+    };
+
     if let Some(lb) = selector_part.find('{')
         && let Some(rb) = selector_part.rfind('}')
     {
@@ -884,7 +1170,150 @@ fn handle_loki_query_range(path_and_query: &str) -> Result<String, String> {
         }
     }
 
-    let logs = query_logs(&filters, contains.as_deref(), start_ns, end_ns, limit);
+    // Parse chained pipeline stages: `|= "..."`, `!= "..."`, `| json`, `| logfmt`, `| k="v"`.
+    if !tail.is_empty() {
+        let mut rest = tail;
+        while !rest.is_empty() {
+            rest = rest.trim_start();
+            if let Some(after) = rest.strip_prefix("|=") {
+                let (val, next) = take_quoted_or_token(after.trim_start());
+                if !val.is_empty() {
+                    includes.push(val);
+                }
+                rest = next;
+            } else if let Some(after) = rest.strip_prefix("!=") {
+                let (val, next) = take_quoted_or_token(after.trim_start());
+                if !val.is_empty() {
+                    excludes.push(val);
+                }
+                rest = next;
+            } else if let Some(after) = rest.strip_prefix('|') {
+                let after = after.trim_start();
+                let next_pipe = after
+                    .find("|=")
+                    .or_else(|| after.find("!="))
+                    .or_else(|| after.find('|'));
+                let (stage, next) = match next_pipe {
+                    Some(idx) if !after[..idx].contains('=') || after[idx..].starts_with('|') => {
+                        (after[..idx].trim(), &after[idx..])
+                    }
+                    _ => (after.trim(), ""),
+                };
+                if stage.eq_ignore_ascii_case("json") {
+                    parse_json = true;
+                } else if stage.eq_ignore_ascii_case("logfmt") {
+                    parse_logfmt = true;
+                } else if let Some((k, v)) = stage.split_once("!=") {
+                    extracted_filters.push((
+                        k.trim().to_string(),
+                        v.trim().trim_matches('"').to_string(),
+                        true,
+                    ));
+                } else if let Some((k, v)) = stage.split_once('=') {
+                    extracted_filters.push((
+                        k.trim().to_string(),
+                        v.trim().trim_matches('"').to_string(),
+                        false,
+                    ));
+                }
+                rest = next;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let primary_contains = includes.first().map(String::as_str);
+    let fetch_limit =
+        if metric_fn.is_some() || !extracted_filters.is_empty() || !excludes.is_empty() {
+            limit.max(10_000)
+        } else {
+            limit
+        };
+    let mut logs = query_logs(&filters, primary_contains, start_ns, end_ns, fetch_limit);
+
+    // Apply remaining pipeline filters (additional `|=`, `!=`, `| json`, `| logfmt`, `| k="v"`).
+    if includes.len() > 1
+        || !excludes.is_empty()
+        || parse_json
+        || parse_logfmt
+        || !extracted_filters.is_empty()
+    {
+        logs.retain_mut(|l| {
+            let lower = l.body.to_ascii_lowercase();
+            for inc in includes.iter().skip(1) {
+                if !lower.contains(&inc.to_ascii_lowercase()) {
+                    return false;
+                }
+            }
+            for exc in &excludes {
+                if lower.contains(&exc.to_ascii_lowercase()) {
+                    return false;
+                }
+            }
+            if parse_json {
+                for (k, v) in parse_json_fields(&l.body) {
+                    l.attrs.insert(k, v);
+                }
+            }
+            if parse_logfmt {
+                for (k, v) in parse_logfmt_fields(&l.body) {
+                    l.attrs.insert(k, v);
+                }
+            }
+            for (k, v, is_neq) in &extracted_filters {
+                let actual = match k.as_str() {
+                    "service" => Some(l.service.as_str()),
+                    "severity" | "level" => Some(l.severity.as_str()),
+                    "trace_id" => Some(l.trace_id.as_str()),
+                    other => l.attrs.get(other).map(String::as_str),
+                };
+                let eq = actual == Some(v.as_str());
+                if (*is_neq && eq) || (!*is_neq && !eq) {
+                    return false;
+                }
+            }
+            true
+        });
+    }
+
+    if let Some(mfn) = metric_fn {
+        let mut by_service: BTreeMap<String, usize> = BTreeMap::new();
+        let mut max_ts_sec = 0u64;
+        for l in &logs {
+            *by_service.entry(l.service.clone()).or_insert(0) += 1;
+            max_ts_sec = max_ts_sec.max(l.ts_ns / 1_000_000_000);
+        }
+        if max_ts_sec == 0 {
+            max_ts_sec = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+        }
+        let mut json = String::from(
+            "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[",
+        );
+        for (i, (svc, cnt)) in by_service.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            let val = if mfn == "rate" {
+                (*cnt as f64) / window_secs.max(1.0)
+            } else {
+                *cnt as f64
+            };
+            json.push_str(&format!(
+                "{{\"metric\":{{\"service\":{}}},\"values\":[[{},\"{:.6}\"]]}}",
+                json_escape(svc),
+                max_ts_sec,
+                val
+            ));
+        }
+        json.push_str("]}}");
+        return Ok(json);
+    }
+
+    logs.truncate(limit.max(1));
     let mut json =
         String::from("{\"status\":\"success\",\"data\":{\"resultType\":\"streams\",\"result\":[");
     for (i, l) in logs.iter().enumerate() {
@@ -902,6 +1331,104 @@ fn handle_loki_query_range(path_and_query: &str) -> Result<String, String> {
     }
     json.push_str("]}}");
     Ok(json)
+}
+
+fn strip_logql_range_bracket(s: &str) -> (&str, f64) {
+    let s = s.trim();
+    if let Some(lb) = s.rfind('[')
+        && s.ends_with(']')
+    {
+        let dur_str = &s[lb + 1..s.len() - 1];
+        let secs = parse_duration_ns(dur_str)
+            .map(|ns| (ns as f64) / 1_000_000_000.0)
+            .unwrap_or(60.0);
+        return (s[..lb].trim(), secs);
+    }
+    (s, 60.0)
+}
+
+fn take_quoted_or_token(s: &str) -> (String, &str) {
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.char_indices();
+        while let Some((i, c)) = chars.next() {
+            if c == '\\' {
+                if let Some((_, nc)) = chars.next() {
+                    out.push(nc);
+                }
+            } else if c == '"' {
+                return (out, &rest[i + 1..]);
+            } else {
+                out.push(c);
+            }
+        }
+        return (out, "");
+    }
+    let end = s
+        .find(|c: char| c.is_whitespace() || c == '|')
+        .unwrap_or(s.len());
+    (s[..end].to_string(), &s[end..])
+}
+
+/// Parses Grafana Tempo TraceQL `q={ resource.service.name = "checkout" && duration > 500ms && status = error }`.
+fn parse_traceql(q: &str) -> TraceQlFilter {
+    let mut f = TraceQlFilter::default();
+    let inner = q.trim().trim_start_matches('{').trim_end_matches('}');
+    for clause in inner.split("&&") {
+        let c = clause.trim();
+        if c.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = c.split_once(">=") {
+            if k.trim().contains("duration")
+                && let Some(ns) = parse_duration_ns(v)
+            {
+                f.min_duration_ns = ns;
+            }
+        } else if let Some((k, v)) = c.split_once('>') {
+            if k.trim().contains("duration")
+                && let Some(ns) = parse_duration_ns(v)
+            {
+                f.min_duration_ns = ns;
+            }
+        } else if let Some((k, v)) = c.split_once("<=") {
+            if k.trim().contains("duration")
+                && let Some(ns) = parse_duration_ns(v)
+            {
+                f.max_duration_ns = Some(ns);
+            }
+        } else if let Some((k, v)) = c.split_once('<') {
+            if k.trim().contains("duration")
+                && let Some(ns) = parse_duration_ns(v)
+            {
+                f.max_duration_ns = Some(ns);
+            }
+        } else if let Some((k, v)) = c.split_once("!=") {
+            let kk = k.trim();
+            let vv = v.trim().trim_matches('"').to_string();
+            let attr_key = kk
+                .strip_prefix("span.")
+                .or_else(|| kk.strip_prefix("resource."))
+                .unwrap_or(kk);
+            f.attrs.push((attr_key.to_string(), vv, true));
+        } else if let Some((k, v)) = c.split_once('=') {
+            let kk = k.trim();
+            let vv = v.trim().trim_matches('"').to_string();
+            match kk {
+                "resource.service.name" | "service.name" | "service" => f.service = Some(vv),
+                "name" | "span.name" => f.operation = Some(vv),
+                "status" => f.status = Some(vv),
+                other => {
+                    let attr_key = other
+                        .strip_prefix("span.")
+                        .or_else(|| other.strip_prefix("resource."))
+                        .unwrap_or(other);
+                    f.attrs.push((attr_key.to_string(), vv, false));
+                }
+            }
+        }
+    }
+    f
 }
 
 fn format_spans_json(spans: &[SpanRecord]) -> String {
@@ -1094,10 +1621,22 @@ pub fn try_handle_obs_http(
                 Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
             }
         }
-        ("POST", "/loki/api/v1/push") => match ingest_loki_push_json(body, base_port) {
-            Ok(_) => Some(http_resp(204, "No Content", "text/plain", "")),
-            Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
-        },
+        ("POST", "/loki/api/v1/push") => {
+            let looks_json = !is_pb
+                && body
+                    .iter()
+                    .find(|b| !b.is_ascii_whitespace())
+                    .is_some_and(|&b| b == b'{');
+            let res = if looks_json {
+                ingest_loki_push_json(body, base_port)
+            } else {
+                ingest_loki_push_pb(body, base_port)
+            };
+            match res {
+                Ok(_) => Some(http_resp(204, "No Content", "text/plain", "")),
+                Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
+            }
+        }
         ("GET", "/loki/api/v1/query_range") => match handle_loki_query_range(path_and_query) {
             Ok(json) => Some(http_resp(200, "OK", "application/json", &json)),
             Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
@@ -1105,18 +1644,26 @@ pub fn try_handle_obs_http(
         ("GET", "/api/search") => {
             let qs = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
             let params = parse_query_params(qs);
-            let svc = params.get("service").map(String::as_str);
-            let min_dur_ns = params
+            let mut filter = if let Some(q) = params.get("q") {
+                parse_traceql(q)
+            } else {
+                TraceQlFilter::default()
+            };
+            if let Some(svc) = params.get("service") {
+                filter.service = Some(svc.clone());
+            }
+            if let Some(md) = params
                 .get("minDurationMs")
                 .or_else(|| params.get("minDuration"))
-                .and_then(|s| s.trim_end_matches("ms").parse::<u64>().ok())
-                .map(|ms| ms.saturating_mul(1_000_000))
-                .unwrap_or(0);
+                && let Some(ns) = parse_duration_ns(md)
+            {
+                filter.min_duration_ns = filter.min_duration_ns.max(ns);
+            }
             let limit = params
                 .get("limit")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(20);
-            let traces = search_traces(svc, min_dur_ns, limit);
+            let traces = search_traces_traceql(&filter, limit);
             let mut out = String::from("{\"traces\":[");
             for (i, (tid, spans)) in traces.iter().enumerate() {
                 if i > 0 {

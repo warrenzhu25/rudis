@@ -34,6 +34,7 @@ use parking_lot::RwLock;
 use crate::kafka::protocol::{
     ERR_CORRUPT_MESSAGE, ERR_INVALID_PRODUCER_EPOCH, ERR_INVALID_REQUEST,
     ERR_OUT_OF_ORDER_SEQUENCE_NUMBER, KafkaRecord, crc32c, decode_record_batches,
+    encode_record_batch,
 };
 use crate::table::{StreamId, TIER_TYPE_STREAM_CHUNK, TieredPointer};
 use crate::tiering::ShardTierManager;
@@ -48,6 +49,94 @@ pub static KAFKA_PRODUCE_BATCHES_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static KAFKA_FETCH_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static KAFKA_IDEMPOTENT_DEDUPS_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static KAFKA_REPLICATION_TIMEOUTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static KAFKA_COMPACTIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Default dirty-batch threshold before automatic log compaction runs on a compacted partition.
+pub const DEFAULT_COMPACTION_BATCH_THRESHOLD: usize = 64;
+
+static COMPACTED_TOPICS: std::sync::OnceLock<RwLock<HashMap<(u16, String), bool>>> =
+    std::sync::OnceLock::new();
+static ENV_COMPACT_TOPICS: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+static COMPACTION_BATCH_THRESHOLD: std::sync::OnceLock<RwLock<HashMap<u16, usize>>> =
+    std::sync::OnceLock::new();
+static LAST_COMPACTION_STATS: std::sync::OnceLock<RwLock<HashMap<(u16, String), (usize, usize)>>> =
+    std::sync::OnceLock::new();
+
+fn env_compact_topics() -> &'static HashSet<String> {
+    ENV_COMPACT_TOPICS.get_or_init(|| {
+        std::env::var("RUDIS_KAFKA_COMPACT_TOPICS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
+}
+
+/// Sets per-`(base_port, topic)` log compaction policy (`cleanup.policy=compact`).
+pub fn set_topic_compacted(base_port: u16, topic: &str, compacted: bool) {
+    let map = COMPACTED_TOPICS.get_or_init(|| RwLock::new(HashMap::new()));
+    map.write()
+        .insert((base_port, topic.to_string()), compacted);
+}
+
+/// Clears any explicit compaction policy entry for `(base_port, topic)` (e.g., on `DeleteTopics`).
+pub fn clear_topic_compacted(base_port: u16, topic: &str) {
+    if let Some(map) = COMPACTED_TOPICS.get() {
+        map.write().remove(&(base_port, topic.to_string()));
+    }
+}
+
+/// Returns `true` if `topic` on `base_port` has log compaction enabled via topic config,
+/// `set_topic_compacted`, or the `RUDIS_KAFKA_COMPACT_TOPICS` operational env override.
+pub fn is_topic_compacted(base_port: u16, topic: &str) -> bool {
+    if let Some(map) = COMPACTED_TOPICS.get()
+        && let Some(&flag) = map.read().get(&(base_port, topic.to_string()))
+    {
+        return flag;
+    }
+    env_compact_topics().contains(topic)
+}
+
+/// Configures how many batches are appended to a compacted partition before automatic
+/// `compact_partition_on_shard` triggers (0 disables automatic threshold compaction).
+pub fn set_compaction_batch_threshold(base_port: u16, batches: usize) {
+    let map = COMPACTION_BATCH_THRESHOLD.get_or_init(|| RwLock::new(HashMap::new()));
+    map.write().insert(base_port, batches);
+}
+
+pub fn get_compaction_batch_threshold(base_port: u16) -> usize {
+    COMPACTION_BATCH_THRESHOLD
+        .get()
+        .and_then(|m| m.read().get(&base_port).copied())
+        .unwrap_or(DEFAULT_COMPACTION_BATCH_THRESHOLD)
+}
+
+fn record_last_compaction_stats(
+    base_port: u16,
+    stream_key: &str,
+    records_before: usize,
+    records_after: usize,
+) {
+    let map = LAST_COMPACTION_STATS.get_or_init(|| RwLock::new(HashMap::new()));
+    map.write().insert(
+        (base_port, stream_key.to_string()),
+        (records_before, records_after),
+    );
+}
+
+/// Returns the `(records_before, records_after)` from the most recent compaction of `stream_key`.
+pub fn last_compaction_stats(base_port: u16, stream_key: &str) -> Option<(usize, usize)> {
+    LAST_COMPACTION_STATS
+        .get()
+        .and_then(|m| m.read().get(&(base_port, stream_key.to_string())).copied())
+}
+
+fn topic_from_stream_key(stream_key: &str) -> Option<&str> {
+    let rest = stream_key.strip_prefix("__kafka:")?;
+    let (topic, _part) = rest.rsplit_once(':')?;
+    Some(topic)
+}
 
 static WAL_SEGMENT_BYTES: std::sync::OnceLock<RwLock<HashMap<u16, u64>>> =
     std::sync::OnceLock::new();
@@ -772,6 +861,7 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
             // Validate every concatenated RecordBatch v2 inside this WAL frame.
             let mut bpos = 0usize;
             let mut total_records = 0u32;
+            let mut total_offset_span = 0u32;
             let mut frame_valid = true;
             while bpos < batch_buf.len() {
                 if batch_buf.len() - bpos < 61 {
@@ -801,12 +891,20 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
                     frame_valid = false;
                     break;
                 }
+                let last_off_delta =
+                    i32::from_be_bytes(batch_buf[bpos + 23..bpos + 27].try_into().unwrap());
                 let recs = i32::from_be_bytes(batch_buf[bpos + 57..bpos + 61].try_into().unwrap());
                 if recs <= 0 {
                     frame_valid = false;
                     break;
                 }
+                let span = if last_off_delta >= 0 {
+                    (last_off_delta as u32).saturating_add(1).max(recs as u32)
+                } else {
+                    recs as u32
+                };
                 total_records += recs as u32;
+                total_offset_span += span;
                 bpos += 12 + blen;
             }
             if !frame_valid || total_records == 0 {
@@ -838,12 +936,12 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
                 log.wal_batches.push(WalBatchRef {
                     seg_id: *seg_id,
                     first_offset: base_offset,
-                    record_count: total_records,
+                    record_count: total_offset_span,
                     max_timestamp: recovered_max_ts,
                     file_offset: batch_file_offset,
                     byte_len: batch_len as u32,
                 });
-                log.next_offset = log.next_offset.max(base_offset + total_records as u64);
+                log.next_offset = log.next_offset.max(base_offset + total_offset_span as u64);
                 if let Some((pid, epoch, base_seq)) = recovered_prod {
                     log.producer_states.insert(
                         pid,
@@ -1094,6 +1192,8 @@ pub struct KafkaPartitionLog {
     pub sealed_segments: Vec<SealedRawSegment>,
     pub next_offset: u64,
     pub log_start_offset: u64,
+    /// Number of uncompacted batches appended since the last compaction pass.
+    pub dirty_batches: usize,
     /// Idempotent producer deduplication table: `producer_id -> ProducerSeqState`.
     pub producer_states: HashMap<i64, ProducerSeqState>,
 }
@@ -1116,8 +1216,13 @@ pub fn produce_raw_on_shard(
 ) -> Result<(i64, i64, Option<PendingRawSeal>), i16> {
     let wal_mode = get_kafka_wal_sync(base_port);
     let chunk_threshold = crate::kafka::get_stream_chunk_bytes(base_port);
+    let compact_threshold = get_compaction_batch_threshold(base_port);
+    let key_str_opt = std::str::from_utf8(key).ok();
+    let topic_compacted = key_str_opt
+        .and_then(topic_from_stream_key)
+        .is_some_and(|topic| is_topic_compacted(base_port, topic));
 
-    RAW_PARTITION_LOGS.with(|cell| {
+    let (result, should_auto_compact) = RAW_PARTITION_LOGS.with(|cell| {
         let mut logs = cell.borrow_mut();
         let log = logs.entry((base_port, key.clone())).or_default();
         let base_offset = log.next_offset;
@@ -1145,30 +1250,38 @@ pub fn produce_raw_on_shard(
             && let Some(&prev) = log.producer_states.get(&pid)
         {
             if epoch < prev.epoch {
-                return Err(ERR_INVALID_PRODUCER_EPOCH);
+                return (Err(ERR_INVALID_PRODUCER_EPOCH), false);
             }
             if epoch == prev.epoch {
                 if base_seq <= prev.last_end_seq {
                     // Idempotent duplicate retry: return original assigned base_offset without re-appending!
                     KAFKA_IDEMPOTENT_DEDUPS_TOTAL.fetch_add(1, Ordering::Relaxed);
-                    return Ok((
-                        prev.last_base_offset as i64,
-                        log.log_start_offset as i64,
-                        None,
-                    ));
+                    return (
+                        Ok((
+                            prev.last_base_offset as i64,
+                            log.log_start_offset as i64,
+                            None,
+                        )),
+                        false,
+                    );
                 }
                 let expected_next = prev.last_end_seq.wrapping_add(1);
                 if base_seq > expected_next {
-                    return Err(ERR_OUT_OF_ORDER_SEQUENCE_NUMBER);
+                    return (Err(ERR_OUT_OF_ORDER_SEQUENCE_NUMBER), false);
                 }
             }
         }
 
-        let (rec_count, patched) = validate_and_patch_raw_batches(raw_batch, base_offset)?;
+        let (rec_count, patched) = match validate_and_patch_raw_batches(raw_batch, base_offset) {
+            Ok(v) => v,
+            Err(e) => return (Err(e), false),
+        };
 
         let wal_loc = if wal_mode != KafkaWalSync::None {
-            append_shard_wal(base_port, shard_id, key, base_offset, &patched, wal_mode)
-                .map_err(|_| ERR_INVALID_REQUEST)?
+            match append_shard_wal(base_port, shard_id, key, base_offset, &patched, wal_mode) {
+                Ok(loc) => loc,
+                Err(_) => return (Err(ERR_INVALID_REQUEST), false),
+            }
         } else {
             None
         };
@@ -1211,6 +1324,9 @@ pub fn produce_raw_on_shard(
         });
         log.hot_bytes += batch_len;
         log.next_offset += rec_count as u64;
+        log.dirty_batches += 1;
+        let trigger_compact =
+            topic_compacted && compact_threshold > 0 && log.dirty_batches >= compact_threshold;
 
         // WAL-as-Segment fast path: when WAL is enabled, data is ALREADY durably
         // on disk at `wal_loc`. Evict oldest hot RAM entries directly into
@@ -1272,7 +1388,7 @@ pub fn produce_raw_on_shard(
                 }
                 gc_shard_wal_segments(base_port, shard_id, &live_segs);
             }
-            return Ok(ret);
+            return (Ok(ret), trigger_compact);
         }
 
         // Non-WAL (`wal=none`) path: seal oldest hot batches into O_DIRECT NVMe segments.
@@ -1314,8 +1430,213 @@ pub fn produce_raw_on_shard(
             None
         };
 
-        Ok((base_offset as i64, log.log_start_offset as i64, pending))
-    })
+        (
+            Ok((base_offset as i64, log.log_start_offset as i64, pending)),
+            trigger_compact,
+        )
+    });
+
+    if should_auto_compact && let Some(stream_key) = key_str_opt {
+        let _ = compact_partition_on_shard(base_port, shard_id, stream_key);
+    }
+
+    result
+}
+
+/// Performs standard Kafka key-based log compaction (`cleanup.policy=compact`) on a single
+/// partition owned by this shard:
+/// - Decodes all raw RecordBatch v2 entries (both `wal_batches` and `hot_batches`) for `stream_key`.
+/// - For records with a non-empty `key`: keeps ONLY the record with the highest offset.
+/// - If the latest record for a key is a tombstone (`value.is_none()`), drops that key completely.
+/// - Unkeyed records (`key.is_none()` or empty key) are preserved as-is.
+/// - Re-encodes surviving records (preserving original offsets & timestamps in ascending order)
+///   into a clean compacted RecordBatch v2, writes it atomically to a rolled WAL segment (when WAL
+///   is active), replaces the partition's index entries, and reclaims obsolete WAL segments.
+/// - Returns `(records_before, records_after)`.
+pub fn compact_partition_on_shard(
+    base_port: u16,
+    shard_id: usize,
+    stream_key: &str,
+) -> Result<(usize, usize), String> {
+    let key_bytes = Bytes::copy_from_slice(stream_key.as_bytes());
+    let (wal_refs, hot_raws, has_wal_locs) = RAW_PARTITION_LOGS.with(|cell| {
+        let logs = cell.borrow();
+        let Some(log) = logs.get(&(base_port, key_bytes.clone())) else {
+            return Err(format!(
+                "partition '{}' not found on shard {}",
+                stream_key, shard_id
+            ));
+        };
+        let wal_refs = log.wal_batches.clone();
+        let hot_raws: Vec<Bytes> = log
+            .hot_batches
+            .iter()
+            .map(|b| b.raw_bytes.clone())
+            .collect();
+        let has_wal_locs =
+            !wal_refs.is_empty() || log.hot_batches.iter().any(|b| b.wal_loc.is_some());
+        Ok((wal_refs, hot_raws, has_wal_locs))
+    })?;
+
+    let mut all_records: Vec<KafkaRecord> = Vec::new();
+    for wref in &wal_refs {
+        let mut buf = vec![0u8; wref.byte_len as usize];
+        if !read_wal_batch_into(base_port, shard_id, wref.seg_id, wref.file_offset, &mut buf) {
+            return Err(format!(
+                "failed to read WAL segment {} at offset {} for '{}'",
+                wref.seg_id, wref.file_offset, stream_key
+            ));
+        }
+        let recs = decode_record_batches(&buf)
+            .map_err(|code| format!("failed to decode WAL RecordBatch v2 (err={})", code))?;
+        all_records.extend(recs);
+    }
+    for raw in &hot_raws {
+        let recs = decode_record_batches(raw)
+            .map_err(|code| format!("failed to decode hot RecordBatch v2 (err={})", code))?;
+        all_records.extend(recs);
+    }
+
+    let records_before = all_records.len();
+    all_records.sort_by_key(|r| r.offset);
+
+    // Track (highest_offset, is_tombstone) for every non-empty key.
+    let mut latest_by_key: HashMap<Bytes, (i64, bool)> = HashMap::new();
+    for rec in &all_records {
+        if let Some(ref k) = rec.key
+            && !k.is_empty()
+        {
+            match latest_by_key.get_mut(k) {
+                Some((off, is_tomb)) => {
+                    if rec.offset >= *off {
+                        *off = rec.offset;
+                        *is_tomb = rec.value.is_none();
+                    }
+                }
+                None => {
+                    latest_by_key.insert(k.clone(), (rec.offset, rec.value.is_none()));
+                }
+            }
+        }
+    }
+
+    let mut surviving: Vec<KafkaRecord> = Vec::with_capacity(all_records.len());
+    for rec in all_records {
+        match &rec.key {
+            Some(k) if !k.is_empty() => {
+                if let Some(&(latest_off, is_tomb)) = latest_by_key.get(k)
+                    && rec.offset == latest_off
+                    && !is_tomb
+                {
+                    surviving.push(rec);
+                }
+            }
+            _ => surviving.push(rec),
+        }
+    }
+    let records_after = surviving.len();
+
+    let compacted_batch: Option<(u64, u32, i64, Bytes)> = if surviving.is_empty() {
+        None
+    } else {
+        let first_offset = surviving[0].offset as u64;
+        let last_offset = surviving[surviving.len() - 1].offset as u64;
+        let offset_span = (last_offset.saturating_sub(first_offset) + 1) as u32;
+        let max_ts = surviving.iter().map(|r| r.timestamp_ms).max().unwrap_or(-1);
+        let encoded = Bytes::from(encode_record_batch(&surviving));
+        Some((first_offset, offset_span, max_ts, encoded))
+    };
+
+    let wal_mode = get_kafka_wal_sync(base_port);
+    let use_wal = wal_mode != KafkaWalSync::None || has_wal_locs;
+    let fsync = wal_mode == KafkaWalSync::Fsync;
+    let mut new_wal_ref: Option<WalBatchRef> = None;
+
+    if use_wal {
+        SHARD_WALS.with(|cell| -> Result<(), String> {
+            let mut map = cell.borrow_mut();
+            if let std::collections::hash_map::Entry::Vacant(e) = map.entry((base_port, shard_id)) {
+                let dir = crate::config::data_dir(base_port);
+                let wal = ShardWal::open(&dir, base_port, shard_id)
+                    .map_err(|err| format!("open kafka wal for compaction: {}", err))?;
+                e.insert(wal);
+            }
+            let wal = map.get_mut(&(base_port, shard_id)).unwrap();
+            if wal.write_pos > 0 {
+                wal.roll_segment()
+                    .map_err(|e| format!("roll wal segment for compaction: {}", e))?;
+            }
+            // Write KDEL tombstone so crash recovery discards pre-compaction frames for this key.
+            wal.append_tombstone(&key_bytes, fsync)
+                .map_err(|e| format!("write compaction tombstone: {}", e))?;
+            if let Some((first_offset, offset_span, max_ts, ref encoded)) = compacted_batch {
+                let (seg_id, file_offset) = wal
+                    .append(&key_bytes, first_offset, encoded, fsync)
+                    .map_err(|e| format!("write compacted batch to wal: {}", e))?;
+                new_wal_ref = Some(WalBatchRef {
+                    seg_id,
+                    first_offset,
+                    record_count: offset_span,
+                    max_timestamp: max_ts,
+                    file_offset,
+                    byte_len: encoded.len() as u32,
+                });
+            }
+            Ok(())
+        })?;
+    }
+
+    RAW_PARTITION_LOGS.with(|cell| {
+        let mut logs = cell.borrow_mut();
+        if let Some(log) = logs.get_mut(&(base_port, key_bytes.clone())) {
+            log.wal_batches.clear();
+            log.hot_batches.clear();
+            log.hot_bytes = 0;
+            log.dirty_batches = 0;
+            if use_wal {
+                if let Some(wref) = new_wal_ref {
+                    log.log_start_offset = wref.first_offset;
+                    log.wal_batches.push(wref);
+                } else {
+                    log.log_start_offset = log.next_offset;
+                }
+            } else if let Some((first_offset, offset_span, max_ts, encoded)) = compacted_batch {
+                log.log_start_offset = first_offset;
+                log.hot_bytes = encoded.len();
+                log.hot_batches.push_back(RawBatchEntry {
+                    first_offset,
+                    record_count: offset_span,
+                    max_timestamp: max_ts,
+                    raw_bytes: encoded,
+                    wal_loc: None,
+                });
+            } else {
+                log.log_start_offset = log.next_offset;
+            }
+        }
+
+        if use_wal {
+            remove_cold_wal_snapshot(base_port, &key_bytes);
+            let mut live_segs = HashSet::new();
+            for ((p, _), l) in logs.iter() {
+                if *p == base_port {
+                    for w in &l.wal_batches {
+                        live_segs.insert(w.seg_id);
+                    }
+                    for h in &l.hot_batches {
+                        if let Some((sid, _)) = h.wal_loc {
+                            live_segs.insert(sid);
+                        }
+                    }
+                }
+            }
+            gc_shard_wal_segments(base_port, shard_id, &live_segs);
+        }
+    });
+
+    KAFKA_COMPACTIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    record_last_compaction_stats(base_port, stream_key, records_before, records_after);
+    Ok((records_before, records_after))
 }
 
 /// Completes async `O_DIRECT` NVMe offload + optional S3 upload for a sealed raw segment.

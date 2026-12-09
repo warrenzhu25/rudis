@@ -149,6 +149,10 @@ struct Args {
     #[arg(long)]
     metrics_port: Option<u16>,
 
+    /// Optional OTLP gRPC (HTTP/2 h2c) receiver port (e.g. --otlp-grpc-port 4317)
+    #[arg(long)]
+    otlp_grpc_port: Option<u16>,
+
     /// Address the metrics port listens on (default 127.0.0.1; the
     /// endpoint has no authentication)
     #[arg(long)]
@@ -188,6 +192,7 @@ const RUDIS_FLAGS: &[(&str, bool)] = &[
     ("dual-channel-replication-enabled", true),
     ("repl-rdb-channel", true),
     ("metrics-port", true),
+    ("otlp-grpc-port", true),
     ("metrics-bind", true),
     ("help", false),
     ("version", false),
@@ -619,6 +624,17 @@ fn main() {
             std::process::exit(1);
         })
     });
+    if let Some(gp) = args.otlp_grpc_port {
+        let addr = std::net::SocketAddr::new(server_config.metrics_bind, gp);
+        rudis::observability::grpc::bind_otlp_grpc_listener(port, addr).unwrap_or_else(|e| {
+            log_fatal!(
+                "FATAL CONFIG: cannot listen for OTLP gRPC on {}: {}",
+                addr,
+                e
+            );
+            std::process::exit(1);
+        });
+    }
     #[cfg(unix)]
     let unix_socket_path = server_config.unixsocket.as_deref().map(|path| {
         let p = std::path::Path::new(path);

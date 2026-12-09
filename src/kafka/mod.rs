@@ -9,6 +9,8 @@
 pub mod log;
 pub mod protocol;
 
+pub use log::{is_topic_compacted, set_topic_compacted};
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -356,6 +358,7 @@ pub fn delete_topic(port: u16, topic: &str) -> Result<i32, i16> {
     };
     match entry.remove(topic) {
         Some(meta) => {
+            log::clear_topic_compacted(port, topic);
             TOPICS_GEN.fetch_add(1, Ordering::Release);
             Ok(meta.partitions)
         }
@@ -2073,11 +2076,19 @@ fn handle_create_topics(
                 r.skip_tagged_fields()?;
             }
         }
-        // Skip configs
+        // Parse topic configs (e.g. `cleanup.policy=compact` or `cleanup.policy=compact,delete`).
+        let mut is_compacted = false;
         let cfg_n = r.read_array_len(flex)?.unwrap_or(0);
         for _ in 0..cfg_n {
-            let _k = r.read_string(flex)?;
-            let _val = r.read_nullable_string(flex)?;
+            let k = r.read_string(flex)?;
+            let val = r.read_nullable_string(flex)?;
+            if k.eq_ignore_ascii_case("cleanup.policy")
+                && let Some(ref v) = val
+                && v.split(',')
+                    .any(|p| p.trim().eq_ignore_ascii_case("compact"))
+            {
+                is_compacted = true;
+            }
             if flex {
                 r.skip_tagged_fields()?;
             }
@@ -2092,7 +2103,12 @@ fn handle_create_topics(
             num_partitions
         };
         let err = match create_topic(base_port, &name, parts) {
-            Ok(()) => ERR_NONE,
+            Ok(()) => {
+                if is_compacted {
+                    set_topic_compacted(base_port, &name, true);
+                }
+                ERR_NONE
+            }
             Err(code) => code,
         };
         results.push((name, err, parts));

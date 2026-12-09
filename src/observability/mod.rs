@@ -9,6 +9,7 @@
 //! - **Metrics**: stored in `crate::timeseries` (32-shard Gorilla-compressed TSDB +
 //!   Inverted Label Index) and correlated in ~70µs by `(service, [start_ts, end_ts])`.
 
+pub mod grpc;
 pub mod http;
 
 use parking_lot::RwLock;
@@ -126,11 +127,27 @@ struct ObsShard {
     trace_order: VecDeque<String>,
     /// `trace_id -> Vec<LogRecord>` (colocated on the exact same shard as `traces`!)
     trace_logs: HashMap<String, Vec<LogRecord>>,
-    /// Bounded recent log ring for Loki / keyword queries.
-    recent_logs: VecDeque<LogRecord>,
+    /// Bounded recent log ring for Loki / keyword queries: `(seq, LogRecord)`.
+    recent_logs: VecDeque<(u64, LogRecord)>,
+    next_log_seq: u64,
+    /// Full-text token inverted index (`lowercase_token -> posting list of log seqs`).
+    token_index: HashMap<String, VecDeque<u64>>,
     /// Cold-archived traces stored in S3: `trace_id -> full S3 object key`.
     cold_trace_index: HashMap<String, String>,
     cold_trace_order: VecDeque<String>,
+}
+
+fn extract_log_tokens(body: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    for tok in body.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
+        if tok.len() >= 3 && tok.len() <= 64 {
+            seen.insert(tok.to_ascii_lowercase());
+            if seen.len() >= 32 {
+                break;
+            }
+        }
+    }
+    seen.into_iter().collect()
 }
 
 impl ObsShard {
@@ -140,6 +157,8 @@ impl ObsShard {
             trace_order: VecDeque::new(),
             trace_logs: HashMap::new(),
             recent_logs: VecDeque::new(),
+            next_log_seq: 1,
+            token_index: HashMap::new(),
             cold_trace_index: HashMap::new(),
             cold_trace_order: VecDeque::new(),
         }
@@ -174,7 +193,7 @@ impl ObsShard {
         }
     }
 
-    fn insert_span(&mut self, base_port: u16, span: SpanRecord) {
+    fn insert_span(&mut self, base_port: u16, span: SpanRecord) -> Option<String> {
         let tid = span.trace_id.clone();
         let max_traces = max_traces_per_shard();
         if !self.traces.contains_key(&tid) {
@@ -185,7 +204,19 @@ impl ObsShard {
                 }
             }
         }
+        // Check if parent span already exists on this shard for Service Graph edge detection.
+        let parent_service = if !span.parent_span_id.is_empty() {
+            self.traces.get(&tid).and_then(|existing| {
+                existing
+                    .iter()
+                    .find(|p| p.span_id == span.parent_span_id && p.service != span.service)
+                    .map(|p| p.service.clone())
+            })
+        } else {
+            None
+        };
         self.traces.entry(tid).or_default().push(span);
+        parent_service
     }
 
     fn insert_log(&mut self, log: LogRecord) {
@@ -195,8 +226,17 @@ impl ObsShard {
                 .or_default()
                 .push(log.clone());
         }
+        let seq = self.next_log_seq;
+        self.next_log_seq = self.next_log_seq.wrapping_add(1).max(1);
+        for tok in extract_log_tokens(&log.body) {
+            let list = self.token_index.entry(tok).or_default();
+            list.push_back(seq);
+            if list.len() > 4096 {
+                list.pop_front();
+            }
+        }
         let max_logs = max_logs_per_shard();
-        self.recent_logs.push_back(log);
+        self.recent_logs.push_back((seq, log));
         while self.recent_logs.len() > max_logs {
             self.recent_logs.pop_front();
             OBS_EVICTED_LOGS_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -227,10 +267,20 @@ impl ObsShard {
 
         let before_logs = self.recent_logs.len();
         self.recent_logs
-            .retain(|l| l.ts_ns == 0 || l.ts_ns >= cutoff_ns);
+            .retain(|(_, l)| l.ts_ns == 0 || l.ts_ns >= cutoff_ns);
         let evicted_logs = before_logs.saturating_sub(self.recent_logs.len());
         if evicted_logs > 0 {
             OBS_EVICTED_LOGS_TOTAL.fetch_add(evicted_logs as u64, Ordering::Relaxed);
+            if let Some(&(min_seq, _)) = self.recent_logs.front() {
+                self.token_index.retain(|_, list| {
+                    while list.front().is_some_and(|&s| s < min_seq) {
+                        list.pop_front();
+                    }
+                    !list.is_empty()
+                });
+            } else {
+                self.token_index.clear();
+            }
         }
         (evicted_traces, evicted_logs)
     }
@@ -615,6 +665,109 @@ pub fn ingest_span(span: SpanRecord) {
     ingest_span_inner(0, span);
 }
 
+static RED_COUNTERS: OnceLock<parking_lot::Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn inc_red_counter(key: &str) -> u64 {
+    let map = RED_COUNTERS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+    let mut g = map.lock();
+    let e = g.entry(key.to_string()).or_insert(0);
+    *e += 1;
+    *e
+}
+
+fn record_span_red_metrics(base_port: u16, span: &SpanRecord, parent_service: Option<&str>) {
+    const BUCKETS_MS: &[f64] = &[5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 5000.0];
+    let ts_ms = (span.end_ns.max(span.start_ns) / 1_000_000).max(1);
+    let dur_ms = (span.duration_ns() as f64) / 1_000_000.0;
+    let svc = if span.service.is_empty() {
+        "unknown"
+    } else {
+        span.service.as_str()
+    };
+    let op = if span.operation.is_empty() {
+        "unknown"
+    } else {
+        span.operation.as_str()
+    };
+    let status = if span.status.is_empty() {
+        "OK"
+    } else {
+        span.status.as_str()
+    };
+
+    // 1. RED Calls counter: traces_spanmetrics_calls_total
+    let call_key = format!("traces_spanmetrics_calls_total|{}|{}|{}", svc, op, status);
+    let call_val = inc_red_counter(&call_key) as f64;
+    let mut call_labels = BTreeMap::new();
+    call_labels.insert(
+        "__name__".to_string(),
+        "traces_spanmetrics_calls_total".to_string(),
+    );
+    call_labels.insert("service".to_string(), svc.to_string());
+    call_labels.insert("operation".to_string(), op.to_string());
+    call_labels.insert("status_code".to_string(), status.to_string());
+    crate::timeseries::ingest_labeled_sample(
+        base_port,
+        &call_key,
+        ts_ms,
+        call_val,
+        0,
+        &call_labels,
+    );
+
+    // 2. RED Latency histogram buckets: traces_spanmetrics_duration_milliseconds_bucket
+    for &b in BUCKETS_MS {
+        let le_str = format!("{}", b as u64);
+        let bkey = format!(
+            "traces_spanmetrics_duration_milliseconds_bucket|{}|{}|{}",
+            svc, op, le_str
+        );
+        let bval = if dur_ms <= b {
+            inc_red_counter(&bkey) as f64
+        } else {
+            let map = RED_COUNTERS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+            *map.lock().get(&bkey).unwrap_or(&0) as f64
+        };
+        let mut blabels = BTreeMap::new();
+        blabels.insert(
+            "__name__".to_string(),
+            "traces_spanmetrics_duration_milliseconds_bucket".to_string(),
+        );
+        blabels.insert("service".to_string(), svc.to_string());
+        blabels.insert("operation".to_string(), op.to_string());
+        blabels.insert("le".to_string(), le_str);
+        crate::timeseries::ingest_labeled_sample(base_port, &bkey, ts_ms, bval, 0, &blabels);
+    }
+    let inf_key = format!(
+        "traces_spanmetrics_duration_milliseconds_bucket|{}|{}|+Inf",
+        svc, op
+    );
+    let inf_val = inc_red_counter(&inf_key) as f64;
+    let mut inf_labels = BTreeMap::new();
+    inf_labels.insert(
+        "__name__".to_string(),
+        "traces_spanmetrics_duration_milliseconds_bucket".to_string(),
+    );
+    inf_labels.insert("service".to_string(), svc.to_string());
+    inf_labels.insert("operation".to_string(), op.to_string());
+    inf_labels.insert("le".to_string(), "+Inf".to_string());
+    crate::timeseries::ingest_labeled_sample(base_port, &inf_key, ts_ms, inf_val, 0, &inf_labels);
+
+    // 3. Service Graph edge metric: traces_service_graph_request_total{client, server}
+    if let Some(client_svc) = parent_service {
+        let sg_key = format!("traces_service_graph_request_total|{}|{}", client_svc, svc);
+        let sg_val = inc_red_counter(&sg_key) as f64;
+        let mut sg_labels = BTreeMap::new();
+        sg_labels.insert(
+            "__name__".to_string(),
+            "traces_service_graph_request_total".to_string(),
+        );
+        sg_labels.insert("client".to_string(), client_svc.to_string());
+        sg_labels.insert("server".to_string(), svc.to_string());
+        crate::timeseries::ingest_labeled_sample(base_port, &sg_key, ts_ms, sg_val, 0, &sg_labels);
+    }
+}
+
 fn ingest_span_inner(base_port: u16, span: SpanRecord) {
     if span.trace_id.is_empty() {
         return;
@@ -624,9 +777,17 @@ fn ingest_span_inner(base_port: u16, span: SpanRecord) {
     }
     OBS_SPANS_INGESTED_TOTAL.fetch_add(1, Ordering::Relaxed);
     let idx = ObsEngine::shard_idx(&span.trace_id);
-    obs_engine().shards[idx]
+    let span_for_red = if base_port > 0 {
+        Some(span.clone())
+    } else {
+        None
+    };
+    let parent_svc = obs_engine().shards[idx]
         .write()
         .insert_span(base_port, span);
+    if let Some(s) = span_for_red {
+        record_span_red_metrics(base_port, &s, parent_svc.as_deref());
+    }
 }
 
 /// Ingests one Log record: colocated on `hash(trace_id)` when `trace_id` is present,
@@ -746,10 +907,19 @@ pub fn get_trace_and_logs_for_port(
     fetch_cold_trace_from_s3(base_port, trace_id, cold_key).unwrap_or_default()
 }
 
-/// Searches traces across shards by optional `service`, `min_duration_ns`, and `limit`.
-pub fn search_traces(
-    service: Option<&str>,
-    min_duration_ns: u64,
+#[derive(Debug, Default, Clone)]
+pub struct TraceQlFilter {
+    pub service: Option<String>,
+    pub operation: Option<String>,
+    pub status: Option<String>,
+    pub min_duration_ns: u64,
+    pub max_duration_ns: Option<u64>,
+    pub attrs: Vec<(String, String, bool)>, // (key, value, is_neq)
+}
+
+/// Searches traces across shards using structured TraceQL predicates.
+pub fn search_traces_traceql(
+    filter: &TraceQlFilter,
     limit: usize,
 ) -> Vec<(String, Vec<SpanRecord>)> {
     let mut matched = Vec::new();
@@ -760,15 +930,46 @@ pub fn search_traces(
             if spans.is_empty() {
                 continue;
             }
-            if let Some(svc) = service
-                && !spans.iter().any(|s| s.service == svc)
+            if let Some(ref svc) = filter.service
+                && !spans.iter().any(|s| s.service == *svc)
             {
                 continue;
+            }
+            if let Some(ref op) = filter.operation
+                && !spans.iter().any(|s| s.operation == *op)
+            {
+                continue;
+            }
+            if let Some(ref st) = filter.status
+                && !spans.iter().any(|s| s.status.eq_ignore_ascii_case(st))
+            {
+                continue;
+            }
+            if !filter.attrs.is_empty() {
+                let attrs_ok = filter.attrs.iter().all(|(k, v, is_neq)| {
+                    if *is_neq {
+                        spans
+                            .iter()
+                            .all(|s| s.attrs.get(k).map(String::as_str) != Some(v.as_str()))
+                    } else {
+                        spans
+                            .iter()
+                            .any(|s| s.attrs.get(k).map(String::as_str) == Some(v.as_str()))
+                    }
+                });
+                if !attrs_ok {
+                    continue;
+                }
             }
             let min_start = spans.iter().map(|s| s.start_ns).min().unwrap_or(0);
             let max_end = spans.iter().map(|s| s.end_ns).max().unwrap_or(0);
             let dur = max_end.saturating_sub(min_start);
-            if dur < min_duration_ns {
+            if dur < filter.min_duration_ns {
+                continue;
+            }
+            if let Some(max_d) = filter.max_duration_ns
+                && dur > max_d
+            {
                 continue;
             }
             matched.push((dur, tid.clone(), spans.clone()));
@@ -777,6 +978,22 @@ pub fn search_traces(
     matched.sort_by_key(|a| std::cmp::Reverse(a.0));
     matched.truncate(limit.max(1));
     matched.into_iter().map(|(_, tid, s)| (tid, s)).collect()
+}
+
+/// Searches traces across shards by optional `service`, `min_duration_ns`, and `limit`.
+pub fn search_traces(
+    service: Option<&str>,
+    min_duration_ns: u64,
+    limit: usize,
+) -> Vec<(String, Vec<SpanRecord>)> {
+    search_traces_traceql(
+        &TraceQlFilter {
+            service: service.map(str::to_string),
+            min_duration_ns,
+            ..Default::default()
+        },
+        limit,
+    )
 }
 
 /// Searches logs across shards by label filters (`service`, `severity`, `trace_id`, attrs)
@@ -811,9 +1028,40 @@ pub fn query_logs(
         return out;
     }
 
+    // Optional token inverted-index acceleration when `contains` is a single clean token.
+    let index_tok = needle.as_deref().filter(|n| {
+        n.len() >= 3
+            && n.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    });
+
     for shard in &eng.shards {
         let sh = shard.read();
-        for l in sh.recent_logs.iter().rev() {
+        if let Some(tok) = index_tok {
+            let Some(postings) = sh.token_index.get(tok) else {
+                continue;
+            };
+            let Some(&(first_seq, _)) = sh.recent_logs.front() else {
+                continue;
+            };
+            for &seq in postings.iter().rev() {
+                if seq < first_seq {
+                    break;
+                }
+                let offset = (seq - first_seq) as usize;
+                if let Some((s, l)) = sh.recent_logs.get(offset)
+                    && *s == seq
+                    && log_matches(l, filters, needle.as_deref(), start_ns, end_ns)
+                {
+                    out.push(l.clone());
+                    if out.len() >= limit.max(1) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        for (_, l) in sh.recent_logs.iter().rev() {
             if log_matches(l, filters, needle.as_deref(), start_ns, end_ns) {
                 out.push(l.clone());
                 if out.len() >= limit.max(1) {

@@ -603,3 +603,300 @@ fn test_observability_ttl_eviction_and_s3_cold_archive_read() {
     rudis::s3::set_s3_config(port, None);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_observability_p0_p1_loki_pb_logql_traceql_red_and_grpc() {
+    fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push(((v as u8) & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+    fn pb_bytes(out: &mut Vec<u8>, field: u64, data: &[u8]) {
+        pb_varint(out, (field << 3) | 2);
+        pb_varint(out, data.len() as u64);
+        out.extend_from_slice(data);
+    }
+    fn pb_fixed64(out: &mut Vec<u8>, field: u64, v: u64) {
+        pb_varint(out, (field << 3) | 1);
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    // Minimal Snappy literal-only encoder (valid Snappy block for testing Loki PB push).
+    fn snappy_literal(src: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        pb_varint(&mut out, src.len() as u64);
+        let mut pos = 0usize;
+        while pos < src.len() {
+            let chunk = (src.len() - pos).min(60);
+            out.push(((chunk - 1) as u8) << 2);
+            out.extend_from_slice(&src[pos..pos + chunk]);
+            pos += chunk;
+        }
+        out
+    }
+
+    let port = 16946;
+    let http_port = 19946;
+    let grpc_port = 19947;
+    let tmp_dir = std::env::temp_dir().join(format!("rudis_obs_p0p1_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    rudis::config::set_data_dir(port, tmp_dir.clone());
+    rudis::telemetry::bind_metrics_listener(
+        port,
+        format!("127.0.0.1:{}", http_port).parse().unwrap(),
+    )
+    .expect("bind metrics");
+    rudis::observability::grpc::bind_otlp_grpc_listener(
+        port,
+        format!("127.0.0.1:{}", grpc_port).parse().unwrap(),
+    )
+    .expect("bind otlp grpc");
+    start_test_server(port, 2);
+
+    for _ in 0..40 {
+        if TcpStream::connect(format!("127.0.0.1:{}", http_port)).is_ok()
+            && TcpStream::connect(format!("127.0.0.1:{}", grpc_port)).is_ok()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // 1. Loki Snappy Protobuf push (`logproto.PushRequest`)
+    let mut ts_pb = Vec::new();
+    pb_varint(&mut ts_pb, 1 << 3);
+    pb_varint(&mut ts_pb, 1_700_000_200);
+    let mut entry1 = Vec::new();
+    pb_bytes(&mut entry1, 1, &ts_pb);
+    pb_bytes(
+        &mut entry1,
+        2,
+        br#"{"msg":"payment timeout","status":500,"region":"us-east"}"#,
+    );
+    let mut entry2 = Vec::new();
+    pb_bytes(&mut entry2, 1, &ts_pb);
+    pb_bytes(&mut entry2, 2, b"msg=ok status=200 region=eu-west");
+    let mut stream_pb = Vec::new();
+    pb_bytes(
+        &mut stream_pb,
+        1,
+        br#"{service="loki-pb-svc",level="ERROR"}"#,
+    );
+    pb_bytes(&mut stream_pb, 2, &entry1);
+    pb_bytes(&mut stream_pb, 2, &entry2);
+    let mut push_pb = Vec::new();
+    pb_bytes(&mut push_pb, 1, &stream_pb);
+    let snappy_body = snappy_literal(&push_pb);
+
+    let mut s = TcpStream::connect(format!("127.0.0.1:{}", http_port)).unwrap();
+    let mut req = format!(
+        "POST /loki/api/v1/push HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\n\r\n",
+        snappy_body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&snappy_body);
+    s.write_all(&req).unwrap();
+    let mut resp = Vec::new();
+    let _ = s.read_to_end(&mut resp);
+    assert!(
+        String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 204"),
+        "Loki PB push failed: {}",
+        String::from_utf8_lossy(&resp)
+    );
+
+    // 2. LogQL pipeline (`| json | status="500"`) + `count_over_time`
+    let q_json = http_call(
+        http_port,
+        "GET",
+        "/loki/api/v1/query_range?query=%7Bservice%3D%22loki-pb-svc%22%7D+%7C%3D+%22timeout%22+%7C+json+%7C+status%3D%22500%22",
+        None,
+    );
+    assert!(
+        q_json.contains("payment timeout"),
+        "LogQL | json failed: {}",
+        q_json
+    );
+    assert!(
+        !q_json.contains("eu-west"),
+        "LogQL | json filter leaked non-matching log"
+    );
+
+    let q_cnt = http_call(
+        http_port,
+        "GET",
+        "/loki/api/v1/query_range?query=count_over_time(%7Bservice%3D%22loki-pb-svc%22%7D%5B5m%5D)",
+        None,
+    );
+    assert!(
+        q_cnt.contains("\"resultType\":\"matrix\""),
+        "count_over_time not matrix: {}",
+        q_cnt
+    );
+    assert!(
+        q_cnt.contains("2.000000"),
+        "count_over_time wrong count: {}",
+        q_cnt
+    );
+
+    // 3. Ingest parent+child spans across services -> test TraceQL + automatic RED & Service Graph metrics!
+    let tid = "11223344556677889900aabbccddeeff";
+    rudis::observability::ingest_span_for_port(
+        port,
+        rudis::observability::SpanRecord {
+            trace_id: tid.to_string(),
+            span_id: "gw-root".to_string(),
+            parent_span_id: String::new(),
+            service: "gateway".to_string(),
+            operation: "POST /order".to_string(),
+            start_ns: 1_700_000_200_000_000_000,
+            end_ns: 1_700_000_200_600_000_000,
+            status: "ERROR".to_string(),
+            attrs: std::collections::BTreeMap::new(),
+        },
+    );
+    rudis::observability::ingest_span_for_port(
+        port,
+        rudis::observability::SpanRecord {
+            trace_id: tid.to_string(),
+            span_id: "pay-child".to_string(),
+            parent_span_id: "gw-root".to_string(),
+            service: "payments".to_string(),
+            operation: "RPC charge".to_string(),
+            start_ns: 1_700_000_200_100_000_000,
+            end_ns: 1_700_000_200_550_000_000,
+            status: "ERROR".to_string(),
+            attrs: std::collections::BTreeMap::new(),
+        },
+    );
+
+    // TraceQL query: `{ resource.service.name = "payments" && duration > 300ms && status = ERROR }`
+    let tql = http_call(
+        http_port,
+        "GET",
+        "/api/search?q=%7B+resource.service.name+%3D+%22payments%22+%26%26+duration+%3E+300ms+%26%26+status+%3D+ERROR+%7D",
+        None,
+    );
+    assert!(tql.contains(tid), "TraceQL search missed trace: {}", tql);
+
+    // Automatic RED + Service Graph metrics via PromQL!
+    let red_calls = http_call(
+        http_port,
+        "GET",
+        "/api/v1/query?query=traces_spanmetrics_calls_total%7Bservice%3D%22payments%22%7D",
+        None,
+    );
+    assert!(
+        red_calls.contains("\"1\""),
+        "missing RED calls metric: {}",
+        red_calls
+    );
+
+    let sg = http_call(
+        http_port,
+        "GET",
+        "/api/v1/query?query=traces_service_graph_request_total%7Bclient%3D%22gateway%22%2Cserver%3D%22payments%22%7D",
+        None,
+    );
+    assert!(
+        sg.contains("\"1\""),
+        "missing Service Graph edge metric: {}",
+        sg
+    );
+
+    // 4. OTLP gRPC (`h2c` HTTP/2) TraceService/Export smoke check!
+    let grpc_tid: [u8; 16] = [0xfe, 0xed, 0xfa, 0xce, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7];
+    let mut sp = Vec::new();
+    pb_bytes(&mut sp, 1, &grpc_tid);
+    pb_bytes(&mut sp, 2, &[9, 9, 9, 9, 9, 9, 9, 9]);
+    pb_bytes(&mut sp, 5, b"grpc-otlp-span");
+    pb_fixed64(&mut sp, 7, 1_700_000_210_000_000_000);
+    pb_fixed64(&mut sp, 8, 1_700_000_210_050_000_000);
+    let mut ss = Vec::new();
+    pb_bytes(&mut ss, 2, &sp);
+    let mut rs = Vec::new();
+    pb_bytes(&mut rs, 2, &ss);
+    let mut export_req = Vec::new();
+    pb_bytes(&mut export_req, 1, &rs);
+
+    let mut gs = TcpStream::connect(format!("127.0.0.1:{}", grpc_port)).unwrap();
+    gs.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    // HTTP/2 preface + empty SETTINGS
+    gs.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
+    gs.write_all(&[0, 0, 0, 0x04, 0x00, 0, 0, 0, 0]).unwrap();
+    // HEADERS frame on stream 1 with literal `:path: /opentelemetry.proto.collector.trace.v1.TraceService/Export`
+    let path_str = b"/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+    let mut hpack = vec![0x00, 5];
+    hpack.extend_from_slice(b":path");
+    hpack.push(path_str.len() as u8);
+    hpack.extend_from_slice(path_str);
+    let mut hframe = vec![
+        ((hpack.len() >> 16) & 0xff) as u8,
+        ((hpack.len() >> 8) & 0xff) as u8,
+        (hpack.len() & 0xff) as u8,
+        0x01,
+        0x04, // END_HEADERS
+        0,
+        0,
+        0,
+        1, // stream 1
+    ];
+    hframe.extend_from_slice(&hpack);
+    gs.write_all(&hframe).unwrap();
+    // DATA frame on stream 1 with END_STREAM + 5-byte gRPC prefix + ExportTraceServiceRequest
+    let mut gdata = vec![0u8];
+    gdata.extend_from_slice(&(export_req.len() as u32).to_be_bytes());
+    gdata.extend_from_slice(&export_req);
+    let mut dframe = vec![
+        ((gdata.len() >> 16) & 0xff) as u8,
+        ((gdata.len() >> 8) & 0xff) as u8,
+        (gdata.len() & 0xff) as u8,
+        0x00,
+        0x01, // END_STREAM
+        0,
+        0,
+        0,
+        1,
+    ];
+    dframe.extend_from_slice(&gdata);
+    gs.write_all(&dframe).unwrap();
+    // Read until server sends the gRPC trailers (`grpc-status`) for stream 1.
+    let mut rbuf = Vec::new();
+    let mut tmp = [0u8; 512];
+    for _ in 0..10 {
+        match gs.read(&mut tmp) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                rbuf.extend_from_slice(&tmp[..n]);
+                if rbuf
+                    .windows(b"grpc-status".len())
+                    .any(|w| w == b"grpc-status")
+                {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        rbuf.windows(b"grpc-status".len())
+            .any(|w| w == b"grpc-status"),
+        "expected HTTP/2 gRPC trailers in response ({} bytes)",
+        rbuf.len()
+    );
+
+    let grpc_tempo = http_call(
+        http_port,
+        "GET",
+        "/api/traces/feedface000000000000000000000007",
+        None,
+    );
+    assert!(
+        grpc_tempo.contains("grpc-otlp-span"),
+        "OTLP gRPC span not found via Tempo: {}",
+        grpc_tempo
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

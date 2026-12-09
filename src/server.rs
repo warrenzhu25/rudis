@@ -830,6 +830,15 @@ pub fn run_shard_worker(
                 .expect("Failed to convert metrics socket into Monoio TcpListener");
             monoio::spawn(crate::telemetry::serve_metrics(router.clone(), listener));
         }
+        if shard_id == 0
+            && let Some(l) = crate::observability::grpc::take_otlp_grpc_listener(base_port)
+        {
+            let listener = monoio::net::TcpListener::from_std(l)
+                .expect("Failed to convert OTLP gRPC socket into Monoio TcpListener");
+            monoio::spawn(crate::observability::grpc::serve_otlp_grpc(
+                base_port, listener,
+            ));
+        }
         #[cfg(unix)]
         if shard_id == 0
             && let Some(l) = take_unix_listener(base_port)

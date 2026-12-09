@@ -1630,3 +1630,240 @@ fn test_kafka_p1_multireplica_acks_all_via_psync2() {
         "Kafka acks=-1 batch was not replicated to replica via PSYNC2"
     );
 }
+
+#[test]
+fn test_kafka_log_compaction_dedup_and_tombstone() {
+    let redis_port = 16920;
+    let kafka_port = 19150;
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "rudis_kafka_compact_e2e_{}_{}",
+        std::process::id(),
+        redis_port
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    rudis::config::set_data_dir(redis_port, tmp_dir.clone());
+    rudis::kafka::set_kafka_port(redis_port, Some(kafka_port));
+    rudis::kafka::log::set_kafka_wal_sync(redis_port, rudis::kafka::log::KafkaWalSync::Fsync);
+    // Trigger automatic compaction after 3 batches on compacted topics.
+    rudis::kafka::log::set_compaction_batch_threshold(redis_port, 3);
+    start_test_server(redis_port, 2);
+
+    let mut ks = None;
+    for _ in 0..40 {
+        if let Ok(s) = TcpStream::connect(format!("127.0.0.1:{}", kafka_port)) {
+            ks = Some(s);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let mut ks = ks.expect("failed to connect to Kafka port");
+    ks.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    // 1. CreateTopics v5 with `cleanup.policy=compact` config over Kafka wire protocol.
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_CREATE_TOPICS, 5, 1, true);
+        w.write_array_len(1, true); // topics
+        w.write_string("compacted-kv", true);
+        w.write_i32(1); // num_partitions
+        w.write_i16(1); // replication_factor
+        w.write_array_len(0, true); // assignments
+        w.write_array_len(1, true); // configs
+        w.write_string("cleanup.policy", true);
+        w.write_nullable_string(Some("compact"), true);
+        w.write_empty_tagged_fields(true); // config entry tags
+        w.write_empty_tagged_fields(true); // topic tags
+        w.write_i32(5000); // timeout_ms
+        w.write_bool(false); // validate_only
+        w.write_empty_tagged_fields(true); // request tags
+
+        let resp = kafka_roundtrip(&mut ks, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 1);
+        r.skip_tagged_fields().unwrap();
+        assert_eq!(r.read_i32().unwrap(), 0); // throttle_time_ms
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), "compacted-kv");
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+    }
+    assert!(
+        rudis::kafka::is_topic_compacted(redis_port, "compacted-kv"),
+        "CreateTopics with cleanup.policy=compact must enable compaction"
+    );
+
+    // 2. Produce 3 batches with duplicate keys + tombstone:
+    //    offset 0: k1=v1, offset 1: k2=v2
+    //    offset 2: k1=v1_updated, offset 3: k2=<tombstone/null>
+    //    offset 4: k3=v3
+    let b1 = [
+        KafkaRecord {
+            offset: 0,
+            timestamp_ms: 1_700_000_200_001,
+            key: Some(Bytes::from_static(b"k1")),
+            value: Some(Bytes::from_static(b"v1")),
+        },
+        KafkaRecord {
+            offset: 1,
+            timestamp_ms: 1_700_000_200_002,
+            key: Some(Bytes::from_static(b"k2")),
+            value: Some(Bytes::from_static(b"v2")),
+        },
+    ];
+    let _ = kafka_roundtrip(&mut ks, build_produce_v9(2, 1, "compacted-kv", 0, &b1));
+
+    let b2 = [
+        KafkaRecord {
+            offset: 0,
+            timestamp_ms: 1_700_000_200_003,
+            key: Some(Bytes::from_static(b"k1")),
+            value: Some(Bytes::from_static(b"v1_updated")),
+        },
+        KafkaRecord {
+            offset: 1,
+            timestamp_ms: 1_700_000_200_004,
+            key: Some(Bytes::from_static(b"k2")),
+            value: None, // Tombstone!
+        },
+    ];
+    let _ = kafka_roundtrip(&mut ks, build_produce_v9(3, 1, "compacted-kv", 0, &b2));
+
+    let b3 = [KafkaRecord {
+        offset: 0,
+        timestamp_ms: 1_700_000_200_005,
+        key: Some(Bytes::from_static(b"k3")),
+        value: Some(Bytes::from_static(b"v3")),
+    }];
+    let _ = kafka_roundtrip(&mut ks, build_produce_v9(4, 1, "compacted-kv", 0, &b3));
+
+    // 3. Verify automatic threshold compaction ran and deduplicated 5 -> 2 records.
+    let (before, after) =
+        rudis::kafka::log::last_compaction_stats(redis_port, "__kafka:compacted-kv:0")
+            .expect("expected automatic compaction stats after 3rd batch");
+    assert_eq!(before, 5);
+    assert_eq!(after, 2);
+    assert!(after < before);
+
+    // 4. Fetch via Kafka Fetch v12 wire protocol and verify compacted state:
+    //    k1 -> v1_updated (offset 2), k2 -> GONE, k3 -> v3 (offset 4), HWM == 5.
+    {
+        let fresp = kafka_roundtrip(&mut ks, build_fetch_v12(5, 0, "compacted-kv", 0, 0));
+        let mut r = KafkaReader::new(&fresp);
+        assert_eq!(r.read_i32().unwrap(), 5);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let _sess = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), "compacted-kv");
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), 0);
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let hwm = r.read_i64().unwrap();
+        assert_eq!(hwm, 5, "high_watermark must remain 5 after compaction");
+        let _lso = r.read_i64().unwrap();
+        let log_start = r.read_i64().unwrap();
+        assert_eq!(log_start, 2, "log_start_offset should advance to offset 2");
+        let _aborted = r.read_array_len(true).unwrap().unwrap();
+        let _pref_rep = r.read_i32().unwrap();
+        let raw_bytes = r.read_nullable_bytes(true).unwrap().unwrap();
+        let decoded = decode_record_batches(raw_bytes).unwrap();
+
+        assert_eq!(decoded.len(), 2, "only k1(updated) and k3 must survive");
+        assert_eq!(decoded[0].offset, 2);
+        assert_eq!(decoded[0].timestamp_ms, 1_700_000_200_003);
+        assert_eq!(decoded[0].key.as_deref(), Some(b"k1".as_slice()));
+        assert_eq!(decoded[0].value.as_deref(), Some(b"v1_updated".as_slice()));
+        assert_eq!(decoded[1].offset, 4);
+        assert_eq!(decoded[1].timestamp_ms, 1_700_000_200_005);
+        assert_eq!(decoded[1].key.as_deref(), Some(b"k3".as_slice()));
+        assert_eq!(decoded[1].value.as_deref(), Some(b"v3".as_slice()));
+        assert!(
+            !decoded
+                .iter()
+                .any(|rec| rec.key.as_deref() == Some(b"k2".as_slice())),
+            "tombstoned key k2 must be completely removed"
+        );
+    }
+
+    // 5. Direct `compact_partition_on_shard` verification: unkeyed preservation + WAL GC.
+    let direct_port = 16921;
+    let direct_dir = std::env::temp_dir().join(format!(
+        "rudis_kafka_compact_direct_{}_{}",
+        std::process::id(),
+        direct_port
+    ));
+    let _ = std::fs::remove_dir_all(&direct_dir);
+    std::fs::create_dir_all(&direct_dir).unwrap();
+
+    rudis::config::set_data_dir(direct_port, direct_dir.clone());
+    rudis::kafka::log::set_kafka_wal_sync(direct_port, rudis::kafka::log::KafkaWalSync::Fsync);
+    rudis::kafka::set_topic_compacted(direct_port, "direct-compact", true);
+    rudis::kafka::log::set_compaction_batch_threshold(direct_port, 0);
+
+    let stream_key = "__kafka:direct-compact:0";
+    let key_bytes = Bytes::from_static(b"__kafka:direct-compact:0");
+    let raw1 = Bytes::from(encode_record_batch(&b1));
+    let raw2 = Bytes::from(encode_record_batch(&b2));
+    let raw3 = Bytes::from(encode_record_batch(&[
+        KafkaRecord {
+            offset: 0,
+            timestamp_ms: 1_700_000_200_005,
+            key: Some(Bytes::from_static(b"k3")),
+            value: Some(Bytes::from_static(b"v3")),
+        },
+        KafkaRecord {
+            offset: 1,
+            timestamp_ms: 1_700_000_200_006,
+            key: None,
+            value: Some(Bytes::from_static(b"unkeyed-msg")),
+        },
+    ]));
+    rudis::kafka::log::produce_raw_on_shard(direct_port, 0, &key_bytes, raw1, false).unwrap();
+    rudis::kafka::log::produce_raw_on_shard(direct_port, 0, &key_bytes, raw2, false).unwrap();
+    rudis::kafka::log::produce_raw_on_shard(direct_port, 0, &key_bytes, raw3, false).unwrap();
+
+    let seg0 = direct_dir.join(format!(
+        "rudis_kafka_wal_{}_s0_seg00000000.log",
+        direct_port
+    ));
+    let seg1 = direct_dir.join(format!(
+        "rudis_kafka_wal_{}_s0_seg00000001.log",
+        direct_port
+    ));
+    assert!(seg0.exists(), "initial WAL segment 0 must exist");
+
+    let (rec_before, rec_after) =
+        rudis::kafka::log::compact_partition_on_shard(direct_port, 0, stream_key)
+            .expect("compact_partition_on_shard must succeed");
+    assert_eq!(rec_before, 6);
+    assert_eq!(rec_after, 3);
+    assert!(rec_after < rec_before);
+
+    assert!(
+        !seg0.exists(),
+        "obsolete pre-compaction WAL segment 0 must be reclaimed"
+    );
+    assert!(seg1.exists(), "compacted WAL segment 1 must exist");
+
+    let (fetched, hwm, log_start) =
+        rudis::kafka::log::fetch_raw_on_shard(direct_port, 0, &key_bytes, 0, 1024 * 1024, None)
+            .expect("fetch_raw_on_shard must return compacted batch");
+    assert_eq!(hwm, 6);
+    assert_eq!(log_start, 2);
+    let recs = decode_record_batches(&fetched).unwrap();
+    assert_eq!(recs.len(), 3);
+    assert_eq!(recs[0].offset, 2);
+    assert_eq!(recs[0].key.as_deref(), Some(b"k1".as_slice()));
+    assert_eq!(recs[0].value.as_deref(), Some(b"v1_updated".as_slice()));
+    assert_eq!(recs[1].offset, 4);
+    assert_eq!(recs[1].key.as_deref(), Some(b"k3".as_slice()));
+    assert_eq!(recs[1].value.as_deref(), Some(b"v3".as_slice()));
+    assert_eq!(recs[2].offset, 5);
+    assert_eq!(recs[2].key, None);
+    assert_eq!(recs[2].value.as_deref(), Some(b"unkeyed-msg".as_slice()));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::remove_dir_all(&direct_dir);
+}
