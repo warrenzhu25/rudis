@@ -178,4 +178,145 @@ fn test_unified_observability_otlp_loki_tempo_promql_and_correlate() {
     assert!(corr.contains("connection pool exhausted"), "missing OTLP log in correlate: {}", corr);
     assert!(corr.contains("retrying checkout after timeout"), "missing Loki log in correlate: {}", corr);
     assert!(corr.contains("obs_http_reqs"), "missing TSDB metric in correlate: {}", corr);
+
+    // 10. Production /metrics endpoint exposes Kafka + TSDB + Observability counters
+    let prom_metrics = http_call(http_port, "GET", "/metrics", None);
+    assert!(prom_metrics.contains("rudis_kafka_produce_batches_total"));
+    assert!(prom_metrics.contains("rudis_ts_samples_ingested_total"));
+    assert!(prom_metrics.contains("rudis_obs_spans_ingested_total"));
+    assert!(prom_metrics.contains("rudis_obs_logs_ingested_total"));
+    assert!(prom_metrics.contains("rudis_obs_correlate_queries_total"));
+}
+
+#[test]
+fn test_otlp_protobuf_ingestion_and_obs_wal_crash_recovery() {
+    fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn pb_bytes(out: &mut Vec<u8>, field: u64, data: &[u8]) {
+        pb_varint(out, (field << 3) | 2);
+        pb_varint(out, data.len() as u64);
+        out.extend_from_slice(data);
+    }
+    fn pb_fixed64(out: &mut Vec<u8>, field: u64, v: u64) {
+        pb_varint(out, (field << 3) | 1);
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    fn pb_kv_str(k: &str, v: &str) -> Vec<u8> {
+        let mut av = Vec::new();
+        pb_bytes(&mut av, 1, v.as_bytes());
+        let mut kv = Vec::new();
+        pb_bytes(&mut kv, 1, k.as_bytes());
+        pb_bytes(&mut kv, 2, &av);
+        kv
+    }
+
+    let port = 16942;
+    let http_port = 19942;
+    let tmp_dir = std::env::temp_dir().join(format!("rudis_obs_wal_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    rudis::config::set_data_dir(port, tmp_dir.clone());
+    rudis::telemetry::bind_metrics_listener(
+        port,
+        format!("127.0.0.1:{}", http_port).parse().unwrap(),
+    )
+    .expect("bind metrics listener");
+    start_test_server(port, 2);
+
+    for _ in 0..40 {
+        if TcpStream::connect(format!("127.0.0.1:{}", http_port)).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let post_pb = |path: &str, payload: &[u8]| -> String {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{}", http_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut req = format!(
+            "POST {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\n\r\n",
+            path,
+            payload.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(payload);
+        s.write_all(&req).unwrap();
+        let mut resp = Vec::new();
+        let _ = s.read_to_end(&mut resp);
+        String::from_utf8_lossy(&resp).to_string()
+    };
+
+    // Build real OTLP Protobuf Resource { service.name = "pb-svc" }
+    let mut res = Vec::new();
+    pb_bytes(&mut res, 1, &pb_kv_str("service.name", "pb-svc"));
+
+    // 1. OTLP Protobuf Trace (`ExportTraceServiceRequest`)
+    let tid_bytes: [u8; 16] = [0xaa, 0xbb, 0xcc, 0xdd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let sid_bytes: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    let mut span = Vec::new();
+    pb_bytes(&mut span, 1, &tid_bytes);
+    pb_bytes(&mut span, 2, &sid_bytes);
+    pb_bytes(&mut span, 5, b"pb-rpc-call");
+    pb_fixed64(&mut span, 7, 1_700_000_050_000_000_000);
+    pb_fixed64(&mut span, 8, 1_700_000_050_250_000_000);
+    let mut ss = Vec::new();
+    pb_bytes(&mut ss, 2, &span);
+    let mut rs = Vec::new();
+    pb_bytes(&mut rs, 1, &res);
+    pb_bytes(&mut rs, 2, &ss);
+    let mut trace_req = Vec::new();
+    pb_bytes(&mut trace_req, 1, &rs);
+    assert!(post_pb("/v1/traces", &trace_req).starts_with("HTTP/1.1 200"));
+
+    // 2. OTLP Protobuf Log (`ExportLogsServiceRequest`)
+    let mut body_av = Vec::new();
+    pb_bytes(&mut body_av, 1, b"pb-log-persisted-msg");
+    let mut lr = Vec::new();
+    pb_fixed64(&mut lr, 1, 1_700_000_050_100_000_000);
+    pb_bytes(&mut lr, 3, b"ERROR");
+    pb_bytes(&mut lr, 5, &body_av);
+    pb_bytes(&mut lr, 9, &tid_bytes);
+    let mut sl = Vec::new();
+    pb_bytes(&mut sl, 2, &lr);
+    let mut rl = Vec::new();
+    pb_bytes(&mut rl, 1, &res);
+    pb_bytes(&mut rl, 2, &sl);
+    let mut log_req = Vec::new();
+    pb_bytes(&mut log_req, 1, &rl);
+    assert!(post_pb("/v1/logs", &log_req).starts_with("HTTP/1.1 200"));
+
+    // 3. Verify correlation via hex trace_id
+    let hex_tid = "aabbccdd000000000000000000000001";
+    let corr = http_call(
+        http_port,
+        "GET",
+        &format!("/api/v1/correlate?trace_id={}", hex_tid),
+        None,
+    );
+    assert!(corr.contains("pb-rpc-call"), "missing pb span: {}", corr);
+    assert!(corr.contains("pb-log-persisted-msg"), "missing pb log: {}", corr);
+
+    // 4. Verify Observability WAL file exists on disk and recovers cleanly on a fresh port!
+    let wal_path = tmp_dir.join(format!("rudis_obs_wal_{}.log", port));
+    assert!(wal_path.exists(), "OBS WAL file was not created");
+    let rec_port = 16943;
+    std::fs::copy(&wal_path, tmp_dir.join(format!("rudis_obs_wal_{}.log", rec_port))).unwrap();
+    rudis::observability::enable_obs_wal(rec_port, tmp_dir.clone());
+    let (rec_spans, rec_logs) = rudis::observability::recover_obs_wal(rec_port);
+    assert_eq!(rec_spans, 1);
+    assert_eq!(rec_logs, 1);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

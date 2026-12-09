@@ -37,6 +37,7 @@ pub const ERR_NONE: i16 = 0;
 pub const ERR_OFFSET_OUT_OF_RANGE: i16 = 1;
 pub const ERR_CORRUPT_MESSAGE: i16 = 2;
 pub const ERR_UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
+pub const ERR_REQUEST_TIMED_OUT: i16 = 7;
 pub const ERR_ILLEGAL_GENERATION: i16 = 22;
 pub const ERR_UNKNOWN_MEMBER_ID: i16 = 25;
 pub const ERR_INVALID_REQUEST: i16 = 42;

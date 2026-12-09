@@ -137,8 +137,44 @@ fn format_server_stats() -> String {
     out += &format!(
         "# HELP rudis_cached_scripts Number of Lua scripts currently in SCRIPT_CACHE\n\
          # TYPE rudis_cached_scripts gauge\n\
-         rudis_cached_scripts {}\n",
-        crate::scripting::cached_scripts_count()
+         rudis_cached_scripts {}\n\
+         # HELP rudis_kafka_produce_batches_total Kafka RecordBatch v2 batches produced\n\
+         # TYPE rudis_kafka_produce_batches_total counter\n\
+         rudis_kafka_produce_batches_total {}\n\
+         # HELP rudis_kafka_fetch_requests_total Kafka Fetch requests served\n\
+         # TYPE rudis_kafka_fetch_requests_total counter\n\
+         rudis_kafka_fetch_requests_total {}\n\
+         # HELP rudis_kafka_idempotent_dedups_total Duplicate Kafka Produce retries deduplicated\n\
+         # TYPE rudis_kafka_idempotent_dedups_total counter\n\
+         rudis_kafka_idempotent_dedups_total {}\n\
+         # HELP rudis_kafka_replication_timeouts_total Kafka acks=-1 replication wait timeouts\n\
+         # TYPE rudis_kafka_replication_timeouts_total counter\n\
+         rudis_kafka_replication_timeouts_total {}\n\
+         # HELP rudis_ts_samples_ingested_total Time-series samples ingested\n\
+         # TYPE rudis_ts_samples_ingested_total counter\n\
+         rudis_ts_samples_ingested_total {}\n\
+         # HELP rudis_ts_gorilla_chunks_sealed_total Gorilla compressed chunks sealed\n\
+         # TYPE rudis_ts_gorilla_chunks_sealed_total counter\n\
+         rudis_ts_gorilla_chunks_sealed_total {}\n\
+         # HELP rudis_obs_spans_ingested_total OpenTelemetry trace spans ingested\n\
+         # TYPE rudis_obs_spans_ingested_total counter\n\
+         rudis_obs_spans_ingested_total {}\n\
+         # HELP rudis_obs_logs_ingested_total Observability log records ingested\n\
+         # TYPE rudis_obs_logs_ingested_total counter\n\
+         rudis_obs_logs_ingested_total {}\n\
+         # HELP rudis_obs_correlate_queries_total Unified 3-in-1 correlate queries served\n\
+         # TYPE rudis_obs_correlate_queries_total counter\n\
+         rudis_obs_correlate_queries_total {}\n",
+        crate::scripting::cached_scripts_count(),
+        crate::kafka::log::KAFKA_PRODUCE_BATCHES_TOTAL.load(Ordering::Relaxed),
+        crate::kafka::log::KAFKA_FETCH_REQUESTS_TOTAL.load(Ordering::Relaxed),
+        crate::kafka::log::KAFKA_IDEMPOTENT_DEDUPS_TOTAL.load(Ordering::Relaxed),
+        crate::kafka::log::KAFKA_REPLICATION_TIMEOUTS_TOTAL.load(Ordering::Relaxed),
+        crate::timeseries::TS_SAMPLES_INGESTED_TOTAL.load(Ordering::Relaxed),
+        crate::timeseries::TS_CHUNKS_SEALED_TOTAL.load(Ordering::Relaxed),
+        crate::observability::OBS_SPANS_INGESTED_TOTAL.load(Ordering::Relaxed),
+        crate::observability::OBS_LOGS_INGESTED_TOTAL.load(Ordering::Relaxed),
+        crate::observability::OBS_CORRELATE_QUERIES_TOTAL.load(Ordering::Relaxed),
     );
     out
 }
@@ -615,6 +651,7 @@ async fn serve_metrics_conn(router: &crate::router::Router, mut stream: monoio::
             crate::observability::http::try_handle_obs_http(
                 method,
                 path_and_query,
+                &headers_str,
                 &body,
                 router.base_port,
             )

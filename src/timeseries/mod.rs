@@ -24,6 +24,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const TS_SHARDS: usize = 32;
@@ -31,6 +32,10 @@ const CHUNK_SAMPLES: usize = 256;
 const MAX_CHUNKS_PER_SERIES: usize = 4_096; // >1M compressed samples per series in RAM
 const SELF_METRICS_RETENTION_MS: u64 = 3_600_000; // 1 hour at 1s resolution
 const TS_WAL_MAGIC: &[u8; 4] = b"TSCH";
+
+pub static TS_SAMPLES_INGESTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static TS_CHUNKS_SEALED_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static TS_S3_COLD_READS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sample {
@@ -44,6 +49,8 @@ pub struct SealedTsChunk {
     pub max_ts: u64,
     pub count: usize,
     pub bytes: Vec<u8>,
+    /// Optional S3 object key when archived to object storage (enables transparent cold read).
+    pub s3_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -210,7 +217,9 @@ impl Series {
                 max_ts: self.active.last().unwrap().ts_ms,
                 count: self.active.len(),
                 bytes: encoded,
+                s3_key: None,
             };
+            TS_CHUNKS_SEALED_TOTAL.fetch_add(1, Ordering::Relaxed);
             self.sealed_chunks.push_back(chunk.clone());
             self.active.clear();
             newly_sealed = Some(chunk);
@@ -249,12 +258,29 @@ impl Series {
     }
 
     pub fn collect_range(&self, from_ms: u64, to_ms: u64) -> Vec<Sample> {
+        self.collect_range_with_port(0, from_ms, to_ms)
+    }
+
+    pub fn collect_range_with_port(&self, base_port: u16, from_ms: u64, to_ms: u64) -> Vec<Sample> {
         let mut out = Vec::new();
         for chunk in &self.sealed_chunks {
             if chunk.max_ts < from_ms || chunk.min_ts > to_ms {
                 continue;
             }
-            if let Some(decoded) = gorilla::decode_chunk(&chunk.bytes) {
+            let s3_owned;
+            let raw_bytes: &[u8] = if !chunk.bytes.is_empty() {
+                &chunk.bytes
+            } else if base_port > 0
+                && let Some(ref s3k) = chunk.s3_key
+                && let Ok(Some(fetched)) = crate::s3::get_chunk_from_s3(base_port, s3k)
+            {
+                TS_S3_COLD_READS_TOTAL.fetch_add(1, Ordering::Relaxed);
+                s3_owned = fetched;
+                &s3_owned
+            } else {
+                continue;
+            };
+            if let Some(decoded) = gorilla::decode_chunk(raw_bytes) {
                 for s in decoded {
                     if s.ts_ms >= from_ms && s.ts_ms <= to_ms {
                         out.push(s);
@@ -562,6 +588,7 @@ impl TsEngine {
         retention_ms: u64,
         labels: &BTreeMap<String, String>,
     ) {
+        TS_SAMPLES_INGESTED_TOTAL.fetch_add(1, Ordering::Relaxed);
         let idx = Self::shard_idx(key);
         let (is_new, newly_sealed, rollups, series_labels, series_ret) = {
             let mut sh = self.shards[idx].write();
@@ -695,6 +722,7 @@ pub fn flush_all_active_to_wal(base_port: u16) -> usize {
                 max_ts: s.active.last().unwrap().ts_ms,
                 count: s.active.len(),
                 bytes: encoded,
+                s3_key: None,
             };
             records.extend_from_slice(&encode_wal_record(key, s.retention_ms, &s.labels, &chunk));
             flushed += s.active.len();
@@ -823,6 +851,7 @@ pub fn recover_ts_wal(base_port: u16) -> usize {
                 max_ts,
                 count: count as usize,
                 bytes,
+                s3_key: None,
             });
             s.total_samples += count as usize;
             is_new

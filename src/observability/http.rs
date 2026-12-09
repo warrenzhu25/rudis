@@ -15,9 +15,416 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use super::{
-    LogRecord, SpanRecord, correlate_by_trace_id, get_trace_spans, ingest_log, ingest_span,
-    query_logs, search_traces,
+    LogRecord, SpanRecord, correlate_by_trace_id, get_trace_spans, ingest_log_for_port,
+    ingest_span_for_port, query_logs, search_traces,
 };
+
+// ---------------------------------------------------------------------------
+// Minimal zero-dependency Protobuf wire reader for OTLP/HTTP (`application/x-protobuf`)
+// ---------------------------------------------------------------------------
+
+struct OtlpPb<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> OtlpPb<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+    fn rem(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+    fn varint(&mut self) -> Result<u64, String> {
+        let (mut v, mut shift) = (0u64, 0u32);
+        loop {
+            if self.pos >= self.buf.len() {
+                return Err("truncated otlp varint".to_string());
+            }
+            let b = self.buf[self.pos];
+            self.pos += 1;
+            v |= ((b & 0x7f) as u64)
+                .checked_shl(shift)
+                .ok_or_else(|| "otlp varint overflow".to_string())?;
+            if (b & 0x80) == 0 {
+                return Ok(v);
+            }
+            shift += 7;
+            if shift >= 64 {
+                return Err("otlp varint too long".to_string());
+            }
+        }
+    }
+    fn fixed64(&mut self) -> Result<u64, String> {
+        if self.pos + 8 > self.buf.len() {
+            return Err("truncated otlp fixed64".to_string());
+        }
+        let v = u64::from_le_bytes(self.buf[self.pos..self.pos + 8].try_into().unwrap());
+        self.pos += 8;
+        Ok(v)
+    }
+    fn bytes(&mut self) -> Result<&'a [u8], String> {
+        let len = self.varint()? as usize;
+        if self.pos + len > self.buf.len() {
+            return Err("truncated otlp bytes".to_string());
+        }
+        let s = &self.buf[self.pos..self.pos + len];
+        self.pos += len;
+        Ok(s)
+    }
+    fn skip(&mut self, wire: u64) -> Result<(), String> {
+        match wire {
+            0 => {
+                let _ = self.varint()?;
+            }
+            1 => {
+                let _ = self.fixed64()?;
+            }
+            2 => {
+                let _ = self.bytes()?;
+            }
+            5 => {
+                if self.pos + 4 > self.buf.len() {
+                    return Err("truncated otlp fixed32".to_string());
+                }
+                self.pos += 4;
+            }
+            _ => return Err(format!("unsupported otlp wire type {}", wire)),
+        }
+        Ok(())
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{:02x}", b);
+    }
+    s
+}
+
+fn pb_parse_any_value(buf: &[u8]) -> Result<Option<String>, String> {
+    let mut r = OtlpPb::new(buf);
+    while r.rem() > 0 {
+        let tag = r.varint()?;
+        match (tag >> 3, tag & 7) {
+            (1, 2) => return Ok(Some(String::from_utf8_lossy(r.bytes()?).to_string())),
+            (2, 0) => return Ok(Some((r.varint()? != 0).to_string())),
+            (3, 0) => return Ok(Some((r.varint()? as i64).to_string())),
+            (4, 1) => return Ok(Some(f64::from_bits(r.fixed64()?).to_string())),
+            (_, w) => r.skip(w)?,
+        }
+    }
+    Ok(None)
+}
+
+fn pb_parse_kv(buf: &[u8]) -> Result<Option<(String, String)>, String> {
+    let mut r = OtlpPb::new(buf);
+    let mut k = String::new();
+    let mut v = None;
+    while r.rem() > 0 {
+        let tag = r.varint()?;
+        match (tag >> 3, tag & 7) {
+            (1, 2) => k = String::from_utf8_lossy(r.bytes()?).to_string(),
+            (2, 2) => v = pb_parse_any_value(r.bytes()?)?,
+            (_, w) => r.skip(w)?,
+        }
+    }
+    if k.is_empty() {
+        return Ok(None);
+    }
+    Ok(v.map(|val| (k, val)))
+}
+
+fn pb_parse_resource(buf: &[u8]) -> Result<BTreeMap<String, String>, String> {
+    let mut r = OtlpPb::new(buf);
+    let mut attrs = BTreeMap::new();
+    while r.rem() > 0 {
+        let tag = r.varint()?;
+        if (tag >> 3, tag & 7) == (1, 2) {
+            if let Some((k, v)) = pb_parse_kv(r.bytes()?)? {
+                attrs.insert(k, v);
+            }
+        } else {
+            r.skip(tag & 7)?;
+        }
+    }
+    Ok(attrs)
+}
+
+/// Pure-Rust OTLP/HTTP Protobuf `ExportMetricsServiceRequest` decoder.
+pub fn ingest_otlp_metrics_pb(body: &[u8], base_port: u16) -> Result<usize, String> {
+    let mut r = OtlpPb::new(body);
+    let mut ingested = 0usize;
+    while r.rem() > 0 {
+        let tag = r.varint()?;
+        if (tag >> 3, tag & 7) == (1, 2) {
+            let mut rm = OtlpPb::new(r.bytes()?);
+            let mut res_attrs = BTreeMap::new();
+            let mut scope_bufs: Vec<&[u8]> = Vec::new();
+            while rm.rem() > 0 {
+                let t = rm.varint()?;
+                match (t >> 3, t & 7) {
+                    (1, 2) => res_attrs = pb_parse_resource(rm.bytes()?)?,
+                    (2, 2) => scope_bufs.push(rm.bytes()?),
+                    (_, w) => rm.skip(w)?,
+                }
+            }
+            let service = res_attrs
+                .get("service.name")
+                .cloned()
+                .unwrap_or_else(|| "unknown".to_string());
+            for sb in scope_bufs {
+                let mut sm = OtlpPb::new(sb);
+                while sm.rem() > 0 {
+                    let t = sm.varint()?;
+                    if (t >> 3, t & 7) == (2, 2) {
+                        let mut m = OtlpPb::new(sm.bytes()?);
+                        let mut name = String::from("otlp_metric");
+                        let mut dp_parent_bufs: Vec<&[u8]> = Vec::new();
+                        while m.rem() > 0 {
+                            let mt = m.varint()?;
+                            match (mt >> 3, mt & 7) {
+                                (1, 2) => name = String::from_utf8_lossy(m.bytes()?).to_string(),
+                                (5, 2) | (7, 2) => dp_parent_bufs.push(m.bytes()?),
+                                (_, w) => m.skip(w)?,
+                            }
+                        }
+                        for pb in dp_parent_bufs {
+                            let mut g = OtlpPb::new(pb);
+                            while g.rem() > 0 {
+                                let gt = g.varint()?;
+                                if (gt >> 3, gt & 7) == (1, 2) {
+                                    let mut dp = OtlpPb::new(g.bytes()?);
+                                    let mut ts_ns = 0u64;
+                                    let mut val: Option<f64> = None;
+                                    let mut labels = BTreeMap::new();
+                                    while dp.rem() > 0 {
+                                        let dt = dp.varint()?;
+                                        match (dt >> 3, dt & 7) {
+                                            (3, 1) => ts_ns = dp.fixed64()?,
+                                            (4, 1) => val = Some(f64::from_bits(dp.fixed64()?)),
+                                            (6, 1) => val = Some((dp.fixed64()? as i64) as f64),
+                                            (7, 2) => {
+                                                if let Some((k, v)) = pb_parse_kv(dp.bytes()?)? {
+                                                    labels.insert(k, v);
+                                                }
+                                            }
+                                            (_, w) => dp.skip(w)?,
+                                        }
+                                    }
+                                    if let Some(v) = val.filter(|x| x.is_finite()) {
+                                        let ts_ms = if ts_ns > 0 {
+                                            ts_ns / 1_000_000
+                                        } else {
+                                            crate::timeseries::unix_now_ms()
+                                        };
+                                        labels.insert("__name__".to_string(), name.clone());
+                                        labels
+                                            .entry("service".to_string())
+                                            .or_insert_with(|| service.clone());
+                                        let key = format!(
+                                            "{}|{}",
+                                            name,
+                                            labels
+                                                .iter()
+                                                .map(|(k, v)| format!("{}={}", k, v))
+                                                .collect::<Vec<_>>()
+                                                .join(",")
+                                        );
+                                        crate::timeseries::ingest_labeled_sample(
+                                            base_port, &key, ts_ms, v, 0, &labels,
+                                        );
+                                        ingested += 1;
+                                    }
+                                } else {
+                                    g.skip(gt & 7)?;
+                                }
+                            }
+                        }
+                    } else {
+                        sm.skip(t & 7)?;
+                    }
+                }
+            }
+        } else {
+            r.skip(tag & 7)?;
+        }
+    }
+    Ok(ingested)
+}
+
+/// Pure-Rust OTLP/HTTP Protobuf `ExportTraceServiceRequest` decoder.
+pub fn ingest_otlp_traces_pb(body: &[u8], base_port: u16) -> Result<usize, String> {
+    let mut r = OtlpPb::new(body);
+    let mut ingested = 0usize;
+    while r.rem() > 0 {
+        let tag = r.varint()?;
+        if (tag >> 3, tag & 7) == (1, 2) {
+            let mut rs = OtlpPb::new(r.bytes()?);
+            let mut res_attrs = BTreeMap::new();
+            let mut scope_bufs: Vec<&[u8]> = Vec::new();
+            while rs.rem() > 0 {
+                let t = rs.varint()?;
+                match (t >> 3, t & 7) {
+                    (1, 2) => res_attrs = pb_parse_resource(rs.bytes()?)?,
+                    (2, 2) => scope_bufs.push(rs.bytes()?),
+                    (_, w) => rs.skip(w)?,
+                }
+            }
+            let service = res_attrs
+                .get("service.name")
+                .cloned()
+                .unwrap_or_else(|| "unknown".to_string());
+            for sb in scope_bufs {
+                let mut ss = OtlpPb::new(sb);
+                while ss.rem() > 0 {
+                    let t = ss.varint()?;
+                    if (t >> 3, t & 7) == (2, 2) {
+                        let mut sp = OtlpPb::new(ss.bytes()?);
+                        let (mut trace_id, mut span_id, mut parent_span_id, mut operation) =
+                            (String::new(), String::new(), String::new(), String::from("op"));
+                        let (mut start_ns, mut end_ns) = (0u64, 0u64);
+                        let mut status = String::from("OK");
+                        let mut attrs = res_attrs.clone();
+                        while sp.rem() > 0 {
+                            let st = sp.varint()?;
+                            match (st >> 3, st & 7) {
+                                (1, 2) => trace_id = hex_encode(sp.bytes()?),
+                                (2, 2) => span_id = hex_encode(sp.bytes()?),
+                                (4, 2) => parent_span_id = hex_encode(sp.bytes()?),
+                                (5, 2) => operation = String::from_utf8_lossy(sp.bytes()?).to_string(),
+                                (7, 1) => start_ns = sp.fixed64()?,
+                                (8, 1) => end_ns = sp.fixed64()?,
+                                (9, 2) => {
+                                    if let Some((k, v)) = pb_parse_kv(sp.bytes()?)? {
+                                        attrs.insert(k, v);
+                                    }
+                                }
+                                (15, 2) => {
+                                    let mut sr = OtlpPb::new(sp.bytes()?);
+                                    while sr.rem() > 0 {
+                                        let sst = sr.varint()?;
+                                        if (sst >> 3, sst & 7) == (3, 0) && sr.varint()? == 2 {
+                                            status = "ERROR".to_string();
+                                        } else {
+                                            sr.skip(sst & 7)?;
+                                        }
+                                    }
+                                }
+                                (_, w) => sp.skip(w)?,
+                            }
+                        }
+                        if !trace_id.is_empty() {
+                            ingest_span_for_port(
+                                base_port,
+                                SpanRecord {
+                                    trace_id,
+                                    span_id,
+                                    parent_span_id,
+                                    service: service.clone(),
+                                    operation,
+                                    start_ns,
+                                    end_ns,
+                                    status,
+                                    attrs,
+                                },
+                            );
+                            ingested += 1;
+                        }
+                    } else {
+                        ss.skip(t & 7)?;
+                    }
+                }
+            }
+        } else {
+            r.skip(tag & 7)?;
+        }
+    }
+    Ok(ingested)
+}
+
+/// Pure-Rust OTLP/HTTP Protobuf `ExportLogsServiceRequest` decoder.
+pub fn ingest_otlp_logs_pb(body: &[u8], base_port: u16) -> Result<usize, String> {
+    let mut r = OtlpPb::new(body);
+    let mut ingested = 0usize;
+    while r.rem() > 0 {
+        let tag = r.varint()?;
+        if (tag >> 3, tag & 7) == (1, 2) {
+            let mut rl = OtlpPb::new(r.bytes()?);
+            let mut res_attrs = BTreeMap::new();
+            let mut scope_bufs: Vec<&[u8]> = Vec::new();
+            while rl.rem() > 0 {
+                let t = rl.varint()?;
+                match (t >> 3, t & 7) {
+                    (1, 2) => res_attrs = pb_parse_resource(rl.bytes()?)?,
+                    (2, 2) => scope_bufs.push(rl.bytes()?),
+                    (_, w) => rl.skip(w)?,
+                }
+            }
+            let service = res_attrs
+                .get("service.name")
+                .cloned()
+                .unwrap_or_else(|| "unknown".to_string());
+            for sb in scope_bufs {
+                let mut sl = OtlpPb::new(sb);
+                while sl.rem() > 0 {
+                    let t = sl.varint()?;
+                    if (t >> 3, t & 7) == (2, 2) {
+                        let mut lr = OtlpPb::new(sl.bytes()?);
+                        let mut ts_ns = 0u64;
+                        let mut severity = String::from("INFO");
+                        let (mut trace_id, mut span_id, mut body_str) =
+                            (String::new(), String::new(), String::new());
+                        let mut attrs = res_attrs.clone();
+                        while lr.rem() > 0 {
+                            let lt = lr.varint()?;
+                            match (lt >> 3, lt & 7) {
+                                (1, 1) => ts_ns = lr.fixed64()?,
+                                (3, 2) => severity = String::from_utf8_lossy(lr.bytes()?).to_string(),
+                                (5, 2) => {
+                                    if let Some(s) = pb_parse_any_value(lr.bytes()?)? {
+                                        body_str = s;
+                                    }
+                                }
+                                (6, 2) => {
+                                    if let Some((k, v)) = pb_parse_kv(lr.bytes()?)? {
+                                        attrs.insert(k, v);
+                                    }
+                                }
+                                (9, 2) => trace_id = hex_encode(lr.bytes()?),
+                                (10, 2) => span_id = hex_encode(lr.bytes()?),
+                                (_, w) => lr.skip(w)?,
+                            }
+                        }
+                        if ts_ns == 0 {
+                            ts_ns = crate::timeseries::unix_now_ms().saturating_mul(1_000_000);
+                        }
+                        ingest_log_for_port(
+                            base_port,
+                            LogRecord {
+                                ts_ns,
+                                service: service.clone(),
+                                severity,
+                                trace_id,
+                                span_id,
+                                body: body_str,
+                                attrs,
+                            },
+                        );
+                        ingested += 1;
+                    } else {
+                        sl.skip(t & 7)?;
+                    }
+                }
+            }
+        } else {
+            r.skip(tag & 7)?;
+        }
+    }
+    Ok(ingested)
+}
 
 fn json_escape(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
@@ -170,7 +577,7 @@ pub fn ingest_otlp_metrics_json(body: &[u8], base_port: u16) -> Result<usize, St
 }
 
 /// `POST /v1/traces` — OpenTelemetry OTLP/HTTP JSON Traces (`resourceSpans`).
-pub fn ingest_otlp_traces_json(body: &[u8]) -> Result<usize, String> {
+pub fn ingest_otlp_traces_json(body: &[u8], base_port: u16) -> Result<usize, String> {
     let root: Value = serde_json::from_slice(body).map_err(|e| format!("invalid OTLP traces JSON: {}", e))?;
     let mut ingested = 0usize;
     let Some(res_spans) = root.get("resourceSpans").and_then(|v| v.as_array()) else {
@@ -214,17 +621,20 @@ pub fn ingest_otlp_traces_json(body: &[u8]) -> Result<usize, String> {
                     .unwrap_or_else(|| "OK".to_string());
                 let mut attrs = res_attrs.clone();
                 attrs.extend(parse_otlp_attrs(sp.get("attributes")));
-                ingest_span(SpanRecord {
-                    trace_id,
-                    span_id,
-                    parent_span_id,
-                    service: service.clone(),
-                    operation,
-                    start_ns,
-                    end_ns,
-                    status,
-                    attrs,
-                });
+                ingest_span_for_port(
+                    base_port,
+                    SpanRecord {
+                        trace_id,
+                        span_id,
+                        parent_span_id,
+                        service: service.clone(),
+                        operation,
+                        start_ns,
+                        end_ns,
+                        status,
+                        attrs,
+                    },
+                );
                 ingested += 1;
             }
         }
@@ -233,7 +643,7 @@ pub fn ingest_otlp_traces_json(body: &[u8]) -> Result<usize, String> {
 }
 
 /// `POST /v1/logs` — OpenTelemetry OTLP/HTTP JSON Logs (`resourceLogs`).
-pub fn ingest_otlp_logs_json(body: &[u8]) -> Result<usize, String> {
+pub fn ingest_otlp_logs_json(body: &[u8], base_port: u16) -> Result<usize, String> {
     let root: Value = serde_json::from_slice(body).map_err(|e| format!("invalid OTLP logs JSON: {}", e))?;
     let mut ingested = 0usize;
     let Some(res_logs) = root.get("resourceLogs").and_then(|v| v.as_array()) else {
@@ -281,15 +691,18 @@ pub fn ingest_otlp_logs_json(body: &[u8]) -> Result<usize, String> {
                     .to_string();
                 let mut attrs = res_attrs.clone();
                 attrs.extend(parse_otlp_attrs(lr.get("attributes")));
-                ingest_log(LogRecord {
-                    ts_ns,
-                    service: service.clone(),
-                    severity,
-                    trace_id,
-                    span_id,
-                    body: body_str,
-                    attrs,
-                });
+                ingest_log_for_port(
+                    base_port,
+                    LogRecord {
+                        ts_ns,
+                        service: service.clone(),
+                        severity,
+                        trace_id,
+                        span_id,
+                        body: body_str,
+                        attrs,
+                    },
+                );
                 ingested += 1;
             }
         }
@@ -298,7 +711,7 @@ pub fn ingest_otlp_logs_json(body: &[u8]) -> Result<usize, String> {
 }
 
 /// `POST /loki/api/v1/push` — Grafana Loki JSON Push API.
-pub fn ingest_loki_push_json(body: &[u8]) -> Result<usize, String> {
+pub fn ingest_loki_push_json(body: &[u8], base_port: u16) -> Result<usize, String> {
     let root: Value = serde_json::from_slice(body).map_err(|e| format!("invalid Loki JSON: {}", e))?;
     let mut ingested = 0usize;
     let Some(streams) = root.get("streams").and_then(|v| v.as_array()) else {
@@ -338,15 +751,18 @@ pub fn ingest_loki_push_json(body: &[u8]) -> Result<usize, String> {
             }
             let ts_ns = parse_u64_field(arr.first());
             let line = arr[1].as_str().unwrap_or("").to_string();
-            ingest_log(LogRecord {
-                ts_ns,
-                service: service.clone(),
-                severity: severity.clone(),
-                trace_id: trace_id.clone(),
-                span_id: span_id.clone(),
-                body: line,
-                attrs: attrs.clone(),
-            });
+            ingest_log_for_port(
+                base_port,
+                LogRecord {
+                    ts_ns,
+                    service: service.clone(),
+                    severity: severity.clone(),
+                    trace_id: trace_id.clone(),
+                    span_id: span_id.clone(),
+                    body: line,
+                    attrs: attrs.clone(),
+                },
+            );
             ingested += 1;
         }
     }
@@ -526,14 +942,18 @@ fn handle_correlate(path_and_query: &str) -> Result<String, String> {
     ))
 }
 
-/// Dispatches OTLP / Loki / Tempo / Unified Correlation HTTP routes.
+/// Dispatches OTLP (JSON + Protobuf) / Loki / Tempo / Unified Correlation HTTP routes.
 pub fn try_handle_obs_http(
     method: &str,
     path_and_query: &str,
+    headers: &str,
     body: &[u8],
     base_port: u16,
 ) -> Option<Vec<u8>> {
     let path = path_and_query.split('?').next().unwrap_or(path_and_query);
+    let is_pb = headers
+        .to_ascii_lowercase()
+        .contains("application/x-protobuf");
     if method == "GET" && let Some(tid) = path.strip_prefix("/api/traces/") {
         let spans = get_trace_spans(tid);
         if spans.is_empty() {
@@ -544,19 +964,40 @@ pub fn try_handle_obs_http(
     }
 
     match (method, path) {
-        ("POST", "/v1/metrics") => match ingest_otlp_metrics_json(body, base_port) {
-            Ok(_) => Some(http_resp(200, "OK", "application/json", "{}")),
-            Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
-        },
-        ("POST", "/v1/traces") => match ingest_otlp_traces_json(body) {
-            Ok(_) => Some(http_resp(200, "OK", "application/json", "{}")),
-            Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
-        },
-        ("POST", "/v1/logs") => match ingest_otlp_logs_json(body) {
-            Ok(_) => Some(http_resp(200, "OK", "application/json", "{}")),
-            Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
-        },
-        ("POST", "/loki/api/v1/push") => match ingest_loki_push_json(body) {
+        ("POST", "/v1/metrics") => {
+            let res = if is_pb {
+                ingest_otlp_metrics_pb(body, base_port)
+            } else {
+                ingest_otlp_metrics_json(body, base_port)
+            };
+            match res {
+                Ok(_) => Some(http_resp(200, "OK", "application/json", "{}")),
+                Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
+            }
+        }
+        ("POST", "/v1/traces") => {
+            let res = if is_pb {
+                ingest_otlp_traces_pb(body, base_port)
+            } else {
+                ingest_otlp_traces_json(body, base_port)
+            };
+            match res {
+                Ok(_) => Some(http_resp(200, "OK", "application/json", "{}")),
+                Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
+            }
+        }
+        ("POST", "/v1/logs") => {
+            let res = if is_pb {
+                ingest_otlp_logs_pb(body, base_port)
+            } else {
+                ingest_otlp_logs_json(body, base_port)
+            };
+            match res {
+                Ok(_) => Some(http_resp(200, "OK", "application/json", "{}")),
+                Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
+            }
+        }
+        ("POST", "/loki/api/v1/push") => match ingest_loki_push_json(body, base_port) {
             Ok(_) => Some(http_resp(204, "No Content", "text/plain", "")),
             Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
         },

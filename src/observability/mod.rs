@@ -13,11 +13,21 @@ pub mod http;
 
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const OBS_SHARDS: usize = 32;
 const MAX_LOGS_PER_SHARD: usize = 32_768;
 const MAX_TRACES_PER_SHARD: usize = 8_192;
+const OBS_WAL_SPAN_MAGIC: &[u8; 4] = b"OBSS";
+const OBS_WAL_LOG_MAGIC: &[u8; 4] = b"OBSL";
+
+pub static OBS_SPANS_INGESTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static OBS_LOGS_INGESTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static OBS_CORRELATE_QUERIES_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct SpanRecord {
@@ -121,18 +131,274 @@ fn obs_engine() -> &'static ObsEngine {
     OBS_ENGINE.get_or_init(ObsEngine::new)
 }
 
-/// Ingests one Span into the shard determined by `hash(trace_id)`.
+static OBS_WAL_FILES: OnceLock<RwLock<HashMap<u16, PathBuf>>> = OnceLock::new();
+static OBS_WAL_WRITE_LOCK: OnceLock<parking_lot::Mutex<()>> = OnceLock::new();
+
+pub fn enable_obs_wal(base_port: u16, dir: PathBuf) {
+    let path = dir.join(format!("rudis_obs_wal_{}.log", base_port));
+    OBS_WAL_FILES
+        .get_or_init(|| RwLock::new(HashMap::new()))
+        .write()
+        .insert(base_port, path);
+}
+
+fn obs_wal_path(base_port: u16) -> Option<PathBuf> {
+    if base_port == 0 {
+        return None;
+    }
+    OBS_WAL_FILES
+        .get()
+        .and_then(|m| m.read().get(&base_port).cloned())
+}
+
+fn write_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn read_str(data: &[u8], pos: &mut usize) -> Option<String> {
+    if *pos + 4 > data.len() {
+        return None;
+    }
+    let len = u32::from_le_bytes(data[*pos..*pos + 4].try_into().ok()?) as usize;
+    *pos += 4;
+    if *pos + len > data.len() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&data[*pos..*pos + len]).to_string();
+    *pos += len;
+    Some(s)
+}
+
+fn read_u64(data: &[u8], pos: &mut usize) -> Option<u64> {
+    if *pos + 8 > data.len() {
+        return None;
+    }
+    let v = u64::from_le_bytes(data[*pos..*pos + 8].try_into().ok()?);
+    *pos += 8;
+    Some(v)
+}
+
+fn read_u32(data: &[u8], pos: &mut usize) -> Option<u32> {
+    if *pos + 4 > data.len() {
+        return None;
+    }
+    let v = u32::from_le_bytes(data[*pos..*pos + 4].try_into().ok()?);
+    *pos += 4;
+    Some(v)
+}
+
+fn persist_span_wal(base_port: u16, s: &SpanRecord) {
+    let Some(path) = obs_wal_path(base_port) else {
+        return;
+    };
+    let mut payload = Vec::with_capacity(128);
+    write_str(&mut payload, &s.trace_id);
+    write_str(&mut payload, &s.span_id);
+    write_str(&mut payload, &s.parent_span_id);
+    write_str(&mut payload, &s.service);
+    write_str(&mut payload, &s.operation);
+    payload.extend_from_slice(&s.start_ns.to_le_bytes());
+    payload.extend_from_slice(&s.end_ns.to_le_bytes());
+    write_str(&mut payload, &s.status);
+    payload.extend_from_slice(&(s.attrs.len() as u32).to_le_bytes());
+    for (k, v) in &s.attrs {
+        write_str(&mut payload, k);
+        write_str(&mut payload, v);
+    }
+    let mut rec = Vec::with_capacity(8 + payload.len());
+    rec.extend_from_slice(OBS_WAL_SPAN_MAGIC);
+    rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    rec.extend_from_slice(&payload);
+    let _g = OBS_WAL_WRITE_LOCK
+        .get_or_init(|| parking_lot::Mutex::new(()))
+        .lock();
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(&rec);
+    }
+}
+
+fn persist_log_wal(base_port: u16, l: &LogRecord) {
+    let Some(path) = obs_wal_path(base_port) else {
+        return;
+    };
+    let mut payload = Vec::with_capacity(128 + l.body.len());
+    payload.extend_from_slice(&l.ts_ns.to_le_bytes());
+    write_str(&mut payload, &l.service);
+    write_str(&mut payload, &l.severity);
+    write_str(&mut payload, &l.trace_id);
+    write_str(&mut payload, &l.span_id);
+    write_str(&mut payload, &l.body);
+    payload.extend_from_slice(&(l.attrs.len() as u32).to_le_bytes());
+    for (k, v) in &l.attrs {
+        write_str(&mut payload, k);
+        write_str(&mut payload, v);
+    }
+    let mut rec = Vec::with_capacity(8 + payload.len());
+    rec.extend_from_slice(OBS_WAL_LOG_MAGIC);
+    rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    rec.extend_from_slice(&payload);
+    let _g = OBS_WAL_WRITE_LOCK
+        .get_or_init(|| parking_lot::Mutex::new(()))
+        .lock();
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(&rec);
+    }
+}
+
+/// Replays `rudis_obs_wal_{base_port}.log` on startup, restoring all persisted Spans and Logs
+/// (safely ignoring any torn tail record left by an abrupt crash).
+pub fn recover_obs_wal(base_port: u16) -> (usize, usize) {
+    let Some(path) = obs_wal_path(base_port) else {
+        return (0, 0);
+    };
+    let Ok(mut f) = File::open(&path) else {
+        return (0, 0);
+    };
+    let mut data = Vec::new();
+    if f.read_to_end(&mut data).is_err() {
+        return (0, 0);
+    }
+    let (mut pos, mut spans_n, mut logs_n) = (0usize, 0usize, 0usize);
+    while pos + 8 <= data.len() {
+        let magic = &data[pos..pos + 4];
+        let plen = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        if pos + plen > data.len() {
+            break; // Torn tail record
+        }
+        let slice = &data[pos..pos + plen];
+        pos += plen;
+        let mut p = 0usize;
+        if magic == OBS_WAL_SPAN_MAGIC {
+            let (
+                Some(trace_id),
+                Some(span_id),
+                Some(parent_span_id),
+                Some(service),
+                Some(operation),
+                Some(start_ns),
+                Some(end_ns),
+                Some(status),
+                Some(acnt),
+            ) = (
+                read_str(slice, &mut p),
+                read_str(slice, &mut p),
+                read_str(slice, &mut p),
+                read_str(slice, &mut p),
+                read_str(slice, &mut p),
+                read_u64(slice, &mut p),
+                read_u64(slice, &mut p),
+                read_str(slice, &mut p),
+                read_u32(slice, &mut p),
+            )
+            else {
+                break;
+            };
+            let mut attrs = BTreeMap::new();
+            for _ in 0..acnt {
+                if let (Some(k), Some(v)) = (read_str(slice, &mut p), read_str(slice, &mut p)) {
+                    attrs.insert(k, v);
+                }
+            }
+            ingest_span_inner(
+                0,
+                SpanRecord {
+                    trace_id,
+                    span_id,
+                    parent_span_id,
+                    service,
+                    operation,
+                    start_ns,
+                    end_ns,
+                    status,
+                    attrs,
+                },
+            );
+            spans_n += 1;
+        } else if magic == OBS_WAL_LOG_MAGIC {
+            let (
+                Some(ts_ns),
+                Some(service),
+                Some(severity),
+                Some(trace_id),
+                Some(span_id),
+                Some(body),
+                Some(acnt),
+            ) = (
+                read_u64(slice, &mut p),
+                read_str(slice, &mut p),
+                read_str(slice, &mut p),
+                read_str(slice, &mut p),
+                read_str(slice, &mut p),
+                read_str(slice, &mut p),
+                read_u32(slice, &mut p),
+            )
+            else {
+                break;
+            };
+            let mut attrs = BTreeMap::new();
+            for _ in 0..acnt {
+                if let (Some(k), Some(v)) = (read_str(slice, &mut p), read_str(slice, &mut p)) {
+                    attrs.insert(k, v);
+                }
+            }
+            ingest_log_inner(
+                0,
+                LogRecord {
+                    ts_ns,
+                    service,
+                    severity,
+                    trace_id,
+                    span_id,
+                    body,
+                    attrs,
+                },
+            );
+            logs_n += 1;
+        } else {
+            break;
+        }
+    }
+    (spans_n, logs_n)
+}
+
+/// Ingests one Span into the shard determined by `hash(trace_id)` and persists to OBS WAL.
+pub fn ingest_span_for_port(base_port: u16, span: SpanRecord) {
+    ingest_span_inner(base_port, span);
+}
+
 pub fn ingest_span(span: SpanRecord) {
+    ingest_span_inner(0, span);
+}
+
+fn ingest_span_inner(base_port: u16, span: SpanRecord) {
     if span.trace_id.is_empty() {
         return;
     }
+    if base_port > 0 {
+        persist_span_wal(base_port, &span);
+    }
+    OBS_SPANS_INGESTED_TOTAL.fetch_add(1, Ordering::Relaxed);
     let idx = ObsEngine::shard_idx(&span.trace_id);
     obs_engine().shards[idx].write().insert_span(span);
 }
 
 /// Ingests one Log record: colocated on `hash(trace_id)` when `trace_id` is present,
-/// otherwise distributed by `hash(service)`.
+/// otherwise distributed by `hash(service)`, and persists to OBS WAL.
+pub fn ingest_log_for_port(base_port: u16, log: LogRecord) {
+    ingest_log_inner(base_port, log);
+}
+
 pub fn ingest_log(log: LogRecord) {
+    ingest_log_inner(0, log);
+}
+
+fn ingest_log_inner(base_port: u16, log: LogRecord) {
+    if base_port > 0 {
+        persist_log_wal(base_port, &log);
+    }
+    OBS_LOGS_INGESTED_TOTAL.fetch_add(1, Ordering::Relaxed);
     let key = if !log.trace_id.is_empty() {
         log.trace_id.as_str()
     } else if !log.service.is_empty() {
@@ -289,6 +555,7 @@ pub struct CorrelatedTrace {
 }
 
 pub fn correlate_by_trace_id(trace_id: &str, metric_window_pad_ms: u64) -> CorrelatedTrace {
+    OBS_CORRELATE_QUERIES_TOTAL.fetch_add(1, Ordering::Relaxed);
     let (spans, logs) = get_trace_and_logs(trace_id);
     let mut services_set = BTreeSet::new();
     let mut min_ns = u64::MAX;

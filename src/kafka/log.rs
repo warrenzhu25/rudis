@@ -43,6 +43,12 @@ const RAW_CACHE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 /// Default rolling WAL segment size (64 MiB) before sealing & rotating to a new segment.
 pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 
+// Production Prometheus telemetry counters for the Kafka gateway.
+pub static KAFKA_PRODUCE_BATCHES_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static KAFKA_FETCH_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static KAFKA_IDEMPOTENT_DEDUPS_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static KAFKA_REPLICATION_TIMEOUTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
 static WAL_SEGMENT_BYTES: std::sync::OnceLock<RwLock<HashMap<u16, u64>>> =
     std::sync::OnceLock::new();
 
@@ -813,6 +819,19 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
             } else {
                 -1
             };
+            // Restore idempotent producer sequence state across broker restarts!
+            let recovered_prod = if batch_buf.len() >= 61 {
+                let pid = i64::from_be_bytes(batch_buf[43..51].try_into().unwrap());
+                let epoch = i16::from_be_bytes(batch_buf[51..53].try_into().unwrap());
+                let base_seq = i32::from_be_bytes(batch_buf[53..57].try_into().unwrap());
+                if pid >= 0 && base_seq >= 0 {
+                    Some((pid, epoch, base_seq))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             RAW_PARTITION_LOGS.with(|cell| {
                 let mut logs = cell.borrow_mut();
                 let log = logs.entry((base_port, key_bytes)).or_default();
@@ -825,6 +844,18 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
                     byte_len: batch_len as u32,
                 });
                 log.next_offset = log.next_offset.max(base_offset + total_records as u64);
+                if let Some((pid, epoch, base_seq)) = recovered_prod {
+                    log.producer_states.insert(
+                        pid,
+                        ProducerSeqState {
+                            epoch,
+                            last_base_seq: base_seq,
+                            last_end_seq: base_seq
+                                .wrapping_add((total_records as i32).saturating_sub(1)),
+                            last_base_offset: base_offset,
+                        },
+                    );
+                }
             });
 
             pos = next_pos;
@@ -1112,6 +1143,7 @@ pub fn produce_raw_on_shard(
             if epoch == prev.epoch {
                 if base_seq <= prev.last_end_seq {
                     // Idempotent duplicate retry: return original assigned base_offset without re-appending!
+                    KAFKA_IDEMPOTENT_DEDUPS_TOTAL.fetch_add(1, Ordering::Relaxed);
                     return Ok((
                         prev.last_base_offset as i64,
                         log.log_start_offset as i64,
@@ -1161,6 +1193,7 @@ pub fn produce_raw_on_shard(
             crate::replication::propagate_shard_bytes(base_port, shard_id, &frame);
         }
 
+        KAFKA_PRODUCE_BATCHES_TOTAL.fetch_add(1, Ordering::Relaxed);
         let batch_len = patched.len();
         log.hot_batches.push_back(RawBatchEntry {
             first_offset: base_offset,

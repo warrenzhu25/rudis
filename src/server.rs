@@ -604,12 +604,21 @@ pub fn run_shard_worker(
         }
         if shard_id == 0 {
             let dir = crate::config::data_dir(base_port);
-            crate::timeseries::enable_ts_wal(base_port, dir);
+            crate::timeseries::enable_ts_wal(base_port, dir.clone());
             let recovered_ts = crate::timeseries::recover_ts_wal(base_port);
             if recovered_ts > 0 {
                 crate::log_notice!(
                     "Recovered {} Gorilla time-series chunk(s) from TS WAL",
                     recovered_ts
+                );
+            }
+            crate::observability::enable_obs_wal(base_port, dir);
+            let (rec_spans, rec_logs) = crate::observability::recover_obs_wal(base_port);
+            if rec_spans > 0 || rec_logs > 0 {
+                crate::log_notice!(
+                    "Recovered {} span(s) and {} log(s) from Observability WAL",
+                    rec_spans,
+                    rec_logs
                 );
             }
         }

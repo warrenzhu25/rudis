@@ -101,6 +101,10 @@ struct Args {
     #[arg(long)]
     kafka_wal_sync: Option<String>,
 
+    /// Max rolled Kafka WAL segments kept on local NVMe after S3 archival (0 = keep all locally)
+    #[arg(long)]
+    kafka_local_wal_segments: Option<usize>,
+
     /// Optional S3 URI for RDB backup/restore & cold Kafka/Stream chunk archival (e.g. s3://bucket/prefix)
     #[arg(long)]
     s3_snapshot_uri: Option<String>,
@@ -173,6 +177,7 @@ const RUDIS_FLAGS: &[(&str, bool)] = &[
     ("kafka-advertise-host", true),
     ("kafka-per-shard-ports", false),
     ("kafka-wal-sync", true),
+    ("kafka-local-wal-segments", true),
     ("s3-snapshot-uri", true),
     ("durable-pubsub-prefix", true),
     ("tls-cert-file", true),
@@ -355,6 +360,9 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+    if let Some(local_segs) = args.kafka_local_wal_segments {
+        server_config.kafka_local_wal_segments = local_segs;
     }
     if let Some(uri) = args.s3_snapshot_uri {
         server_config.s3_snapshot_uri = if uri.is_empty() { None } else { Some(uri) };
@@ -821,6 +829,12 @@ fn main() {
     rudis::kafka::set_kafka_advertise_host(port, server_config.kafka_advertise_host.clone());
     rudis::kafka::set_kafka_per_shard_ports(port, server_config.kafka_per_shard_ports);
     rudis::kafka::log::set_kafka_wal_sync(port, server_config.kafka_wal_sync);
+    if server_config.kafka_local_wal_segments > 0 {
+        rudis::kafka::log::set_local_wal_retention_segments(
+            port,
+            server_config.kafka_local_wal_segments,
+        );
+    }
     rudis::kafka::set_durable_pubsub_prefix(port, server_config.durable_pubsub_prefix.clone());
     log_notice!("  Listening:    port {} (bind {})", port, bind_display);
     if let Some(ref tls_cfg) = tls_config {

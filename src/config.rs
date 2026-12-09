@@ -58,6 +58,8 @@ pub struct RudisConfig {
     pub kafka_per_shard_ports: bool,
     /// WAL durability mode for Kafka `Produce` (`none` | `write` | `fsync`). Default `none`.
     pub kafka_wal_sync: crate::kafka::log::KafkaWalSync,
+    /// Max rolled Kafka WAL segments kept on local NVMe once archived to S3 (0 = keep all locally).
+    pub kafka_local_wal_segments: usize,
     /// Optional S3 URI for RDB snapshot backup/restore and cold Stream/Kafka chunk archival
     /// (e.g. `s3-snapshot-uri s3://my-bucket/rudis`). Off by default.
     pub s3_snapshot_uri: Option<String>,
@@ -131,6 +133,7 @@ impl Default for RudisConfig {
             kafka_advertise_host: None,
             kafka_per_shard_ports: false,
             kafka_wal_sync: crate::kafka::log::KafkaWalSync::None,
+            kafka_local_wal_segments: 0,
             s3_snapshot_uri: None,
             durable_pubsub_prefix: None,
             tls_cert_file: None,
@@ -828,6 +831,15 @@ impl RudisConfig {
                         .map_err(|e| {
                             format!("Invalid kafka-wal-sync at line {}: {}", line_num + 1, e)
                         })?;
+                }
+                "kafka-local-wal-segments" => {
+                    config.kafka_local_wal_segments = rest[0].parse::<usize>().map_err(|e| {
+                        format!(
+                            "Invalid kafka-local-wal-segments at line {}: {}",
+                            line_num + 1,
+                            e
+                        )
+                    })?;
                 }
                 "s3-snapshot-uri" => {
                     let uri = rest[0].trim().trim_matches('"').to_string();

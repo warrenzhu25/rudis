@@ -31,8 +31,9 @@ use protocol::{
     API_FETCH, API_FIND_COORDINATOR, API_HEARTBEAT, API_INIT_PRODUCER_ID, API_JOIN_GROUP,
     API_LEAVE_GROUP, API_LIST_OFFSETS, API_METADATA, API_OFFSET_COMMIT, API_OFFSET_FETCH,
     API_PRODUCE, API_SYNC_GROUP, ERR_CORRUPT_MESSAGE, ERR_ILLEGAL_GENERATION,
-    ERR_INVALID_PARTITIONS, ERR_INVALID_REQUEST, ERR_NONE, ERR_TOPIC_ALREADY_EXISTS,
-    ERR_UNKNOWN_MEMBER_ID, ERR_UNKNOWN_TOPIC_OR_PARTITION, ERR_UNSUPPORTED_VERSION, KafkaReader,
+    ERR_INVALID_PARTITIONS, ERR_INVALID_REQUEST, ERR_NONE, ERR_REQUEST_TIMED_OUT,
+    ERR_TOPIC_ALREADY_EXISTS, ERR_UNKNOWN_MEMBER_ID, ERR_UNKNOWN_TOPIC_OR_PARTITION,
+    ERR_UNSUPPORTED_VERSION, KafkaReader,
     KafkaRecord, KafkaWriter, RequestHeader, SUPPORTED_APIS, decode_record_batches_zero_copy,
     encode_record_batch, is_flexible, write_response_header,
 };
@@ -1051,6 +1052,9 @@ pub async fn handle_kafka_connection(
     let mut sticky_remote: Option<(usize, u8)> = None;
 
     loop {
+        if crate::shutdown::is_shutting_down() {
+            break;
+        }
         let (res, lb) = stream.read_exact(len_buf).await;
         len_buf = lb;
         if res.is_err() {
@@ -1565,9 +1569,20 @@ async fn handle_produce(
 
     // P1-1: Multi-replica HA durability for `acks == -1` (Kafka `acks=all`):
     // wait for at least 1 PSYNC2 replica to ACK the replicated offset before returning.
+    // If timed out with 0 ACKs, propagate `ERR_REQUEST_TIMED_OUT (7)` so clients retry safely.
     if acks == -1 && crate::replication::is_replication_active(router.base_port()) {
         let wait_ms = timeout_ms.clamp(100, 30_000) as u64;
-        let _ = crate::replication::wait_replicas(router.base_port(), 1, wait_ms).await;
+        let acked = crate::replication::wait_replicas(router.base_port(), 1, wait_ms).await;
+        if acked == 0 {
+            log::KAFKA_REPLICATION_TIMEOUTS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            for (_, parts) in &mut topic_responses {
+                for (_, err_code, _, _, _) in parts {
+                    if *err_code == ERR_NONE {
+                        *err_code = ERR_REQUEST_TIMED_OUT;
+                    }
+                }
+            }
+        }
     }
 
     let mut w = KafkaWriter::new_framed(256);
@@ -1621,6 +1636,7 @@ async fn handle_fetch(
     r: &mut KafkaReader<'_>,
     router: &Router,
 ) -> Result<Vec<u8>, String> {
+    log::KAFKA_FETCH_REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed);
     let v = hdr.api_version;
     let flex = is_flexible(API_FETCH, v);
 
