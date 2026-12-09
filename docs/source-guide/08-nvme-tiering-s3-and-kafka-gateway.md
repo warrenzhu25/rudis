@@ -1,11 +1,11 @@
 # 第 8 章：NVMe 分层存储、零依赖 S3 与 Kafka 9092 网关
 
-> **本章阅读目标**：先用纯文字把本地 NVMe 分层存储（`src/tiering.rs`）、零框架依赖 S3 客户端（`src/s3.rs`）和 Kafka 9092 二进制协议网关（`src/kafka/`，含虚拟多 Broker、单端口粘性迁移、幂等生产者、O(log N) 时间戳检索、多副本 `acks=-1` 与 S3 冷 WAL LRU 缓存）的完整读写链路讲清楚，再精选 7 段最核心的真实源码，通过行内中文注释把系统编程细节与 Rust 惯用法一并讲透。
+> **本章阅读目标**：先用纯文字把本地 NVMe 分层存储（`src/tiering.rs`）、零框架依赖 S3 客户端（`src/s3.rs`）和 Kafka 9092 二进制协议网关（`src/kafka/`，含虚拟多 Broker、单端口粘性迁移、幂等生产者、O(log N) 时间戳检索、多副本 `acks=-1`、S3 冷 WAL LRU 缓存与 Log Compaction 日志压缩）的完整读写链路讲清楚，再精选 8 段最核心的真实源码，通过行内中文注释把系统编程细节与 Rust 惯用法一并讲透。
 >
 > **涉及源码**：
 > - `src/tiering.rs`（约 1,500 行）：每核 `ShardTierManager`、4KB `SmallBins` 拼页、大对象对齐 extent、4KB 读合并（Coalescing）、16 MiB 写背压与 `FALLOC_FL_PUNCH_HOLE` 打洞回收
 > - `src/s3.rs`（约 700 行）：零 `tokio`/`reqwest` 依赖的 S3 客户端、4 线程后台上传队列、`ring` 手写 AWS SigV4 签名与 RDB/冷段对象归档
-> - `src/kafka/protocol.rs`、`src/kafka/log.rs`、`src/kafka/mod.rs`：15 个 Kafka 核心 API 编解码、SSE4.2 硬件 CRC32C、Raw `RecordBatch v2` 零反序列化透传、WAL-as-Segment 零双写、每核虚拟 Broker 与确定性分区放置、单端口粘性连接迁移（`AdoptKafkaConnection`）、幂等生产者去重与重启恢复、O(log N) 时间戳 `ListOffsets`、`PSYNC2` `KAFKA.REPLICATE` 多副本 `acks=-1` 与 S3 冷 WAL 4 槽 LRU 缓存
+> - `src/kafka/protocol.rs`、`src/kafka/log.rs`、`src/kafka/mod.rs`：15 个 Kafka 核心 API 编解码、SSE4.2 硬件 CRC32C、Raw `RecordBatch v2` 零反序列化透传、WAL-as-Segment 零双写、每核虚拟 Broker 与确定性分区放置、单端口粘性连接迁移（`AdoptKafkaConnection`）、幂等生产者去重与重启恢复、O(log N) 时间戳 `ListOffsets`、`PSYNC2` `KAFKA.REPLICATE` 多副本 `acks=-1`、S3 冷 WAL 4 槽 LRU 缓存与 `cleanup.policy=compact` 日志压缩
 
 ---
 
@@ -49,6 +49,11 @@ Rudis 把「冷数据下沉 NVMe」「历史段归档 S3」和「Kafka 9092 协�
 8. **O(log N) 时间戳 `ListOffsets`（`kafka/log.rs`）**：每个内存热批（`RawBatchEntry`）和磁盘 WAL 索引（`WalBatchRef`）都直接记录从 v2 头部 `[35..43]` 零解码提取的 `max_timestamp`。当消费者按时间戳查位点时，`find_offset_by_timestamp_on_shard` 先在 `wal_batches`、再在 `hot_batches` 上调用 `partition_point(|b| b.max_timestamp < target_ts_ms)` 做二分查找，以 O(log N) 复杂度直接定位首个 `max_timestamp >= target_ts_ms` 的批次起始偏移，全程不读盘、不解压。
 9. **多副本高可用 `acks=-1`（`PSYNC2` `KAFKA.REPLICATE`）**：当节点开启了主从复制（未开启时仅一次 `Relaxed` 原子读判断，零开销），`produce_raw_on_shard` 在本地落盘后直接拼装一条 RESP 帧 `*4\r\n$15\r\nKAFKA.REPLICATE\r\n<key>\r\n<base_offset>\r\n<raw_batch>` 推入分片复制流，由从节点走 `ShardMessage::KafkaApplyReplicated` 原样回放。若生产者请求 `acks == -1`（即 `acks=all`），`handle_produce` 会异步等待 `replication::wait_replicas(base_port, 1, wait_ms)` 确认至少 1 个 `PSYNC2` 从节点 ACK 后再回包；若超时未收到 ACK，则返回 `ERR_REQUEST_TIMED_OUT (7)` 触发客户端安全重试（结合上面的幂等去重实现端到端不丢不重）。
 10. **S3 冷 WAL 4 槽 LRU 缓存（`kafka/log.rs`）**：当本地旧 WAL 段已归档至 S3 并按保留策略清理本地文件后，消费者回溯历史数据会触发按需冷读。为避免顺序消费同一个归档段里的数百个连续批次时反复向 S3 发起 HTTP GET，`S3_WAL_SEG_CACHE` 在每个 Shard 核维护一个纯单线程、4 槽容量的 `RefCell<VecDeque<(String, Vec<u8>)>>` LRU 缓存：命中时将条目移到队尾并直接按偏移切片返回，未命中才调用 `s3::get_chunk_from_s3` 拉取并淘汰队首最久未用段。
+11. **Kafka Log Compaction 日志压缩（`cleanup.policy=compact`，`kafka/mod.rs` + `kafka/log.rs`）**：针对变更日志（Changelog）与状态快照类 Topic，Rudis 实现了标准 Kafka 键级日志压缩，完整链路分四步执行：
+    - **策略配置与触发**：客户端在 `CreateTopics` 请求中携带 `cleanup.policy=compact`（或 `compact,delete`）时，`handle_create_topics` 会调用 `set_topic_compacted` 登记压缩策略（同时支持运维环境变量 `RUDIS_KAFKA_COMPACT_TOPICS` 覆盖）。每次写入递增分区的 `dirty_batches` 计数；一旦达到阈值（`get_compaction_batch_threshold`），在释放 `RAW_PARTITION_LOGS` 线程局部借用后自动触发 `compact_partition_on_shard`。
+    - **键去重、墓碑删除与无键保留**：压缩器解码该分区全部 `wal_batches` 与 `hot_batches` 并按 `offset` 升序排列。对每个非空键记录其最高 `offset` 以及最新值是否为墓碑（`value.is_none()`）：同一键只保留最高 `offset` 的记录；若最新记录是墓碑则彻底清除该键；无键（`key.is_none()`）或空键记录原样保留，严格遵循 Kafka 压缩语义。
+    - **原子 WAL 滚段与 `KDEL` 崩溃恢复标记**：将存活记录按原始 `offset` 与时间戳升序重新编码为干净的 `RecordBatch v2`。若启用了 WAL，先调用 `wal.roll_segment()` 滚出新段，再写入一条 `KDEL` 墓碑帧（确保若在压缩中途崩溃，重启回放 WAL 时会丢弃该分区在 `KDEL` 之前的所有旧帧，避免旧键复活），随后追加压缩后的新批次。
+    - **索引替换与旧段 GC**：原子替换该分区的 `wal_batches`/`hot_batches` 并将 `dirty_batches` 清零，接着扫描本核全部活跃分区的引用段集合 `live_segs`，调用 `gc_shard_wal_segments` 立即删除零引用的过期旧 WAL 段，释放磁盘空间。
 
 ### 核心函数定位表
 
@@ -67,16 +72,18 @@ Rudis 把「冷数据下沉 NVMe」「历史段归档 S3」和「Kafka 9092 协�
 | `src/kafka/log.rs:L684-L865` | `recover_shard_wal_on_shard` | 零 RAM 恢复 `WalBatchRef` 索引、幂等生产者状态并截断撕裂尾帧 |
 | `src/kafka/log.rs:L989-L1035` | `validate_and_patch_raw_batches` | 校验 `RecordBatch v2` CRC32C 并原地修补 `base_offset` |
 | `src/kafka/log.rs:L1110-L1220` | `produce_raw_on_shard` | 幂等生产者去重、`KAFKA.REPLICATE` 主从复制与 WAL-as-Segment 零双写驱逐 |
+| `src/kafka/log.rs:L1456-L1640` | `compact_partition_on_shard` | Kafka `cleanup.policy=compact` 键去重、墓碑删除、WAL 滚段 + `KDEL` 崩溃标记与旧段 GC |
 | `src/kafka/log.rs:L1594-L1622` | `find_offset_by_timestamp_on_shard` | 基于 `partition_point` 的 O(log N) 时间戳二分定位 |
 | `src/kafka/mod.rs:L1028-L1140` | `handle_kafka_connection` | Kafka 9092 连接循环、复用 `read_buf` 与单端口粘性迁移（`AdoptKafkaConnection`） |
 | `src/kafka/mod.rs:L1333-L1386` | `handle_metadata` | 每核虚拟 Broker 广播（`kafka_port + shard_id`）与零跳 Leader 路由 |
 | `src/kafka/mod.rs:L1569-L1585` | `handle_produce`（`acks=-1`） | 等待 `PSYNC2` 从节点 ACK 并在超时时返回 `ERR_REQUEST_TIMED_OUT` |
+| `src/kafka/mod.rs:L2079-L2110` | `handle_create_topics`（`cleanup.policy`） | 解析 `cleanup.policy=compact` 配置并启用分区日志压缩 |
 
 ---
 
 ## 二、核心源码精读
 
-下面精选本章最关键的 7 段真实代码。所有系统编程细节与 Rust 关键语法均以中文注释直接写在对应代码旁，无需来回翻页对照。
+下面精选本章最关键的 8 段真实代码。所有系统编程细节与 Rust 关键语法均以中文注释直接写在对应代码旁，无需来回翻页对照。
 
 ### 片段 1：`ShardTierManager::stash_record` — 4KB `SmallBins` 重入安全拼页与写背压
 
@@ -607,6 +614,127 @@ fn load_s3_wal_segment_cached(port: u16, s3_key: &str) -> Option<Vec<u8>> {
         cache.push_back((s3_key.to_string(), bytes.clone()));
     });
     Some(bytes)
+}
+```
+
+### 片段 8：Kafka Log Compaction（`cleanup.policy=compact`）与原子 WAL 滚段回收
+
+**源码位置**：`src/kafka/mod.rs:L2079-L2110` & `src/kafka/log.rs:L1327-L1329, L1439-L1441, L1503-L1635`
+
+```rust
+// --- 1. CreateTopics 解析 cleanup.policy=compact（src/kafka/mod.rs:L2079-L2110） ---
+let mut is_compacted = false;
+let cfg_n = r.read_array_len(flex)?.unwrap_or(0);
+for _ in 0..cfg_n {
+    let k = r.read_string(flex)?;
+    let val = r.read_nullable_string(flex)?;
+    // 支持 `cleanup.policy=compact` 以及逗号组合的 `cleanup.policy=compact,delete`。
+    if k.eq_ignore_ascii_case("cleanup.policy")
+        && let Some(ref v) = val
+        && v.split(',')
+            .any(|p| p.trim().eq_ignore_ascii_case("compact"))
+    {
+        is_compacted = true;
+    }
+    if flex {
+        r.skip_tagged_fields()?;
+    }
+}
+...
+if is_compacted {
+    set_topic_compacted(base_port, &name, true);
+}
+
+// --- 2. 写路径脏批次计数与自动触发（src/kafka/log.rs:L1327-L1329 & L1439-L1441） ---
+log.dirty_batches += 1;
+let trigger_compact =
+    topic_compacted && compact_threshold > 0 && log.dirty_batches >= compact_threshold;
+// 注意：必须在离开 RAW_PARTITION_LOGS.with(...) 闭包、释放 RefCell 借用后再调用压缩，
+// 否则 compact_partition_on_shard 内部再次 borrow_mut 会触发运行时 BorrowMutError panic！
+if should_auto_compact && let Some(stream_key) = key_str_opt {
+    let _ = compact_partition_on_shard(base_port, shard_id, stream_key);
+}
+
+// --- 3. 核心压缩逻辑：键去重、墓碑删除、无键保留（src/kafka/log.rs:L1503-L1537） ---
+// 为每个非空 key 追踪 (最高 offset, 最新值是否为墓碑)。
+let mut latest_by_key: HashMap<Bytes, (i64, bool)> = HashMap::new();
+for rec in &all_records {
+    if let Some(ref k) = rec.key
+        && !k.is_empty()
+    {
+        match latest_by_key.get_mut(k) {
+            Some((off, is_tomb)) => {
+                if rec.offset >= *off {
+                    *off = rec.offset;
+                    *is_tomb = rec.value.is_none();
+                }
+            }
+            None => {
+                latest_by_key.insert(k.clone(), (rec.offset, rec.value.is_none()));
+            }
+        }
+    }
+}
+
+let mut surviving: Vec<KafkaRecord> = Vec::with_capacity(all_records.len());
+for rec in all_records {
+    match &rec.key {
+        Some(k) if !k.is_empty() => {
+            // 有键记录：仅保留最高 offset 且非墓碑（value != None）的最新版本。
+            if let Some(&(latest_off, is_tomb)) = latest_by_key.get(k)
+                && rec.offset == latest_off
+                && !is_tomb
+            {
+                surviving.push(rec);
+            }
+        }
+        // 无键或空键记录不参与去重，原样保留。
+        _ => surviving.push(rec),
+    }
+}
+
+// --- 4. 原子 WAL 滚段 + KDEL 崩溃恢复标记 + 过期旧段 GC（src/kafka/log.rs:L1565-L1634） ---
+if wal.write_pos > 0 {
+    // 滚出新 WAL 段，使压缩前的旧段变为只读不可变段，方便后续按引用计数整体删除。
+    wal.roll_segment()
+        .map_err(|e| format!("roll wal segment for compaction: {}", e))?;
+}
+// 先写 `KDEL` 墓碑帧再写压缩后的新批次：若中途崩溃，启动恢复回放 WAL 时遇到 KDEL
+// 会清空该分区此前已回放的旧帧，从而保证崩溃恢复后绝不出现“已删除旧键复活”。
+wal.append_tombstone(&key_bytes, fsync)
+    .map_err(|e| format!("write compaction tombstone: {}", e))?;
+if let Some((first_offset, offset_span, max_ts, ref encoded)) = compacted_batch {
+    let (seg_id, file_offset) = wal
+        .append(&key_bytes, first_offset, encoded, fsync)
+        .map_err(|e| format!("write compacted batch to wal: {}", e))?;
+    new_wal_ref = Some(WalBatchRef {
+        seg_id,
+        first_offset,
+        record_count: offset_span,
+        max_timestamp: max_ts,
+        file_offset,
+        byte_len: encoded.len() as u32,
+    });
+}
+...
+// 替换内存索引并清零 dirty_batches 后，扫描本核所有分区仍在引用的段号集合 live_segs，
+// 调用 gc_shard_wal_segments 立刻 unlink 零引用的旧 WAL 段。
+if use_wal {
+    remove_cold_wal_snapshot(base_port, &key_bytes);
+    let mut live_segs = HashSet::new();
+    for ((p, _), l) in logs.iter() {
+        if *p == base_port {
+            for w in &l.wal_batches {
+                live_segs.insert(w.seg_id);
+            }
+            for h in &l.hot_batches {
+                if let Some((sid, _)) = h.wal_loc {
+                    live_segs.insert(sid);
+                }
+            }
+        }
+    }
+    gc_shard_wal_segments(base_port, shard_id, &live_segs);
 }
 ```
 

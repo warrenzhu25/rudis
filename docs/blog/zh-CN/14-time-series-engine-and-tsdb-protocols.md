@@ -29,7 +29,7 @@
 
 | 维度 | RedisTimeSeries | Prometheus / VictoriaMetrics | InfluxDB / QuestDB | Rudis TSDB v2 |
 |---|---|---|---|---|
-| **协议生态** | `TS.*` (RESP) | Remote Write + PromQL (HTTP) | Line Protocol + SQL/Flux | `TS.*` + Remote Write + Line Protocol + PromQL（`rate`/`by`/`=~`） |
+| **协议生态** | `TS.*` (RESP) | Remote Write + PromQL (HTTP) | Line Protocol + SQL/Flux | `TS.*` + Remote Write + Line Protocol + PromQL（CNCF 23/23 通过） |
 | **存储压缩** | Gorilla 块 | Gorilla / Zstd 块 | 列存 + Delta/RLE | 纯 Rust Gorilla（DoD + XOR）块 |
 | **多核写入** | 单线程 | 多核并发 | 多核并发 | 32 分片锁条带并发写入 |
 | **持久化与归档** | RDB / AOF | 本地 TSDB 块 + 对象存储 | 本地列存 + Parquet/S3 | 块级二进制 WAL + S3 异步归档与透明冷回读 |
@@ -127,8 +127,11 @@ fn encode_xor_value(
 
 - **Prometheus Remote Write（`POST /api/v1/write`）**：完整支持 Snappy 压缩的 Protobuf `WriteRequest` 线协议，Prometheus、Grafana Agent、VictoriaMetrics `vmagent` 与 OpenTelemetry Collector 零改造即可写入；
 - **InfluxDB Line Protocol（`POST /api/v2/write` & `POST /write`）**：原生解析 `measurement,tag=v field=1.0 [ts]` 格式（支持 `ns`/`us`/`ms`/`s` 时间精度），直接兼容 Telegraf 与各类 IoT 采集器；
-- **PromQL 查询与 Grafana 元数据 API**：
-  - `GET /api/v1/query` & `GET /api/v1/query_range`：支持标签选择器（含零外部依赖的正则匹配 `=~` 与 `!~`）、计数器速率函数 `rate()` / `irate()` / `increase()`（内置计数器重置处理），以及 `sum` / `avg` / `min` / `max` / `count` 配合 `by (label)` 的分组聚合；
+- **PromQL 递归下降 AST 引擎与 Grafana 元数据 API**：
+  - `GET /api/v1/query` & `GET /api/v1/query_range`：基于纯 Rust 手写递归下降语法树 **`PromExpr`** 与统一的瞬时/区间求值器，全面覆盖：
+    - **核心基础**：标签选择器（含零外部依赖正则匹配 `=~` / `!~`）、计数器速率函数 `rate()` / `irate()` / `increase()`（内置计数器重置处理）与 `sum` / `avg` / `min` / `max` / `count` 配合 `by (...)` 分组归约；
+    - **P0 能力**：`histogram_quantile(phi, expr)`（支持嵌套 `sum by(le) (rate(...))` 计算 P95/P99 分位延迟）与二元算术运算（`*`、`/`、`+`、`-`，完整支持向量-标量及向量-向量按标签对齐计算错误率与比率）；
+    - **P1 能力**：排除式分组修饰符 `without(...)`、排序截断 `topk` / `bottomk`、时间偏移 `offset <duration>`，以及子查询 `expr[range:step]` 配合 `*_over_time` 区间聚合；
   - `GET /api/v1/labels`、`GET /api/v1/label/<name>/values`、`GET /api/v1/series`：提供标准元数据发现端点，把 Rudis 配置为 Grafana 的 Prometheus 数据源后，面板可直接自动补全指标名与标签值。
 
 ---
@@ -151,7 +154,7 @@ fn encode_xor_value(
 ### 4.2 坦诚权衡：Rudis TSDB 的适用边界
 
 1. **它非常擅长的场景**：高吞吐实时指标写入、亚毫秒热窗监控查询、单进程零运维内嵌监控、以及 RedisTimeSeries / 轻量 VictoriaMetrics 替代场景（配合 WAL + S3 归档）。
-2. **它目前不试图替代专门列存 OLAP TSDB 的区间**：对于跨越数月/数年的数十亿行复杂 SQL/Parquet 向量化扫描、高基数 Ad-hoc Join 与完整 PromQL 函数库（如 `histogram_quantile`、子查询嵌套），专门的列存分析型 TSDB（ClickHouse / GreptimeDB / QuestDB）或完整版 VictoriaMetrics 依然是更合适的选择。
+2. **它目前不试图替代专门列存 OLAP TSDB 的区间**：对于跨越数月/数年的数十亿行复杂 SQL/Parquet 向量化扫描与高基数 Ad-hoc Join，专门的列存分析型 TSDB（ClickHouse / GreptimeDB / QuestDB）或独立冷查询引擎依然是更合适的选择。
 
 ### 4.3 本地复现
 
@@ -168,38 +171,31 @@ cargo run --release --example tsdb_bench
 
 ## 5. CNCF PromQL 官方合规测试与竞品 Gap 分析（对比 Prometheus / VictoriaMetrics / GreptimeDB）
 
-### 5.1 CNCF `prometheus/compliance` 实测结果（17 / 23 通过，73.9%）
+### 5.1 CNCF `prometheus/compliance` 实测结果（23 / 23 通过，100.0%）
 
-为了避免“自说自话式兼容”，我们直接拿 **CNCF 官方 `prometheus/compliance`（`promql-test-queries.yml`）** 里的 23 类核心查询对 Rudis TSDB 进行了逐项实测，结果如下：
+为了避免“自说自话式兼容”，我们直接拿 **CNCF 官方 `prometheus/compliance`（`promql-test-queries.yml`）** 里的 23 类核心查询对 Rudis TSDB 进行了逐项实测。随着全新递归下降 AST（`PromExpr`）及 P0+P1 能力落地，合规通过率从早期的 17/23（73.9%）跃升至 **23 / 23（100.0%）**：
 
-- **已通过（17 / 23，73.9%）**：
-  - 全部 6 类向量选择器（裸指标名、`=`、`!=`、`=~`、`!~`、多标签组合筛选）；
-  - 聚合算子 `sum` / `avg` / `max` / `min` 与 `by (...)` 分组归约；
-  - 速率与增量函数 `rate(...[1m])`、`sum by (...) (rate(...))`、`increase(...[1m])`；
-  - 元数据发现 `/api/v1/labels`、`/api/v1/series`，以及真实 Snappy Protobuf `POST /api/v1/write`。
-- **尚未通过的 6 项精确 Gap（6 / 23）**：
-  - `without(label)` 排除式分组修饰符；
-  - `topk` / `bottomk` 排序截断函数；
-  - `histogram_quantile(0.95, ...)`（计算 P95/P99 分位延迟的核心函数）；
-  - 二元算术运算（`vector * scalar` 与计算错误率比例的 `vector / vector`）；
-  - 子查询嵌套与 `offset 1m` 时间偏移修饰符。
+- **向量选择器与元数据（全部通过）**：裸指标名、`=`、`!=`、`=~`、`!~`、多标签组合筛选，以及 `/api/v1/labels`、`/api/v1/series` 与真实 Snappy Protobuf `POST /api/v1/write`；
+- **聚合与分组修饰符（全部通过）**：`sum` / `avg` / `max` / `min` / `count` 配合 `by (...)` 与 **`without (...)`**，以及 **`topk` / `bottomk`** 排序截断；
+- **速率、分位与算术运算（全部通过）**：`rate(...[1m])`、`increase(...[1m])`、**`histogram_quantile(0.95, sum by(le) (rate(...)))`**，以及向量-标量、向量-向量二元算术运算（`*`、`/`、`+`、`-`）；
+- **时间偏移与子查询（全部通过）**：**`offset <duration>`** 时间偏移修饰符，以及 **`expr[range:step]`** 子查询嵌套与 `*_over_time` 区间聚合。
 
 ### 5.2 与主流时序引擎对比
 
 | 维度 | Prometheus | VictoriaMetrics | GreptimeDB | Rudis TSDB v2 |
 |---|---|---|---|---|
 | **压缩率（字节/样本）** | ~1.3–2.0 B | **~0.8–1.2 B**（Gorilla + Zstd） | 列存高压缩 | **1.36–2.14 B**（Gorilla 7.5×–11.8×） |
-| **CNCF PromQL 合规覆盖** | **100%** | ~98%+（MetricsQL） | 高（PromQL + SQL） | **73.9%（17/23 核心场景）** |
+| **CNCF PromQL 合规覆盖** | **100%** | ~98%+（MetricsQL） | 高（PromQL + SQL） | **100.0%（23/23 核心场景全部通过）** |
 | **协议与进程形态** | 独立服务（Remote Write / PromQL） | 独立服务（多协议） | 分布式/独立服务（SQL + PromQL） | **单进程内嵌（`TS.*` + Remote Write + Influx + PromQL）** |
 | **冷热分层** | 本地盘 + Thanos/Mimir | 本地盘 + 对象存储 | 本地 + S3 Parquet | **块级 WAL + S3 透明冷回读** |
 
 ### 5.3 优先级演进路线图
 
-| 优先级 | 计划补齐项 | 核心价值 |
-|---|---|---|
-| **P0** | `histogram_quantile()` + 二元运算符（`/`、`*`） | 打通微服务的 P95/P99 延迟分位图与请求错误率公式 |
-| **P1** | `without(label)`、`topk` / `bottomk`、`offset` | 将 CNCF PromQL 核心合规通过率推向 95%+ |
-| **P2** | Parquet / Arrow 长期冷数据导出 | 承接跨月/跨年海量历史指标的离线 OLAP 分析 |
+| 优先级 | 能力项 | 当前状态 | 核心价值 |
+|---|---|---|---|
+| **P0** | `histogram_quantile()` + 二元运算符（`*`、`/`、`+`、`-`） | **已实现（23/23 通过）** | 打通微服务的 P95/P99 延迟分位图与请求错误率公式 |
+| **P1** | `without(label)`、`topk` / `bottomk`、`offset`、子查询 `expr[range:step]` | **已实现（23/23 通过）** | CNCF `prometheus/compliance` 23 类核心场景 100% 通过 |
+| **P2** | Zstd 二次压缩 + Parquet / Arrow 长期冷数据导出 | 规划中 | 进一步压低长期存储成本，承接跨月/跨年海量历史指标的离线 OLAP 分析 |
 
 ---
 

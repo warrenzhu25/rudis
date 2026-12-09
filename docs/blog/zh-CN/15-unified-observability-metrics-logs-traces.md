@@ -30,8 +30,8 @@
 |---|---|---|---|
 | **核心引擎** | Arrow + DataFusion + S3 Parquet | 自研 Mito LSM + DataFusion + S3 | 32 分片内存热引擎 + Gorilla TSDB + 原生联动 |
 | **异步运行时** | `tokio`（多线程工作窃取） | `tokio`（多线程工作窃取） | `monoio`（单线程 `io_uring`） |
-| **写入协议** | OTLP、Remote Write、JSON | OTLP、Remote Write、Influx、Loki、SQL | OTLP（JSON & Protobuf + Gzip）、Remote Write、Influx、Loki |
-| **查询能力** | PromQL + 完整 SQL（任意多表 JOIN） | PromQL + 完整 SQL + 流式物化 | PromQL（`rate`/`by`/`=~`）+ LogQL + Tempo + `trace_id` 原生联动 |
+| **写入协议** | OTLP、Remote Write、JSON | OTLP、Remote Write、Influx、Loki、SQL | OTLP（gRPC `:4317` & HTTP JSON/Protobuf+Gzip）、Remote Write、Influx、Loki（JSON & Snappy Protobuf） |
+| **查询能力** | PromQL + 完整 SQL（任意多表 JOIN） | PromQL + 完整 SQL + 流式物化 | PromQL（CNCF 23/23）+ LogQL 管道与倒排索引 + Tempo TraceQL + 自动 RED/Service Graph + `trace_id` 原生联动 |
 | **冷热分层** | S3 Parquet 统一存储 | 本地热层 + S3 冷层 | 内存热窗 + 缓冲 WAL + TTL 淘汰与 S3 `OBSB` 透明冷回读 |
 | **核心优势** | 极低 S3 存储成本 + 全栈 UI + 跨月 SQL 报表 | 存算分离弹性集群 + 复杂分析 | **单进程极简运维、微秒级热查、零额外运行时冲突** |
 
@@ -132,11 +132,14 @@ pub fn correlate_by_trace_id(trace_id: &str, metric_window_pad_ms: u64) -> Corre
 }
 ```
 
-### 4.3 纯 Rust OTLP Protobuf、Gzip 与官方 OTel SDK 兼容
+### 4.3 纯 Rust OTLP gRPC（`:4317`）与 HTTP Protobuf/Gzip 双协议接入
 
-真实生产环境里的 OpenTelemetry SDK 与 Collector 默认并不会发送冗长的 JSON，而是使用二进制 **Protobuf（`application/x-protobuf`）** 并开启 **Gzip 压缩**与 **HTTP Chunked 分块传输**。
+真实生产环境里的 OpenTelemetry SDK 与 Collector 通常通过 **gRPC（`:4317`）** 或 **HTTP Protobuf（`application/x-protobuf`）+ Gzip 压缩 + Chunked 分块传输**发送遥测数据：
 
-我们在 `src/observability/http.rs` 中用纯 Rust 实现了零重量级依赖的 OTLP Protobuf 解码器（直接覆盖 `ExportTraceServiceRequest`、`ExportLogsServiceRequest` 与 `ExportMetricsServiceRequest`），同时接入基于 `flate2` 的 `Content-Encoding: gzip` 解压和 RFC 7230 `Transfer-Encoding: chunked` 解帧。整条写入链路已通过官方 **OpenTelemetry Go SDK `v1.48.0`** 端到端实测验证，无论客户端使用原始非压缩模式还是默认的 `gzip` 压缩模式均可即插即用。
+- **纯 Rust OTLP HTTP（`src/observability/http.rs`）**：零重量级依赖的 OTLP Protobuf 解码器直接覆盖 `ExportTraceServiceRequest`、`ExportLogsServiceRequest` 与 `ExportMetricsServiceRequest`，同时支持 `flate2` `Content-Encoding: gzip` 解压与 RFC 7230 `Transfer-Encoding: chunked` 解帧。
+- **纯 Rust OTLP gRPC（`--otlp-grpc-port 4317`，`src/observability/grpc.rs`）**：**零外部 gRPC/tonic/h2 crate 依赖**，用纯 Rust 实现完整的 **RFC 7540 HTTP/2 `h2c`** 帧协议引擎、**RFC 7541 HPACK**（含静态表、动态表与 Huffman 前缀树解码）以及 `grpc-encoding: gzip` 解压，直接承接 Traces / Logs / Metrics 的标准 OTLP gRPC `Export` 调用。
+
+整条 HTTP 与 gRPC 双写入链路均已通过官方 **OpenTelemetry Go SDK `v1.48.0`**（含 `otlptracegrpc v1.48.0` 及全部三类 HTTP Exporter）端到端实测验证，开箱即用。
 
 ### 4.4 持久化 WAL 99.8× 加速、TTL 淘汰与 S3 冷 Trace 透明回读
 
@@ -153,10 +156,15 @@ pub fn correlate_by_trace_id(trace_id: &str, metric_window_pad_ms: u64) -> Corre
 
 ### 4.5 零依赖对接 Grafana 全家桶与业界标准 `/metrics` 命名
 
-在同一个 `--metrics-port` HTTP 服务上，我们用纯 Rust 补齐了三类生态接口（`src/observability/http.rs` 与 `src/timeseries/http.rs`）：
-- **Grafana Prometheus 数据源**：提供 `/api/v1/labels`、`/api/v1/label/<name>/values`、`/api/v1/series` 元数据端点，并实现 PromQL 最核心的 `rate()` / `irate()` / `increase()`（含计数器重置处理）、`sum/avg/min/max/count by (label)` 分组归约，以及零依赖正则标签匹配 `=~` / `!~`。
-- **Grafana Loki 数据源**：支持 `POST /loki/api/v1/push` 写入与 `GET /loki/api/v1/query_range` LogQL 筛选（`{service="checkout"} |= "exhausted"`）。
-- **Grafana Tempo 数据源**：支持 `GET /api/traces/{trace_id}` 精确查链（含 S3 冷回读）与 `GET /api/search?service=...&minDurationMs=...` 慢调用链检索。
+在同一个 `--metrics-port` HTTP 服务与 `--otlp-grpc-port 4317` 上，我们用纯 Rust 补齐了三类生态接口（`src/observability/http.rs`、`src/observability/grpc.rs` 与 `src/timeseries/http.rs`）：
+- **Grafana Prometheus 数据源**：提供 `/api/v1/labels`、`/api/v1/label/<name>/values`、`/api/v1/series` 元数据端点，并内置递归下降 PromQL AST（CNCF `23/23` 全部通过，覆盖 `rate()`、`histogram_quantile()`、二元算术、`by`/`without`、`topk`/`bottomk`、`offset` 与子查询）。
+- **Grafana Loki 数据源（Snappy Protobuf + LogQL 管道 + Token 倒排索引）**：
+  - `POST /loki/api/v1/push` 自动识别 JSON 与 `application/x-protobuf`（原生解析 `logproto.PushRequest` 并用纯 Rust Snappy 解压），Promtail 与 Grafana Alloy 零配置直连；
+  - `GET /loki/api/v1/query_range` 支持完整的 **LogQL 链式管道**（`|=`、`!=`、`| json`、`| logfmt`、`| k="v"`）以及 `count_over_time(...[5m])` / `rate(...[5m])` 指标矩阵查询；
+  - 每个分片维护 **Token 倒排索引（Token Inverted Index）**，关键词全文检索复杂度从全量扫描降为 **`O(命中数)`**。
+- **Grafana Tempo 数据源（TraceQL + 自动 RED 与 Service Graph 指标）**：
+  - 除 `GET /api/traces/{trace_id}` 精确查链（含 S3 冷回读）与参数筛选外，新增 **TraceQL** 查询解析器（`GET /api/search?q={ ... }`）；
+  - Span 写入时自动向内置 TSDB 派生 **RED 指标**（`traces_spanmetrics_calls_total`、`traces_spanmetrics_duration_milliseconds_bucket`）与**服务拓扑图指标**（`traces_service_graph_request_total{client,server}`），直接驱动 Grafana Tempo Service Graph 视图。
 - **对齐上游标准的 Prometheus `/metrics` 命名（`src/telemetry.rs`）**：为了能直接复用开源社区现成的 Grafana 监控大盘与告警规则，Rudis 将内置自监控指标全面对齐上游命名规范——Kafka 指标采用 `kafka_server_*`（如 `kafka_server_brokertopicmetrics_messagesin_total`）、TSDB 指标采用 `prometheus_tsdb_*`（如 `prometheus_tsdb_head_samples_appended_total`、`prometheus_tsdb_s3_cold_reads_total`）、可观测性管道指标采用 `otelcol_*`（如 `otelcol_receiver_accepted_spans_total`、`otelcol_exporter_s3_cold_reads_total`）。
 
 ---
@@ -167,9 +175,9 @@ pub fn correlate_by_trace_id(trace_id: &str, metric_window_pad_ms: u64) -> Corre
 
 | 信号类型 | 写入端点 | 查询端点 | 生态兼容 |
 |---|---|---|---|
-| **Metrics** | `POST /v1/metrics`（JSON/Protobuf+Gzip）、`/api/v1/write`、`/api/v2/write`、`TS.*` | `GET /api/v1/query`、`query_range`、`labels`、`series` | OTel Go SDK `v1.48.0`、Prometheus、Grafana、Telegraf |
-| **Logs** | `POST /v1/logs`（JSON/Protobuf+Gzip）、`POST /loki/api/v1/push` | `GET /loki/api/v1/query_range` | OTel、Grafana Loki、Promtail |
-| **Traces** | `POST /v1/traces`（JSON/Protobuf+Gzip） | `GET /api/traces/{id}`（含 S3 冷回读）、`GET /api/search` | OTel、Grafana Tempo |
+| **Metrics** | OTLP gRPC `:4317`、`POST /v1/metrics`（JSON/Protobuf+Gzip）、`/api/v1/write`、`/api/v2/write`、`TS.*` | `GET /api/v1/query`、`query_range`（PromQL 23/23）、`labels`、`series` | OTel Go SDK `v1.48.0`、Prometheus、Grafana、Telegraf |
+| **Logs** | OTLP gRPC `:4317`、`POST /v1/logs`（JSON/Protobuf+Gzip）、`POST /loki/api/v1/push`（JSON & Snappy Protobuf） | `GET /loki/api/v1/query_range`（LogQL 管道、`count_over_time`/`rate`、Token 倒排索引） | OTel、Grafana Loki、Promtail、Grafana Alloy |
+| **Traces** | OTLP gRPC `:4317`、`POST /v1/traces`（JSON/Protobuf+Gzip） | `GET /api/traces/{id}`（含 S3 冷回读）、`GET /api/search?q={...}`（TraceQL）+ 自动 RED/Service Graph 指标 | OTel Go `otlptracegrpc v1.48.0`、Grafana Tempo |
 | **三合一联动** | 自动按 `trace_id` 归置 | `GET /api/v1/correlate?trace_id=...` | 单次请求返回 Spans + Logs + Metrics |
 
 ### 5.2 Observability WAL 优化实测（`examples/obs_bench.rs`）
@@ -209,7 +217,7 @@ cargo run --release --example obs_bench
 
 ### 6.1 官方 OpenTelemetry SDK 端到端实测
 
-我们直接使用官方 **OpenTelemetry Go SDK `v1.48.0`** 的全部三类 HTTP Exporter（`otlptracehttp`、`otlpmetrichttp`、`otlploghttp`）对 Rudis 进行了端到端实测，覆盖**原始非压缩模式**以及 SDK 默认开启的 **`Content-Encoding: gzip` + `Transfer-Encoding: chunked`** 模式。正是这次上游 SDK 实测第一时间暴露并推动我们补齐了 HTTP 层的 `flate2` Gzip 解压与 RFC 7230 Chunked 分块解帧，确保真实业务代码接入零魔改。
+我们直接使用官方 **OpenTelemetry Go SDK `v1.48.0`** 的全部三类 HTTP Exporter（`otlptracehttp`、`otlpmetrichttp`、`otlploghttp`）以及 gRPC Exporter（**`otlptracegrpc v1.48.0`**）对 Rudis 进行了端到端实测，覆盖 HTTP 原始非压缩模式、SDK 默认开启的 **`Content-Encoding: gzip` + `Transfer-Encoding: chunked`** 模式，以及标准 **gRPC `h2c`（`:4317`）** 传输链路，确保真实业务代码与 K8s Collector 接入零魔改。
 
 ### 6.2 与 Grafana 全家桶及 OpenObserve 对比
 
@@ -219,18 +227,18 @@ cargo run --release --example obs_bench
 | **三合一 `trace_id` 联动** | 跨 3 套系统拼接查询 | 跨表/索引关联 | **单分片零跨核 `hash(trace_id)` 关联（~70 µs）** |
 | **持久 WAL 写入吞吐** | 各组件独立落盘 | 批量写对象存储 | **2.25M events/s（64 KiB `BufWriter`）** |
 | **冷热分层** | 各自对象存储后端 | S3 Parquet 统一存储 | **TTL GC + S3 `OBSB` 透明冷回读** |
-| **OTLP 接入协议** | HTTP + **gRPC (`:4317`)** | HTTP + **gRPC (`:4317`)** | HTTP/Protobuf + Gzip（`:9121`） |
-| **日志/链路高级查询** | 完整 LogQL + TraceQL + Service Graph | 完整 SQL + 全文索引 | 标签+子串筛选 + Tempo 检索 + `/api/v1/correlate` |
+| **OTLP 接入协议** | HTTP + **gRPC (`:4317`)** | HTTP + **gRPC (`:4317`)** | **HTTP/Protobuf + Gzip（`:9121`）+ 纯 Rust gRPC（`:4317`）** |
+| **日志/链路高级查询** | 完整 LogQL + TraceQL + Service Graph | 完整 SQL + 全文索引 | **LogQL 管道 + Token 倒排索引 + TraceQL + 自动 RED/Service Graph + `/api/v1/correlate`** |
 
 ### 6.3 坦诚的 Gap 与演进路线图
 
-| 优先级 | 能力 Gap | 当前现状 | 后续方向 |
+| 优先级 | 能力项 | 当前状态 | 说明与后续方向 |
 |---|---|---|---|
-| **P0** | **OTLP gRPC（`:4317`）** | 目前仅支持 OTLP HTTP/Protobuf（`:9121`） | 许多 K8s Sidecar 与 Collector 默认连 gRPC `:4317`，补齐后可进一步降低接入改造成本 |
-| **P1** | **Loki Snappy Protobuf 写入** | 目前支持 Loki JSON `POST /loki/api/v1/push` | Promtail 与 Grafana Alloy 默认发送 Snappy Protobuf，补齐后可零配置直连 |
-| **P1** | **LogQL 管道与全文倒排索引** | 支持标签匹配与子串过滤 | 补齐 `| json` / `| logfmt`、`count_over_time(...)` 以及 Trigram/Bloom 全文加速索引（对标 VictoriaLogs / OpenObserve） |
-| **P2** | **TraceQL 与 Service Graph** | 支持 Tempo `/api/traces/{id}` 与 `/api/search` | 支持 `{ duration > 500ms && status = error }` 类表达式与自动生成 RED 服务拓扑图指标 |
-| **P2** | **长期 OLAP 自由分析** | 刻意暂不在主进程引入 DataFusion/Parquet | 未来由独立解耦进程 `rudis-olap` 扫描 S3 归档，保持主进程极致轻量 |
+| **P0** | **OTLP gRPC（`:4317`）** | **已实现** | 纯 Rust `h2c` + HPACK（Huffman + 动态表）+ gzip，已通过官方 OTel Go SDK `otlptracegrpc v1.48.0` 实测 |
+| **P0** | **Loki Snappy Protobuf 写入** | **已实现** | 自动识别 JSON 与 `application/x-protobuf`（`logproto.PushRequest` + 纯 Rust Snappy），Promtail / Grafana Alloy 零配置直连 |
+| **P1** | **LogQL 管道与全文倒排索引** | **已实现** | 支持链式 `|=`、`!=`、`| json`、`| logfmt`、`| k="v"`、`count_over_time`/`rate` 矩阵查询及每分片 Token 倒排索引 |
+| **P1** | **TraceQL 与 Service Graph** | **已实现** | 支持 `GET /api/search?q={ ... }` TraceQL 检索，并自动向 TSDB 派生 RED 与 Service Graph 拓扑指标 |
+| **P2** | **长期 OLAP 自由分析** | 规划中（刻意暂不在主进程引入 DataFusion/Parquet） | 未来由独立解耦进程 `rudis-olap` 扫描 S3 归档，保持主进程极致轻量 |
 
 ---
 

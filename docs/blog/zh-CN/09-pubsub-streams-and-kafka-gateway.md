@@ -168,15 +168,16 @@ fn kafka_partition_shard(key: &[u8], num_shards: usize) -> Option<usize> {
   后续全部 Produce/Fetch ──► Core 2 本地无锁执行（零跨核转发！）
 ```
 
-### 3.4 生产级加固：幂等去重、O(log N) 时间戳索引、多副本 HA 与 S3 冷段缓存
+### 3.4 生产级加固：幂等去重、O(log N) 时间戳索引、多副本 HA、S3 冷段缓存与日志压缩
 
-为了满足真实生产链路对可靠性、延迟与磁盘成本的要求，我们在近期版本中补齐了五项关键能力：
+为了满足真实生产链路对可靠性、延迟与磁盘成本的要求，我们在近期版本中补齐了六项关键能力：
 
 1. **幂等 Producer 去重与重启恢复（`producer_states`）**：每个分区按 `(producer_id, producer_epoch)` 维护已提交的最大序列号（`last_sequence`）。当客户端因网络抖动重试同一批次时，服务端识别出重复序列号并直接返回原始 `base_offset`，避免消息重复落盘；进程重启重放 WAL 时同步重建 `producer_states`，确保宕机切换后依然保持幂等语义。
 2. **`O(log N)` 时间戳索引（`ListOffsets`）**：每个分区在写入批次时维护单调时间戳索引，消费者按时间点回溯消费位点（`ListOffsets`）从线性扫描降为 `O(log N)` 二分查找。
 3. **零清零复用的读缓冲（`slice_mut`）**：Kafka 协议连接循环复用同一块接收缓冲区，每次调用 `io_uring` 读入时通过 `slice_mut` 精确传递有效切片，彻底消除了每帧分配前对缓冲区的整块零填充（zero-fill）开销。
 4. **多副本高可用（`acks=-1` via `PSYNC2`）**：复用 Rudis 现有的 `PSYNC2` 主从复制通道，主节点在本地落盘后向副本推送内部 `KAFKA.REPLICATE` 帧。当客户端指定 `acks=-1`（等待副本确认）且在超时窗口内未凑齐副本回执时，服务端规范返回 Kafka 错误码 **`ERR_REQUEST_TIMED_OUT (7)`**，触发客户端按标准流程安全重试。
 5. **S3 冷 WAL LRU 缓存与本地磁盘回收（`--kafka-local-wal-segments`）**：通过 `--kafka-local-wal-segments` 限制本地 NVMe 保留的最新滚动 WAL 段数；已成功归档至 S3 的更早段文件会被自动删除以回收本地磁盘空间。当历史回放命中远端 S3 冷段时，引擎通过本地 LRU 缓存透明拉取并复用，兼顾低磁盘占用与冷读性能。
+6. **Kafka 日志压缩（Log Compaction，`cleanup.policy=compact`）**：在 `CreateTopics` 线协议中原生解析主题配置的 `cleanup.policy=compact`（亦支持通过环境变量 `RUDIS_KAFKA_COMPACT_TOPICS` 静态启用）。分区归属核通过 `compact_partition_on_shard()` 在本地无锁执行压缩：对带 key 的消息仅保留最高 Offset 的最新记录，清除墓碑记录（Tombstone，`value == None`），同时完整保留无 key 消息与分区高水位（High Watermark，保证后续写入 Offset 严格递增）；压缩结果滚动写入新的 WAL 段文件并自动回收淘汰旧段。当分区脏批次（dirty batches）数量超过阈值时自动触发后台压缩，并递增 `KAFKA_COMPACTIONS_TOTAL` 计数器。
 
 ---
 
@@ -287,7 +288,8 @@ python3 scripts/benchmark_pubsub.py
 | **稳态内存占用（4 核冷盘场景）** | 数百 MB–数 GB | 中 | ~209 MB | **~27–31 MB（低 6.8×–9×）** |
 | **Redis Streams 实时互通** | 不支持 | 不支持 | 不支持 | **原生共享存储，6379 / 9092 实时互通** |
 | **多副本一致性模型** | ISR / KRaft | Raft | 规划中 | 主从 `PSYNC2` + `acks=-1` |
-| **事务（EOS）与 Log Compaction** | 完整支持 | 完整支持 | 不支持 | 路线图待补齐 |
+| **日志压缩（Log Compaction）** | 完整支持 | 完整支持 | 不支持 | **已实现（`cleanup.policy=compact`）** |
+| **精准一次事务（EOS）** | 完整支持 | 完整支持 | 不支持 | 路线图待补齐 |
 
 ### 6.3 坦诚的 Gap 与演进路线图
 
@@ -296,7 +298,7 @@ python3 scripts/benchmark_pubsub.py
 | 优先级 | 能力 Gap | 当前现状 | 影响场景 |
 |---|---|---|---|
 | **P1** | **精准一次事务（EOS）** | 尚未实现 `AddPartitionsToTxn` / `EndTxn` / `TxnOffsetCommit` | 跨分区原子写入、Kafka Streams 事务流处理 |
-| **P1** | **日志压缩（Log Compaction）** | 尚未支持 `cleanup.policy=compact` | 按 key 保留最新状态的变更日志（CDC / 状态表） |
+| **已实现** | **日志压缩（Log Compaction）** | **已实现**（`cleanup.policy=compact`、`compact_partition_on_shard()`、墓碑清理与自动脏批次阈值压缩） | 按 key 保留最新状态的变更日志（CDC / 状态表） |
 | **P1** | **完整 KIP-848 服务端重平衡状态机** | 消费组以经典 `JoinGroup` / `SyncGroup` 为主（仅提供基础心跳兼容） | 超大规模消费组零停顿渐进式重平衡 |
 | **P2** | **SASL/SCRAM、Kafka ACL 与 Schema Registry** | 当前依赖网络隔离与 TLS 传输加密 | 多租户细粒度权限管控与强 Schema 演进 |
 | **P2** | **多 Broker Raft 分区领导权迁移** | 当前采用 Primary + Replica `PSYNC2` `acks=-1` | 跨可用区自动多主分区漂移与百 TB 集群扩展 |
