@@ -179,13 +179,13 @@ fn test_unified_observability_otlp_loki_tempo_promql_and_correlate() {
     assert!(corr.contains("retrying checkout after timeout"), "missing Loki log in correlate: {}", corr);
     assert!(corr.contains("obs_http_reqs"), "missing TSDB metric in correlate: {}", corr);
 
-    // 10. Production /metrics endpoint exposes Kafka + TSDB + Observability counters
+    // 10. Production /metrics endpoint exposes upstream-standard Kafka + Prometheus TSDB + OTel metrics
     let prom_metrics = http_call(http_port, "GET", "/metrics", None);
-    assert!(prom_metrics.contains("rudis_kafka_produce_batches_total"));
-    assert!(prom_metrics.contains("rudis_ts_samples_ingested_total"));
-    assert!(prom_metrics.contains("rudis_obs_spans_ingested_total"));
-    assert!(prom_metrics.contains("rudis_obs_logs_ingested_total"));
-    assert!(prom_metrics.contains("rudis_obs_correlate_queries_total"));
+    assert!(prom_metrics.contains("kafka_server_brokertopicmetrics_messagesin_total"));
+    assert!(prom_metrics.contains("prometheus_tsdb_head_samples_appended_total"));
+    assert!(prom_metrics.contains("otelcol_receiver_accepted_spans_total"));
+    assert!(prom_metrics.contains("otelcol_receiver_accepted_log_records_total"));
+    assert!(prom_metrics.contains("rudis_observability_correlate_queries_total"));
 }
 
 #[test]
@@ -308,7 +308,8 @@ fn test_otlp_protobuf_ingestion_and_obs_wal_crash_recovery() {
     assert!(corr.contains("pb-rpc-call"), "missing pb span: {}", corr);
     assert!(corr.contains("pb-log-persisted-msg"), "missing pb log: {}", corr);
 
-    // 4. Verify Observability WAL file exists on disk and recovers cleanly on a fresh port!
+    // 4. Flush buffered OBS WAL & verify it recovers cleanly on a fresh port!
+    rudis::observability::flush_obs_wal(port);
     let wal_path = tmp_dir.join(format!("rudis_obs_wal_{}.log", port));
     assert!(wal_path.exists(), "OBS WAL file was not created");
     let rec_port = 16943;

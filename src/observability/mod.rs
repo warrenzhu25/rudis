@@ -14,7 +14,7 @@ pub mod http;
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -131,24 +131,53 @@ fn obs_engine() -> &'static ObsEngine {
     OBS_ENGINE.get_or_init(ObsEngine::new)
 }
 
-static OBS_WAL_FILES: OnceLock<RwLock<HashMap<u16, PathBuf>>> = OnceLock::new();
-static OBS_WAL_WRITE_LOCK: OnceLock<parking_lot::Mutex<()>> = OnceLock::new();
+struct ObsWalHandle {
+    path: PathBuf,
+    writer: Option<BufWriter<File>>,
+}
+
+static OBS_WALS: OnceLock<parking_lot::Mutex<HashMap<u16, ObsWalHandle>>> = OnceLock::new();
+
+fn obs_wals() -> &'static parking_lot::Mutex<HashMap<u16, ObsWalHandle>> {
+    OBS_WALS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
 
 pub fn enable_obs_wal(base_port: u16, dir: PathBuf) {
     let path = dir.join(format!("rudis_obs_wal_{}.log", base_port));
-    OBS_WAL_FILES
-        .get_or_init(|| RwLock::new(HashMap::new()))
-        .write()
-        .insert(base_port, path);
+    obs_wals().lock().insert(
+        base_port,
+        ObsWalHandle {
+            path,
+            writer: None,
+        },
+    );
 }
 
-fn obs_wal_path(base_port: u16) -> Option<PathBuf> {
+fn append_obs_wal_record(base_port: u16, rec: &[u8]) {
     if base_port == 0 {
-        return None;
+        return;
     }
-    OBS_WAL_FILES
-        .get()
-        .and_then(|m| m.read().get(&base_port).cloned())
+    let mut map = obs_wals().lock();
+    let Some(h) = map.get_mut(&base_port) else {
+        return;
+    };
+    if h.writer.is_none()
+        && let Ok(f) = OpenOptions::new().create(true).append(true).open(&h.path)
+    {
+        h.writer = Some(BufWriter::with_capacity(64 * 1024, f));
+    }
+    if let Some(ref mut w) = h.writer {
+        let _ = w.write_all(rec);
+    }
+}
+
+/// Flushes buffered Observability WAL bytes to the OS (called on graceful shutdown).
+pub fn flush_obs_wal(base_port: u16) {
+    if let Some(h) = obs_wals().lock().get_mut(&base_port)
+        && let Some(ref mut w) = h.writer
+    {
+        let _ = w.flush();
+    }
 }
 
 fn write_str(buf: &mut Vec<u8>, s: &str) {
@@ -189,9 +218,9 @@ fn read_u32(data: &[u8], pos: &mut usize) -> Option<u32> {
 }
 
 fn persist_span_wal(base_port: u16, s: &SpanRecord) {
-    let Some(path) = obs_wal_path(base_port) else {
+    if base_port == 0 {
         return;
-    };
+    }
     let mut payload = Vec::with_capacity(128);
     write_str(&mut payload, &s.trace_id);
     write_str(&mut payload, &s.span_id);
@@ -210,18 +239,13 @@ fn persist_span_wal(base_port: u16, s: &SpanRecord) {
     rec.extend_from_slice(OBS_WAL_SPAN_MAGIC);
     rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     rec.extend_from_slice(&payload);
-    let _g = OBS_WAL_WRITE_LOCK
-        .get_or_init(|| parking_lot::Mutex::new(()))
-        .lock();
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = f.write_all(&rec);
-    }
+    append_obs_wal_record(base_port, &rec);
 }
 
 fn persist_log_wal(base_port: u16, l: &LogRecord) {
-    let Some(path) = obs_wal_path(base_port) else {
+    if base_port == 0 {
         return;
-    };
+    }
     let mut payload = Vec::with_capacity(128 + l.body.len());
     payload.extend_from_slice(&l.ts_ns.to_le_bytes());
     write_str(&mut payload, &l.service);
@@ -238,19 +262,18 @@ fn persist_log_wal(base_port: u16, l: &LogRecord) {
     rec.extend_from_slice(OBS_WAL_LOG_MAGIC);
     rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     rec.extend_from_slice(&payload);
-    let _g = OBS_WAL_WRITE_LOCK
-        .get_or_init(|| parking_lot::Mutex::new(()))
-        .lock();
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = f.write_all(&rec);
-    }
+    append_obs_wal_record(base_port, &rec);
 }
 
 /// Replays `rudis_obs_wal_{base_port}.log` on startup, restoring all persisted Spans and Logs
 /// (safely ignoring any torn tail record left by an abrupt crash).
 pub fn recover_obs_wal(base_port: u16) -> (usize, usize) {
-    let Some(path) = obs_wal_path(base_port) else {
-        return (0, 0);
+    let path = {
+        let map = obs_wals().lock();
+        let Some(h) = map.get(&base_port) else {
+            return (0, 0);
+        };
+        h.path.clone()
     };
     let Ok(mut f) = File::open(&path) else {
         return (0, 0);

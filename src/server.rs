@@ -3408,6 +3408,7 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
         drain_clients(&client_registry).await;
         if shard_id == 0 {
             crate::timeseries::flush_all_active_to_wal(base_port);
+            crate::observability::flush_obs_wal(base_port);
         }
         crate::shutdown::mark_shard_drained();
         let deadline = std::time::Instant::now() + crate::shutdown::SHARD_BARRIER_TIMEOUT;
