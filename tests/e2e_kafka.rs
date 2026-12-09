@@ -1364,3 +1364,140 @@ fn test_kafka_per_shard_virtual_brokers_zero_hop_routing() {
         assert_eq!(recs[0].value.as_ref().unwrap().as_ref(), payload.as_bytes());
     }
 }
+
+#[test]
+fn test_kafka_idempotent_dedup_timestamp_index_and_sticky_migration() {
+    use rudis::kafka::protocol::{ERR_OUT_OF_ORDER_SEQUENCE_NUMBER, crc32c};
+
+    let redis_port = 16915;
+    let kafka_port = 19130; // Single-port 4-shard server (exercises sticky connection migration!)
+    rudis::kafka::set_kafka_port(redis_port, Some(kafka_port));
+    start_test_server(redis_port, 4);
+
+    let mut ks = None;
+    for _ in 0..40 {
+        if let Ok(s) = TcpStream::connect(format!("127.0.0.1:{}", kafka_port)) {
+            ks = Some(s);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let mut ks = ks.expect("connect kafka failed");
+    ks.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    // Helper: encode RecordBatch v2 with explicit producer_id, epoch, base_seq, and recomputed CRC32C.
+    let make_idempotent_batch = |pid: i64, epoch: i16, base_seq: i32, ts_ms: i64, tag: &str| -> Vec<u8> {
+        let mut batch = encode_record_batch(&[
+            KafkaRecord {
+                offset: 0,
+                timestamp_ms: ts_ms,
+                key: Some(Bytes::from(format!("{}-0", tag))),
+                value: Some(Bytes::from(format!("val-{}-0", tag))),
+            },
+            KafkaRecord {
+                offset: 1,
+                timestamp_ms: ts_ms,
+                key: Some(Bytes::from(format!("{}-1", tag))),
+                value: Some(Bytes::from(format!("val-{}-1", tag))),
+            },
+        ]);
+        batch[43..51].copy_from_slice(&pid.to_be_bytes());
+        batch[51..53].copy_from_slice(&epoch.to_be_bytes());
+        batch[53..57].copy_from_slice(&base_seq.to_be_bytes());
+        let new_crc = crc32c(&batch[21..]);
+        batch[17..21].copy_from_slice(&new_crc.to_be_bytes());
+        batch
+    };
+
+    let send_produce = |s: &mut TcpStream, corr: i32, batch: &[u8]| -> (i16, i64) {
+        let mut w = KafkaWriter::with_capacity(64 + batch.len());
+        write_req_header(&mut w, API_PRODUCE, 9, corr, true);
+        w.write_nullable_string(None, true);
+        w.write_i16(1);
+        w.write_i32(5000);
+        w.write_array_len(1, true);
+        w.write_string("idem-topic", true);
+        w.write_array_len(1, true);
+        w.write_i32(0);
+        w.write_nullable_bytes(Some(batch), true);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(s, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), corr);
+        r.skip_tagged_fields().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        let _t = r.read_string(true).unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), 0);
+        let err = r.read_i16().unwrap();
+        let base_off = r.read_i64().unwrap();
+        (err, base_off)
+    };
+
+    // 1. First produce: pid=42, epoch=0, seq=0 (2 records, ts=1_700_000_010_000) -> base_offset=0
+    let b1 = make_idempotent_batch(42, 0, 0, 1_700_000_010_000, "b1");
+    assert_eq!(send_produce(&mut ks, 1, &b1), (ERR_NONE, 0));
+
+    // 2. Exact duplicate retry of b1 -> idempotently returns base_offset=0 without duplicating!
+    assert_eq!(send_produce(&mut ks, 2, &b1), (ERR_NONE, 0));
+
+    // 3. Out-of-order sequence (seq=5 when expected=2) -> ERR_OUT_OF_ORDER_SEQUENCE_NUMBER (45)
+    let b_bad = make_idempotent_batch(42, 0, 5, 1_700_000_015_000, "bad");
+    assert_eq!(
+        send_produce(&mut ks, 3, &b_bad).0,
+        ERR_OUT_OF_ORDER_SEQUENCE_NUMBER
+    );
+
+    // 4. Valid next batch (seq=2, ts=1_700_000_020_000) -> base_offset=2 (proves retry did NOT duplicate!)
+    let b2 = make_idempotent_batch(42, 0, 2, 1_700_000_020_000, "b2");
+    assert_eq!(send_produce(&mut ks, 4, &b2), (ERR_NONE, 2));
+
+    // 5. O(log N) Timestamp ListOffsets: target=1_700_000_015_000 must resolve to offset 2!
+    {
+        let mut w = KafkaWriter::with_capacity(128);
+        write_req_header(&mut w, API_LIST_OFFSETS, 5, 5, false);
+        w.write_i32(-1);
+        w.write_i8(0);
+        w.write_array_len(1, false);
+        w.write_string("idem-topic", false);
+        w.write_array_len(1, false);
+        w.write_i32(0);
+        w.write_i32(-1);
+        w.write_i64(1_700_000_015_000);
+        let resp = kafka_roundtrip(&mut ks, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 5);
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(false).unwrap().unwrap(), 1);
+        let _t = r.read_string(false).unwrap();
+        assert_eq!(r.read_array_len(false).unwrap().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), 0);
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let resolved_ts = r.read_i64().unwrap();
+        let resolved_off = r.read_i64().unwrap();
+        assert_eq!(resolved_ts, 1_700_000_020_000);
+        assert_eq!(resolved_off, 2);
+    }
+
+    // 6. Single-port sticky connection migration: 6 consecutive Fetches on the same TCP stream
+    //    must seamlessly migrate after 3 remote hits and keep returning exact records with zero drop!
+    for i in 0..6i32 {
+        let freq = build_fetch_v12(10 + i, 0, "idem-topic", 0, 0);
+        let fresp = kafka_roundtrip(&mut ks, freq);
+        let mut r = KafkaReader::new(&fresp);
+        assert_eq!(r.read_i32().unwrap(), 10 + i);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let _sess = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        let _t = r.read_string(true).unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), 0);
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let hwm = r.read_i64().unwrap();
+        assert_eq!(hwm, 4, "must have exactly 4 records (no duplicate from retry!)");
+    }
+}

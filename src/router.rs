@@ -1556,6 +1556,7 @@ impl Router {
         raw_batch: Bytes,
     ) -> Result<crate::kafka::KafkaProduceOutcome, i16> {
         let target = self.target_shard(&key);
+        crate::kafka::note_kafka_frame_target_shard(target);
         if target == self.shard_id {
             crate::connection::CURRENT_DB.set(0);
             crate::kafka::produce_raw_and_seal_async(
@@ -1589,6 +1590,7 @@ impl Router {
         max_bytes: usize,
     ) -> Result<crate::kafka::KafkaRawFetchOutcome, String> {
         let target = self.target_shard(&key);
+        crate::kafka::note_kafka_frame_target_shard(target);
         if target == self.shard_id {
             crate::connection::CURRENT_DB.set(0);
             let mut db = self.local_db.borrow_mut();
@@ -1659,16 +1661,21 @@ impl Router {
     pub async fn kafka_list_offsets(
         &self,
         key: Bytes,
+        timestamp_ms: i64,
     ) -> Result<crate::kafka::KafkaOffsetsOutcome, String> {
         let target = self.target_shard(&key);
         if target == self.shard_id {
             crate::connection::CURRENT_DB.set(0);
             let mut db = self.local_db.borrow_mut();
             db.select_db(0);
-            crate::kafka::list_offsets_on_shard(&mut db, &key)
+            crate::kafka::list_offsets_on_shard(&mut db, &key, timestamp_ms)
         } else {
             let (tx, rx) = flume::bounded(1);
-            let msg = ShardMessage::KafkaListOffsets { key, responder: tx };
+            let msg = ShardMessage::KafkaListOffsets {
+                key,
+                timestamp_ms,
+                responder: tx,
+            };
             self.senders[target]
                 .send(msg)
                 .map_err(|_| "shard channel closed".to_string())?;

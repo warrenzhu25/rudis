@@ -1183,11 +1183,36 @@ pub fn run_shard_worker(
                         );
                         let _ = responder.send(res);
                     }
-                    ShardMessage::KafkaListOffsets { key, responder } => {
+                    #[cfg(unix)]
+                    ShardMessage::AdoptKafkaConnection {
+                        fd,
+                        peer,
+                        kafka_port,
+                    } => {
+                        // SAFETY: The handing-off shard relinquished ownership via `into_raw_fd()`
+                        // and never touches `fd` again; this shard becomes sole owner.
+                        let std_stream = unsafe {
+                            <std::net::TcpStream as std::os::unix::io::FromRawFd>::from_raw_fd(fd)
+                        };
+                        if let Ok(stream) = monoio::net::TcpStream::from_std(std_stream) {
+                            let r = cross_shard_router.clone();
+                            monoio::spawn(async move {
+                                let _ = catch_unwind_async(crate::kafka::handle_kafka_connection(
+                                    stream, r, peer, kafka_port,
+                                ))
+                                .await;
+                            });
+                        }
+                    }
+                    ShardMessage::KafkaListOffsets {
+                        key,
+                        timestamp_ms,
+                        responder,
+                    } => {
                         crate::connection::CURRENT_DB.set(0);
                         let mut sdb = cross_shard_db.borrow_mut();
                         sdb.select_db(0);
-                        let res = crate::kafka::list_offsets_on_shard(&mut sdb, &key);
+                        let res = crate::kafka::list_offsets_on_shard(&mut sdb, &key, timestamp_ms);
                         let _ = responder.send(res);
                     }
                     ShardMessage::DelKeys { db, keys, responder } => {
@@ -3907,6 +3932,7 @@ fn runs_while_script_suspended(msg: &ShardMessage) -> bool {
     matches!(
         msg,
         ShardMessage::AdoptConnection { .. }
+            | ShardMessage::AdoptKafkaConnection { .. }
             | ShardMessage::AdoptUnixConnection { .. }
             | ShardMessage::ClientList { .. }
             | ShardMessage::SetSlotState { .. }

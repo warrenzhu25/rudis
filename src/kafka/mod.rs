@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use monoio::buf::IoBufMut;
 use monoio::io::{AsyncReadRentExt, AsyncWriteRentExt};
 use parking_lot::RwLock;
 
@@ -48,6 +49,19 @@ thread_local! {
     /// calls walk across offsets inside the same 256 KB sealed chunk.
     static CHUNK_READ_CACHE: RefCell<Vec<(crate::table::TieredPointer, Rc<DecodedChunkEntries>)>> =
         const { RefCell::new(Vec::new()) };
+    /// Tracks target shard for the currently executing Kafka frame on this shard
+    /// (`None` = no partition op, `Some(usize::MAX)` = multi-shard frame, `Some(s)` = single target shard).
+    static LAST_KAFKA_FRAME_SHARD: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+pub fn note_kafka_frame_target_shard(target: usize) {
+    LAST_KAFKA_FRAME_SHARD.with(|c| match c.get() {
+        None => c.set(Some(target)),
+        Some(prev) if prev == target => {}
+        Some(_) => c.set(Some(usize::MAX)),
+    });
 }
 
 fn load_chunk_cached(
@@ -399,6 +413,10 @@ pub struct KafkaRawFetchOutcome {
 pub struct KafkaOffsetsOutcome {
     pub earliest_offset: i64,
     pub latest_offset: i64,
+    /// When `ListOffsets` requests a specific timestamp (`>= 0`), `resolved_offset`
+    /// holds the O(log N) binary-searched offset and `resolved_timestamp` its batch timestamp.
+    pub resolved_timestamp: i64,
+    pub resolved_offset: Option<i64>,
 }
 
 fn now_ms() -> i64 {
@@ -460,7 +478,7 @@ pub fn produce_on_shard(
 ) -> Result<(KafkaProduceOutcome, Option<PendingChunkSeal>), String> {
     let append_ts = now_ms();
     if records.is_empty() {
-        let offsets = list_offsets_on_shard(db, key)?;
+        let offsets = list_offsets_on_shard(db, key, -1)?;
         return Ok((
             KafkaProduceOutcome {
                 base_offset: offsets.latest_offset,
@@ -947,18 +965,37 @@ pub fn fetch_raw_or_stream_on_shard(
     })
 }
 
-/// Returns `(earliest_offset, latest_offset)` for a partition's stream.
-pub fn list_offsets_on_shard(db: &mut ShardDb, key: &Bytes) -> Result<KafkaOffsetsOutcome, String> {
+/// Returns `(earliest_offset, latest_offset)` plus optional O(log N) timestamp lookup.
+pub fn list_offsets_on_shard(
+    db: &mut ShardDb,
+    key: &Bytes,
+    timestamp_ms: i64,
+) -> Result<KafkaOffsetsOutcome, String> {
     if let Some((earliest_offset, latest_offset)) = log::list_raw_offsets_on_shard(db.port, key) {
+        let (resolved_timestamp, resolved_offset) = if timestamp_ms >= 0 {
+            if let Some((ts, off)) =
+                log::find_offset_by_timestamp_on_shard(db.port, key, timestamp_ms)
+            {
+                (ts, Some(off))
+            } else {
+                (-1, Some(latest_offset))
+            }
+        } else {
+            (-1, None)
+        };
         return Ok(KafkaOffsetsOutcome {
             earliest_offset,
             latest_offset,
+            resolved_timestamp,
+            resolved_offset,
         });
     }
     let Some(stream) = db.table.get_stream(key).map_err(|e| e.to_string())? else {
         return Ok(KafkaOffsetsOutcome {
             earliest_offset: 0,
             latest_offset: 0,
+            resolved_timestamp: -1,
+            resolved_offset: None,
         });
     };
     let latest_offset = stream.entries_added as i64;
@@ -979,6 +1016,8 @@ pub fn list_offsets_on_shard(db: &mut ShardDb, key: &Bytes) -> Result<KafkaOffse
     Ok(KafkaOffsetsOutcome {
         earliest_offset,
         latest_offset,
+        resolved_timestamp: -1,
+        resolved_offset: None,
     })
 }
 
@@ -1004,6 +1043,13 @@ pub async fn handle_kafka_connection(
     });
 
     let mut len_buf = vec![0u8; 4];
+    // P2-1: Reusable per-connection read buffer to eliminate per-frame heap allocation on Fetch/control APIs.
+    let mut read_buf = Vec::with_capacity(4096);
+    // P2-2: Single-port sticky connection migration (`(remote_shard, consecutive_hits)`).
+    let allow_sticky_migrate =
+        !is_kafka_per_shard_ports(router.base_port()) && router.num_shards > 1;
+    let mut sticky_remote: Option<(usize, u8)> = None;
+
     loop {
         let (res, lb) = stream.read_exact(len_buf).await;
         len_buf = lb;
@@ -1014,15 +1060,38 @@ pub async fn handle_kafka_connection(
         if frame_len <= 0 || (frame_len as usize) > MAX_KAFKA_FRAME_SIZE {
             break;
         }
-
-        let payload = vec![0u8; frame_len as usize];
-        let (res, payload) = stream.read_exact(payload).await;
+        let flen = frame_len as usize;
+        // `monoio::read_exact` reads up to `bytes_total()` (= capacity for Vec<u8>).
+        // Slicing `0..flen` bounds the read to exact `flen` bytes while reusing the allocation
+        // without even zero-initializing the buffer!
+        if read_buf.capacity() < flen {
+            read_buf = Vec::with_capacity(flen);
+        }
+        read_buf.clear();
+        let (res, slice) = stream.read_exact(read_buf.slice_mut(0..flen)).await;
+        read_buf = slice.into_inner();
         if res.is_err() {
             break;
         }
-        let frame_bytes = Bytes::from(payload);
 
-        match dispatch_frame(frame_bytes, &router, &advertise_host, kafka_port).await {
+        LAST_KAFKA_FRAME_SHARD.with(|c| c.set(None));
+        let dispatch_res = if flen >= 2
+            && i16::from_be_bytes([read_buf[0], read_buf[1]]) == API_PRODUCE
+        {
+            let frame_bytes = Bytes::from(std::mem::replace(&mut read_buf, Vec::with_capacity(4096)));
+            dispatch_produce_frame(frame_bytes, &router).await
+        } else {
+            dispatch_non_produce_frame(&read_buf[..flen], &router, &advertise_host, kafka_port)
+                .await
+        };
+        let target_hint = LAST_KAFKA_FRAME_SHARD.with(|c| c.get());
+
+        // Prevent a single oversized frame from pinning a large buffer forever.
+        if read_buf.capacity() > 256 * 1024 {
+            read_buf = Vec::with_capacity(4096);
+        }
+
+        match dispatch_res {
             Ok(Some(resp)) => {
                 let (wres, _) = stream.write_all(resp).await;
                 if wres.is_err() {
@@ -1036,23 +1105,57 @@ pub async fn handle_kafka_connection(
                 break;
             }
         }
+
+        #[cfg(unix)]
+        if allow_sticky_migrate && let Some(target_shard) = target_hint {
+            if target_shard != usize::MAX && target_shard != router.shard_id {
+                let next_streak = match sticky_remote {
+                    Some((prev, s)) if prev == target_shard => s.saturating_add(1),
+                    _ => 1,
+                };
+                if next_streak >= 3 {
+                    let fd = std::os::unix::io::IntoRawFd::into_raw_fd(stream);
+                    let handed = router.senders[target_shard]
+                        .send(crate::shard::ShardMessage::AdoptKafkaConnection {
+                            fd,
+                            peer: peer_addr,
+                            kafka_port,
+                        })
+                        .is_ok();
+                    if !handed {
+                        // SAFETY: Hand-off failed, so we still own `fd` and close it once.
+                        unsafe { libc::close(fd) };
+                    }
+                    return;
+                }
+                sticky_remote = Some((target_shard, next_streak));
+            } else {
+                sticky_remote = None;
+            }
+        }
     }
 }
 
-async fn dispatch_frame(
-    frame: Bytes,
-    router: &Router,
-    advertise_host: &str,
-    kafka_port: u16,
-) -> Result<Option<Vec<u8>>, String> {
+async fn dispatch_produce_frame(frame: Bytes, router: &Router) -> Result<Option<Vec<u8>>, String> {
     let (hdr, body_offset) = {
         let mut r = KafkaReader::new(&frame);
         let hdr = RequestHeader::decode(&mut r)?;
         (hdr, frame.len() - r.remaining())
     };
-    if hdr.api_key == API_PRODUCE {
-        return handle_produce(&hdr, body_offset, frame, router).await;
-    }
+    handle_produce(&hdr, body_offset, frame, router).await
+}
+
+async fn dispatch_non_produce_frame(
+    frame: &[u8],
+    router: &Router,
+    advertise_host: &str,
+    kafka_port: u16,
+) -> Result<Option<Vec<u8>>, String> {
+    let (hdr, body_offset) = {
+        let mut r = KafkaReader::new(frame);
+        let hdr = RequestHeader::decode(&mut r)?;
+        (hdr, frame.len() - r.remaining())
+    };
     let mut r = KafkaReader::new(&frame[body_offset..]);
     match hdr.api_key {
         API_API_VERSIONS => Ok(Some(handle_api_versions(&hdr))),
@@ -1863,14 +1966,19 @@ async fn handle_list_offsets(
             }
 
             let key = kafka_stream_key(&topic, partition);
-            match router.kafka_list_offsets(key).await {
+            match router.kafka_list_offsets(key, timestamp).await {
                 Ok(offsets) => {
-                    let resolved = if timestamp == -2 {
-                        offsets.earliest_offset
+                    let (res_ts, resolved) = if timestamp == -2 {
+                        (-1i64, offsets.earliest_offset)
+                    } else if timestamp >= 0 {
+                        (
+                            offsets.resolved_timestamp,
+                            offsets.resolved_offset.unwrap_or(offsets.latest_offset),
+                        )
                     } else {
-                        offsets.latest_offset
+                        (-1i64, offsets.latest_offset)
                     };
-                    part_responses.push((partition, ERR_NONE, -1i64, resolved));
+                    part_responses.push((partition, ERR_NONE, res_ts, resolved));
                 }
                 Err(_) => {
                     part_responses.push((partition, ERR_UNKNOWN_TOPIC_OR_PARTITION, -1, -1));

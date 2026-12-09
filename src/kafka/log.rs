@@ -32,7 +32,8 @@ use bytes::{Bytes, BytesMut};
 use parking_lot::RwLock;
 
 use crate::kafka::protocol::{
-    ERR_CORRUPT_MESSAGE, ERR_INVALID_REQUEST, KafkaRecord, crc32c, decode_record_batches,
+    ERR_CORRUPT_MESSAGE, ERR_INVALID_PRODUCER_EPOCH, ERR_INVALID_REQUEST,
+    ERR_OUT_OF_ORDER_SEQUENCE_NUMBER, KafkaRecord, crc32c, decode_record_batches,
 };
 use crate::table::{StreamId, TIER_TYPE_STREAM_CHUNK, TieredPointer};
 use crate::tiering::ShardTierManager;
@@ -726,6 +727,11 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
             }
 
             let key_bytes = Bytes::from(key_buf);
+            let recovered_max_ts = if batch_buf.len() >= 43 {
+                i64::from_be_bytes(batch_buf[35..43].try_into().unwrap())
+            } else {
+                -1
+            };
             RAW_PARTITION_LOGS.with(|cell| {
                 let mut logs = cell.borrow_mut();
                 let log = logs.entry((base_port, key_bytes)).or_default();
@@ -733,6 +739,7 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
                     seg_id: *seg_id,
                     first_offset: base_offset,
                     record_count: total_records,
+                    max_timestamp: recovered_max_ts,
                     file_offset: batch_file_offset,
                     byte_len: batch_len as u32,
                 });
@@ -931,18 +938,20 @@ pub fn validate_and_patch_raw_batches(
 pub struct RawBatchEntry {
     pub first_offset: u64,
     pub record_count: u32,
+    pub max_timestamp: i64,
     pub raw_bytes: Bytes,
     /// `(seg_id, file_offset)` inside the per-shard rolling WAL when `--kafka-wal-sync` is active.
     pub wal_loc: Option<(u64, u64)>,
 }
 
-/// Lightweight 32-byte cold index entry pointing directly into a per-shard WAL segment
-/// (eliminates double-writing large durable batches to a second NVMe tier file!).
+/// Lightweight cold index entry pointing directly into a per-shard WAL segment
+/// with both `first_offset` and `max_timestamp` for O(log N) binary-search seeks!
 #[derive(Debug, Clone, Copy)]
 pub struct WalBatchRef {
     pub seg_id: u64,
     pub first_offset: u64,
     pub record_count: u32,
+    pub max_timestamp: i64,
     pub file_offset: u64,
     pub byte_len: u32,
 }
@@ -956,6 +965,15 @@ pub struct SealedRawSegment {
     pub s3_key: Option<String>,
 }
 
+/// Idempotent producer tracking state per `(partition, producer_id)`.
+#[derive(Debug, Clone, Copy)]
+pub struct ProducerSeqState {
+    pub epoch: i16,
+    pub last_base_seq: i32,
+    pub last_end_seq: i32,
+    pub last_base_offset: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct KafkaPartitionLog {
     pub hot_batches: VecDeque<RawBatchEntry>,
@@ -964,6 +982,8 @@ pub struct KafkaPartitionLog {
     pub sealed_segments: Vec<SealedRawSegment>,
     pub next_offset: u64,
     pub log_start_offset: u64,
+    /// Idempotent producer deduplication table: `producer_id -> ProducerSeqState`.
+    pub producer_states: HashMap<i64, ProducerSeqState>,
 }
 
 pub struct PendingRawSeal {
@@ -990,6 +1010,40 @@ pub fn produce_raw_on_shard(
         let log = logs.entry((base_port, key.clone())).or_default();
         let base_offset = log.next_offset;
 
+        // Zero-decode Idempotent Producer header inspection (`producer_id` @ 43..51,
+        // `producer_epoch` @ 51..53, `base_sequence` @ 53..57, `max_timestamp` @ 35..43).
+        let (max_ts, prod_meta) = if raw_batch.len() >= 61 {
+            let max_ts = i64::from_be_bytes(raw_batch[35..43].try_into().unwrap());
+            let pid = i64::from_be_bytes(raw_batch[43..51].try_into().unwrap());
+            let epoch = i16::from_be_bytes(raw_batch[51..53].try_into().unwrap());
+            let base_seq = i32::from_be_bytes(raw_batch[53..57].try_into().unwrap());
+            (max_ts, if pid >= 0 && base_seq >= 0 { Some((pid, epoch, base_seq)) } else { None })
+        } else {
+            (-1, None)
+        };
+
+        if let Some((pid, epoch, base_seq)) = prod_meta
+            && let Some(&prev) = log.producer_states.get(&pid)
+        {
+            if epoch < prev.epoch {
+                return Err(ERR_INVALID_PRODUCER_EPOCH);
+            }
+            if epoch == prev.epoch {
+                if base_seq <= prev.last_end_seq {
+                    // Idempotent duplicate retry: return original assigned base_offset without re-appending!
+                    return Ok((
+                        prev.last_base_offset as i64,
+                        log.log_start_offset as i64,
+                        None,
+                    ));
+                }
+                let expected_next = prev.last_end_seq.wrapping_add(1);
+                if base_seq > expected_next {
+                    return Err(ERR_OUT_OF_ORDER_SEQUENCE_NUMBER);
+                }
+            }
+        }
+
         let (rec_count, patched) = validate_and_patch_raw_batches(raw_batch, base_offset)?;
 
         let wal_loc = if wal_mode != KafkaWalSync::None {
@@ -999,10 +1053,23 @@ pub fn produce_raw_on_shard(
             None
         };
 
+        if let Some((pid, epoch, base_seq)) = prod_meta {
+            log.producer_states.insert(
+                pid,
+                ProducerSeqState {
+                    epoch,
+                    last_base_seq: base_seq,
+                    last_end_seq: base_seq.wrapping_add((rec_count as i32).saturating_sub(1)),
+                    last_base_offset: base_offset,
+                },
+            );
+        }
+
         let batch_len = patched.len();
         log.hot_batches.push_back(RawBatchEntry {
             first_offset: base_offset,
             record_count: rec_count,
+            max_timestamp: max_ts,
             raw_bytes: patched,
             wal_loc,
         });
@@ -1026,6 +1093,7 @@ pub fn produce_raw_on_shard(
                                 seg_id,
                                 first_offset: b.first_offset,
                                 record_count: b.record_count,
+                                max_timestamp: b.max_timestamp,
                                 file_offset: foff,
                                 byte_len: b.raw_bytes.len() as u32,
                             });
@@ -1175,6 +1243,7 @@ pub async fn finish_raw_seal_async(
                     log.hot_batches.push_front(RawBatchEntry {
                         first_offset: pending.first_offset,
                         record_count: pending.record_count as u32,
+                        max_timestamp: -1,
                         raw_bytes: Bytes::from(pending.payload),
                         wal_loc: None,
                     });
@@ -1313,6 +1382,38 @@ pub fn fetch_raw_on_shard(
         }
 
         Some((out, hwm, start_off))
+    })
+}
+
+/// O(log N) binary-search timestamp lookup across both rolled WAL batches and hot RAM batches.
+/// Returns `Some((timestamp_ms, offset))` for the first batch whose `max_timestamp >= target_ts_ms`.
+pub fn find_offset_by_timestamp_on_shard(
+    base_port: u16,
+    key: &Bytes,
+    target_ts_ms: i64,
+) -> Option<(i64, i64)> {
+    RAW_PARTITION_LOGS.with(|cell| {
+        let logs = cell.borrow();
+        let log = logs.get(&(base_port, key.clone()))?;
+        if !log.wal_batches.is_empty() {
+            let idx = log
+                .wal_batches
+                .partition_point(|b| b.max_timestamp < target_ts_ms);
+            if idx < log.wal_batches.len() {
+                let b = &log.wal_batches[idx];
+                return Some((b.max_timestamp, b.first_offset as i64));
+            }
+        }
+        if !log.hot_batches.is_empty() {
+            let idx = log
+                .hot_batches
+                .partition_point(|b| b.max_timestamp < target_ts_ms);
+            if idx < log.hot_batches.len() {
+                let b = &log.hot_batches[idx];
+                return Some((b.max_timestamp, b.first_offset as i64));
+            }
+        }
+        Some((-1, log.next_offset as i64))
     })
 }
 

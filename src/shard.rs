@@ -473,6 +473,12 @@ pub enum ShardMessage {
         peer: std::net::SocketAddr,
     },
     #[cfg(unix)]
+    AdoptKafkaConnection {
+        fd: std::os::unix::io::RawFd,
+        peer: std::net::SocketAddr,
+        kafka_port: u16,
+    },
+    #[cfg(unix)]
     AdoptUnixConnection {
         fd: std::os::unix::io::RawFd,
     },
@@ -517,6 +523,7 @@ pub enum ShardMessage {
     },
     KafkaListOffsets {
         key: Bytes,
+        timestamp_ms: i64,
         responder: flume::Sender<Result<crate::kafka::KafkaOffsetsOutcome, String>>,
     },
     ActiveDefrag {
