@@ -1939,3 +1939,80 @@ pub fn wait_stopped(pid: u32) {
         thread::sleep(Duration::from_millis(1));
     }
 }
+
+/// Polls `127.0.0.1:<port>` until TCP connect succeeds (up to 5s) and returns the stream.
+pub fn wait_tcp_ready(port: u16) -> TcpStream {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(s) = TcpStream::connect(format!("127.0.0.1:{}", port)) {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            return s;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "port {port} did not become ready in time"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Sends raw HTTP request bytes to `127.0.0.1:<port>` and reads the full response.
+pub fn http_roundtrip_bytes(port: u16, req: &[u8]) -> String {
+    let mut s = wait_tcp_ready(port);
+    s.write_all(req).unwrap();
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+/// Sends an HTTP/1.1 request (optional JSON body) to `127.0.0.1:<port>` and reads the response.
+pub fn http_call_json(port: u16, method: &str, path: &str, body: Option<&str>) -> String {
+    let req = if let Some(b) = body {
+        format!(
+            "{} {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            method,
+            path,
+            b.len(),
+            b
+        )
+    } else {
+        format!("{} {} HTTP/1.1\r\nHost: localhost\r\n\r\n", method, path)
+    };
+    http_roundtrip_bytes(port, req.as_bytes())
+}
+
+/// Minimal Protobuf varint encoder for E2E OTLP / Prometheus / Loki tests.
+pub fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(((v as u8) & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// Minimal Protobuf length-delimited field encoder.
+pub fn pb_bytes(out: &mut Vec<u8>, field: u64, data: &[u8]) {
+    pb_varint(out, (field << 3) | 2);
+    pb_varint(out, data.len() as u64);
+    out.extend_from_slice(data);
+}
+
+/// Minimal Protobuf 64-bit little-endian fixed field encoder.
+pub fn pb_fixed64(out: &mut Vec<u8>, field: u64, v: u64) {
+    pb_varint(out, (field << 3) | 1);
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// Minimal valid Snappy literal-only block encoder for E2E Prometheus/Loki tests.
+pub fn snappy_literal_block(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len() + 16);
+    pb_varint(&mut out, src.len() as u64);
+    let mut pos = 0usize;
+    while pos < src.len() {
+        let chunk = (src.len() - pos).min(60);
+        out.push(((chunk - 1) as u8) << 2);
+        out.extend_from_slice(&src[pos..pos + chunk]);
+        pos += chunk;
+    }
+    out
+}

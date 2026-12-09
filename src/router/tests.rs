@@ -113,6 +113,103 @@ fn single_shard_router(port: u16) -> (Router, Rc<RefCell<ShardDb>>) {
     (router, db)
 }
 
+fn make_two_shard_router(
+    port: u16,
+) -> (Router, Rc<RefCell<ShardDb>>, crate::mailbox::ShardReceiver) {
+    let (mut senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
+    let senders = senders_mesh.remove(0);
+    drop(senders_mesh);
+    let rx1 = receivers.remove(1);
+    let db0 = Rc::new(RefCell::new(ShardDb::new(port)));
+    let router = Router::new(
+        0,
+        2,
+        port,
+        db0.clone(),
+        senders,
+        None,
+        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
+        std::env::temp_dir(),
+    );
+    (router, db0, rx1)
+}
+
+fn find_keys_for_shards(prefix: &str) -> (Bytes, Bytes) {
+    let mut k0 = None;
+    let mut k1 = None;
+    for i in 0..1000 {
+        let k = Bytes::from(format!("{prefix}{i}"));
+        match target_shard(&k, 2) {
+            0 if k0.is_none() => k0 = Some(k),
+            1 if k1.is_none() => k1 = Some(k),
+            _ => {}
+        }
+        if k0.is_some() && k1.is_some() {
+            break;
+        }
+    }
+    (
+        k0.expect("no key hashed to shard 0"),
+        k1.expect("no key hashed to shard 1"),
+    )
+}
+
+fn spawn_mock_scatter_worker(port: u16, rx: crate::mailbox::ShardReceiver) {
+    std::thread::spawn(move || {
+        let mut remote_db = ShardDb::new(port);
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                ShardMessage::ScatterMset {
+                    shard_id,
+                    mut pairs,
+                    descriptor,
+                } => {
+                    for (k, v) in &pairs {
+                        remote_db.set(k.clone(), v.clone(), None);
+                    }
+                    pairs.clear();
+                    descriptor.recycle_pairs(shard_id, pairs);
+                    descriptor.finish_shard();
+                }
+                ShardMessage::ScatterMget {
+                    shard_id,
+                    mut keys,
+                    descriptor,
+                    ..
+                } => {
+                    for (idx, key) in &keys {
+                        let val = remote_db.get(key);
+                        descriptor.write_result(*idx, val);
+                    }
+                    keys.clear();
+                    descriptor.recycle_keys(shard_id, keys);
+                    descriptor.finish_shard();
+                }
+                ShardMessage::Mset {
+                    pairs, responder, ..
+                } => {
+                    for (k, v) in &pairs {
+                        remote_db.set(k.clone(), v.clone(), None);
+                    }
+                    let _ = responder.send(pairs);
+                }
+                ShardMessage::Mget {
+                    mut keys,
+                    responder,
+                    ..
+                } => {
+                    for item in &mut keys {
+                        let val = remote_db.get(item.1.as_ref().unwrap());
+                        item.1 = val;
+                    }
+                    let _ = responder.send(keys);
+                }
+                _ => break,
+            }
+        }
+    });
+}
+
 fn fill_and_limit(router: &Router, db: &Rc<RefCell<ShardDb>>, port: u16) -> usize {
     let pairs = (0..64)
         .map(|i| {
@@ -508,39 +605,11 @@ fn test_shard_size_for_eviction_uses_dataset_estimate() {
 
 #[test]
 fn test_router_mget_mset_fanout() {
-    let num_shards = 2;
-    let (mut senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(num_shards);
-    let senders = senders_mesh.remove(0);
-    drop(senders_mesh);
+    let (router, db0, rx1) = make_two_shard_router(9999);
+    let (k_shard0, k_shard1) = find_keys_for_shards("key_");
+    assert_eq!(target_shard(&k_shard0, 2), 0);
+    assert_eq!(target_shard(&k_shard1, 2), 1);
 
-    let db0 = Rc::new(RefCell::new(ShardDb::new(9999)));
-
-    let router = Router::new(
-        0,
-        num_shards,
-        9999,
-        db0.clone(),
-        senders.clone(),
-        None,
-        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-        std::env::temp_dir(),
-    );
-
-    let mut k_shard0 = Bytes::from("k0");
-    let mut k_shard1 = Bytes::from("k1");
-    for i in 0..1000 {
-        let candidate = Bytes::from(format!("key_{}", i));
-        if target_shard(&candidate, num_shards) == 0 && k_shard0 == "k0" {
-            k_shard0 = candidate.clone();
-        }
-        if target_shard(&candidate, num_shards) == 1 && k_shard1 == "k1" {
-            k_shard1 = candidate;
-        }
-    }
-    assert_eq!(target_shard(&k_shard0, num_shards), 0);
-    assert_eq!(target_shard(&k_shard1, num_shards), 1);
-
-    let rx1 = receivers.remove(1);
     let k_shard1_verify = k_shard1.clone();
     let (done_tx, done_rx) = flume::bounded(1);
     let h = std::thread::spawn(move || {
@@ -598,12 +667,7 @@ fn test_router_mget_mset_fanout() {
         let _ = done_tx.send(db.get(&k_shard1_verify));
     });
 
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async move {
+    block_on(async move {
         // MSET across both shards simultaneously
         let pairs = vec![
             (k_shard0.clone(), Bytes::from("val0")),
@@ -630,32 +694,15 @@ fn test_router_mget_mset_fanout() {
         assert_eq!(values[3], Some(Bytes::from("val1")));
     });
 
-    drop(senders);
     let _ = h.join();
     assert_eq!(done_rx.recv().unwrap(), Some(Bytes::from("val1")));
 }
 
 #[test]
 fn test_router_mget_all_local_fast_path() {
-    let db0 = Rc::new(RefCell::new(ShardDb::new(9999)));
-    let (senders_mesh, _rx) = crate::mailbox::create_shard_mesh(1);
-    let router = Router::new(
-        0,
-        1,
-        9999,
-        db0.clone(),
-        senders_mesh[0].clone(),
-        None,
-        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-        std::env::temp_dir(),
-    );
+    let (router, _db0) = single_shard_router(9999);
 
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async move {
+    block_on(async move {
         let pairs = vec![
             (Bytes::from("local_k1"), Bytes::from("val1")),
             (Bytes::from("local_k2"), Bytes::from("val2")),
@@ -677,100 +724,11 @@ fn test_router_mget_all_local_fast_path() {
 
 #[test]
 fn test_mget_single_pass_and_bitmask_fanout() {
-    let (mut senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
-    let senders = senders_mesh.remove(0);
-    drop(senders_mesh);
-    let rx1 = receivers.remove(1);
-    let db0 = Rc::new(RefCell::new(ShardDb::new(9999)));
-    let router = Router::new(
-        0,
-        2,
-        9999,
-        db0.clone(),
-        senders,
-        None,
-        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-        std::env::temp_dir(),
-    );
+    let (router, _db0, rx1) = make_two_shard_router(9999);
+    let (k0, k1) = find_keys_for_shards("key_");
+    spawn_mock_scatter_worker(9999, rx1);
 
-    let mut k_shard0 = None;
-    let mut k_shard1 = None;
-    for i in 0..1000 {
-        let k = Bytes::from(format!("key_{}", i));
-        let target = router.target_shard(&k);
-        if target == 0 && k_shard0.is_none() {
-            k_shard0 = Some(k);
-        } else if target == 1 && k_shard1.is_none() {
-            k_shard1 = Some(k);
-        }
-        if k_shard0.is_some() && k_shard1.is_some() {
-            break;
-        }
-    }
-    let k0 = k_shard0.unwrap();
-    let k1 = k_shard1.unwrap();
-
-    let rx1_clone = rx1;
-    std::thread::spawn(move || {
-        let mut remote_db = ShardDb::new(9999);
-        while let Ok(msg) = rx1_clone.recv() {
-            match msg {
-                ShardMessage::ScatterMset {
-                    shard_id,
-                    mut pairs,
-                    descriptor,
-                } => {
-                    for (k, v) in &pairs {
-                        remote_db.set(k.clone(), v.clone(), None);
-                    }
-                    pairs.clear();
-                    descriptor.recycle_pairs(shard_id, pairs);
-                    descriptor.finish_shard();
-                }
-                ShardMessage::ScatterMget {
-                    shard_id,
-                    mut keys,
-                    descriptor,
-                    ..
-                } => {
-                    for (idx, key) in &keys {
-                        let val = remote_db.get(key);
-                        descriptor.write_result(*idx, val);
-                    }
-                    keys.clear();
-                    descriptor.recycle_keys(shard_id, keys);
-                    descriptor.finish_shard();
-                }
-                ShardMessage::Mset {
-                    pairs, responder, ..
-                } => {
-                    for (k, v) in &pairs {
-                        remote_db.set(k.clone(), v.clone(), None);
-                    }
-                    let _ = responder.send(pairs);
-                }
-                ShardMessage::Mget {
-                    mut keys,
-                    responder,
-                    ..
-                } => {
-                    for item in &mut keys {
-                        let val = remote_db.get(item.1.as_ref().unwrap());
-                        item.1 = val;
-                    }
-                    let _ = responder.send(keys);
-                }
-                _ => break,
-            }
-        }
-    });
-
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async move {
+    block_on(async move {
         let pairs = vec![
             (k0.clone(), Bytes::from("v0")),
             (k1.clone(), Bytes::from("v1")),
@@ -788,45 +746,14 @@ fn test_mget_single_pass_and_bitmask_fanout() {
 
 #[test]
 fn test_mget_user_space_fast_harvest_try_recv() {
-    let (mut senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
-    let senders = senders_mesh.remove(0);
-    drop(senders_mesh);
-    let rx1 = receivers.remove(1);
-    let db0 = Rc::new(RefCell::new(ShardDb::new(9998)));
-    let router = Router::new(
-        0,
-        2,
-        9998,
-        db0.clone(),
-        senders,
-        None,
-        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-        std::env::temp_dir(),
-    );
+    let (router, db0, rx1) = make_two_shard_router(9998);
+    let (k0, k1) = find_keys_for_shards("h_");
 
-    let mut k_shard0 = None;
-    let mut k_shard1 = None;
-    for i in 0..1000 {
-        let k = Bytes::from(format!("h_{}", i));
-        let target = router.target_shard(&k);
-        if target == 0 && k_shard0.is_none() {
-            k_shard0 = Some(k);
-        } else if target == 1 && k_shard1.is_none() {
-            k_shard1 = Some(k);
-        }
-        if k_shard0.is_some() && k_shard1.is_some() {
-            break;
-        }
-    }
-    let k0 = k_shard0.unwrap();
-    let k1 = k_shard1.unwrap();
-
-    let rx1_clone = rx1;
     let k1_remote = k1.clone();
     std::thread::spawn(move || {
         let mut remote_db = ShardDb::new(9998);
         remote_db.set(k1_remote, Bytes::from("remote_harvest_val"), None);
-        while let Ok(msg) = rx1_clone.recv() {
+        while let Ok(msg) = rx1.recv() {
             match msg {
                 ShardMessage::ScatterMget {
                     shard_id,
@@ -858,12 +785,7 @@ fn test_mget_user_space_fast_harvest_try_recv() {
         }
     });
 
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async move {
+    block_on(async move {
         db0.borrow_mut()
             .set(k0.clone(), Bytes::from("local_harvest_val"), None);
         let keys = vec![k0.clone(), k1.clone()];
@@ -876,39 +798,14 @@ fn test_mget_user_space_fast_harvest_try_recv() {
 
 #[test]
 fn test_router_channel_pool_reuse() {
-    let (mut senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
-    let senders = senders_mesh.remove(0);
-    drop(senders_mesh);
-    let rx1 = receivers.remove(1);
-
-    let db0 = Rc::new(RefCell::new(ShardDb::new(9997)));
-    let router = Router::new(
-        0,
-        2,
-        9997,
-        db0.clone(),
-        senders,
-        None,
-        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-        std::env::temp_dir(),
-    );
-
-    let mut k_shard1 = None;
-    for i in 0..1000 {
-        let k = Bytes::from(format!("key_pool_{}", i));
-        if target_shard(&k, 2) == 1 {
-            k_shard1 = Some(k);
-            break;
-        }
-    }
-    let k1 = k_shard1.unwrap();
-    let rx1_clone = rx1;
+    let (router, _db0, rx1) = make_two_shard_router(9997);
+    let (_, k1) = find_keys_for_shards("key_pool_");
     let k1_remote = k1.clone();
 
     std::thread::spawn(move || {
         let mut remote_db = ShardDb::new(9997);
         remote_db.set(k1_remote.clone(), Bytes::from("pool_val"), None);
-        while let Ok(msg) = rx1_clone.recv() {
+        while let Ok(msg) = rx1.recv() {
             match msg {
                 ShardMessage::FastGet { descriptor } => {
                     let val = remote_db.get(&descriptor.key);
@@ -930,12 +827,7 @@ fn test_router_channel_pool_reuse() {
         }
     });
 
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async move {
+    block_on(async move {
         // Remote GETs signal through the descriptor's own doorbell and
         // no longer take a channel from the pool.
         assert_eq!(router.notify_channel_pool.borrow().len(), 0);
@@ -960,100 +852,11 @@ fn test_router_channel_pool_reuse() {
 
 #[test]
 fn test_router_mget_mset_batch_pool_reuse() {
-    let (mut senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
-    let senders = senders_mesh.remove(0);
-    drop(senders_mesh);
-    let rx1 = receivers.remove(1);
+    let (router, _db0, rx1) = make_two_shard_router(9996);
+    let (k0, k1) = find_keys_for_shards("batch_pool_k_");
+    spawn_mock_scatter_worker(9996, rx1);
 
-    let db0 = Rc::new(RefCell::new(ShardDb::new(9996)));
-    let router = Router::new(
-        0,
-        2,
-        9996,
-        db0.clone(),
-        senders,
-        None,
-        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-        std::env::temp_dir(),
-    );
-
-    let mut k_shard0 = None;
-    let mut k_shard1 = None;
-    for i in 0..1000 {
-        let k = Bytes::from(format!("batch_pool_k_{}", i));
-        if target_shard(&k, 2) == 0 && k_shard0.is_none() {
-            k_shard0 = Some(k);
-        } else if target_shard(&k, 2) == 1 && k_shard1.is_none() {
-            k_shard1 = Some(k);
-        }
-        if k_shard0.is_some() && k_shard1.is_some() {
-            break;
-        }
-    }
-    let k0 = k_shard0.unwrap();
-    let k1 = k_shard1.unwrap();
-    let rx1_clone = rx1;
-
-    std::thread::spawn(move || {
-        let mut remote_db = ShardDb::new(9996);
-        while let Ok(msg) = rx1_clone.recv() {
-            match msg {
-                ShardMessage::ScatterMset {
-                    shard_id,
-                    mut pairs,
-                    descriptor,
-                } => {
-                    for (k, v) in &pairs {
-                        remote_db.set(k.clone(), v.clone(), None);
-                    }
-                    pairs.clear();
-                    descriptor.recycle_pairs(shard_id, pairs);
-                    descriptor.finish_shard();
-                }
-                ShardMessage::ScatterMget {
-                    shard_id,
-                    mut keys,
-                    descriptor,
-                    ..
-                } => {
-                    for (idx, key) in &keys {
-                        let val = remote_db.get(key);
-                        descriptor.write_result(*idx, val);
-                    }
-                    keys.clear();
-                    descriptor.recycle_keys(shard_id, keys);
-                    descriptor.finish_shard();
-                }
-                ShardMessage::Mget {
-                    mut keys,
-                    responder,
-                    ..
-                } => {
-                    for item in &mut keys {
-                        let val = remote_db.get(item.1.as_ref().unwrap());
-                        item.1 = val;
-                    }
-                    let _ = responder.send(keys);
-                }
-                ShardMessage::Mset {
-                    pairs, responder, ..
-                } => {
-                    for (k, v) in &pairs {
-                        remote_db.set(k.clone(), v.clone(), None);
-                    }
-                    let _ = responder.send(pairs);
-                }
-                _ => break,
-            }
-        }
-    });
-
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async move {
+    block_on(async move {
         assert_eq!(router.mset_batch_pool.borrow().len(), 0);
         assert_eq!(router.mget_batch_pool.borrow().len(), 0);
 
@@ -1095,100 +898,11 @@ fn test_router_mget_mset_batch_pool_reuse() {
 
 #[test]
 fn test_router_mget_mset_in_place_recycling_zero_alloc() {
-    let (mut senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
-    let senders = senders_mesh.remove(0);
-    drop(senders_mesh);
-    let rx1 = receivers.remove(1);
+    let (router, _db0, rx1) = make_two_shard_router(9994);
+    let (k0, k1) = find_keys_for_shards("zero_alloc_k_");
+    spawn_mock_scatter_worker(9994, rx1);
 
-    let db0 = Rc::new(RefCell::new(ShardDb::new(9994)));
-    let router = Router::new(
-        0,
-        2,
-        9994,
-        db0.clone(),
-        senders,
-        None,
-        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-        std::env::temp_dir(),
-    );
-
-    let mut k_shard0 = None;
-    let mut k_shard1 = None;
-    for i in 0..1000 {
-        let k = Bytes::from(format!("zero_alloc_k_{}", i));
-        if target_shard(&k, 2) == 0 && k_shard0.is_none() {
-            k_shard0 = Some(k);
-        } else if target_shard(&k, 2) == 1 && k_shard1.is_none() {
-            k_shard1 = Some(k);
-        }
-        if k_shard0.is_some() && k_shard1.is_some() {
-            break;
-        }
-    }
-    let k0 = k_shard0.unwrap();
-    let k1 = k_shard1.unwrap();
-    let rx1_clone = rx1;
-
-    std::thread::spawn(move || {
-        let mut remote_db = ShardDb::new(9994);
-        while let Ok(msg) = rx1_clone.recv() {
-            match msg {
-                ShardMessage::ScatterMset {
-                    shard_id,
-                    mut pairs,
-                    descriptor,
-                } => {
-                    for (k, v) in &pairs {
-                        remote_db.set(k.clone(), v.clone(), None);
-                    }
-                    pairs.clear();
-                    descriptor.recycle_pairs(shard_id, pairs);
-                    descriptor.finish_shard();
-                }
-                ShardMessage::ScatterMget {
-                    shard_id,
-                    mut keys,
-                    descriptor,
-                    ..
-                } => {
-                    for (idx, key) in &keys {
-                        let val = remote_db.get(key);
-                        descriptor.write_result(*idx, val);
-                    }
-                    keys.clear();
-                    descriptor.recycle_keys(shard_id, keys);
-                    descriptor.finish_shard();
-                }
-                ShardMessage::Mget {
-                    mut keys,
-                    responder,
-                    ..
-                } => {
-                    for item in &mut keys {
-                        let val = remote_db.get(item.1.as_ref().unwrap());
-                        item.1 = val;
-                    }
-                    let _ = responder.send(keys);
-                }
-                ShardMessage::Mset {
-                    pairs, responder, ..
-                } => {
-                    for (k, v) in &pairs {
-                        remote_db.set(k.clone(), v.clone(), None);
-                    }
-                    let _ = responder.send(pairs);
-                }
-                _ => break,
-            }
-        }
-    });
-
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async move {
+    block_on(async move {
         for round in 0..10 {
             let v0 = Bytes::from(format!("val0_{}", round));
             let v1 = Bytes::from(format!("val1_{}", round));
@@ -1205,100 +919,11 @@ fn test_router_mget_mset_in_place_recycling_zero_alloc() {
 
 #[test]
 fn test_router_mget_mset_reactive_await_clean_harvest() {
-    let (mut senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
-    let senders = senders_mesh.remove(0);
-    drop(senders_mesh);
-    let rx1 = receivers.remove(1);
+    let (router, _db0, rx1) = make_two_shard_router(9995);
+    let (k0, k1) = find_keys_for_shards("react_k_");
+    spawn_mock_scatter_worker(9995, rx1);
 
-    let db0 = Rc::new(RefCell::new(ShardDb::new(9995)));
-    let router = Router::new(
-        0,
-        2,
-        9995,
-        db0.clone(),
-        senders,
-        None,
-        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-        std::env::temp_dir(),
-    );
-
-    let mut k_shard0 = None;
-    let mut k_shard1 = None;
-    for i in 0..1000 {
-        let k = Bytes::from(format!("react_k_{}", i));
-        if target_shard(&k, 2) == 0 && k_shard0.is_none() {
-            k_shard0 = Some(k);
-        } else if target_shard(&k, 2) == 1 && k_shard1.is_none() {
-            k_shard1 = Some(k);
-        }
-        if k_shard0.is_some() && k_shard1.is_some() {
-            break;
-        }
-    }
-    let k0 = k_shard0.unwrap();
-    let k1 = k_shard1.unwrap();
-    let rx1_clone = rx1;
-
-    std::thread::spawn(move || {
-        let mut remote_db = ShardDb::new(9995);
-        while let Ok(msg) = rx1_clone.recv() {
-            match msg {
-                ShardMessage::ScatterMset {
-                    shard_id,
-                    mut pairs,
-                    descriptor,
-                } => {
-                    for (k, v) in &pairs {
-                        remote_db.set(k.clone(), v.clone(), None);
-                    }
-                    pairs.clear();
-                    descriptor.recycle_pairs(shard_id, pairs);
-                    descriptor.finish_shard();
-                }
-                ShardMessage::ScatterMget {
-                    shard_id,
-                    mut keys,
-                    descriptor,
-                    ..
-                } => {
-                    for (idx, key) in &keys {
-                        let val = remote_db.get(key);
-                        descriptor.write_result(*idx, val);
-                    }
-                    keys.clear();
-                    descriptor.recycle_keys(shard_id, keys);
-                    descriptor.finish_shard();
-                }
-                ShardMessage::Mget {
-                    mut keys,
-                    responder,
-                    ..
-                } => {
-                    for item in &mut keys {
-                        let val = remote_db.get(item.1.as_ref().unwrap());
-                        item.1 = val;
-                    }
-                    let _ = responder.send(keys);
-                }
-                ShardMessage::Mset {
-                    pairs, responder, ..
-                } => {
-                    for (k, v) in &pairs {
-                        remote_db.set(k.clone(), v.clone(), None);
-                    }
-                    let _ = responder.send(pairs);
-                }
-                _ => break,
-            }
-        }
-    });
-
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async move {
+    block_on(async move {
         // MSET scattered
         router
             .mset(vec![
@@ -1317,43 +942,12 @@ fn test_router_mget_mset_reactive_await_clean_harvest() {
 
 #[test]
 fn test_router_json_mget_cross_shard_fanout() {
-    let (mut senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
-    let senders = senders_mesh.remove(0);
-    drop(senders_mesh);
-    let rx1 = receivers.remove(1);
-
-    let db0 = Rc::new(RefCell::new(ShardDb::new(9996)));
-    let router = Router::new(
-        0,
-        2,
-        9996,
-        db0.clone(),
-        senders,
-        None,
-        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-        std::env::temp_dir(),
-    );
-
-    let mut k_shard0 = None;
-    let mut k_shard1 = None;
-    for i in 0..1000 {
-        let k = Bytes::from(format!("jmget_k_{}", i));
-        if target_shard(&k, 2) == 0 && k_shard0.is_none() {
-            k_shard0 = Some(k);
-        } else if target_shard(&k, 2) == 1 && k_shard1.is_none() {
-            k_shard1 = Some(k);
-        }
-        if k_shard0.is_some() && k_shard1.is_some() {
-            break;
-        }
-    }
-    let k0 = k_shard0.unwrap();
-    let k1 = k_shard1.unwrap();
-    let rx1_clone = rx1;
+    let (router, db0, rx1) = make_two_shard_router(9996);
+    let (k0, k1) = find_keys_for_shards("jmget_k_");
 
     std::thread::spawn(move || {
         let remote_db = ShardDb::new(9996);
-        while let Ok(msg) = rx1_clone.recv() {
+        while let Ok(msg) = rx1.recv() {
             match msg {
                 ShardMessage::JsonMget {
                     keys,
@@ -1379,12 +973,7 @@ fn test_router_json_mget_cross_shard_fanout() {
         .json_set(&k0, "$", r#"{"score":100}"#, false, false)
         .unwrap();
 
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async move {
+    block_on(async move {
         let res = router
             .json_mget(
                 vec![k0.clone(), k1.clone(), Bytes::from("nonexistent")],
@@ -1400,43 +989,12 @@ fn test_router_json_mget_cross_shard_fanout() {
 
 #[test]
 fn test_router_del_keys_cross_shard_fanout() {
-    let (mut senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
-    let senders = senders_mesh.remove(0);
-    drop(senders_mesh);
-    let rx1 = receivers.remove(1);
-
-    let db0 = Rc::new(RefCell::new(ShardDb::new(9997)));
-    let router = Router::new(
-        0,
-        2,
-        9997,
-        db0.clone(),
-        senders,
-        None,
-        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-        std::env::temp_dir(),
-    );
-
-    let mut k_shard0 = None;
-    let mut k_shard1 = None;
-    for i in 0..1000 {
-        let k = Bytes::from(format!("del_k_{}", i));
-        if target_shard(&k, 2) == 0 && k_shard0.is_none() {
-            k_shard0 = Some(k);
-        } else if target_shard(&k, 2) == 1 && k_shard1.is_none() {
-            k_shard1 = Some(k);
-        }
-        if k_shard0.is_some() && k_shard1.is_some() {
-            break;
-        }
-    }
-    let k0 = k_shard0.unwrap();
-    let k1 = k_shard1.unwrap();
-    let rx1_clone = rx1;
+    let (router, db0, rx1) = make_two_shard_router(9997);
+    let (k0, k1) = find_keys_for_shards("del_k_");
 
     std::thread::spawn(move || {
         let mut remote_db = ShardDb::new(9997);
-        while let Ok(msg) = rx1_clone.recv() {
+        while let Ok(msg) = rx1.recv() {
             match msg {
                 ShardMessage::FastSet { descriptor } => {
                     remote_db.set(
@@ -1469,12 +1027,7 @@ fn test_router_del_keys_cross_shard_fanout() {
     // Set local key
     db0.borrow_mut().set(k0.clone(), Bytes::from("val0"), None);
 
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async move {
+    block_on(async move {
         // Set remote key via router
         router.set(k1.clone(), Bytes::from("val1"), None).await;
 
@@ -1936,32 +1489,8 @@ fn test_sync_slot_tables_waits_for_earlier_slot_updates() {
 
 #[test]
 fn test_router_single_key_descriptor_and_responder_pool_reuse() {
-    let (mut senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
-    let senders = senders_mesh.remove(0);
-    drop(senders_mesh);
-    let rx1 = receivers.remove(1);
-
-    let db0 = Rc::new(RefCell::new(ShardDb::new(9983)));
-    let router = Router::new(
-        0,
-        2,
-        9983,
-        db0,
-        senders,
-        None,
-        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-        std::env::temp_dir(),
-    );
-
-    let mut k1 = None;
-    for i in 0..1000 {
-        let k = Bytes::from(format!("pool_single_k_{}", i));
-        if target_shard(&k, 2) == 1 {
-            k1 = Some(k);
-            break;
-        }
-    }
-    let k1 = k1.unwrap();
+    let (router, _db0, rx1) = make_two_shard_router(9983);
+    let (_, k1) = find_keys_for_shards("pool_single_k_");
 
     let worker = std::thread::spawn(move || {
         let mut remote_db = ShardDb::new(9983);
@@ -2074,32 +1603,10 @@ fn test_router_single_key_descriptor_and_responder_pool_reuse() {
 
 #[test]
 fn test_router_dynamic_slot_owners_del_and_exists() {
-    let (mut senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
-    let senders = senders_mesh.remove(0);
-    drop(senders_mesh);
-    let rx1 = receivers.remove(1);
-
-    let db0 = Rc::new(RefCell::new(ShardDb::new(9997)));
-    let router = Router::new(
-        0,
-        2,
-        9997,
-        db0.clone(),
-        senders,
-        None,
-        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-        std::env::temp_dir(),
-    );
+    let (router, _db0, rx1) = make_two_shard_router(9997);
 
     // Pick a key that statically hashes to shard 0, then dynamically reassign its slot to shard 1.
-    let mut k0 = Bytes::from_static(b"dyn_k_0");
-    for i in 0..1000 {
-        let candidate = Bytes::from(format!("dyn_k_{}", i));
-        if target_shard(&candidate, 2) == 0 {
-            k0 = candidate;
-            break;
-        }
-    }
+    let (k0, _) = find_keys_for_shards("dyn_k_");
     let slot = crate::router::key_slot(&k0);
     let mut owners = vec![0usize; NUM_SLOTS];
     owners[slot as usize] = 1;
@@ -2147,31 +1654,8 @@ fn test_router_dynamic_slot_owners_del_and_exists() {
 
 #[test]
 fn test_router_notify_and_pubsub_channel_pools_and_dynamic_spublish() {
-    let (mut senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
-    let senders = senders_mesh.remove(0);
-    drop(senders_mesh);
-    let rx1 = receivers.remove(1);
-
-    let db0 = Rc::new(RefCell::new(ShardDb::new(9996)));
-    let router = Router::new(
-        0,
-        2,
-        9996,
-        db0.clone(),
-        senders,
-        None,
-        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-        std::env::temp_dir(),
-    );
-
-    let mut ch0 = Bytes::from_static(b"spub_0");
-    for i in 0..1000 {
-        let candidate = Bytes::from(format!("spub_{}", i));
-        if target_shard(&candidate, 2) == 0 {
-            ch0 = candidate;
-            break;
-        }
-    }
+    let (router, _db0, rx1) = make_two_shard_router(9996);
+    let (ch0, _) = find_keys_for_shards("spub_");
     let slot = crate::router::key_slot(&ch0);
     let mut owners = vec![0usize; NUM_SLOTS];
     owners[slot as usize] = 1;

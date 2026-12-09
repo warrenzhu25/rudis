@@ -434,7 +434,7 @@ pub fn ingest_influx_line_protocol(
 // 4. Prometheus / Grafana HTTP Query API (`GET /api/v1/query`, `query_range`)
 // ---------------------------------------------------------------------------
 
-fn url_decode(s: &str) -> String {
+pub(crate) fn url_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -458,7 +458,7 @@ fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn parse_query_params(query_str: &str) -> BTreeMap<String, String> {
+pub(crate) fn parse_query_params(query_str: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for pair in query_str.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
@@ -2012,7 +2012,7 @@ pub fn try_handle_ts_http(
     }
 }
 
-fn http_resp(status: u16, reason: &str, content_type: &str, body: &str) -> Vec<u8> {
+pub(crate) fn http_resp(status: u16, reason: &str, content_type: &str, body: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         status,

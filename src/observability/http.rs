@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use crate::timeseries::http::{http_resp, parse_query_params, snappy_decompress};
+
 use super::{
     LogRecord, SpanRecord, TraceQlFilter, correlate_by_trace_id_for_port, get_trace_spans_for_port,
     ingest_log_for_port, ingest_span_for_port, query_logs, search_traces_traceql,
@@ -153,96 +155,43 @@ fn pb_parse_resource(buf: &[u8]) -> Result<BTreeMap<String, String>, String> {
     Ok(attrs)
 }
 
-/// Pure-Rust OTLP/HTTP Protobuf `ExportMetricsServiceRequest` decoder.
-pub fn ingest_otlp_metrics_pb(body: &[u8], base_port: u16) -> Result<usize, String> {
+fn pb_parse_resource_scopes(
+    buf: &[u8],
+) -> Result<(BTreeMap<String, String>, String, Vec<&[u8]>), String> {
+    let mut r = OtlpPb::new(buf);
+    let mut res_attrs = BTreeMap::new();
+    let mut scope_bufs = Vec::new();
+    while r.rem() > 0 {
+        let t = r.varint()?;
+        match (t >> 3, t & 7) {
+            (1, 2) => res_attrs = pb_parse_resource(r.bytes()?)?,
+            (2, 2) => scope_bufs.push(r.bytes()?),
+            (_, w) => r.skip(w)?,
+        }
+    }
+    let service = res_attrs
+        .get("service.name")
+        .cloned()
+        .unwrap_or_else(|| "unknown".to_string());
+    Ok((res_attrs, service, scope_bufs))
+}
+
+fn pb_for_each_otlp_item<F>(body: &[u8], mut on_item: F) -> Result<usize, String>
+where
+    F: FnMut(&[u8], &BTreeMap<String, String>, &str) -> Result<usize, String>,
+{
     let mut r = OtlpPb::new(body);
     let mut ingested = 0usize;
     while r.rem() > 0 {
         let tag = r.varint()?;
         if (tag >> 3, tag & 7) == (1, 2) {
-            let mut rm = OtlpPb::new(r.bytes()?);
-            let mut res_attrs = BTreeMap::new();
-            let mut scope_bufs: Vec<&[u8]> = Vec::new();
-            while rm.rem() > 0 {
-                let t = rm.varint()?;
-                match (t >> 3, t & 7) {
-                    (1, 2) => res_attrs = pb_parse_resource(rm.bytes()?)?,
-                    (2, 2) => scope_bufs.push(rm.bytes()?),
-                    (_, w) => rm.skip(w)?,
-                }
-            }
-            let service = res_attrs
-                .get("service.name")
-                .cloned()
-                .unwrap_or_else(|| "unknown".to_string());
+            let (res_attrs, service, scope_bufs) = pb_parse_resource_scopes(r.bytes()?)?;
             for sb in scope_bufs {
                 let mut sm = OtlpPb::new(sb);
                 while sm.rem() > 0 {
                     let t = sm.varint()?;
                     if (t >> 3, t & 7) == (2, 2) {
-                        let mut m = OtlpPb::new(sm.bytes()?);
-                        let mut name = String::from("otlp_metric");
-                        let mut dp_parent_bufs: Vec<&[u8]> = Vec::new();
-                        while m.rem() > 0 {
-                            let mt = m.varint()?;
-                            match (mt >> 3, mt & 7) {
-                                (1, 2) => name = String::from_utf8_lossy(m.bytes()?).to_string(),
-                                (5, 2) | (7, 2) => dp_parent_bufs.push(m.bytes()?),
-                                (_, w) => m.skip(w)?,
-                            }
-                        }
-                        for pb in dp_parent_bufs {
-                            let mut g = OtlpPb::new(pb);
-                            while g.rem() > 0 {
-                                let gt = g.varint()?;
-                                if (gt >> 3, gt & 7) == (1, 2) {
-                                    let mut dp = OtlpPb::new(g.bytes()?);
-                                    let mut ts_ns = 0u64;
-                                    let mut val: Option<f64> = None;
-                                    let mut labels = BTreeMap::new();
-                                    while dp.rem() > 0 {
-                                        let dt = dp.varint()?;
-                                        match (dt >> 3, dt & 7) {
-                                            (3, 1) => ts_ns = dp.fixed64()?,
-                                            (4, 1) => val = Some(f64::from_bits(dp.fixed64()?)),
-                                            (6, 1) => val = Some((dp.fixed64()? as i64) as f64),
-                                            (7, 2) => {
-                                                if let Some((k, v)) = pb_parse_kv(dp.bytes()?)? {
-                                                    labels.insert(k, v);
-                                                }
-                                            }
-                                            (_, w) => dp.skip(w)?,
-                                        }
-                                    }
-                                    if let Some(v) = val.filter(|x| x.is_finite()) {
-                                        let ts_ms = if ts_ns > 0 {
-                                            ts_ns / 1_000_000
-                                        } else {
-                                            crate::timeseries::unix_now_ms()
-                                        };
-                                        labels.insert("__name__".to_string(), name.clone());
-                                        labels
-                                            .entry("service".to_string())
-                                            .or_insert_with(|| service.clone());
-                                        let key = format!(
-                                            "{}|{}",
-                                            name,
-                                            labels
-                                                .iter()
-                                                .map(|(k, v)| format!("{}={}", k, v))
-                                                .collect::<Vec<_>>()
-                                                .join(",")
-                                        );
-                                        crate::timeseries::ingest_labeled_sample(
-                                            base_port, &key, ts_ms, v, 0, &labels,
-                                        );
-                                        ingested += 1;
-                                    }
-                                } else {
-                                    g.skip(gt & 7)?;
-                                }
-                            }
-                        }
+                        ingested += on_item(sm.bytes()?, &res_attrs, &service)?;
                     } else {
                         sm.skip(t & 7)?;
                     }
@@ -255,233 +204,190 @@ pub fn ingest_otlp_metrics_pb(body: &[u8], base_port: u16) -> Result<usize, Stri
     Ok(ingested)
 }
 
+/// Pure-Rust OTLP/HTTP Protobuf `ExportMetricsServiceRequest` decoder.
+pub fn ingest_otlp_metrics_pb(body: &[u8], base_port: u16) -> Result<usize, String> {
+    pb_for_each_otlp_item(body, |item_bytes, _res_attrs, service| {
+        let mut m = OtlpPb::new(item_bytes);
+        let mut name = String::from("otlp_metric");
+        let mut dp_parent_bufs: Vec<&[u8]> = Vec::new();
+        while m.rem() > 0 {
+            let mt = m.varint()?;
+            match (mt >> 3, mt & 7) {
+                (1, 2) => name = String::from_utf8_lossy(m.bytes()?).to_string(),
+                (5, 2) | (7, 2) => dp_parent_bufs.push(m.bytes()?),
+                (_, w) => m.skip(w)?,
+            }
+        }
+        let mut count = 0usize;
+        for pb in dp_parent_bufs {
+            let mut g = OtlpPb::new(pb);
+            while g.rem() > 0 {
+                let gt = g.varint()?;
+                if (gt >> 3, gt & 7) == (1, 2) {
+                    let mut dp = OtlpPb::new(g.bytes()?);
+                    let mut ts_ns = 0u64;
+                    let mut val: Option<f64> = None;
+                    let mut labels = BTreeMap::new();
+                    while dp.rem() > 0 {
+                        let dt = dp.varint()?;
+                        match (dt >> 3, dt & 7) {
+                            (3, 1) => ts_ns = dp.fixed64()?,
+                            (4, 1) => val = Some(f64::from_bits(dp.fixed64()?)),
+                            (6, 1) => val = Some((dp.fixed64()? as i64) as f64),
+                            (7, 2) => {
+                                if let Some((k, v)) = pb_parse_kv(dp.bytes()?)? {
+                                    labels.insert(k, v);
+                                }
+                            }
+                            (_, w) => dp.skip(w)?,
+                        }
+                    }
+                    if let Some(v) = val.filter(|x| x.is_finite()) {
+                        let ts_ms = if ts_ns > 0 {
+                            ts_ns / 1_000_000
+                        } else {
+                            crate::timeseries::unix_now_ms()
+                        };
+                        labels.insert("__name__".to_string(), name.clone());
+                        labels
+                            .entry("service".to_string())
+                            .or_insert_with(|| service.to_string());
+                        let key = format!(
+                            "{}|{}",
+                            name,
+                            labels
+                                .iter()
+                                .map(|(k, v)| format!("{}={}", k, v))
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        );
+                        crate::timeseries::ingest_labeled_sample(
+                            base_port, &key, ts_ms, v, 0, &labels,
+                        );
+                        count += 1;
+                    }
+                } else {
+                    g.skip(gt & 7)?;
+                }
+            }
+        }
+        Ok(count)
+    })
+}
+
 /// Pure-Rust OTLP/HTTP Protobuf `ExportTraceServiceRequest` decoder.
 pub fn ingest_otlp_traces_pb(body: &[u8], base_port: u16) -> Result<usize, String> {
-    let mut r = OtlpPb::new(body);
-    let mut ingested = 0usize;
-    while r.rem() > 0 {
-        let tag = r.varint()?;
-        if (tag >> 3, tag & 7) == (1, 2) {
-            let mut rs = OtlpPb::new(r.bytes()?);
-            let mut res_attrs = BTreeMap::new();
-            let mut scope_bufs: Vec<&[u8]> = Vec::new();
-            while rs.rem() > 0 {
-                let t = rs.varint()?;
-                match (t >> 3, t & 7) {
-                    (1, 2) => res_attrs = pb_parse_resource(rs.bytes()?)?,
-                    (2, 2) => scope_bufs.push(rs.bytes()?),
-                    (_, w) => rs.skip(w)?,
-                }
-            }
-            let service = res_attrs
-                .get("service.name")
-                .cloned()
-                .unwrap_or_else(|| "unknown".to_string());
-            for sb in scope_bufs {
-                let mut ss = OtlpPb::new(sb);
-                while ss.rem() > 0 {
-                    let t = ss.varint()?;
-                    if (t >> 3, t & 7) == (2, 2) {
-                        let mut sp = OtlpPb::new(ss.bytes()?);
-                        let (mut trace_id, mut span_id, mut parent_span_id, mut operation) = (
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            String::from("op"),
-                        );
-                        let (mut start_ns, mut end_ns) = (0u64, 0u64);
-                        let mut status = String::from("OK");
-                        let mut attrs = res_attrs.clone();
-                        while sp.rem() > 0 {
-                            let st = sp.varint()?;
-                            match (st >> 3, st & 7) {
-                                (1, 2) => trace_id = hex_encode(sp.bytes()?),
-                                (2, 2) => span_id = hex_encode(sp.bytes()?),
-                                (4, 2) => parent_span_id = hex_encode(sp.bytes()?),
-                                (5, 2) => {
-                                    operation = String::from_utf8_lossy(sp.bytes()?).to_string()
-                                }
-                                (7, 1) => start_ns = sp.fixed64()?,
-                                (8, 1) => end_ns = sp.fixed64()?,
-                                (9, 2) => {
-                                    if let Some((k, v)) = pb_parse_kv(sp.bytes()?)? {
-                                        attrs.insert(k, v);
-                                    }
-                                }
-                                (15, 2) => {
-                                    let mut sr = OtlpPb::new(sp.bytes()?);
-                                    while sr.rem() > 0 {
-                                        let sst = sr.varint()?;
-                                        if (sst >> 3, sst & 7) == (3, 0) && sr.varint()? == 2 {
-                                            status = "ERROR".to_string();
-                                        } else {
-                                            sr.skip(sst & 7)?;
-                                        }
-                                    }
-                                }
-                                (_, w) => sp.skip(w)?,
-                            }
-                        }
-                        if !trace_id.is_empty() {
-                            ingest_span_for_port(
-                                base_port,
-                                SpanRecord {
-                                    trace_id,
-                                    span_id,
-                                    parent_span_id,
-                                    service: service.clone(),
-                                    operation,
-                                    start_ns,
-                                    end_ns,
-                                    status,
-                                    attrs,
-                                },
-                            );
-                            ingested += 1;
-                        }
-                    } else {
-                        ss.skip(t & 7)?;
+    pb_for_each_otlp_item(body, |item_bytes, res_attrs, service| {
+        let mut sp = OtlpPb::new(item_bytes);
+        let (mut trace_id, mut span_id, mut parent_span_id, mut operation) = (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::from("op"),
+        );
+        let (mut start_ns, mut end_ns) = (0u64, 0u64);
+        let mut status = String::from("OK");
+        let mut attrs = res_attrs.clone();
+        while sp.rem() > 0 {
+            let st = sp.varint()?;
+            match (st >> 3, st & 7) {
+                (1, 2) => trace_id = hex_encode(sp.bytes()?),
+                (2, 2) => span_id = hex_encode(sp.bytes()?),
+                (4, 2) => parent_span_id = hex_encode(sp.bytes()?),
+                (5, 2) => operation = String::from_utf8_lossy(sp.bytes()?).to_string(),
+                (7, 1) => start_ns = sp.fixed64()?,
+                (8, 1) => end_ns = sp.fixed64()?,
+                (9, 2) => {
+                    if let Some((k, v)) = pb_parse_kv(sp.bytes()?)? {
+                        attrs.insert(k, v);
                     }
                 }
+                (15, 2) => {
+                    let mut sr = OtlpPb::new(sp.bytes()?);
+                    while sr.rem() > 0 {
+                        let sst = sr.varint()?;
+                        if (sst >> 3, sst & 7) == (3, 0) && sr.varint()? == 2 {
+                            status = "ERROR".to_string();
+                        } else {
+                            sr.skip(sst & 7)?;
+                        }
+                    }
+                }
+                (_, w) => sp.skip(w)?,
             }
-        } else {
-            r.skip(tag & 7)?;
         }
-    }
-    Ok(ingested)
+        if !trace_id.is_empty() {
+            ingest_span_for_port(
+                base_port,
+                SpanRecord {
+                    trace_id,
+                    span_id,
+                    parent_span_id,
+                    service: service.to_string(),
+                    operation,
+                    start_ns,
+                    end_ns,
+                    status,
+                    attrs,
+                },
+            );
+            Ok(1)
+        } else {
+            Ok(0)
+        }
+    })
 }
 
 /// Pure-Rust OTLP/HTTP Protobuf `ExportLogsServiceRequest` decoder.
 pub fn ingest_otlp_logs_pb(body: &[u8], base_port: u16) -> Result<usize, String> {
-    let mut r = OtlpPb::new(body);
-    let mut ingested = 0usize;
-    while r.rem() > 0 {
-        let tag = r.varint()?;
-        if (tag >> 3, tag & 7) == (1, 2) {
-            let mut rl = OtlpPb::new(r.bytes()?);
-            let mut res_attrs = BTreeMap::new();
-            let mut scope_bufs: Vec<&[u8]> = Vec::new();
-            while rl.rem() > 0 {
-                let t = rl.varint()?;
-                match (t >> 3, t & 7) {
-                    (1, 2) => res_attrs = pb_parse_resource(rl.bytes()?)?,
-                    (2, 2) => scope_bufs.push(rl.bytes()?),
-                    (_, w) => rl.skip(w)?,
-                }
-            }
-            let service = res_attrs
-                .get("service.name")
-                .cloned()
-                .unwrap_or_else(|| "unknown".to_string());
-            for sb in scope_bufs {
-                let mut sl = OtlpPb::new(sb);
-                while sl.rem() > 0 {
-                    let t = sl.varint()?;
-                    if (t >> 3, t & 7) == (2, 2) {
-                        let mut lr = OtlpPb::new(sl.bytes()?);
-                        let mut ts_ns = 0u64;
-                        let mut severity = String::from("INFO");
-                        let (mut trace_id, mut span_id, mut body_str) =
-                            (String::new(), String::new(), String::new());
-                        let mut attrs = res_attrs.clone();
-                        while lr.rem() > 0 {
-                            let lt = lr.varint()?;
-                            match (lt >> 3, lt & 7) {
-                                (1, 1) => ts_ns = lr.fixed64()?,
-                                (3, 2) => {
-                                    severity = String::from_utf8_lossy(lr.bytes()?).to_string()
-                                }
-                                (5, 2) => {
-                                    if let Some(s) = pb_parse_any_value(lr.bytes()?)? {
-                                        body_str = s;
-                                    }
-                                }
-                                (6, 2) => {
-                                    if let Some((k, v)) = pb_parse_kv(lr.bytes()?)? {
-                                        attrs.insert(k, v);
-                                    }
-                                }
-                                (9, 2) => trace_id = hex_encode(lr.bytes()?),
-                                (10, 2) => span_id = hex_encode(lr.bytes()?),
-                                (_, w) => lr.skip(w)?,
-                            }
-                        }
-                        if ts_ns == 0 {
-                            ts_ns = crate::timeseries::unix_now_ms().saturating_mul(1_000_000);
-                        }
-                        ingest_log_for_port(
-                            base_port,
-                            LogRecord {
-                                ts_ns,
-                                service: service.clone(),
-                                severity,
-                                trace_id,
-                                span_id,
-                                body: body_str,
-                                attrs,
-                            },
-                        );
-                        ingested += 1;
-                    } else {
-                        sl.skip(t & 7)?;
+    pb_for_each_otlp_item(body, |item_bytes, res_attrs, service| {
+        let mut lr = OtlpPb::new(item_bytes);
+        let mut ts_ns = 0u64;
+        let mut severity = String::from("INFO");
+        let (mut trace_id, mut span_id, mut body_str) =
+            (String::new(), String::new(), String::new());
+        let mut attrs = res_attrs.clone();
+        while lr.rem() > 0 {
+            let lt = lr.varint()?;
+            match (lt >> 3, lt & 7) {
+                (1, 1) => ts_ns = lr.fixed64()?,
+                (3, 2) => severity = String::from_utf8_lossy(lr.bytes()?).to_string(),
+                (5, 2) => {
+                    if let Some(s) = pb_parse_any_value(lr.bytes()?)? {
+                        body_str = s;
                     }
                 }
+                (6, 2) => {
+                    if let Some((k, v)) = pb_parse_kv(lr.bytes()?)? {
+                        attrs.insert(k, v);
+                    }
+                }
+                (9, 2) => trace_id = hex_encode(lr.bytes()?),
+                (10, 2) => span_id = hex_encode(lr.bytes()?),
+                (_, w) => lr.skip(w)?,
             }
-        } else {
-            r.skip(tag & 7)?;
         }
-    }
-    Ok(ingested)
+        if ts_ns == 0 {
+            ts_ns = crate::timeseries::unix_now_ms().saturating_mul(1_000_000);
+        }
+        ingest_log_for_port(
+            base_port,
+            LogRecord {
+                ts_ns,
+                service: service.to_string(),
+                severity,
+                trace_id,
+                span_id,
+                body: body_str,
+                attrs,
+            },
+        );
+        Ok(1)
+    })
 }
 
 fn json_escape(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
-}
-
-fn http_resp(status: u16, reason: &str, content_type: &str, body: &str) -> Vec<u8> {
-    format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        status,
-        reason,
-        content_type,
-        body.len(),
-        body
-    )
-    .into_bytes()
-}
-
-fn url_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-                && let Ok(v) = u8::from_str_radix(hex, 16)
-            {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        } else if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
-}
-
-fn parse_query_params(query_str: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for pair in query_str.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            map.insert(url_decode(k), url_decode(v));
-        }
-    }
-    map
 }
 
 fn parse_otlp_attrs(arr: Option<&Value>) -> BTreeMap<String, String> {
@@ -541,233 +447,231 @@ fn parse_f64_field(v: Option<&Value>) -> Option<f64> {
     })
 }
 
-/// `POST /v1/metrics` — OpenTelemetry OTLP/HTTP JSON Metrics (`resourceMetrics`).
-pub fn ingest_otlp_metrics_json(body: &[u8], base_port: u16) -> Result<usize, String> {
-    let root: Value =
-        serde_json::from_slice(body).map_err(|e| format!("invalid OTLP metrics JSON: {}", e))?;
+fn json_extract_resource_service(res_entry: &Value) -> (BTreeMap<String, String>, String) {
+    let res_attrs = parse_otlp_attrs(res_entry.get("resource").and_then(|r| r.get("attributes")));
+    let service = res_attrs
+        .get("service.name")
+        .cloned()
+        .unwrap_or_else(|| "unknown".to_string());
+    (res_attrs, service)
+}
+
+fn json_for_each_otlp_item<F>(
+    body: &[u8],
+    kind_label: &str,
+    res_key: &str,
+    scope_key: &str,
+    items_key: &str,
+    mut on_item: F,
+) -> Result<usize, String>
+where
+    F: FnMut(&Value, &BTreeMap<String, String>, &str) -> usize,
+{
+    let root: Value = serde_json::from_slice(body)
+        .map_err(|e| format!("invalid OTLP {} JSON: {}", kind_label, e))?;
     let mut ingested = 0usize;
-    let Some(res_metrics) = root.get("resourceMetrics").and_then(|v| v.as_array()) else {
+    let Some(res_entries) = root.get(res_key).and_then(|v| v.as_array()) else {
         return Ok(0);
     };
-    for rm in res_metrics {
-        let res_attrs = parse_otlp_attrs(rm.get("resource").and_then(|r| r.get("attributes")));
-        let service = res_attrs
-            .get("service.name")
-            .cloned()
-            .unwrap_or_else(|| "unknown".to_string());
-        let Some(scope_metrics) = rm.get("scopeMetrics").and_then(|v| v.as_array()) else {
+    for res_entry in res_entries {
+        let (res_attrs, service) = json_extract_resource_service(res_entry);
+        let Some(scopes) = res_entry.get(scope_key).and_then(|v| v.as_array()) else {
             continue;
         };
-        for sm in scope_metrics {
-            let Some(metrics) = sm.get("metrics").and_then(|v| v.as_array()) else {
+        for scope in scopes {
+            let Some(items) = scope.get(items_key).and_then(|v| v.as_array()) else {
                 continue;
             };
-            for m in metrics {
-                let name = m
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("otlp_metric");
-                let dps = m
-                    .get("gauge")
-                    .or_else(|| m.get("sum"))
-                    .and_then(|g| g.get("dataPoints"))
-                    .and_then(|v| v.as_array());
-                let Some(points) = dps else {
-                    continue;
-                };
-                for dp in points {
-                    let ts_ns = parse_u64_field(dp.get("timeUnixNano"));
-                    let ts_ms = if ts_ns > 0 {
-                        ts_ns / 1_000_000
-                    } else {
-                        crate::timeseries::unix_now_ms()
-                    };
-                    let val = parse_f64_field(dp.get("asDouble"))
-                        .or_else(|| parse_f64_field(dp.get("asInt")));
-                    let Some(val) = val.filter(|v| v.is_finite()) else {
-                        continue;
-                    };
-                    let mut labels = parse_otlp_attrs(dp.get("attributes"));
-                    labels.insert("__name__".to_string(), name.to_string());
-                    labels
-                        .entry("service".to_string())
-                        .or_insert_with(|| service.clone());
-                    let key = format!(
-                        "{}|{}",
-                        name,
-                        labels
-                            .iter()
-                            .map(|(k, v)| format!("{}={}", k, v))
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    );
-                    crate::timeseries::ingest_labeled_sample(
-                        base_port, &key, ts_ms, val, 0, &labels,
-                    );
-                    ingested += 1;
-                }
+            for item in items {
+                ingested += on_item(item, &res_attrs, &service);
             }
         }
     }
     Ok(ingested)
+}
+
+/// `POST /v1/metrics` — OpenTelemetry OTLP/HTTP JSON Metrics (`resourceMetrics`).
+pub fn ingest_otlp_metrics_json(body: &[u8], base_port: u16) -> Result<usize, String> {
+    json_for_each_otlp_item(
+        body,
+        "metrics",
+        "resourceMetrics",
+        "scopeMetrics",
+        "metrics",
+        |m, _res_attrs, service| {
+            let name = m
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("otlp_metric");
+            let dps = m
+                .get("gauge")
+                .or_else(|| m.get("sum"))
+                .and_then(|g| g.get("dataPoints"))
+                .and_then(|v| v.as_array());
+            let Some(points) = dps else {
+                return 0;
+            };
+            let mut count = 0usize;
+            for dp in points {
+                let ts_ns = parse_u64_field(dp.get("timeUnixNano"));
+                let ts_ms = if ts_ns > 0 {
+                    ts_ns / 1_000_000
+                } else {
+                    crate::timeseries::unix_now_ms()
+                };
+                let val = parse_f64_field(dp.get("asDouble"))
+                    .or_else(|| parse_f64_field(dp.get("asInt")));
+                let Some(val) = val.filter(|v| v.is_finite()) else {
+                    continue;
+                };
+                let mut labels = parse_otlp_attrs(dp.get("attributes"));
+                labels.insert("__name__".to_string(), name.to_string());
+                labels
+                    .entry("service".to_string())
+                    .or_insert_with(|| service.to_string());
+                let key = format!(
+                    "{}|{}",
+                    name,
+                    labels
+                        .iter()
+                        .map(|(k, v)| format!("{}={}", k, v))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                crate::timeseries::ingest_labeled_sample(base_port, &key, ts_ms, val, 0, &labels);
+                count += 1;
+            }
+            count
+        },
+    )
 }
 
 /// `POST /v1/traces` — OpenTelemetry OTLP/HTTP JSON Traces (`resourceSpans`).
 pub fn ingest_otlp_traces_json(body: &[u8], base_port: u16) -> Result<usize, String> {
-    let root: Value =
-        serde_json::from_slice(body).map_err(|e| format!("invalid OTLP traces JSON: {}", e))?;
-    let mut ingested = 0usize;
-    let Some(res_spans) = root.get("resourceSpans").and_then(|v| v.as_array()) else {
-        return Ok(0);
-    };
-    for rs in res_spans {
-        let res_attrs = parse_otlp_attrs(rs.get("resource").and_then(|r| r.get("attributes")));
-        let service = res_attrs
-            .get("service.name")
-            .cloned()
-            .unwrap_or_else(|| "unknown".to_string());
-        let Some(scope_spans) = rs.get("scopeSpans").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for ss in scope_spans {
-            let Some(spans) = ss.get("spans").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            for sp in spans {
-                let trace_id = sp
-                    .get("traceId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let span_id = sp
-                    .get("spanId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if trace_id.is_empty() {
-                    continue;
-                }
-                let parent_span_id = sp
-                    .get("parentSpanId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let operation = sp
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("op")
-                    .to_string();
-                let start_ns = parse_u64_field(sp.get("startTimeUnixNano"));
-                let end_ns = parse_u64_field(sp.get("endTimeUnixNano"));
-                let status = sp
-                    .get("status")
-                    .and_then(|st| st.get("code"))
-                    .and_then(|c| {
-                        c.as_str().map(|s| s.to_string()).or_else(|| {
-                            c.as_i64().map(|n| {
-                                if n == 2 {
-                                    "ERROR".to_string()
-                                } else {
-                                    "OK".to_string()
-                                }
-                            })
+    json_for_each_otlp_item(
+        body,
+        "traces",
+        "resourceSpans",
+        "scopeSpans",
+        "spans",
+        |sp, res_attrs, service| {
+            let trace_id = sp
+                .get("traceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let span_id = sp
+                .get("spanId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if trace_id.is_empty() {
+                return 0;
+            }
+            let parent_span_id = sp
+                .get("parentSpanId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let operation = sp
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("op")
+                .to_string();
+            let start_ns = parse_u64_field(sp.get("startTimeUnixNano"));
+            let end_ns = parse_u64_field(sp.get("endTimeUnixNano"));
+            let status = sp
+                .get("status")
+                .and_then(|st| st.get("code"))
+                .and_then(|c| {
+                    c.as_str().map(|s| s.to_string()).or_else(|| {
+                        c.as_i64().map(|n| {
+                            if n == 2 {
+                                "ERROR".to_string()
+                            } else {
+                                "OK".to_string()
+                            }
                         })
                     })
-                    .unwrap_or_else(|| "OK".to_string());
-                let mut attrs = res_attrs.clone();
-                attrs.extend(parse_otlp_attrs(sp.get("attributes")));
-                ingest_span_for_port(
-                    base_port,
-                    SpanRecord {
-                        trace_id,
-                        span_id,
-                        parent_span_id,
-                        service: service.clone(),
-                        operation,
-                        start_ns,
-                        end_ns,
-                        status,
-                        attrs,
-                    },
-                );
-                ingested += 1;
-            }
-        }
-    }
-    Ok(ingested)
+                })
+                .unwrap_or_else(|| "OK".to_string());
+            let mut attrs = res_attrs.clone();
+            attrs.extend(parse_otlp_attrs(sp.get("attributes")));
+            ingest_span_for_port(
+                base_port,
+                SpanRecord {
+                    trace_id,
+                    span_id,
+                    parent_span_id,
+                    service: service.to_string(),
+                    operation,
+                    start_ns,
+                    end_ns,
+                    status,
+                    attrs,
+                },
+            );
+            1
+        },
+    )
 }
 
 /// `POST /v1/logs` — OpenTelemetry OTLP/HTTP JSON Logs (`resourceLogs`).
 pub fn ingest_otlp_logs_json(body: &[u8], base_port: u16) -> Result<usize, String> {
-    let root: Value =
-        serde_json::from_slice(body).map_err(|e| format!("invalid OTLP logs JSON: {}", e))?;
-    let mut ingested = 0usize;
-    let Some(res_logs) = root.get("resourceLogs").and_then(|v| v.as_array()) else {
-        return Ok(0);
-    };
-    for rl in res_logs {
-        let res_attrs = parse_otlp_attrs(rl.get("resource").and_then(|r| r.get("attributes")));
-        let service = res_attrs
-            .get("service.name")
-            .cloned()
-            .unwrap_or_else(|| "unknown".to_string());
-        let Some(scope_logs) = rl.get("scopeLogs").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for sl in scope_logs {
-            let Some(records) = sl.get("logRecords").and_then(|v| v.as_array()) else {
-                continue;
+    json_for_each_otlp_item(
+        body,
+        "logs",
+        "resourceLogs",
+        "scopeLogs",
+        "logRecords",
+        |lr, res_attrs, service| {
+            let ts_ns = parse_u64_field(lr.get("timeUnixNano"));
+            let ts_ns = if ts_ns > 0 {
+                ts_ns
+            } else {
+                crate::timeseries::unix_now_ms().saturating_mul(1_000_000)
             };
-            for lr in records {
-                let ts_ns = parse_u64_field(lr.get("timeUnixNano"));
-                let ts_ns = if ts_ns > 0 {
-                    ts_ns
-                } else {
-                    crate::timeseries::unix_now_ms().saturating_mul(1_000_000)
-                };
-                let severity = lr
-                    .get("severityText")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("INFO")
-                    .to_string();
-                let trace_id = lr
-                    .get("traceId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let span_id = lr
-                    .get("spanId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let body_str = lr
-                    .get("body")
-                    .and_then(|b| {
-                        b.get("stringValue")
-                            .and_then(|v| v.as_str())
-                            .or_else(|| b.as_str())
-                    })
-                    .unwrap_or("")
-                    .to_string();
-                let mut attrs = res_attrs.clone();
-                attrs.extend(parse_otlp_attrs(lr.get("attributes")));
-                ingest_log_for_port(
-                    base_port,
-                    LogRecord {
-                        ts_ns,
-                        service: service.clone(),
-                        severity,
-                        trace_id,
-                        span_id,
-                        body: body_str,
-                        attrs,
-                    },
-                );
-                ingested += 1;
-            }
-        }
-    }
-    Ok(ingested)
+            let severity = lr
+                .get("severityText")
+                .and_then(|v| v.as_str())
+                .unwrap_or("INFO")
+                .to_string();
+            let trace_id = lr
+                .get("traceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let span_id = lr
+                .get("spanId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let body_str = lr
+                .get("body")
+                .and_then(|b| {
+                    b.get("stringValue")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| b.as_str())
+                })
+                .unwrap_or("")
+                .to_string();
+            let mut attrs = res_attrs.clone();
+            attrs.extend(parse_otlp_attrs(lr.get("attributes")));
+            ingest_log_for_port(
+                base_port,
+                LogRecord {
+                    ts_ns,
+                    service: service.to_string(),
+                    severity,
+                    trace_id,
+                    span_id,
+                    body: body_str,
+                    attrs,
+                },
+            );
+            1
+        },
+    )
 }
 
 /// `POST /loki/api/v1/push` — Grafana Loki JSON Push API.
@@ -830,105 +734,9 @@ pub fn ingest_loki_push_json(body: &[u8], base_port: u16) -> Result<usize, Strin
     Ok(ingested)
 }
 
-/// Pure-Rust Snappy block decompressor for Grafana Loki Protobuf Push (`logproto.PushRequest`).
-fn snappy_decode_block(src: &[u8]) -> Result<Vec<u8>, String> {
-    let mut pos = 0usize;
-    let mut out_len = 0usize;
-    let mut shift = 0u32;
-    loop {
-        if pos >= src.len() {
-            return Err("truncated snappy length".to_string());
-        }
-        let b = src[pos];
-        pos += 1;
-        out_len |= ((b & 0x7f) as usize) << shift;
-        if (b & 0x80) == 0 {
-            break;
-        }
-        shift += 7;
-        if shift >= 35 {
-            return Err("snappy length overflow".to_string());
-        }
-    }
-    if out_len > 32 * 1024 * 1024 {
-        return Err("snappy output too large".to_string());
-    }
-    let mut out = Vec::with_capacity(out_len);
-    while pos < src.len() {
-        let tag = src[pos];
-        pos += 1;
-        match tag & 0x03 {
-            0 => {
-                let mut len = ((tag >> 2) as usize) + 1;
-                if len > 60 {
-                    let extra = len - 60;
-                    if pos + extra > src.len() {
-                        return Err("truncated snappy literal len".to_string());
-                    }
-                    let mut n = 0usize;
-                    for i in 0..extra {
-                        n |= (src[pos + i] as usize) << (8 * i);
-                    }
-                    pos += extra;
-                    len = n + 1;
-                }
-                if pos + len > src.len() {
-                    return Err("truncated snappy literal".to_string());
-                }
-                out.extend_from_slice(&src[pos..pos + len]);
-                pos += len;
-            }
-            kind => {
-                let (len, offset) = match kind {
-                    1 => {
-                        if pos >= src.len() {
-                            return Err("truncated snappy copy1".to_string());
-                        }
-                        let len = (((tag >> 2) & 0x07) as usize) + 4;
-                        let off = (((tag as usize) & 0xe0) << 3) | (src[pos] as usize);
-                        pos += 1;
-                        (len, off)
-                    }
-                    2 => {
-                        if pos + 2 > src.len() {
-                            return Err("truncated snappy copy2".to_string());
-                        }
-                        let len = ((tag >> 2) as usize) + 1;
-                        let off = u16::from_le_bytes([src[pos], src[pos + 1]]) as usize;
-                        pos += 2;
-                        (len, off)
-                    }
-                    _ => {
-                        if pos + 4 > src.len() {
-                            return Err("truncated snappy copy4".to_string());
-                        }
-                        let len = ((tag >> 2) as usize) + 1;
-                        let off = u32::from_le_bytes([
-                            src[pos],
-                            src[pos + 1],
-                            src[pos + 2],
-                            src[pos + 3],
-                        ]) as usize;
-                        pos += 4;
-                        (len, off)
-                    }
-                };
-                if offset == 0 || offset > out.len() {
-                    return Err("invalid snappy copy offset".to_string());
-                }
-                for _ in 0..len {
-                    let b = out[out.len() - offset];
-                    out.push(b);
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// Parses Grafana Loki `logproto.PushRequest` (Snappy-compressed or raw Protobuf).
 pub fn ingest_loki_push_pb(body: &[u8], base_port: u16) -> Result<usize, String> {
-    let raw = snappy_decode_block(body).unwrap_or_else(|_| body.to_vec());
+    let raw = snappy_decompress(body).unwrap_or_else(|_| body.to_vec());
     let mut r = OtlpPb::new(&raw);
     let mut ingested = 0usize;
     while r.rem() > 0 {

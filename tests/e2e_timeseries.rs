@@ -10,39 +10,15 @@
 mod common;
 use common::*;
 
-use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::thread;
 use std::time::Duration;
 
 fn http_roundtrip(port: u16, req: &[u8]) -> String {
-    let mut s = TcpStream::connect(format!("127.0.0.1:{}", port)).expect("http connect failed");
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    s.write_all(req).unwrap();
-    let mut buf = Vec::new();
-    let _ = s.read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).to_string()
+    http_roundtrip_bytes(port, req)
 }
 
 fn encode_prom_write_request_snappy(metric: &str, host: &str, ts_ms: u64, value: f64) -> Vec<u8> {
-    fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
-        loop {
-            let mut b = (v & 0x7f) as u8;
-            v >>= 7;
-            if v != 0 {
-                b |= 0x80;
-            }
-            out.push(b);
-            if v == 0 {
-                break;
-            }
-        }
-    }
-    fn pb_bytes(out: &mut Vec<u8>, field: u64, data: &[u8]) {
-        pb_varint(out, (field << 3) | 2);
-        pb_varint(out, data.len() as u64);
-        out.extend_from_slice(data);
-    }
     let mut l1 = Vec::new();
     pb_bytes(&mut l1, 1, b"__name__");
     pb_bytes(&mut l1, 2, metric.as_bytes());
@@ -50,8 +26,7 @@ fn encode_prom_write_request_snappy(metric: &str, host: &str, ts_ms: u64, value:
     pb_bytes(&mut l2, 1, b"host");
     pb_bytes(&mut l2, 2, host.as_bytes());
     let mut smp = Vec::new();
-    pb_varint(&mut smp, (1 << 3) | 1);
-    smp.extend_from_slice(&value.to_bits().to_le_bytes());
+    pb_fixed64(&mut smp, 1, value.to_bits());
     pb_varint(&mut smp, 2 << 3);
     pb_varint(&mut smp, ts_ms);
     let mut ts = Vec::new();
@@ -60,18 +35,7 @@ fn encode_prom_write_request_snappy(metric: &str, host: &str, ts_ms: u64, value:
     pb_bytes(&mut ts, 2, &smp);
     let mut req = Vec::new();
     pb_bytes(&mut req, 1, &ts);
-
-    // Valid Snappy raw block encoding (uncompressed length varint + literal chunks <= 60B).
-    let mut snappy = Vec::with_capacity(req.len() + 16);
-    pb_varint(&mut snappy, req.len() as u64);
-    let mut pos = 0;
-    while pos < req.len() {
-        let n = (req.len() - pos).min(60);
-        snappy.push(((n - 1) as u8) << 2);
-        snappy.extend_from_slice(&req[pos..pos + n]);
-        pos += n;
-    }
-    snappy
+    snappy_literal_block(&req)
 }
 
 #[test]

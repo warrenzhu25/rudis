@@ -1213,18 +1213,37 @@ async fn dispatch_non_produce_frame(
 // 1. ApiVersions (18) v0..=v3
 // ---------------------------------------------------------------------------
 
-fn handle_init_producer_id(hdr: &RequestHeader) -> Vec<u8> {
+/// Allocates a framed `KafkaWriter`, writes the response header, and writes
+/// `throttle_time_ms = 0` when `hdr.api_version >= throttle_from_ver`.
+fn begin_kafka_response(
+    api_key: i16,
+    hdr: &RequestHeader,
+    cap: usize,
+    throttle_from_ver: i16,
+) -> (KafkaWriter, bool) {
     let v = hdr.api_version;
-    let flex = is_flexible(API_INIT_PRODUCER_ID, v);
+    let flex = is_flexible(api_key, v);
+    let mut w = KafkaWriter::new_framed(cap);
+    write_response_header(&mut w, api_key, v, hdr.correlation_id);
+    if v >= throttle_from_ver {
+        w.write_i32(0); // throttle_time_ms
+    }
+    (w, flex)
+}
+
+#[inline]
+fn finish_kafka_response(mut w: KafkaWriter, flex: bool) -> Vec<u8> {
+    w.write_empty_tagged_fields(flex);
+    w.finish_framed()
+}
+
+fn handle_init_producer_id(hdr: &RequestHeader) -> Vec<u8> {
     let pid = NEXT_PRODUCER_ID.fetch_add(1, Ordering::Relaxed);
-    let mut w = KafkaWriter::new_framed(32);
-    write_response_header(&mut w, API_INIT_PRODUCER_ID, v, hdr.correlation_id);
-    w.write_i32(0); // throttle_time_ms
+    let (mut w, flex) = begin_kafka_response(API_INIT_PRODUCER_ID, hdr, 32, 0);
     w.write_i16(ERR_NONE); // error_code
     w.write_i64(pid); // producer_id
     w.write_i16(0); // producer_epoch
-    w.write_empty_tagged_fields(flex);
-    w.finish_framed()
+    finish_kafka_response(w, flex)
 }
 
 fn handle_api_versions(hdr: &RequestHeader) -> Vec<u8> {
@@ -2020,11 +2039,7 @@ async fn handle_list_offsets(
         r.skip_tagged_fields()?;
     }
 
-    let mut w = KafkaWriter::with_capacity(128);
-    write_response_header(&mut w, API_LIST_OFFSETS, v, hdr.correlation_id);
-    if v >= 2 {
-        w.write_i32(0); // throttle_time_ms
-    }
+    let (mut w, flex) = begin_kafka_response(API_LIST_OFFSETS, hdr, 128, 2);
     w.write_array_len(topic_responses.len(), flex);
     for (topic, parts) in topic_responses {
         w.write_string(&topic, flex);
@@ -2041,8 +2056,7 @@ async fn handle_list_offsets(
         }
         w.write_empty_tagged_fields(flex);
     }
-    w.write_empty_tagged_fields(flex);
-    Ok(w.into_framed())
+    Ok(finish_kafka_response(w, flex))
 }
 
 // ---------------------------------------------------------------------------
@@ -2184,19 +2198,14 @@ async fn handle_delete_topics(
         }
     }
 
-    let mut w = KafkaWriter::with_capacity(128);
-    write_response_header(&mut w, API_DELETE_TOPICS, v, hdr.correlation_id);
-    if v >= 1 {
-        w.write_i32(0); // throttle_time_ms
-    }
+    let (mut w, flex) = begin_kafka_response(API_DELETE_TOPICS, hdr, 128, 1);
     w.write_array_len(results.len(), flex);
     for (name, err_code) in results {
         w.write_string(&name, flex);
         w.write_i16(err_code);
         w.write_empty_tagged_fields(flex);
     }
-    w.write_empty_tagged_fields(flex);
-    Ok(w.into_framed())
+    Ok(finish_kafka_response(w, flex))
 }
 
 // ---------------------------------------------------------------------------
@@ -2624,11 +2633,7 @@ fn handle_find_coordinator(
         r.skip_tagged_fields()?;
     }
 
-    let mut w = KafkaWriter::with_capacity(64);
-    write_response_header(&mut w, API_FIND_COORDINATOR, v, hdr.correlation_id);
-    if v >= 1 {
-        w.write_i32(0); // throttle_time_ms
-    }
+    let (mut w, flex) = begin_kafka_response(API_FIND_COORDINATOR, hdr, 64, 1);
     w.write_i16(ERR_NONE);
     if v >= 1 {
         w.write_nullable_string(None, flex); // error_message
@@ -2636,8 +2641,7 @@ fn handle_find_coordinator(
     w.write_i32(0); // node_id
     w.write_string(advertise_host, flex);
     w.write_i32(kafka_port as i32);
-    w.write_empty_tagged_fields(flex);
-    Ok(w.into_framed())
+    Ok(finish_kafka_response(w, flex))
 }
 
 fn handle_join_group(
@@ -2820,19 +2824,14 @@ fn handle_sync_group(
         )
     };
 
-    let mut w = KafkaWriter::with_capacity(128);
-    write_response_header(&mut w, API_SYNC_GROUP, v, hdr.correlation_id);
-    if v >= 1 {
-        w.write_i32(0); // throttle_time_ms
-    }
+    let (mut w, flex) = begin_kafka_response(API_SYNC_GROUP, hdr, 128, 1);
     w.write_i16(ERR_NONE);
     if v >= 5 {
         w.write_nullable_string(Some(&protocol_type), flex);
         w.write_nullable_string(Some(&protocol_name), flex);
     }
     w.write_nullable_bytes(Some(&assignment), flex);
-    w.write_empty_tagged_fields(flex);
-    Ok(w.into_framed())
+    Ok(finish_kafka_response(w, flex))
 }
 
 fn handle_heartbeat(
@@ -2863,14 +2862,9 @@ fn handle_heartbeat(
         }
     };
 
-    let mut w = KafkaWriter::with_capacity(32);
-    write_response_header(&mut w, API_HEARTBEAT, v, hdr.correlation_id);
-    if v >= 1 {
-        w.write_i32(0); // throttle_time_ms
-    }
+    let (mut w, flex) = begin_kafka_response(API_HEARTBEAT, hdr, 32, 1);
     w.write_i16(err_code);
-    w.write_empty_tagged_fields(flex);
-    Ok(w.into_framed())
+    Ok(finish_kafka_response(w, flex))
 }
 
 fn handle_leave_group(

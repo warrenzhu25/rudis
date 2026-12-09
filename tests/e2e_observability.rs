@@ -16,23 +16,7 @@ use std::thread;
 use std::time::Duration;
 
 fn http_call(port: u16, method: &str, path: &str, body: Option<&str>) -> String {
-    let mut s = TcpStream::connect(format!("127.0.0.1:{}", port)).expect("http connect failed");
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let req = if let Some(b) = body {
-        format!(
-            "{} {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            method,
-            path,
-            b.len(),
-            b
-        )
-    } else {
-        format!("{} {} HTTP/1.1\r\nHost: localhost\r\n\r\n", method, path)
-    };
-    s.write_all(req.as_bytes()).unwrap();
-    let mut resp = Vec::new();
-    let _ = s.read_to_end(&mut resp);
-    String::from_utf8_lossy(&resp).to_string()
+    http_call_json(port, method, path, body)
 }
 
 #[test]
@@ -245,28 +229,6 @@ fn test_unified_observability_otlp_loki_tempo_promql_and_correlate() {
 
 #[test]
 fn test_otlp_protobuf_ingestion_and_obs_wal_crash_recovery() {
-    fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
-        loop {
-            let mut b = (v & 0x7f) as u8;
-            v >>= 7;
-            if v != 0 {
-                b |= 0x80;
-            }
-            out.push(b);
-            if v == 0 {
-                break;
-            }
-        }
-    }
-    fn pb_bytes(out: &mut Vec<u8>, field: u64, data: &[u8]) {
-        pb_varint(out, (field << 3) | 2);
-        pb_varint(out, data.len() as u64);
-        out.extend_from_slice(data);
-    }
-    fn pb_fixed64(out: &mut Vec<u8>, field: u64, v: u64) {
-        pb_varint(out, (field << 3) | 1);
-        out.extend_from_slice(&v.to_le_bytes());
-    }
     fn pb_kv_str(k: &str, v: &str) -> Vec<u8> {
         let mut av = Vec::new();
         pb_bytes(&mut av, 1, v.as_bytes());
@@ -606,36 +568,6 @@ fn test_observability_ttl_eviction_and_s3_cold_archive_read() {
 
 #[test]
 fn test_observability_p0_p1_loki_pb_logql_traceql_red_and_grpc() {
-    fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
-        while v >= 0x80 {
-            out.push(((v as u8) & 0x7f) | 0x80);
-            v >>= 7;
-        }
-        out.push(v as u8);
-    }
-    fn pb_bytes(out: &mut Vec<u8>, field: u64, data: &[u8]) {
-        pb_varint(out, (field << 3) | 2);
-        pb_varint(out, data.len() as u64);
-        out.extend_from_slice(data);
-    }
-    fn pb_fixed64(out: &mut Vec<u8>, field: u64, v: u64) {
-        pb_varint(out, (field << 3) | 1);
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    // Minimal Snappy literal-only encoder (valid Snappy block for testing Loki PB push).
-    fn snappy_literal(src: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        pb_varint(&mut out, src.len() as u64);
-        let mut pos = 0usize;
-        while pos < src.len() {
-            let chunk = (src.len() - pos).min(60);
-            out.push(((chunk - 1) as u8) << 2);
-            out.extend_from_slice(&src[pos..pos + chunk]);
-            pos += chunk;
-        }
-        out
-    }
-
     let port = 16946;
     let http_port = 19946;
     let grpc_port = 19947;
@@ -689,7 +621,7 @@ fn test_observability_p0_p1_loki_pb_logql_traceql_red_and_grpc() {
     pb_bytes(&mut stream_pb, 2, &entry2);
     let mut push_pb = Vec::new();
     pb_bytes(&mut push_pb, 1, &stream_pb);
-    let snappy_body = snappy_literal(&push_pb);
+    let snappy_body = snappy_literal_block(&push_pb);
 
     let mut s = TcpStream::connect(format!("127.0.0.1:{}", http_port)).unwrap();
     let mut req = format!(
