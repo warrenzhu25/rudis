@@ -43,6 +43,7 @@ pub mod mailbox;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod netsec;
+pub mod observability;
 pub mod packedhash;
 pub mod packedlist;
 pub mod packedset;

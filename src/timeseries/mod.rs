@@ -313,8 +313,51 @@ impl Aggregation {
 pub enum LabelFilter {
     Eq(String, String),
     Neq(String, String),
+    RegexMatch(String, String),
+    RegexNotMatch(String, String),
     Exists(String),
     NotExists(String),
+}
+
+/// Lightweight zero-dependency PromQL regex matcher supporting `|` alternation,
+/// `^`/`$` anchors, `.*` / `.+` / `.` wildcards (anchored full-string per PromQL spec).
+pub fn prom_regex_matches(pattern: &str, text: &str) -> bool {
+    for alt in pattern.split('|') {
+        let p = alt.trim_start_matches('^').trim_end_matches('$');
+        if glob_wildcard_match(p.as_bytes(), text.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn glob_wildcard_match(pat: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text.len() {
+        if pi + 1 < pat.len() && pat[pi] == b'.' && (pat[pi + 1] == b'*' || pat[pi + 1] == b'+') {
+            if pat[pi + 1] == b'+' {
+                ti += 1;
+            }
+            pi += 2;
+            star_pi = Some(pi);
+            star_ti = ti;
+        } else if pi < pat.len() && (pat[pi] == b'.' || pat[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp;
+        } else {
+            return false;
+        }
+    }
+    while pi + 1 < pat.len() && pat[pi] == b'.' && pat[pi + 1] == b'*' {
+        pi += 2;
+    }
+    pi == pat.len()
 }
 
 impl LabelFilter {
@@ -346,6 +389,12 @@ impl LabelFilter {
         match self {
             Self::Eq(k, v) => labels.get(k).is_some_and(|val| val == v),
             Self::Neq(k, v) => labels.get(k).is_none_or(|val| val != v),
+            Self::RegexMatch(k, pat) => labels
+                .get(k)
+                .is_some_and(|val| prom_regex_matches(pat, val)),
+            Self::RegexNotMatch(k, pat) => labels
+                .get(k)
+                .is_none_or(|val| !prom_regex_matches(pat, val)),
             Self::Exists(k) => labels.contains_key(k),
             Self::NotExists(k) => !labels.contains_key(k),
         }
@@ -408,14 +457,16 @@ impl InvertedLabelIndex {
     }
 
     /// Returns candidate series keys matching positive filters via posting-list intersection,
-    /// then applies any negative filters (`Neq` / `NotExists`).
+    /// then applies negative & regex filters (`Neq`, `NotExists`, `RegexMatch`, `RegexNotMatch`).
     fn query(&self, filters: &[LabelFilter]) -> Vec<String> {
         let mut positive: Option<BTreeSet<String>> = None;
         for f in filters {
             let set_opt = match f {
                 LabelFilter::Eq(k, v) => self.by_pair.get(&(k.clone(), v.clone())),
-                LabelFilter::Exists(k) => self.by_key.get(k),
-                LabelFilter::Neq(_, _) | LabelFilter::NotExists(_) => continue,
+                LabelFilter::Exists(k) | LabelFilter::RegexMatch(k, _) => self.by_key.get(k),
+                LabelFilter::Neq(_, _)
+                | LabelFilter::NotExists(_)
+                | LabelFilter::RegexNotMatch(_, _) => continue,
             };
             let Some(set) = set_opt else {
                 return Vec::new();
@@ -442,10 +493,45 @@ impl InvertedLabelIndex {
                         candidates.retain(|key| !excluded.contains(key));
                     }
                 }
+                LabelFilter::RegexMatch(k, pat) => {
+                    let mut matched = BTreeSet::new();
+                    for ((lk, lv), keys) in &self.by_pair {
+                        if lk == k && prom_regex_matches(pat, lv) {
+                            matched.extend(keys.iter().cloned());
+                        }
+                    }
+                    candidates.retain(|key| matched.contains(key));
+                }
+                LabelFilter::RegexNotMatch(k, pat) => {
+                    let mut excluded = BTreeSet::new();
+                    for ((lk, lv), keys) in &self.by_pair {
+                        if lk == k && prom_regex_matches(pat, lv) {
+                            excluded.extend(keys.iter().cloned());
+                        }
+                    }
+                    candidates.retain(|key| !excluded.contains(key));
+                }
                 LabelFilter::Eq(_, _) | LabelFilter::Exists(_) => {}
             }
         }
         candidates.into_iter().collect()
+    }
+
+    fn label_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.by_key.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    fn label_values(&self, name: &str) -> Vec<String> {
+        let mut vals: Vec<String> = self
+            .by_pair
+            .keys()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .collect();
+        vals.sort();
+        vals
     }
 }
 
@@ -766,6 +852,14 @@ pub fn ingest_labeled_sample(
     labels: &BTreeMap<String, String>,
 ) {
     engine().upsert_sample(base_port, key, ts_ms, value, retention_ms, labels);
+}
+
+pub fn list_label_names() -> Vec<String> {
+    engine().label_index.read().label_names()
+}
+
+pub fn list_label_values(name: &str) -> Vec<String> {
+    engine().label_index.read().label_values(name)
 }
 
 pub fn query_matching_series(

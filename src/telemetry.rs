@@ -555,16 +555,28 @@ async fn serve_metrics_conn(router: &crate::router::Router, mut stream: monoio::
     let method = line_parts.next().unwrap_or("");
     let path_and_query = line_parts.next().unwrap_or("");
 
-    // Check if this is a TSDB HTTP API request (Prometheus Remote Write / InfluxDB Line Protocol / PromQL query).
-    let is_ts_route = matches!(
-        (method, path_and_query.split('?').next().unwrap_or("")),
+    // Check if this is a TSDB or Unified Observability HTTP API request
+    // (Prometheus / InfluxDB / OTLP Metrics+Logs+Traces / Loki / Tempo / Correlate).
+    let path_only = path_and_query.split('?').next().unwrap_or("");
+    let is_obs_or_ts_route = matches!(
+        (method, path_only),
         ("POST", "/api/v1/write")
             | ("POST", "/api/v2/write")
             | ("POST", "/write")
+            | ("POST", "/v1/metrics")
+            | ("POST", "/v1/logs")
+            | ("POST", "/v1/traces")
+            | ("POST", "/loki/api/v1/push")
             | ("GET", "/api/v1/query")
             | ("GET", "/api/v1/query_range")
-    );
-    if is_ts_route {
+            | ("GET", "/api/v1/labels")
+            | ("GET", "/api/v1/series")
+            | ("GET", "/api/v1/correlate")
+            | ("GET", "/loki/api/v1/query_range")
+            | ("GET", "/api/search")
+    ) || (method == "GET"
+        && (path_only.starts_with("/api/traces/") || path_only.starts_with("/api/v1/label/")));
+    if is_obs_or_ts_route {
         let content_len: usize = headers_str
             .lines()
             .find_map(|l| {
@@ -598,7 +610,15 @@ async fn serve_metrics_conn(router: &crate::router::Router, mut stream: monoio::
             &headers_str,
             &body,
             router.base_port,
-        ) {
+        )
+        .or_else(|| {
+            crate::observability::http::try_handle_obs_http(
+                method,
+                path_and_query,
+                &body,
+                router.base_port,
+            )
+        }) {
             let _ = stream.write_all(resp).await;
             return;
         }

@@ -465,30 +465,108 @@ fn parse_query_params(query_str: &str) -> BTreeMap<String, String> {
     map
 }
 
-fn parse_promql_selector(expr: &str) -> Result<(Option<Aggregation>, Vec<LabelFilter>), String> {
-    let trimmed = expr.trim();
-    let (agg, inner) = if let Some(lparen) = trimmed.find('(')
-        && trimmed.ends_with(')')
-    {
-        let fn_name = trimmed[..lparen].trim();
-        let agg_kind = Aggregation::parse(fn_name);
-        if agg_kind.is_some() {
-            (agg_kind, trimmed[lparen + 1..trimmed.len() - 1].trim())
-        } else {
-            (None, trimmed)
-        }
-    } else {
-        (None, trimmed)
-    };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeFn {
+    Rate,
+    Irate,
+    Increase,
+}
 
+struct ParsedPromQl {
+    group_agg: Option<Aggregation>,
+    group_by: Vec<String>,
+    range_fn: Option<(RangeFn, u64)>,
+    filters: Vec<LabelFilter>,
+}
+
+fn parse_duration_ms(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if let Some(v) = t.strip_suffix("ms") {
+        v.parse::<u64>().ok()
+    } else if let Some(v) = t.strip_suffix('s') {
+        v.parse::<u64>().ok().map(|n| n * 1_000)
+    } else if let Some(v) = t.strip_suffix('m') {
+        v.parse::<u64>().ok().map(|n| n * 60_000)
+    } else if let Some(v) = t.strip_suffix('h') {
+        v.parse::<u64>().ok().map(|n| n * 3_600_000)
+    } else {
+        t.parse::<u64>().ok().map(|n| n * 1_000)
+    }
+}
+
+fn parse_promql_expr(expr: &str) -> Result<ParsedPromQl, String> {
+    let mut cur = expr.trim();
+    let mut group_agg = None;
+    let mut group_by = Vec::new();
+    let mut range_fn = None;
+
+    // 1. Optional outer cross-series aggregation: `sum by (service, env)(...)` or `avg(...)`
+    if let Some(lparen) = cur.find('(')
+        && cur.ends_with(')')
+    {
+        let prefix = cur[..lparen].trim();
+        let lower = prefix.to_ascii_lowercase();
+        let agg_token = lower.split_whitespace().next().unwrap_or("");
+        if let Some(agg_kind) = Aggregation::parse(agg_token) {
+            group_agg = Some(agg_kind);
+            if let Some(by_pos) = lower.find("by") {
+                let after_by = &cur[by_pos + 2..];
+                if let Some(bl) = after_by.find('(')
+                    && let Some(br) = after_by.find(')')
+                {
+                    for lbl in after_by[bl + 1..br].split(',') {
+                        let l = lbl.trim();
+                        if !l.is_empty() {
+                            group_by.push(l.to_string());
+                        }
+                    }
+                    let rest_after_by = after_by[br + 1..].trim();
+                    if rest_after_by.starts_with('(') && rest_after_by.ends_with(')') {
+                        cur = rest_after_by[1..rest_after_by.len() - 1].trim();
+                    }
+                }
+            } else {
+                cur = cur[lparen + 1..cur.len() - 1].trim();
+            }
+        }
+    }
+
+    // 2. Optional range function: `rate(metric{...}[5m])`, `irate(...)`, `increase(...)`
+    if let Some(lparen) = cur.find('(')
+        && cur.ends_with(')')
+    {
+        let fn_name = cur[..lparen].trim().to_ascii_lowercase();
+        let rfn = match fn_name.as_str() {
+            "rate" => Some(RangeFn::Rate),
+            "irate" => Some(RangeFn::Irate),
+            "increase" => Some(RangeFn::Increase),
+            _ => None,
+        };
+        if let Some(kind) = rfn {
+            let inner = cur[lparen + 1..cur.len() - 1].trim();
+            if let Some(lb) = inner.rfind('[')
+                && inner.ends_with(']')
+            {
+                let dur_ms = parse_duration_ms(&inner[lb + 1..inner.len() - 1])
+                    .ok_or_else(|| "invalid range duration".to_string())?;
+                range_fn = Some((kind, dur_ms));
+                cur = inner[..lb].trim();
+            } else {
+                range_fn = Some((kind, 60_000));
+                cur = inner;
+            }
+        }
+    }
+
+    // 3. Label selector: `metric{k="v", k2=~"pat.*", k3!="x", k4!~"y"}`
     let mut filters = Vec::new();
-    let (metric_name, brace_body) = if let Some(lb) = inner.find('{') {
-        let rb = inner
+    let (metric_name, brace_body) = if let Some(lb) = cur.find('{') {
+        let rb = cur
             .rfind('}')
             .ok_or_else(|| "unclosed '{' in selector".to_string())?;
-        (inner[..lb].trim(), Some(&inner[lb + 1..rb]))
+        (cur[..lb].trim(), Some(&cur[lb + 1..rb]))
     } else {
-        (inner, None)
+        (cur, None)
     };
     if !metric_name.is_empty() {
         filters.push(LabelFilter::Eq(
@@ -502,7 +580,17 @@ fn parse_promql_selector(expr: &str) -> Result<(Option<Aggregation>, Vec<LabelFi
             if p.is_empty() {
                 continue;
             }
-            if let Some((k, v)) = p.split_once("!=") {
+            if let Some((k, v)) = p.split_once("!~") {
+                filters.push(LabelFilter::RegexNotMatch(
+                    k.trim().to_string(),
+                    v.trim().trim_matches('"').to_string(),
+                ));
+            } else if let Some((k, v)) = p.split_once("=~") {
+                filters.push(LabelFilter::RegexMatch(
+                    k.trim().to_string(),
+                    v.trim().trim_matches('"').to_string(),
+                ));
+            } else if let Some((k, v)) = p.split_once("!=") {
                 filters.push(LabelFilter::Neq(
                     k.trim().to_string(),
                     v.trim().trim_matches('"').to_string(),
@@ -518,7 +606,85 @@ fn parse_promql_selector(expr: &str) -> Result<(Option<Aggregation>, Vec<LabelFi
     if filters.is_empty() {
         return Err("empty PromQL selector".to_string());
     }
-    Ok((agg, filters))
+    Ok(ParsedPromQl {
+        group_agg,
+        group_by,
+        range_fn,
+        filters,
+    })
+}
+
+fn eval_range_fn(samples: &[super::Sample], kind: RangeFn) -> Option<super::Sample> {
+    if samples.len() < 2 {
+        return None;
+    }
+    let (first, last) = match kind {
+        RangeFn::Irate => (samples[samples.len() - 2], *samples.last()?),
+        RangeFn::Rate | RangeFn::Increase => (samples[0], *samples.last()?),
+    };
+    let dt_sec = ((last.ts_ms.saturating_sub(first.ts_ms)) as f64) / 1000.0;
+    if dt_sec <= 0.0 {
+        return None;
+    }
+    // Counter reset handling: if value dropped, accumulate positive deltas.
+    let mut delta = 0.0f64;
+    if matches!(kind, RangeFn::Irate) {
+        delta = if last.value >= first.value {
+            last.value - first.value
+        } else {
+            last.value
+        };
+    } else {
+        for w in samples.windows(2) {
+            if w[1].value >= w[0].value {
+                delta += w[1].value - w[0].value;
+            } else {
+                delta += w[1].value;
+            }
+        }
+    }
+    let val = match kind {
+        RangeFn::Increase => delta,
+        RangeFn::Rate | RangeFn::Irate => delta / dt_sec,
+    };
+    Some(super::Sample {
+        ts_ms: last.ts_ms,
+        value: val,
+    })
+}
+
+fn group_and_aggregate(
+    rows: Vec<(BTreeMap<String, String>, super::Sample)>,
+    agg: Aggregation,
+    group_by: &[String],
+) -> Vec<(BTreeMap<String, String>, super::Sample)> {
+    let mut groups: BTreeMap<BTreeMap<String, String>, (u64, Vec<f64>)> = BTreeMap::new();
+    for (labels, smp) in rows {
+        let mut gkey = BTreeMap::new();
+        for k in group_by {
+            if let Some(v) = labels.get(k) {
+                gkey.insert(k.clone(), v.clone());
+            }
+        }
+        let entry = groups.entry(gkey).or_insert_with(|| (smp.ts_ms, Vec::new()));
+        entry.0 = entry.0.max(smp.ts_ms);
+        entry.1.push(smp.value);
+    }
+    groups
+        .into_iter()
+        .map(|(gkey, (ts_ms, vals))| {
+            let val = match agg {
+                Aggregation::Avg => vals.iter().sum::<f64>() / vals.len() as f64,
+                Aggregation::Sum => vals.iter().sum(),
+                Aggregation::Min => vals.iter().copied().fold(f64::INFINITY, f64::min),
+                Aggregation::Max => vals.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                Aggregation::First => vals[0],
+                Aggregation::Last => *vals.last().unwrap(),
+                Aggregation::Count => vals.len() as f64,
+            };
+            (gkey, super::Sample { ts_ms, value: val })
+        })
+        .collect()
 }
 
 fn json_escape(s: &str) -> String {
@@ -559,28 +725,46 @@ pub fn handle_prom_query_http(path_and_query: &str, is_range: bool) -> Result<St
     let expr = params
         .get("query")
         .ok_or_else(|| "missing 'query' parameter".to_string())?;
-    let (agg, filters) = parse_promql_selector(expr)?;
+    let parsed = parse_promql_expr(expr)?;
 
     if !is_range {
-        let now_ms = super::unix_now_ms();
-        let results = query_matching_series(&filters, 0, u64::MAX, None);
-        let mut json = String::from("{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[");
-        let mut first = true;
+        let results = query_matching_series(&parsed.filters, 0, u64::MAX, None);
+        let mut points: Vec<(BTreeMap<String, String>, super::Sample)> = Vec::new();
         for (_, labels, samples) in results {
-            let Some(last) = samples.last() else {
-                continue;
+            let smp_opt = if let Some((rfn, win_ms)) = parsed.range_fn {
+                if let Some(last) = samples.last() {
+                    let cutoff = last.ts_ms.saturating_sub(win_ms);
+                    let win: Vec<super::Sample> = samples
+                        .into_iter()
+                        .filter(|s| s.ts_ms >= cutoff)
+                        .collect();
+                    eval_range_fn(&win, rfn)
+                } else {
+                    None
+                }
+            } else {
+                samples.last().copied()
             };
-            if !first {
+            if let Some(smp) = smp_opt {
+                points.push((labels, smp));
+            }
+        }
+        if let Some(agg) = parsed.group_agg {
+            points = group_and_aggregate(points, agg, &parsed.group_by);
+        }
+
+        let mut json = String::from(
+            "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[",
+        );
+        for (i, (labels, smp)) in points.into_iter().enumerate() {
+            if i > 0 {
                 json.push(',');
             }
-            first = false;
-            let ts_sec = (last.ts_ms as f64) / 1000.0;
-            let _ = now_ms;
             json.push_str(&format!(
                 "{{\"metric\":{},\"value\":[{:.3},\"{}\"]}}",
                 format_labels_json(&labels),
-                ts_sec,
-                super::format_f64(last.value)
+                (smp.ts_ms as f64) / 1000.0,
+                super::format_f64(smp.value)
             ));
         }
         json.push_str("]}}");
@@ -602,13 +786,13 @@ pub fn handle_prom_query_http(path_and_query: &str, is_range: bool) -> Result<St
         .and_then(|s| s.trim_end_matches('s').parse::<f64>().ok())
         .map(|s| (s * 1000.0) as u64)
         .unwrap_or(0);
-    let agg_opt = if step_ms > 0 {
-        Some((agg.unwrap_or(Aggregation::Avg), step_ms))
+    let agg_opt = if step_ms > 0 && parsed.range_fn.is_none() {
+        Some((parsed.group_agg.unwrap_or(Aggregation::Avg), step_ms))
     } else {
         None
     };
 
-    let results = query_matching_series(&filters, start_ms, end_ms, agg_opt);
+    let results = query_matching_series(&parsed.filters, start_ms, end_ms, agg_opt);
     let mut json = String::from("{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[");
     for (idx, (_, labels, samples)) in results.into_iter().enumerate() {
         if idx > 0 {
@@ -635,8 +819,8 @@ pub fn handle_prom_query_http(path_and_query: &str, is_range: bool) -> Result<St
 }
 
 /// Dispatches TSDB HTTP requests (`POST /api/v1/write`, `POST /api/v2/write`,
-/// `POST /write`, `GET /api/v1/query`, `GET /api/v1/query_range`).
-/// Returns `Some(raw_http_response)` if handled, or `None` for non-TSDB routes.
+/// `POST /write`, `GET /api/v1/query`, `GET /api/v1/query_range`,
+/// `GET /api/v1/labels`, `GET /api/v1/label/<name>/values`, `GET /api/v1/series`).
 pub fn try_handle_ts_http(
     method: &str,
     path_and_query: &str,
@@ -645,6 +829,19 @@ pub fn try_handle_ts_http(
     base_port: u16,
 ) -> Option<Vec<u8>> {
     let path = path_and_query.split('?').next().unwrap_or(path_and_query);
+    if method == "GET"
+        && let Some(rest) = path.strip_prefix("/api/v1/label/")
+        && let Some(name) = rest.strip_suffix("/values")
+    {
+        let vals = super::list_label_values(&url_decode(name));
+        let arr = vals
+            .iter()
+            .map(|v| json_escape(v))
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!("{{\"status\":\"success\",\"data\":[{}]}}", arr);
+        return Some(http_resp(200, "OK", "application/json", &json));
+    }
     match (method, path) {
         ("POST", "/api/v1/write") => {
             let is_snappy = !headers
@@ -673,6 +870,33 @@ pub fn try_handle_ts_http(
             Ok(json) => Some(http_resp(200, "OK", "application/json", &json)),
             Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
         },
+        ("GET", "/api/v1/labels") => {
+            let names = super::list_label_names();
+            let arr = names
+                .iter()
+                .map(|n| json_escape(n))
+                .collect::<Vec<_>>()
+                .join(",");
+            let json = format!("{{\"status\":\"success\",\"data\":[{}]}}", arr);
+            Some(http_resp(200, "OK", "application/json", &json))
+        }
+        ("GET", "/api/v1/series") => {
+            let qs = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let params = parse_query_params(qs);
+            let filters = params
+                .get("match[]")
+                .and_then(|m| parse_promql_expr(m).ok())
+                .map(|p| p.filters)
+                .unwrap_or_default();
+            let rows = query_matching_series(&filters, 0, u64::MAX, None);
+            let arr = rows
+                .iter()
+                .map(|(_, l, _)| format_labels_json(l))
+                .collect::<Vec<_>>()
+                .join(",");
+            let json = format!("{{\"status\":\"success\",\"data\":[{}]}}", arr);
+            Some(http_resp(200, "OK", "application/json", &json))
+        }
         _ => None,
     }
 }
