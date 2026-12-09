@@ -2,7 +2,7 @@
 
 # Rudis 内部原理 — 工程技术博客系列
 
-Rudis 在 [`docs/internal/`](../../internal/) 下有 21 篇源码级规格文档（约 1.3 MB），适合改具体模块时查阅。这个 **15 篇单主题系列（总纲 + 14 篇专题）** 面向通用软件工程师，从背景概念扫盲出发，每篇深挖一个核心子系统，统一遵循 **「背景与概念扫盲 → 行业痛点与竞品对比 → Rudis 架构设计与演进 → 深度工程教训 → 独立 Benchmark 对比表与复现」** 的清晰结构，所有数字均来自仓库内可复现的基准测试与真实 commit。
+Rudis 在 [`docs/internal/`](../../internal/) 下有 21 篇源码级规格文档（约 1.3 MB），适合改具体模块时查阅。这个 **16 篇单主题系列（总纲 + 15 篇专题）** 面向通用软件工程师，从背景概念扫盲出发，每篇深挖一个核心子系统，统一遵循 **「背景与概念扫盲 → 行业痛点与竞品对比 → Rudis 架构设计与演进 → 深度工程教训 → 独立 Benchmark 对比表与复现」** 的清晰结构，所有数字均来自仓库内可复现的基准测试与真实 commit。
 
 - **Kindle / 电子书版本（内嵌等宽英文字体 + 中文字体，解决中英混排错位）：**
   - [中文 EPUB（`rudis-blog-zh-CN.epub`）](../rudis-blog-zh-CN.epub)
@@ -42,3 +42,5 @@ Rudis 在 [`docs/internal/`](../../internal/) 下有 21 篇源码级规格文档
     `src/` 逐模块速查、6 步端到端新增 Redis 命令清单（解析 → ACL → 路由 → AOF/复制 → RESP3 → 测试）、5 条工程红线与本地测试命令，帮助新贡献者快速提交第一个 PR。
 14. **[第 14 篇：时间序列引擎揭秘 — Gorilla 压缩、标签倒排索引与 Prometheus/InfluxDB 生态对接](14-time-series-engine-and-tsdb-protocols.md)**
     32 分片锁条带并发写入、纯 Rust Gorilla（Delta-of-Delta + XOR）压缩块（1.36 B/样本、11.8× 压缩）、标签倒排索引（10K 序列 71.8 µs 查询）、流式降采样规则、块级二进制 WAL + S3 归档，以及零依赖 Prometheus Remote Write / InfluxDB Line Protocol / PromQL-lite HTTP 对接。
+15. **[第 15 篇：可观测性三合一 — Metrics、Logs 与 Traces 同进程联动与架构取舍](15-unified-observability-metrics-logs-traces.md)**
+    对标 OpenObserve / GreptimeDB 的架构权衡（为什么主进程不硬塞 DataFusion）、`hash(trace_id)` 同分片零跨核关联设计，以及零外部依赖对接 OTLP（Metrics/Logs/Traces）、Grafana Prometheus（`rate`/`by`/`=~` + 元数据）、Loki、Tempo 与原生 `correlate` 联动端点。
