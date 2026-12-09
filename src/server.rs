@@ -754,6 +754,7 @@ pub fn run_shard_worker(
         let active_db = local_db.clone();
         let mem_router = router.clone();
         monoio::spawn(async move {
+            let mut obs_gc_ticks: u64 = 0;
             loop {
                 monoio::time::sleep(std::time::Duration::from_millis(100)).await;
                 // A script suspended past its time limit must look atomic:
@@ -807,12 +808,8 @@ pub fn run_shard_worker(
                 if shard_id == 0 {
                     crate::router::hot_slot_rebalance_tick(&mem_router);
                     crate::autotune::tick_1s(base_port, num_shards);
-                    static OBS_GC_TICK: std::sync::atomic::AtomicU64 =
-                        std::sync::atomic::AtomicU64::new(0);
-                    if OBS_GC_TICK
-                        .fetch_add(1, Ordering::Relaxed)
-                        .is_multiple_of(600)
-                    {
+                    obs_gc_ticks = obs_gc_ticks.wrapping_add(1);
+                    if obs_gc_ticks.is_multiple_of(600) {
                         let now_ns = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_nanos() as u64)
