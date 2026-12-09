@@ -1,0 +1,38 @@
+apiVersion: 1
+
+datasources:
+  - name: Rudis Prometheus
+    uid: rudis-prom
+    type: prometheus
+    access: proxy
+    url: http://rudis:9121
+    isDefault: true
+    jsonData:
+      httpMethod: GET
+      timeInterval: 5s
+
+  - name: Rudis Loki
+    uid: rudis-loki
+    type: loki
+    access: proxy
+    url: http://rudis:9121
+    jsonData:
+      derivedFields:
+        - datasourceUid: rudis-tempo
+          matcherRegex: "trace_id=([a-zA-Z0-9_-]+)"
+          name: TraceID
+          url: "$${__value.raw}"
+
+  - name: Rudis Tempo
+    uid: rudis-tempo
+    type: tempo
+    access: proxy
+    url: http://rudis:9121
+    jsonData:
+      tracesToLogsV2:
+        datasourceUid: rudis-loki
+        filterByTraceID: true
+      tracesToMetrics:
+        datasourceUid: rudis-prom
+      serviceMap:
+        datasourceUid: rudis-prom

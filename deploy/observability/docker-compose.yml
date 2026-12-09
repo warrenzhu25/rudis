@@ -1,0 +1,51 @@
+services:
+  rudis:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    container_name: rudis-observability
+    command:
+      - "--port"
+      - "6379"
+      - "--bind"
+      - "0.0.0.0"
+      - "--protected-mode"
+      - "no"
+      - "--threads"
+      - "4"
+      - "--metrics-port"
+      - "9121"
+      - "--metrics-bind"
+      - "0.0.0.0"
+      - "--kafka-port"
+      - "9092"
+      - "--kafka-per-shard-ports"
+      - "--kafka-wal-sync"
+      - "write"
+      - "--dir"
+      - "/data"
+    ports:
+      - "6379:6379"
+      - "9121:9121"
+      - "9092-9095:9092-9095"
+    volumes:
+      - rudis-obs-data:/data
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    container_name: rudis-grafana
+    depends_on:
+      - rudis
+    environment:
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+      - GF_AUTH_DISABLE_LOGIN_FORM=true
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/provisioning/dashboards/rudis-3in1.json
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+
+volumes:
+  rudis-obs-data:

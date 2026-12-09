@@ -1,0 +1,40 @@
+{
+  "title": "Rudis 3-in-1 Observability (Metrics + Logs + Traces)",
+  "uid": "rudis-3in1",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Checkout HTTP Request Rate (PromQL rate + regex)",
+      "datasource": { "type": "prometheus", "uid": "rudis-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "rate(demo_http_requests_total{service=~\"check.*\"}[1m])", "refId": "A" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Rudis Self-Monitoring Metrics (TSDB)",
+      "datasource": { "type": "prometheus", "uid": "rudis-prom" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "demo_cpu_usage_pct{service=\"checkout\"}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "logs",
+      "title": "Checkout Error Logs (Rudis Loki)",
+      "datasource": { "type": "loki", "uid": "rudis-loki" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "{service=\"checkout\"} |= \"exhausted\"", "refId": "A" }
+      ]
+    }
+  ]
+}
