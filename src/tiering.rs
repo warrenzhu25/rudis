@@ -1211,11 +1211,14 @@ pub async fn read_tiered_record(
             page_rc[offset_in_page..offset_in_page + len].to_vec()
         }
     } else {
-        let buf = Vec::with_capacity(len);
-        let (res, data) = file.read_exact_at(buf, ptr.offset).await;
+        // Align offset and length to PAGE_SIZE so O_DIRECT reads never fail with EINVAL.
+        let aligned_start = (ptr.offset / PAGE_SIZE as u64) * PAGE_SIZE as u64;
+        let aligned_len = (offset_in_page + len).next_multiple_of(PAGE_SIZE);
+        let buf = Vec::with_capacity(aligned_len);
+        let (res, raw) = file.read_exact_at(buf, aligned_start).await;
         res?;
         stats.disk_reads.fetch_add(1, Ordering::Relaxed);
-        data
+        raw[offset_in_page..offset_in_page + len].to_vec()
     };
 
     decode_tiered_record(&data, ptr.value_type)

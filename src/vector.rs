@@ -2634,10 +2634,21 @@ impl HnswIndex {
         let mut out = Vec::new();
         for c in seed {
             if visited.insert(c.id) {
-                queue.push(Candidate {
-                    id: c.id,
-                    distance: c.distance,
-                });
+                // `search_layer` uses `dist_to_node_prepared`, which returns squared L2
+                // for unquantized in-RAM nodes; normalize to Euclidean L2 so `queue`
+                // matches `dist_to_node()` and `radius`.
+                let distance = if self.metric == VectorMetric::L2
+                    && let Some(Some(n)) = self.nodes.get(c.id)
+                    && n.pq.is_none()
+                    && n.binary.is_none()
+                    && n.quantized.is_none()
+                    && !n.is_tiered
+                {
+                    c.distance.max(0.0).sqrt()
+                } else {
+                    c.distance
+                };
+                queue.push(Candidate { id: c.id, distance });
             }
         }
 

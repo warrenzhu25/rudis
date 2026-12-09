@@ -405,7 +405,8 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
         num_shards,
         tier_enabled,
     );
-    let migrate_shard = evaluate_cpu_steal(&mut st, ts, &shard_pins, &spare_cpus, &per_cpu_steal);
+    let migrate_shard =
+        evaluate_cpu_steal(&mut st, ts, mode, &shard_pins, &spare_cpus, &per_cpu_steal);
     drop(st);
 
     if let Some(replica_id) = disconnect_slow_id {
@@ -673,6 +674,7 @@ fn ingest_and_evaluate(
         if threatens_master {
             st.slow_replica_protect_streak += 1;
             if st.slow_replica_protect_streak >= 3 {
+                let apply_guard = mode == AutotuneMode::Auto;
                 let reason = format!(
                     "Master memory at {:.1}% and slow replica {} obuf={} bytes ({}%, ack_lag={}s); disconnecting only this replica to protect master",
                     sample.mem_pressure_permille as f64 / 10.0,
@@ -683,12 +685,13 @@ fn ingest_and_evaluate(
                 );
                 if st.record_action(
                     sample.ts_unix,
-                    true,
+                    apply_guard,
                     "slow-replica-disconnect",
                     worst.peer.clone(),
                     "disconnected".to_string(),
                     reason.clone(),
-                ) {
+                ) && apply_guard
+                {
                     crate::log_warning!("AUTOTUNE PROTECT-MASTER: {}", reason);
                     st.slow_replica_protect_streak = 0;
                     disconnect_slow_replica = Some(worst.id);
@@ -718,6 +721,7 @@ fn ingest_and_evaluate(
                 ),
             );
             if !crate::aof::no_appendfsync_on_rewrite() {
+                let apply_guard = mode == AutotuneMode::Auto;
                 let reason = format!(
                     "Sustained slow disk I/O (aof_fsync={}ms, io_psi={:.1}%); enabling no-appendfsync-on-rewrite to protect foreground latency",
                     sample.aof_fsync_ms,
@@ -725,12 +729,13 @@ fn ingest_and_evaluate(
                 );
                 if st.record_action(
                     sample.ts_unix,
-                    true,
+                    apply_guard,
                     "no-appendfsync-on-rewrite",
                     "no".to_string(),
                     "yes".to_string(),
                     reason.clone(),
-                ) {
+                ) && apply_guard
+                {
                     crate::log_warning!("AUTOTUNE SLOW-DISK: {}", reason);
                     crate::aof::set_no_appendfsync_on_rewrite(true);
                 }
@@ -999,10 +1004,12 @@ const MIGRATE_COOLDOWN_SECS: u64 = 60;
 fn evaluate_cpu_steal(
     st: &mut AutotuneState,
     ts: u64,
+    mode: AutotuneMode,
     shard_pins: &[crate::autoconfig::ShardPinInfo],
     spare_cpus: &[usize],
     per_cpu_steal: &hashbrown::HashMap<usize, u16>,
 ) -> Option<(usize, usize, usize)> {
+    let apply_guard = mode == AutotuneMode::Auto;
     let mut migration: Option<(usize, usize, usize)> = None;
     for pin in shard_pins {
         let steal_pct = per_cpu_steal.get(&pin.current_cpu).copied().unwrap_or(0);
@@ -1043,12 +1050,13 @@ fn evaluate_cpu_steal(
                         );
                         if st.record_action(
                             ts,
-                            true,
+                            apply_guard,
                             "shard-cpu-avoidance",
                             format!("shard{}:cpu{}", pin.shard_id, pin.current_cpu),
                             format!("shard{}:cpu{}", pin.shard_id, target_cpu),
                             reason.clone(),
-                        ) {
+                        ) && apply_guard
+                        {
                             crate::log_warning!("AUTOTUNE CPU-AVOIDANCE: {}", reason);
                             st.last_migrate_ts.insert(pin.shard_id, ts);
                             st.steal_streak.insert(pin.shard_id, 0);
@@ -1842,9 +1850,8 @@ mod tests {
             "expected SLOW_REPLICA alert after 5s"
         );
 
-        // 2. Master memory >= 85% for 3s + slow replica -> automatically disconnects
-        //    ONLY the worst replica (id 42) to protect master, with zero config needed.
-        let mut kicked_id = None;
+        // 2a. In Observe mode: emits suggestion only, does NOT kick replica.
+        let mut kicked_obs = None;
         for i in 0..3u64 {
             let s = MetricSample {
                 ts_unix: 10_010 + i,
@@ -1855,7 +1862,7 @@ mod tests {
                 repl_max_obuf_pct: 80,
                 ..Default::default()
             };
-            kicked_id = ingest_and_evaluate(
+            kicked_obs = ingest_and_evaluate(
                 &mut st,
                 s,
                 &slow_snap,
@@ -1865,9 +1872,36 @@ mod tests {
                 false,
             );
         }
+        assert_eq!(kicked_obs, None, "Observe mode must not disconnect replicas");
+
+        // 2b. In Auto mode: Master memory >= 85% for 3s + slow replica -> disconnects
+        //     ONLY the worst replica (id 42) to protect master.
+        let mut st_auto = AutotuneState::new();
+        let mut kicked_id = None;
+        for i in 0..3u64 {
+            let s = MetricSample {
+                ts_unix: 10_100 + i,
+                used_memory_bytes: 900_000_000,
+                maxmemory_bytes: 1_000_000_000,
+                mem_pressure_permille: 900,
+                repl_max_ack_lag_secs: 12,
+                repl_max_obuf_pct: 80,
+                ..Default::default()
+            };
+            kicked_id = ingest_and_evaluate(
+                &mut st_auto,
+                s,
+                &slow_snap,
+                AutotuneMode::Auto,
+                6379,
+                4,
+                false,
+            );
+        }
         assert_eq!(kicked_id, Some(42));
         assert!(
-            st.actions
+            st_auto
+                .actions
                 .iter()
                 .any(|a| a.parameter == "slow-replica-disconnect" && a.applied)
         );
@@ -1910,7 +1944,8 @@ intr 12345
 
         // 1. No spare cores -> emits NOISY_NEIGHBOR_CORE after 5s, never steals shard 1's core!
         for i in 0..5u64 {
-            let mig = evaluate_cpu_steal(&mut st, 10_000 + i, &pins, &[], &steal);
+            let mig =
+                evaluate_cpu_steal(&mut st, 10_000 + i, AutotuneMode::Auto, &pins, &[], &steal);
             assert_eq!(mig, None, "must not migrate when no spare core exists");
         }
         assert!(
@@ -1919,7 +1954,7 @@ intr 12345
         );
 
         // 2. Spare cores available -> migrates shard 0 to cleanest spare core (CPU 6).
-        let mig = evaluate_cpu_steal(&mut st, 10_005, &pins, &[5, 6], &steal);
+        let mig = evaluate_cpu_steal(&mut st, 10_005, AutotuneMode::Auto, &pins, &[5, 6], &steal);
         assert_eq!(mig, Some((0, 1, 6)));
         assert!(
             st.actions
@@ -1929,7 +1964,14 @@ intr 12345
 
         // 3. Within 60s cooldown -> must NOT ping-pong even if steal continues.
         for i in 0..6u64 {
-            let mig2 = evaluate_cpu_steal(&mut st, 10_010 + i, &pins, &[5, 6], &steal);
+            let mig2 = evaluate_cpu_steal(
+                &mut st,
+                10_010 + i,
+                AutotuneMode::Auto,
+                &pins,
+                &[5, 6],
+                &steal,
+            );
             assert_eq!(mig2, None, "must respect 60s anti-ping-pong cooldown");
         }
     }
@@ -1957,6 +1999,7 @@ full avg10=12.34 avg60=5.00 avg300=2.00 total=65432
 
         let mut st = AutotuneState::new();
         let empty_repl = crate::replication::ReplicaHealthSnapshot::default();
+        // Observe mode: alerts & suggests only, does NOT mutate AOF durability.
         for i in 0..3u64 {
             let s = MetricSample {
                 ts_unix: 20_000 + i,
@@ -1979,11 +2022,36 @@ full avg10=12.34 avg60=5.00 avg300=2.00 total=65432
             "expected SLOW_DISK_IO alert after 3s"
         );
         assert!(
+            !crate::aof::no_appendfsync_on_rewrite(),
+            "Observe mode must not mutate no-appendfsync-on-rewrite"
+        );
+
+        // Auto mode: automatically enables no-appendfsync-on-rewrite under sustained slow disk.
+        let mut st_auto = AutotuneState::new();
+        for i in 0..3u64 {
+            let s = MetricSample {
+                ts_unix: 20_100 + i,
+                aof_fsync_ms: 150,
+                io_psi_permille: 250,
+                ..Default::default()
+            };
+            ingest_and_evaluate(
+                &mut st_auto,
+                s,
+                &empty_repl,
+                AutotuneMode::Auto,
+                6379,
+                4,
+                false,
+            );
+        }
+        assert!(
             crate::aof::no_appendfsync_on_rewrite(),
             "expected no-appendfsync-on-rewrite auto-enabled under sustained slow disk"
         );
         assert!(
-            st.actions
+            st_auto
+                .actions
                 .iter()
                 .any(|a| a.parameter == "no-appendfsync-on-rewrite" && a.applied)
         );

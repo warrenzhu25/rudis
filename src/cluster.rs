@@ -1736,9 +1736,35 @@ impl ClusterHub {
         if self.config_file.read().is_none() {
             return;
         }
-        if self.save_config_state.fetch_add(1, Ordering::AcqRel) > 0 {
-            self.save_config_state.store(2, Ordering::Release);
-            return;
+        // State: 0 = idle, 1 = running, 2 = running + rerun requested.
+        // CAS loop guarantees a preempted caller can never overwrite 0 -> 2.
+        let mut cur = self.save_config_state.load(Ordering::Acquire);
+        loop {
+            match cur {
+                0 => {
+                    match self.save_config_state.compare_exchange_weak(
+                        0,
+                        1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                1 => {
+                    match self.save_config_state.compare_exchange_weak(
+                        1,
+                        2,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                _ => return,
+            }
         }
         let hub = get_cluster_hub(self.port);
         std::thread::spawn(move || {
@@ -1758,9 +1784,34 @@ impl ClusterHub {
 
     pub fn broadcast_config(&self) {
         // 0 idle, 1 a round running, 2 running and another one asked for.
-        if self.broadcast_state.fetch_add(1, Ordering::AcqRel) > 0 {
-            self.broadcast_state.store(2, Ordering::Release);
-            return;
+        // CAS loop guarantees a preempted caller can never overwrite 0 -> 2.
+        let mut cur = self.broadcast_state.load(Ordering::Acquire);
+        loop {
+            match cur {
+                0 => {
+                    match self.broadcast_state.compare_exchange_weak(
+                        0,
+                        1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                1 => {
+                    match self.broadcast_state.compare_exchange_weak(
+                        1,
+                        2,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                _ => return,
+            }
         }
         let hub = get_cluster_hub(self.port);
         std::thread::spawn(move || {

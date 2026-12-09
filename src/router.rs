@@ -4838,6 +4838,22 @@ impl Router {
             .unwrap_or_else(|| std::sync::Arc::new(crate::mailbox::BatchResponder::new()));
         let mut slot = crate::shard::CompactResp::empty();
         responder.prepare(&mut slot as *mut _, 1);
+        responder.make_cancellable();
+        struct SingleCancelGuard<'a> {
+            responder: &'a crate::mailbox::BatchResponder,
+            done: bool,
+        }
+        impl Drop for SingleCancelGuard<'_> {
+            fn drop(&mut self) {
+                if !self.done && !self.responder.cancel() {
+                    // Remote shard already claimed this batch; wait for it to
+                    // finish writing into `slot` before `slot` is popped.
+                    while self.responder.try_take().is_none() {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
         let h = crate::connection::cmd_primary_key(&cmd)
             .map(|k| crate::table::hash_key(k))
             .unwrap_or(0);
@@ -4852,6 +4868,10 @@ impl Router {
             replicate_as: None,
         };
         let res = if self.senders[target].send(msg).is_ok() {
+            let mut guard = SingleCancelGuard {
+                responder: &responder,
+                done: false,
+            };
             let mut completed = false;
             for _spin in 0..crate::mailbox::cross_shard_spin() {
                 if responder.try_take().is_some() {
@@ -4863,6 +4883,7 @@ impl Router {
             if !completed {
                 let _ = responder.wait_take().await;
             }
+            guard.done = true;
             slot.into_vec()
         } else {
             errors::SHARD_ROUTING_REPLY.to_vec()
@@ -4933,6 +4954,7 @@ impl Router {
                 .pop()
                 .unwrap_or_else(|| std::sync::Arc::new(crate::mailbox::BatchResponder::new()));
             responder.prepare(&mut slots[i] as *mut _, 1);
+            responder.make_cancellable();
             let h = crate::connection::cmd_primary_key(&cmd)
                 .map(|k| crate::table::hash_key(k))
                 .unwrap_or(0);
@@ -4949,12 +4971,34 @@ impl Router {
             let sent = self.senders[target].send(msg).is_ok();
             pending.push((responder, sent));
         }
-        between();
-        for (responder, sent) in &pending {
-            if *sent {
-                let _ = responder.wait_take().await;
+        struct ManyCancelGuard {
+            pending: Vec<(std::sync::Arc<crate::mailbox::BatchResponder>, bool)>,
+            awaited: usize,
+        }
+        impl Drop for ManyCancelGuard {
+            fn drop(&mut self) {
+                for (responder, sent) in &self.pending[self.awaited..] {
+                    if *sent && !responder.cancel() {
+                        while responder.try_take().is_none() {
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
             }
         }
+        let mut guard = ManyCancelGuard {
+            pending,
+            awaited: 0,
+        };
+        between();
+        for idx in 0..guard.pending.len() {
+            if guard.pending[idx].1 {
+                let _ = guard.pending[idx].0.wait_take().await;
+            }
+            guard.awaited = idx + 1;
+        }
+        let pending = std::mem::take(&mut guard.pending);
+        guard.awaited = 0;
         let out = slots
             .into_vec()
             .into_iter()

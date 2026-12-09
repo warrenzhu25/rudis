@@ -1474,14 +1474,27 @@ struct SourceGuard {
 
 /// Shuts a migration's socket down when dropped, so the tasks still
 /// reading or writing it (on both nodes) end and it closes.
+/// Holds a `dup(2)`'d descriptor so closing/recycling the original socket fd
+/// can never cause `shutdown()` to hit an unrelated connection.
 struct LinkShutdown(i32);
+
+impl LinkShutdown {
+    fn new(fd: i32) -> Self {
+        // SAFETY: `fd` is a live open socket fd owned by the caller.
+        let dup_fd = unsafe { libc::dup(fd) };
+        Self(dup_fd)
+    }
+}
 
 impl Drop for LinkShutdown {
     fn drop(&mut self) {
-        // SAFETY: shutdown(2) takes no pointers; the socket is still open
-        // (its read half is owned by a task that ends once it sees this).
-        unsafe {
-            libc::shutdown(self.0, libc::SHUT_RDWR);
+        if self.0 >= 0 {
+            // SAFETY: `self.0` is an exclusively owned `dup()`'d fd referring
+            // to the migration socket, closed right after `shutdown()`.
+            unsafe {
+                libc::shutdown(self.0, libc::SHUT_RDWR);
+                libc::close(self.0);
+            }
         }
     }
 }
@@ -1673,7 +1686,7 @@ pub async fn run_migrate_source(
         rep: rep.clone(),
         task: task_id.clone(),
         _stop: stop_tx,
-        link: LinkShutdown(fd),
+        link: LinkShutdown::new(fd),
         router: router.clone(),
     };
     if writer.write_all(b"+OK\r\n".to_vec()).await.0.is_err() {
@@ -2319,7 +2332,7 @@ async fn import(
         Err(_) => return Err(failed(format!("connecting to {addr}: timed out"))),
     };
     let _ = stream.set_nodelay(true);
-    let _link = LinkShutdown(std::os::fd::AsRawFd::as_raw_fd(&stream));
+    let _link = LinkShutdown::new(std::os::fd::AsRawFd::as_raw_fd(&stream));
     let mut buf = bytes::BytesMut::new();
     point(&[("main", "auth-reply"), ("rdb", "auth-reply")])?;
     if let Some(auth) = crate::replication::master_auth_command(port) {

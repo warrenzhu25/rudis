@@ -5546,7 +5546,16 @@ async fn read_stream_while<F: std::future::Future>(
 /// [`Self::finish`].
 struct SideReader {
     stop: Arc<AtomicBool>,
-    thread: std::thread::JoinHandle<(Vec<u8>, Option<std::io::Error>)>,
+    thread: Option<std::thread::JoinHandle<(Vec<u8>, Option<std::io::Error>)>>,
+}
+
+impl Drop for SideReader {
+    fn drop(&mut self) {
+        if let Some(handle) = self.thread.take() {
+            self.stop.store(true, Ordering::Release);
+            let _ = handle.join();
+        }
+    }
 }
 
 impl SideReader {
@@ -5581,8 +5590,8 @@ impl SideReader {
                     if ready <= 0 {
                         continue;
                     }
-                    // SAFETY: `fd` stays open until `finish` joins this
-                    // thread, and `chunk` is a live buffer of its length.
+                    // SAFETY: `fd` stays open until `finish` or `Drop` joins
+                    // this thread, and `chunk` is a live buffer of its length.
                     let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
                     if n > 0 {
                         out.extend_from_slice(&chunk[..n as usize]);
@@ -5600,19 +5609,25 @@ impl SideReader {
                 }
                 (out, None)
             })?;
-        Ok(SideReader { stop, thread })
+        Ok(SideReader {
+            stop,
+            thread: Some(thread),
+        })
     }
 
     /// Stops reading; returns what was read and the error that ended the
     /// reading early, if any.
-    fn finish(self) -> (Vec<u8>, Option<std::io::Error>) {
+    fn finish(mut self) -> (Vec<u8>, Option<std::io::Error>) {
         self.stop.store(true, Ordering::Release);
-        self.thread.join().unwrap_or_else(|_| {
-            (
-                Vec::new(),
-                Some(std::io::Error::other("side reader panicked")),
-            )
-        })
+        match self.thread.take() {
+            Some(handle) => handle.join().unwrap_or_else(|_| {
+                (
+                    Vec::new(),
+                    Some(std::io::Error::other("side reader panicked")),
+                )
+            }),
+            None => (Vec::new(), None),
+        }
     }
 }
 
