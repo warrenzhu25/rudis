@@ -22,6 +22,7 @@ import zipfile
 EPUB_CSS_BASE = """
 __MONO_FONT_FACE__
 __CJK_FONT_FACE__
+__MONO_CJK_FONT_FACE__
 body {
   font-family: "RudisCJK", "Songti SC", "Noto Serif CJK SC", Georgia, serif;
   line-height: 1.65;
@@ -45,14 +46,14 @@ blockquote {
   font-size: 0.94em;
 }
 code {
-  font-family: "RudisMono", "RudisCJK", monospace;
+  font-family: "RudisMonoCJK", "RudisMono", "RudisCJK", monospace;
   font-size: 0.90em;
   color: #000000;
   background: transparent;
   padding: 0 0.12em;
 }
 pre {
-  font-family: "RudisMono", "RudisCJK", monospace;
+  font-family: "RudisMonoCJK", "RudisMono", "RudisCJK", monospace;
   font-size: 0.86em;
   line-height: 1.48;
   color: #000000;
@@ -105,6 +106,92 @@ CJK_FONT_CANDIDATES = [
 ]
 
 
+MONO_CJK_COLLECTIONS = [
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+]
+
+
+def build_mono_cjk_subset(text: str, out_path: str) -> bool:
+    """Subset "Noto Sans Mono CJK SC" to the characters in `text`.
+
+    In that font every CJK character is exactly twice as wide as a Latin one,
+    so ASCII box diagrams and code mixing Chinese comments line up on e-ink
+    readers. Needs fontTools (pip install fonttools); without it, or without
+    the font, returns False and the book falls back to the other fonts.
+    """
+    try:
+        from fontTools.pens.cu2quPen import Cu2QuPen
+        from fontTools.pens.ttGlyphPen import TTGlyphPen
+        from fontTools.subset import Options, Subsetter
+        from fontTools.ttLib import TTCollection, newTable
+    except ImportError:
+        print("note: fontTools not installed; code blocks keep the non-2:1 fallback fonts")
+        return False
+    path = find_font(MONO_CJK_COLLECTIONS)
+    if not path:
+        print("note: Noto Sans Mono CJK SC not found; code blocks keep the fallback fonts")
+        return False
+    font = next(
+        (f for f in TTCollection(path).fonts if f["name"].getDebugName(1) == "Noto Sans Mono CJK SC"),
+        None,
+    )
+    if font is None:
+        return False
+    chars = set(text) | {chr(c) for c in range(0x20, 0x7F)}
+    opts = Options()
+    opts.layout_features = ["*"]
+    opts.notdef_outline = True
+    sub = Subsetter(opts)
+    sub.populate(unicodes=[ord(c) for c in chars])
+    sub.subset(font)
+    # CFF -> TrueType outlines: older Kindle firmware handles TrueType best.
+    order = font.getGlyphOrder()
+    gs = font.getGlyphSet()
+    glyf = newTable("glyf")
+    glyf.glyphOrder = order
+    glyf.glyphs = {}
+    for name in order:
+        pen = TTGlyphPen(gs)
+        gs[name].draw(Cu2QuPen(pen, 1.0, reverse_direction=True))
+        glyf[name] = pen.glyph()
+    # Box-drawing, block and arrow characters are full-width in this font but
+    # one column wide in every terminal and in our ASCII diagrams. Squeeze them
+    # to half width so the diagrams' borders meet.
+    cmap = font.getBestCmap()
+    hmtx = font["hmtx"]
+    half = font["head"].unitsPerEm // 2
+    narrow = set(range(0x2190, 0x2200)) | set(range(0x2500, 0x2600))
+    for cp, name in cmap.items():
+        if cp in narrow and hmtx[name][0] > half and glyf[name].numberOfContours > 0:
+            g = glyf[name]
+            g.coordinates.scale((0.5, 1.0))
+            g.recalcBounds(glyf)
+            hmtx[name] = (half, g.xMin)
+    font["glyf"] = glyf
+    font["loca"] = newTable("loca")
+    maxp = font["maxp"]
+    maxp.tableVersion = 0x00010000
+    for attr in ("maxZones", "maxTwilightPoints", "maxStorage", "maxFunctionDefs",
+                 "maxInstructionDefs", "maxStackElements", "maxSizeOfInstructions",
+                 "maxComponentElements"):
+        setattr(maxp, attr, 0)
+    maxp.maxZones = 1
+    post = font["post"]
+    post.formatType = 2.0
+    post.extraNames = []
+    post.mapping = {}
+    post.glyphOrder = order
+    del font["CFF "]
+    if "VORG" in font:
+        del font["VORG"]
+    font.sfntVersion = "\x00\x01\x00\x00"
+    font["head"].glyphDataFormat = 0
+    font.save(out_path)
+    return True
+
+
 def find_font(candidates: list[str]) -> str | None:
     for p in candidates:
         if os.path.isfile(p):
@@ -125,20 +212,22 @@ def pangu_space(text: str) -> str:
 
 
 def format_inline(text: str, add_cjk_space: bool) -> str:
-    parts = re.split(r"(`[^`]+`)", text)
-    out = []
-    for p in parts:
-        if p.startswith("`") and p.endswith("`") and len(p) >= 2:
-            out.append(f"<code>{html.escape(p[1:-1])}</code>")
-            continue
-        if add_cjk_space:
-            p = pangu_space(p)
-        s = html.escape(p)
-        s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", s)
-        s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
-        s = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", s)
-        out.append(s)
-    return "".join(out)
+    # Code spans become placeholders first, so bold/links that contain code
+    # (e.g. **兼容 `redis-server` 的参数**) still render.
+    codes: list[str] = []
+
+    def stash(m: re.Match) -> str:
+        codes.append(f"<code>{html.escape(m.group(1))}</code>")
+        return f"\x00{len(codes) - 1}\x00"
+
+    s = re.sub(r"`([^`]+)`", stash, text)
+    if add_cjk_space:
+        s = pangu_space(s)
+    s = html.escape(s)
+    s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", s)
+    s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
+    s = re.sub(r"(?<![\w*])\*([^*\s][^*]*?)\*(?![\w*])", r"<em>\1</em>", s)
+    return re.sub(r"\x00(\d+)\x00", lambda m: codes[int(m.group(1))], s)
 
 
 def render_mermaid_readable(lines: list[str]) -> str:
@@ -154,6 +243,27 @@ def render_mermaid_readable(lines: list[str]) -> str:
     if not items:
         return ""
     return '<div class="diagram-box"><strong>Diagram Flow:</strong><ul>' + "".join(items) + "</ul></div>"
+
+
+_NESTED = "\x01"
+
+
+def _render_item(item: str, add_cjk_space: bool) -> str:
+    head, *subs = item.split(_NESTED)
+    out = format_inline(head, add_cjk_space)
+    if subs:
+        out += "<ul>" + "".join(f"<li>{format_inline(x, add_cjk_space)}</li>" for x in subs) + "</ul>"
+    return out
+
+
+def _gather_continuation(lines: list[str], i: int, items: list[str]) -> int:
+    """Fold indented lines after a list item into it; nested bullets become sub-lines."""
+    while i < len(lines) and lines[i][:1] in (" ", "\t") and lines[i].strip() and not lines[i].strip().startswith("```"):
+        s = lines[i].strip()
+        m = re.match(r"^(?:[-*]|\d+\.)\s+(.*)$", s)
+        items[-1] += (_NESTED + m.group(1)) if m else (" " + s)
+        i += 1
+    return i
 
 
 def markdown_to_xhtml(md: str, add_cjk_space: bool) -> tuple[str, str]:
@@ -223,9 +333,10 @@ def markdown_to_xhtml(md: str, add_cjk_space: bool) -> tuple[str, str]:
         if stripped.startswith(">"):
             bq = []
             while i < n and lines[i].strip().startswith(">"):
-                bq.append(lines[i].strip().lstrip(">").strip())
+                bq.append(re.sub(r"^\s*> ?", "", lines[i]))
                 i += 1
-            out.append(f"<blockquote><p>{format_inline(' '.join(bq), add_cjk_space)}</p></blockquote>")
+            _, inner = markdown_to_xhtml("\n".join(bq), add_cjk_space)
+            out.append(f"<blockquote>{inner}</blockquote>")
             continue
 
         if re.match(r"^[-*]\s+", stripped):
@@ -233,9 +344,10 @@ def markdown_to_xhtml(md: str, add_cjk_space: bool) -> tuple[str, str]:
             while i < n and re.match(r"^[-*]\s+", lines[i].strip()):
                 items.append(re.sub(r"^[-*]\s+", "", lines[i].strip()))
                 i += 1
+                i = _gather_continuation(lines, i, items)
             out.append(
                 "<ul>"
-                + "".join(f"<li>{format_inline(it, add_cjk_space)}</li>" for it in items)
+                + "".join(f"<li>{_render_item(it, add_cjk_space)}</li>" for it in items)
                 + "</ul>"
             )
             continue
@@ -245,9 +357,10 @@ def markdown_to_xhtml(md: str, add_cjk_space: bool) -> tuple[str, str]:
             while i < n and re.match(r"^\d+\.\s+", lines[i].strip()):
                 items.append(re.sub(r"^\d+\.\s+", "", lines[i].strip()))
                 i += 1
+                i = _gather_continuation(lines, i, items)
             out.append(
                 "<ol>"
-                + "".join(f"<li>{format_inline(it, add_cjk_space)}</li>" for it in items)
+                + "".join(f"<li>{_render_item(it, add_cjk_space)}</li>" for it in items)
                 + "</ol>"
             )
             continue
@@ -283,6 +396,11 @@ def build_epub(lang: str, output_path: str, src_dir: str = "", title: str = ""):
         )
     )
     files = sorted(glob.glob(os.path.join(blog_dir, "[0-9][0-9]-*.md")))
+    # The series index (reading guide) goes first and a glossary, if any, last.
+    if files and os.path.isfile(os.path.join(blog_dir, "README.md")):
+        files.insert(0, os.path.join(blog_dir, "README.md"))
+    if files and os.path.isfile(os.path.join(blog_dir, "glossary.md")):
+        files.append(os.path.join(blog_dir, "glossary.md"))
     if not files:
         raise RuntimeError(f"No numbered markdown files found in {blog_dir}")
 
@@ -352,8 +470,29 @@ def build_epub(lang: str, output_path: str, src_dir: str = "", title: str = ""):
                 '}\n'
             )
 
+    mono_cjk_css = ""
+    if lang == "zh-CN":
+        import tempfile
+        all_text = ""
+        for path in files:
+            with open(path, encoding="utf-8") as f:
+                all_text += f.read()
+        tmp = os.path.join(tempfile.mkdtemp(prefix="rudis-epub-"), "RudisMonoCJK.ttf")
+        if build_mono_cjk_subset(all_text, tmp):
+            embedded_fonts.append(("font_mono_cjk", "fonts/RudisMonoCJK.ttf", tmp))
+            mono_cjk_css = (
+                '@font-face {\n'
+                '  font-family: "RudisMonoCJK";\n'
+                '  src: url("fonts/RudisMonoCJK.ttf") format("truetype");\n'
+                '  font-weight: normal;\n'
+                '  font-style: normal;\n'
+                '}\n'
+            )
+
     css_text = (
-        EPUB_CSS_BASE.replace("__MONO_FONT_FACE__", mono_css).replace("__CJK_FONT_FACE__", cjk_css)
+        EPUB_CSS_BASE.replace("__MONO_FONT_FACE__", mono_css)
+        .replace("__CJK_FONT_FACE__", cjk_css)
+        .replace("__MONO_CJK_FONT_FACE__", mono_cjk_css)
     )
     font_manifest = "\n".join(
         f'    <item id="{fid}" href="{href}" media-type="font/ttf"/>'
