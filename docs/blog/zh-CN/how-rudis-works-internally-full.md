@@ -1,60 +1,213 @@
-> **语言：** [English](../how-rudis-works-internally-full.md) | **中文**
+# Rudis 内部原理 — 完整单页合集版（00–13 共 14 篇）
 
-# Rudis 内部原理深度解析（全 8 篇合集）
-
-*全系列 8 篇合并版。分篇阅读请见 [README.md](README.md)。*
+> 本文自动合并自最新精修版 14 篇单主题博客（`00-why-we-built-rudis.md` 至 `13-contributing-guide-and-codebase-map.md`），适合单页通读或导出阅读。
 
 ---
 
-# 第 1 篇：Thread-per-Core、`io_uring` 与跨 Shard Mesh
+## 目录 / Table of Contents
+
+- 为什么我用 AI Agent + Rust 从零写了一个 Redis 兼容数据库：Rudis 的初心、架构权衡与实测
+- 第 1 篇：Thread-per-Core、`io_uring` 与跨 Shard Mesh
+- 第 2 篇：存储引擎揭秘 — DashTable、40 字节条目与每字节内存攻坚
+- 第 3 篇：集合数据结构、位压缩小字符串与原生扩展
+- 第 4 篇：无 `fork()` 持久化、双通道复制与零停机迁移
+- 第 5 篇：内建 Sentinel 高可用、原子槽迁移与 250 ms 在线集群弹性扩缩容
+- 第 6 篇：驯服数据倾斜、1.19M tx/s 分片事务与每核无锁 Lua 沙箱
+- 第 7 篇：超越内存 — Per-Shard NVMe 分层存储与 AI KV-Cache 卸载
+- 第 8 篇：全文检索、HNSW 向量图、向量量化与 `perf` 性能攻坚
+- 第 9 篇：消息与流处理 — Thread-per-Core Pub/Sub、Streams 与原生 Kafka `9092`（分块 NVMe/S3 分层）
+- 第 10 篇：自动驾驶式运维 — 硬件自动配置、`AUTOTUNE` 与云上灰故障自愈
+- 第 11 篇：云原生 Rudis — 零依赖 S3、Kubernetes Operator 与一键开发者体验
+- 第 12 篇：测试、混沌工程与工程纪律
+- 第 13 篇：贡献者地图 — 代码结构、端到端新增命令与工程红线
+
+---
+
+## 为什么我用 AI Agent + Rust 从零写了一个 Redis 兼容数据库：Rudis 的初心、架构权衡与实测
+
+*一篇读懂 Rudis：从我对 Redis / Valkey 的 6 个真实痛点出发，讲清楚为什么用 AI 写底层系统反而应该选 Rust、我们是怎么一步步把多核、无 `fork()`、免 Sentinel、Self-Healing 自愈和混沌工程做出来的、中间做过哪些关键设计权衡，以及哪些场景我们依然不如竞品。*
+
+---
+
+### 一、初心：为什么还要造一个 Redis 替代品？
+
+用和学 Redis / Valkey 这么多年，有 6 个痛点一直让我觉得“不太对劲”：
+
+1. **都什么年代了，核心执行还在单线程？**
+   现在随便一台云主机都是 16 / 32 / 64 核，传统 Redis / Valkey 即便开了多线程 I/O，真正执行命令的依然是单线程——写密集场景下，大量物理核干坐着，太不符合常理。
+2. **不喜欢 `fork()` 做 RDB 快照带来的内存预留税**
+   每次 `BGSAVE`（后台生成 RDB 全量内存快照）都依赖操作系统 `fork()`（复制整个进程地址空间），写时复制（CoW，主进程改数据时内核被迫整页复制内存）逼着你必须预留大量冗余内存，大内存实例还容易抖动。
+3. **集群扩缩容太慢、太不可控**
+   老式逐 Key `MIGRATE`（把键一个个序列化发往新节点）在大集群扩缩容时既慢又难控制，迁移过程很难预测。
+4. **为了高可用还要再单独养一套 Sentinel 集群，太浪费**
+   传统 Redis 需要额外维护一套 Sentinel（哨兵）监控集群来做主从探活和故障切换。节点自己检测自己不就好了吗？专门再养一套哨兵既浪费机器，又多一层运维故障面。
+5. **云上 VM 并不独占物理机，灰故障太难防**
+   现在生产几乎都在云上，VM 共享底层物理机：邻居 VM 抢占单个物理核（CPU Steal，虚拟机被迫等待物理核的时间占比）、个别慢从节点撑爆网络发送缓冲区、云盘 `fsync`（强制把缓存刷入磁盘）偶发卡顿，进程没挂但尾延迟已经炸了。
+6. **都 AI 年代了，为什么运维还要靠人半夜翻文章手动调参？**
+   学 Redis 时到处都是教你怎么调 `maxmemory`、调 `client-output-buffer-limit`、翻 `SLOWLOG` 查慢查询、排查 Hot Key / Hot Slot 的文章。我觉得数据库完全应该基于简单清晰的规则，做到 **Self-Healing（自诊断、自适应、自修复）**，把人工干预降到最低。
+
+除此之外，我还想做一次真实的工程实验：**市面上现在有这么多 AI Coding Agent 和大模型，如果人只负责提 Idea、做架构与设计判断、守住质量红线，把大量编码交给 AI，到底能不能做出一个接近生产可用的底层数据库？**
+
+---
+
+### 二、为什么用 AI Coding Agent 写数据库，选 Rust 反而比 C/C++ 顺手？
+
+很多人听说选 Rust 会下意识觉得“所有权、生命周期太难学、编译器太难伺候”。但实际用 AI Agent 写下来，我发现一个很有意思的反常识结论：
+
+- **用 AI 写 C / C++ 其实非常累**：满屏裸指针、手写长度与边界判断，编译器管得太松；AI 生成的代码往往能编过，但跑着跑着就突然 crash、segment fault、use-after-free，定位这种偶发内存破坏极耗精力。
+- **用 AI 写 Rust 反而极其顺手**：Rust 严苛的编译器和所有权模型，对 AI 来说是一道天然的**静态护栏**——只要代码过了编译器，再叠加严苛的自动化测试（89 套官方 TCL + 混沌测试 + Fuzzing），后续极少出现莫名其妙的内存崩溃。
+
+换句话说：**人负责想清楚架构取舍与不变量，Rust 编译器帮 AI 守住内存与并发安全底线，自动化测试套帮 AI 守住语义与性能底线**。Rudis 就是这样一步步迭代出来的。
+
+---
+
+### 三、六个痛点，我们具体怎么解、做了哪些权衡、效果如何？
+
+<p align="center">
+  <img src="../../assets/rudis-architecture.png" alt="Rudis Thread-per-Core 架构图" width="100%">
+</p>
+
+#### 1. 多核利用：Thread-per-Core + `io_uring`，用编译器锁死无锁隔离
+
+- **怎么做**：采用严格 Thread-per-Core（每核独占单线程分片）的 `Monoio`（基于 Linux `io_uring` 异步共享环形队列的 Rust 运行时）。每个 CPU 核心独占一个数据分片（核心是 Rudis 自研的单分片平铺哈希表 `RudisFlatTable` + 40 字节紧凑条目）和独立事件循环，请求路径无全局锁；跨核请求通过无锁点对点 SPSC 环形队列（单写者单读者环形缓冲区）路由，跨核 `MGET`/`MSET` 用乐观 Seqlock（顺序锁，写前写后递增版本号，读端核对版本号未变即免锁确认快照一致）保证快照一致且线性扩展。
+- **关键设计权衡**：
+  - 在 Rust 里，跨线程共享通常用 `Arc<Mutex<T>>`（每次访问要跑 CPU 跨核原子指令 + 加锁，高并发下缓存行跨核弹跳几十纳秒）；Rudis 因为每核独占数据，直接用单线程专用的 `Rc<RefCell<T>>`（普通整数 `+1/-1`、约 1 ns 留在 L1 缓存），且编译器直接禁止跨核误访问。
+  - **代价**：多核下如果业务把多个 Key 放在不同分片里执行 Lua 脚本，需要通过无锁车队 VLL 键级条带锁（Very Lightweight Locking，按固定顺序加轻量锁避免死锁）或 `{hash_tag}`（花括号哈希标签，强制把多个键路由到同一分片）协调；而且在核数较少（8 核）且无 pipeline（流水线，把多条命令打包在一次网络往返中发送）时，跨核跳转会让单请求略慢于单主线程的 Valkey。
+- **实测效果**（32 物理核 Linux 虚拟机，服务端 16 核 vs 压测 16 核，1 KiB Value，`scripts/benchmark_multicore_suite.py`）：
+
+| 负载（16 核，1 KiB Value） | Rudis (ops/s) | Dragonfly v2.1 (ops/s) | Valkey 9.2 (ops/s) | vs. Dragonfly | vs. Valkey |
+|---|---:|---:|---:|---:|---:|
+| `SET`（pipeline 16） | **2.61M** | 2.38M | 563K | 1.10× | **4.64×** |
+| `GET`（pipeline 16） | **2.39M** | 1.63M | 1.32M | 1.47× | **1.82×** |
+| 10 键随机 `MGET`（pipeline 8） | **1.02M** | 424K | 353K | **2.41×** | **2.89×** |
+| 10 键随机 `DEL`（pipeline 8） | **851K** | 403K | 652K | **2.11×** | 1.31× |
+
+  - **客观短板**：8 核无 pipeline 的 `SET` 和 10 键 `DEL` 上 Valkey 9.2 表现更优；32 B 不可压缩小值单键 RSS（进程实际占用的物理内存）为 `94.1 B/key`，比 Valkey（`89.0 B/key`）多约 5 B、比 Dragonfly（`87.0 B/key`）多约 7 B（但在 1 KiB 值上 Rudis 为 `1.14K B/key`，比 Valkey 的 `1.35K B/key` 省 **15.2%**）。
+- **深度阅读**：[第 1 篇：Thread-per-Core、`io_uring` 与跨 Shard Mesh](01-thread-per-core-and-io-uring.md) | [第 2 篇：存储引擎与每字节内存攻坚](02-storage-engine-and-memory.md) | [第 3 篇：集合数据结构、位压缩小字符串与原生扩展](03-collection-data-structures-and-memory-packing.md)
+
+---
+
+#### 2. 消灭 `fork()` 内存税：无 `fork()` 快照 + 零落盘流式增量 RDB
+
+- **怎么做**：
+  - **持久化**：各分片基于 `RudisFlatTable` 分段级协作式快照生成一致性 RDB，全程零 `fork()`、零 CoW 内存翻倍风险；
+  - **在线迁移（外部 Redis / Valkey → Rudis）**：通过自研流式 RDB 分流器（`StreamingRdbDemuxer`），主库一边发 TCP RDB 流，Shard 0 一边零解压增量计算 CRC64（64 位完整性校验和）并按 Key 实时切片发给各目标核并行做 LZF（轻量级快速压缩算法）向量化解压入库，**全程不落临时盘**；还支持 `CONFIG SET rdb-skip-unsupported-modules yes` 跳过 Redis Stack 模块键不中断迁移；
+  - **内部高速复制（Rudis ↔ Rudis）**：支持原生每分片并行复制流 `DFLY FLOW`（Dragonfly 提出的多流协议），每个核直接建独立 TCP 流直载，避免单流瓶颈。
+- **关键设计权衡**：
+  - `DFLY FLOW` 并行多流仅在 Rudis 之间生效，对接 Redis/Valkey 时自动回落标准 `PSYNC2`（Redis 标准主从增量复制协议）+ 流式增量 RDB；
+  - 早期我们尝试过纯内存 `Vec<u8>` 无盘缓存，反而比落盘 `mmap`（内存映射文件）慢 35%，最终改用 Linux `memfd_create`（匿名内存文件接口）与流式直载才彻底翻盘。
+- **实测效果**（`scripts/test_valkey_migration.py`）：
+  - Valkey → Rudis 在线迁移（`201K` keys / `133 MB`，8 线程）：**0.201 s（659 MB/s）**，`REPLICAOF NO ONE` 提升耗时 **0.39 ms**（Dragonfly 为 `0.214 s` / `29.2 ms`），支持反向复制回滚。注意提升耗时不等于业务停顿：业务实际切换多久，取决于客户端或代理多快切到新地址；
+  - 放大到 `501K` keys / `333 MB`：Dragonfly 纯批量导入略快 ~1.5%（`0.528 s` vs Rudis `0.536 s`），Rudis 的 `REPLICAOF NO ONE` 提升耗时更短（`0.23 ms` vs `20.5 ms`）；
+  - Rudis → Rudis 原生 8 核并行 `DFLY FLOW`（`1M × 512 B` / `544 MiB`）：**0.690 s（790 MiB/s）**。
+- **深度阅读**：[第 4 篇：无 `fork()` 持久化、并行复制与零停机在线迁移](04-persistence-replication-and-zero-downtime-migration.md) | [零停机迁移手册](../migration-from-redis.md)
+
+---
+
+#### 3. 可控在线扩缩容 + 免 Sentinel 内建高可用
+
+- **怎么做**：
+  - **在线扩缩容**：实现步进式写时复制的**原子槽迁移（ASM，`CLUSTER MIGRATION`）**，源节点始终把在途快照控制在 64 MiB 以内，不阻塞正常读写；
+  - **免 Sentinel 高可用**：开启 `cluster-replica-votes yes` 后，1 主 2 从（1M+2R）节点内置 gossip（去中心化点对点状态同步）心跳与投票选主，同时对外暴露标准 **Sentinel 发现 API**（`SENTINEL GET-MASTER-ADDR-BY-NAME` / `+switch-master`）与 `/readyz/master` K8s 探针，现有客户端和云原生负载均衡零改动直连。
+- **关键设计权衡**：
+  - 省掉独立 Sentinel 集群的前提是至少 3 节点形成多数派（1M+2R）；单主单从 2 节点无法自动防脑裂，这一点与所有共识/投票系统一致。
+- **实测效果**：
+  - 1M+2R 故障切换平均写就绪 RTO（故障恢复时间）**3.42 s**，0 丢 `WAIT 1`（至少 1 个从节点确认落入内存）确认写；
+  - 3M→4M 在线扩缩容 **0.237 s（103 MB/s）**，4 核节点达 **0.166 s（153 MB/s）**。
+- **深度阅读**：[第 5 篇：免 Sentinel 高可用与 250 ms 在线集群扩缩容](05-cluster-ha-and-live-autoscaling.md)
+
+---
+
+#### 4. AI 时代的 Self-Healing：热点自适应、免手动调参与云上灰故障自愈
+
+这是我最看重的一块——尽量不引入新配置开关，用简单、防误伤、尽量不碰命令热路径的规则让数据库**自己诊断、自己保护**：
+
+- **热点倾斜自适应（Hot Key & Hot Slot）**：
+  - **Hot Slot 两层自动治理**：单槽打满单核（≥ `50K ops/s`）时在节点内部将其标记为子分片热点槽（`SUBSHARDED_SLOT`），按完整 Key 哈希把同槽里的无辜普通 Key 自动打散到本机其他核（跨节点依然严格遵守 Redis Cluster 的 CRC16 槽位映射，客户端零感知）；同时后台可把繁忙核上的其他普通槽平滑挪往空闲核，邻居 p99 降低 **−40.5%**（`0.37 ms → 0.22 ms`）。
+  - **Hot Key 阴影缓存 + 写多自动退避**：1/64 采样识别读热点 Key，在各核本地缓存预编码的 RESP（Redis 网络协议）响应，单热 Key 读吞吐达 **4.17M ops/s**（p99 `0.455 ms`）。同时针对“写多反而得不偿失”的问题，做了**写频熔断**：若已缓存热 Key 在 1 秒内被写入 ≥ 16 次，立刻自动驱逐并进入 5 秒冷却期，避免写锁争抢与跨核缓存失效抖动（读热路径 0 额外开销）。
+- **内存与慢查询自诊断**：
+  - 启动默认开启硬件感知 `Auto-Config`（自动探测 SMT 超线程 / NUMA 内存拓扑 / IRQ 网卡中断 / cgroup 容器资源边界），内建 `TS.*` 自监控时序命令，以及只在命令进入慢日志时才运行的 `AUTOTUNE DIAGNOSE` 慢查询自动归因；
+  - 纯 Rust 自适应 LZF 字符串压缩（内存 ≥ 80% 可自动开启，1 KiB JSON 场景 `used_memory` **−80.8%**、RSS **−66.0%**，代价是约 +8%–12% 读写 CPU 开销）。
+- **三大云上灰故障零配置自愈（后台每秒采样，不在命令热路径上）**：
+  1. **慢 Replica 自动保主**：Master 内存正常时只打 `SLOW_REPLICA` 预警绝不误杀；只有当 Master 内存 ≥ 85% 且某从节点持续 3 s 高积压时，自动**精准只断开这一个最慢从节点**保主，健康从节点零影响；
+  2. **物理核邻居抢占（CPU Steal）避让**：每秒解析 Linux `/proc/stat` 每核 `steal%`，某分片核持续 ≥ 20% 时在允许的 CPU 集合（`cpuset`）内通过 `sched_setaffinity`（绑核系统调用）将该分片迁往健康空闲核（60 s 防抖，满核时绝不抢占其他分片的核）；
+  3. **慢磁盘 / AOF `fsync` 降级**：监测 `fsync` 峰值耗时与 Linux 磁盘压力指标（`/proc/pressure/io` IO PSI），持续慢盘自动开启 `no-appendfsync-on-rewrite yes` 保护前台延迟。
+- **深度阅读**：[第 6 篇：驯服倾斜、条带事务与 Lua 沙箱](06-taming-skew-transactions-and-lua-sandbox.md) | [第 10 篇：Auto-Tune 与云上灰故障自愈](10-autotune-and-gray-failure-self-healing.md)
+
+---
+
+#### 5. 严苛测试红线：给 AI 写的代码上“四重保险”
+
+让 AI 写底层数据库，最怕“看起来能跑、上线就炸”。我们靠四层自动化门禁兜底：
+
+1. **89 套未修改的官方 Redis/Valkey TCL 测试套件** + 7 大主流语言 SDK 矩阵（含 `valkey-glide`）；
+2. **8 场景实时集群混沌工程套件**（`scripts/chaos_cluster.py`，36 s 零 root 全绿）：主节点 `SIGKILL`（强制杀死）、`SIGSTOP`（暂停进程）冻结 8 s 脑裂降级、ASM 槽迁移中途 `SIGKILL`、非对称断连 `PSYNC2 +CONTINUE`、淘汰风暴、慢 Replica 灰故障保主、80 ms 高 RTT 抖动网络代理——严格验证 **0 丢 `WAIT 1` 确认写、0 脑裂、0 panic**；
+3. **持续 6 小时集群 Soak 稳态压测** + RESP / RDB / AOF / Cluster Bus 全路径 Fuzzing（模糊测试，持续喂入随机畸形输入）+ `memtier` A/B 性能回归门禁；
+4. **主动挖掘 Valkey / Dragonfly 上游生产 Bug 与 CVE**（例如审计 Dragonfly #7913 时抓出我们自身 `DFLY FLOW` 级联复制漏断下游的真实缺陷并补齐 E2E 回归）。
+
+- **深度阅读**：[第 12 篇：测试金字塔、混沌工程与工程纪律](12-testing-chaos-and-engineering-discipline.md)
+
+---
+
+### 四、5 秒上手与一键复现全部数据
+
+```bash
+## 1. 5 秒 Docker 体验
+docker run --rm -p 127.0.0.1:6379:6379 -p 127.0.0.1:9121:9121 ghcr.io/warrenzhu25/rudis:v0.1.0
+redis-cli -p 6379 SET hello rudis
+
+## 2. 源码编译并亲自复现基准与混沌测试
+git clone https://github.com/warrenzhu25/rudis.git && cd rudis
+cargo build --release
+python3 scripts/benchmark_multicore_suite.py
+python3 scripts/test_valkey_migration.py --rudis-bin target/release/rudis --valkey-bin /path/to/valkey-server
+python3 scripts/chaos_cluster.py --rudis-bin target/release/rudis
+```
+
+> **坦诚边界**：Rudis 目前仍是 `v0.1.0` 个人项目，暂不建议直接替换核心生产 Redis。如果你对 **AI Agent + Rust 写基础设施**、**多核内存数据库** 或 **Self-Healing 云原生运维** 感兴趣，欢迎翻看完整的 [13 篇内部原理系列目录](README.md)，也欢迎提 Issue 和 PR 一起交流！
+
+---
+
+*[返回系列目录](README.md) · 下一篇：[第 1 篇：Thread-per-Core、`io_uring` 与跨 Shard Mesh](01-thread-per-core-and-io-uring.md)*
+
+---
+
+## 第 1 篇：Thread-per-Core、`io_uring` 与跨 Shard Mesh
 
 *《[Rudis 内部原理](README.md)》系列第 1 篇。*
 
-假设你租了一台 32 物理核 Linux 云主机，把一个 Redis 兼容服务器绑在 16 个物理核上，再用另外 16 个物理核跑 `memtier_benchmark`（64 连接、pipeline 深度 16）。如果被测对象是开启 `--io-threads 16` 的 Valkey 9.2，你会看到一个极具启发性的现象：`GET` 能稳步扩展到 131 万 QPS，但 `SET` 却卡死在 **563,486 ops/sec**——15 个核正忙着读写 socket、解析 RESP 协议和序列化回包，可每一条写命令依然只能挤在唯一一条主执行线程里排队。
-
-这道单线程天花板，是 Redis 生态里最古老也最核心的架构张力。Redis 的单线程事件循环并不是历史遗留的偶然，它恰恰成就了 Redis 最迷人的特性：任意多 key 命令（`MGET`、`MSET`、`MULTI/EXEC`、Lua 脚本）天然原子。当全进程只有一个线程会碰哈希表时，根本不存在第二个线程来偷看半成品状态或争抢指针。
-
-真正的难题，从你想把 16 核、32 核甚至 64 核都投入到“命令执行”本身那一刻开始。一旦多个 CPU 核心同时执行命令，你就被迫在两个截然不同的世界里二选一：
-
-1. **共享状态 + 加锁**：在共享内存里维护一张大哈希表，用互斥锁或读写锁保护桶或分区。
-2. **Shared-Nothing（Thread-per-Core）**：把 keyspace 彻底切分，每个 CPU 核心独占属于自己的那一份数据切片，核心之间只通过传递消息来协作。
-
-为什么第一条路在内存 KV 数据库上很难线性扩展？答案藏在 CPU 缓存层级里。在现代服务器处理器上，每个物理核都有自己私有的 L1 和 L2 缓存，内存以 64 字节为单位的 **缓存行（cache line）** 在核间流转。只要两个核心争抢同一把锁——哪怕只是同时递增同一个原子计数器——硬件的缓存一致性协议（MESI/MOESI）就必须把其他核心 L1 里的该缓存行置为失效，再通过核间互联总线把独占权搬运过来。一次本地 L1 缓存命中大约只需 1 纳秒；而在多核服务器处理器上，一次高竞争缓存行的跨核弹跳要消耗几十纳秒并直接阻塞指令流水线。对于一次哈希表查找本身只要几十纳秒的 `GET`/`SET` 来说，锁竞争和 cache-line bouncing 很快就会比数据库计算本身还贵。
-
-Rudis 选择了第二个世界：基于 Rust 与 Linux `io_uring` 的 **Shared-Nothing、Thread-per-Core 架构**（灵感来自 Seastar 与 Dragonfly），同时在协议层完整兼容标准 Redis 生态（`RESP2`/`RESP3`、`PSYNC2` 与 Redis Cluster）。
-
-作为系列开篇，我们将从第一性原理出发，把整套架构完整拆给你看：
-- Rudis 与 Valkey 9.2、Dragonfly v2.1 在多核架构上的三条不同押注。
-- 单个 Rudis 核心如何启动、为什么选择 `io_uring` 而非 `epoll`，以及 Rust 类型系统如何在编译期强制执行 shared-nothing 隔离。
-- **Pipeline Squashing** 如何把一整批混合命令（含 `MGET` 与 `DEL`）压缩成一次并行扇出，从而打平跨核税。
-- 一个 **4-atomic 乐观 seqlock** 如何把跨 shard `MSET` 从 **−98% 吞吐暴跌** 里救回来，同时守住快照隔离语义。
-- 为什么 Rudis 在 16 核 pipeline 10-key `MGET` 上领先 Dragonfly v2.1 **+141.2%**——以及坦诚摊开 Rudis 目前依然跑输 Valkey 的两个具体场景。
-
 ---
 
-## 吃满 16 核的三条路线
+### 1. 背景：单线程天花板与吃满 16 核的三条路线
 
-在钻进 Rudis 源码之前，先把 Redis 生态里三大现代多核引擎并排放在一张桌子上。它们各自对现代多核硬件的“昂贵操作”以及协议兼容性做出了截然不同的押注。
+假设你租了一台 32 物理核 Linux 虚拟机，把一个 Redis 兼容服务器绑在 16 个物理核上，再用另外 16 个物理核跑 `memtier_benchmark`（64 连接、pipeline 深度 16，即一次网络往返打包发 16 条命令）。如果被测对象是开启 `--io-threads 16` 的 Valkey 9.2，你会看到一个极具启发性的现象：`GET` 能稳步扩展到 **1.32M ops/s**，但 `SET` 却卡死在 **563K ops/s**——15 个核正忙着读写 socket、解析 RESP（Redis 文本线协议）和序列化回包，可每一条写命令依然只能挤在唯一一条主执行线程里排队。
+
+这道单线程天花板，是 Redis 生态里最古老也最核心的架构张力。Redis 的单线程事件循环并非历史偶然，它恰恰成就了任意多 key 命令（`MGET`、`MSET`、`MULTI/EXEC`、Lua 脚本）的天然原子性：当全进程只有一个线程会碰哈希表时，根本不存在第二个线程来偷看半成品状态或争抢指针。
+
+真正的难题从你想把 16 核、32 核甚至 64 核都投入到“命令执行”本身那一刻开始。一旦多个 CPU 核心同时执行命令，你必须在两个世界里二选一：
+
+1. **共享状态 + 加锁**：在共享内存里维护一张大哈希表，用互斥锁或读写锁保护桶或分区。
+2. **Shared-Nothing（Thread-per-Core）**：把 keyspace 彻底切分，每个 CPU 核心独占属于自己的数据切片，核心之间只通过消息传递协作。
+
+为什么第一条路在内存 KV 数据库上很难线性扩展？答案藏在 CPU 缓存层级里。现代服务器处理器上，每个物理核都有私有 L1/L2 缓存，内存以 64 字节的 **缓存行（cache line）** 在核间流转。只要两个核心争抢同一把锁——哪怕只是同时递增同一个原子计数器——硬件缓存一致性协议（MESI/MOESI）就必须把其他核心 L1 里的该缓存行置为失效，再通过核间互联把独占权搬运过来。本地 L1 命中约 ~1 ns，而高竞争缓存行的跨核弹跳要花几十纳秒并阻塞流水线。对于哈希表查找本身只要几十纳秒的 `GET`/`SET` 而言，锁竞争很快就会比数据库计算本身还贵。
+
+在钻进 Rudis 源码之前，先把 Redis 生态里三大现代多核引擎并排放在一张桌子上：
 
 | 维度 | Valkey 9.2 (`--io-threads N`) | Dragonfly v2.1 | Rudis |
 |---|---|---|---|
 | **执行模型** | 1 个命令主线程 + N 个 I/O 线程 | Shared-nothing C++ 协程（Helio）+ `io_uring` | Shared-nothing Rust 异步任务（Monoio）+ `io_uring` |
 | **连接均衡** | 主线程 `accept()` 后轮询分给 I/O 线程 | 每线程 `SO_REUSEPORT` | 每核 `SO_REUSEPORT`（Linux 内核四元组哈希） |
-| **跨核 RPC** | 无（单线程拥有全部 key） | Proactor 协程消息 + VLL 锁 | 无锁点对点 SPSC 环形通道 Mesh + `remote_batches` 聚合 |
-| **跨 Shard `MGET`/`MSET`** | 天然串行 | 全触达 shard 获取 VLL 锁 | 4-atomic 乐观 seqlock（`XShardWriteGuard`）+ VLL 兜底 |
+| **跨核 RPC** | 无（单线程拥有全部 key） | Proactor 协程消息 + VLL 锁 | 无锁点对点 SPSC 环形通道 Mesh + 按分片批量聚合 |
+| **跨 Shard `MGET`/`MSET`** | 天然串行 | 全触达 shard 获取 VLL 锁 | 4-atomic 乐观 seqlock + VLL 兜底 |
 | **复制协议** | 单连接 `PSYNC` + 双通道 | 自研每 shard `DFLY FLOW` | 标准 Redis `PSYNC2` + 双通道（另兼容主端 `DFLY FLOW`） |
 
-**Valkey 9.2** 押注的是极致简单与零跨核协调。它的 `--io-threads` 把 socket 读写、RESP 解析与回包编码的 CPU 开销卸载到 I/O 线程，对读多写少负载帮助非常明显。由于全库仍归唯一主线程所有，Valkey 永远不必支付跨核跳转延迟——只要业务吞吐落在单核命令预算之内，这是实打实的优势。但一旦写入流量打满这条主线程，瓶颈就立刻撞墙。
-
-**Dragonfly v2.1** 押注的是基于 `io_uring` 的 shared-nothing C++ 协程运行时（Helio），用 **VLL（Very Lightweight Locking，极轻量锁）** 协调多 key 操作，并用自研的分片级复制流 `DFLY FLOW` 替代标准单流复制。
-
-**Rudis** 走了第三条路：基于 `io_uring` 的 shared-nothing Rust 异步任务、激进的按 shard pipeline 聚合（让整批多命令最多只付一次并行扇出）、跨 shard `MSET`/`MGET` 的乐观无锁快路径，同时继续保持与标准 Redis `PSYNC2` 和 Cluster 工具链的线级兼容（另在主端兼容 `DFLY FLOW`）。
+**Valkey 9.2** 押注极致简单与零跨核协调——当业务吞吐落在单核预算之内时优势扎实。**Dragonfly v2.1** 押注 `io_uring`（Linux 内核异步环形队列 I/O 接口）上的 shared-nothing C++ 协程，配合 **VLL**（Very Lightweight Locking，按固定顺序给涉及分片加轻量锁的并发协议）与自研 `DFLY FLOW` 复制。**Rudis** 走了第三条路：基于 `io_uring` 的 shared-nothing Rust 异步任务、激进的 **Pipeline Squashing**（把同一批流水线命令按目标分片折叠成最多一条消息）、跨 shard `MSET`/`MGET` 的乐观无锁 **seqlock**（顺序锁，读端核对版本号不变即免锁确认快照一致），同时保持与标准 Redis `PSYNC2`（增量复制协议）和 Cluster 工具链的线级兼容。
 
 ---
 
-## 单个 Rudis 核心的内部解剖
+### 2. 架构与数据结构：单个 Rudis 核心的内部解剖
 
-Rudis 启动时（`src/server.rs`），会拉起 `N` 个 OS 工作线程（`--threads`，默认 `min(可用核数, 8)`），并将线程 `i` 严格绑定到物理核 `i` 上。绑核至关重要：如果操作系统调度器把工作线程从 Core 2 迁移到 Core 9，原本热乎乎留在 Core 2 L1/L2 缓存里的哈希表元数据与热点 key 就会瞬间变冷。通过一核一线程绑死，每个核心都变成一台独立运转的微型数据库，独占自己的事件循环、监听套接字以及互不相交的 keyspace 切片。
+Rudis 启动时（`src/server.rs`），会拉起 `N` 个 OS 工作线程（`--threads`，默认 `min(可用核数, 8)`），并将线程 `i` 严格绑定到物理核 `i`。绑核可避免 OS 调度器迁移线程导致 L1/L2 热缓存瞬间失效。每个核心都是一台自包含的微型数据库，独占自己的事件循环、监听套接字与互不相交的 keyspace 切片：
 
 ```text
                        客户端 TCP / Unix Socket
@@ -75,19 +228,13 @@ Rudis 启动时（`src/server.rs`），会拉起 `N` 个 OS 工作线程（`--th
                        (ShardMessage → CompactResp 64 B)
 ```
 
-四个核心工程决策，让这套每核引擎在 Rust 里既极速又异常干净。
+#### 2.1 用 `SO_REUSEPORT` 消灭中心接入调度者
 
-### 1. 用 `SO_REUSEPORT` 消灭中心接入调度者
+传统多线程服务器用中心 acceptor 线程循环 `accept()` 再队列分发 fd，在建连风暴下易成瓶颈。Rudis 让每个核心各自绑定开启 **`SO_REUSEPORT`**（Linux 套接字选项，允许多个线程同时监听同一端口并由内核直接分流连接）的 6379 监听套接字（配置 `--unixsocket` 时共享 Unix 域套接字，并在路径超 `SUN_LEN` 时通过 `/proc/self/fd` 绕过限制），由 Linux 内核按四元组（源/目的 IP 与端口）哈希直接唤醒归属核心，全进程零中心 acceptor。
 
-在传统多线程服务器里，通常有一条中心 acceptor 线程死循环调 `accept()`，再把新建连接的文件描述符通过队列分发给工作线程。遇到建连风暴时，这条中心线程既会成为吞吐瓶颈，又会引入跨核唤醒抖动。
+#### 2.2 `io_uring` + Monoio：把无锁隔离写进编译器
 
-在 Rudis 中，每个核心都在 6379 端口各自绑定开启了 Linux `SO_REUSEPORT` 选项的 TCP 监听套接字（若配置 `--unixsocket`，则共享 Unix 域套接字，并在路径超过 `SUN_LEN` 时通过 Linux `/proc/self/fd` 绕过长度限制）。新连接到来时，Linux 内核按数据包的四元组（源 IP、源端口、目的 IP、目的端口）做哈希，直接唤醒归属核心的 `accept` 循环。整个进程里根本不存在中心 accept 线程。
-
-### 2. 为什么用 `io_uring` 替代 `epoll`——以及为什么选 Monoio 而非 Tokio
-
-绝大多数 Linux 网络服务基于 `epoll` 构建，它采用的是 **就绪通知（readiness）** 模型：程序先调用 `epoll_wait()` 询问内核哪些 socket 可读或可写，然后再对每个就绪 socket 逐一发起 `read()` 或 `write()` 系统调用。每一次系统调用都要完成一次用户态到内核态的切换（并承担上下文切换与幽灵漏洞缓解开销）。在每秒数百万次操作、几十上百条活跃连接下，系统调用开销会在 CPU 火焰图里占掉相当可观的一块。
-
-Linux **`io_uring`** 将它翻转为 **完成通知（completion）** 模型，核心是映射在用户态与内核态共享内存中的两条无锁环形队列：
+传统 `epoll`（Linux 经典的事件就绪通知接口）是**就绪通知（readiness）**模型：先 `epoll_wait()`，再对每个就绪 socket 逐一发起 `read()`/`write()` 系统调用。在数百万 ops/s 下，用户态/内核态切换与幽灵缓解开销非常显著。Linux **`io_uring`** 将其翻转为共享内存双环的**完成通知（completion）**模型：
 
 ```text
 用户态 (Rudis Core i)                      Linux 内核
@@ -100,53 +247,29 @@ Linux **`io_uring`** 将它翻转为 **完成通知（completion）** 模型，�
 └───────────────────────────┘              └───────────────────────────┘
 ```
 
-Rudis 核心不必再一条条调用 `read()`/`write()`，而是把一批提交项（SQE）批量塞进提交环（SQ），通过一次 `io_uring_enter` 通知内核，再直接在用户态从完成环（CQ）里收割结果，大幅削减系统调用次数。
+Rudis 核心批量写入 SQE，通过一次 `io_uring_enter` 通知内核，再直接在用户态收割 CQE。若环境禁用 `io_uring_setup`（如 Docker 默认 seccomp 返回 `EPERM`），启动探测一次后自动透明降级到 Monoio `epoll` 驱动。
 
-同样关键的是在 Rust 里 **如何驱动 `io_uring`**。主流 Rust 异步服务大多使用 **Tokio** 这种多线程 work-stealing 运行时。由于 Tokio 可能在任意 `.await` 点把异步任务从一条 OS 线程“偷”到另一条线程继续执行，它强制要求所有 Future 和捕获状态都实现 `Send + 'static`。这倒逼开发者把共享状态全部塞进 `Arc<Mutex<...>>` 或 `Arc<RwLock<...>>`，把原子引用计数与锁又重新请回了热路径。
+同样关键的是在 Rust 里如何驱动 `io_uring`。Work-stealing 运行时 **Tokio** 可能在任意 `.await` 把任务偷到其他线程，迫使所有共享状态包进 `Send + 'static` 的 `Arc<Mutex<T>>` / `Arc<RwLock<T>>`，把跨核原子指令（`lock xadd`）和锁重新请回热路径。Rudis 采用严格 thread-per-core 的 **Monoio**：每条连接是绑定在接入核上的 `!Send` 任务（Rust 类型标记，禁止跨线程移动），**`LocalDb`**（每个核心私有的数据库实例）包装在 `Rc<RefCell<LocalDb>>` 里（普通整数 `+1/-1` 约 ~1 ns，完全留在本地 L1 缓存）。**Rust 编译器在编译期静态禁止任何其他核心碰触 Shard `i` 的哈希表、NVMe 分层存储或 Pub/Sub 表**——shared-nothing 从口头约定变成了类型系统铁律。
 
-Rudis 选择的是严格 thread-per-core 的 **`Monoio`** 运行时。每个客户端连接都通过 `monoio::spawn` 作为 `!Send` 任务派生，生老病死都绑定在当初 `accept` 它的那个物理核上。由于 `LocalDb` 被包在 `Rc<RefCell<LocalDb>>` 里而非 `Arc<RwLock<...>>`，**Rust 编译器在编译期就静态禁止任何其他核心碰触 Shard `i` 的哈希表、NVMe 分层存储（`TierManager`）或 Pub/Sub 表**。Shared-nothing 隔离不再依赖“团队口头约定”或人工 code review，而是写进类型系统的铁律：热路径零原子操作、零互斥锁、零数据竞争风险。
+#### 2.3 无锁点对点 SPSC 环形 Mesh 与“带哈希跨核”
 
-如果运行环境不支持 `io_uring` 怎么办？例如 Docker 默认的 seccomp 安全策略会拦截 `io_uring_setup` 并返回 `EPERM`，较老的 Linux 内核也缺少新版 `io_uring` 特性。Rudis 启动时会探测一次 `io_uring`；一旦失败，所有核心自动透明降级到 Monoio 的传统 `epoll` 驱动，并在启动横幅里明确打印提示。这套降级路径不仅在 CI 里通过注入 `EPERM` 专项回归验证，也在每次发版的 Docker 冒烟测试中实机跑通。
+每一对有序核心 `(src, dst)` 之间分配专属的 **SPSC（单生产者单消费者）无锁环形队列**：单写者推进尾指针、单读者推进头指针，稳态下仅需普通写入配合 `Release`/`Acquire` 内存序更新（确保数据先于索引对外可见），零 CAS（比较并交换）自旋重试。
 
-### 3. 无锁点对点 SPSC 环形队列 Mesh
-
-既然每个核心独占互不相交的 keyspace，那当连在 Core 0 上的客户端发来一条访问 Core 5 所属 key 的命令时，核心之间如何通信？
-
-Rudis 在每一对有序核心 `(src, dst)` 之间分配一条专属的 **单生产者单消费者（SPSC）无锁环形队列**。与多生产者队列不同（后者在高竞争下需要昂贵的原子 CAS 自旋循环），SPSC 环形队列永远只有一个写者推进尾指针、一个读者推进头指针。在无竞争稳态下，入队或出队只是一次普通内存写入配合 `Release`/`Acquire` 索引更新。
-
-### 4. 路由时只算一次哈希，带着哈希值跨核
-
-当 Core 0 解析出一条操作 `key` 的命令时，会调用 `Router::target_shard_and_hash(key)` 一次性算出 64 位哈希 `h`（若 key 含 Redis Cluster `{hash_tag}` 花括号，则严格按 tag 计算，确保同 tag key 落在同一分片），并映射得到归属分片 `target = shard_for_hash(h)`：
-
-- 大约 `1/N` 的概率命中本核（`target == 0`），Core 0 直接借用线程本地的 `RefCell<LocalDb>`，在纳秒级同步执行完毕，零通道开销。
-- 其余 `(N-1)/N` 的请求会把 `(slot, key_hash, Command)` 压进发往 Core `target` 的专属 SPSC 环形队列，等待对方返回一个 64 字节栈上 `CompactResp`。
-
-把 `key_hash` 一并装进跨核消息是个不起眼却很划算的细节：目标核心收到消息后可以直接跳进 SIMD 哈希桶探测，不必把 key 字节再重新哈希一遍。
+当 Core 0 解析 `key` 时，Rudis 的分片路由器（`Router::target_shard_and_hash`）一次性算出 64 位哈希 `h`（兼容 `{hash_tag}`）并映射目标核 `target`：
+- `1/N` 概率命中本核（`target == 0`），直接借用 `RefCell<LocalDb>` 纳秒级同步执行，零通道开销；
+- 其余 `(N-1)/N` 压入发往 `target` 的 SPSC 环，等待 64 字节栈上 **`CompactResp`**（Rudis 的紧凑应答结构）。把 `key_hash` 随消息携带过去，目标核心可直接进入 **SIMD**（单指令多数据，一条 CPU 向量指令并行比对 16 个字节）桶探测，避免二次哈希。
 
 ---
 
-## 跨核税，以及 Pipeline Squashing 如何把它打平
+### 3. 瓶颈与优化：用 Pipeline Squashing 打平跨核税
 
-接下来，我们直面所有 shared-nothing 数据库最核心的宿敌。
+在 16 核机器上，**每 16 条单 key 命令就有 15 条落在“错误”核心上**。如果客户端在一个 TCP 包里送来 16 命令 pipeline，朴素的逐条跨核派发会产生 15 次串行跨核往返与 15 次唤醒，反而不如单线程 Valkey。
 
-在一台 16 核机器上，**每 16 条单 key 命令里就有 15 条落在了“错误”的核心上**——TCP 连接恰好落在 Core 0，而目标 key 归属在另外 15 个核心里的某一个。
+Rudis 通过两条互补热路径彻底打平跨核税：**Pipeline Squashing**（`src/connection/squash.rs`，把整批流水线命令按目标分片折叠成单条批量消息）与**独立命令零拷贝 Scatter-Gather**（`src/router.rs`，让远端分片直接把结果写入最终槽位，省去中间拷贝）。
 
-在真实的高吞吐 Redis 业务里，客户端普遍会开启 **pipeline（流水线）**：不再发一条命令、傻等一个网络 RTT 再发下一条，而是把 8 条、16 条甚至 64 条命令背靠背一口气写进 TCP socket，再统一读取所有回包。
+#### 3.1 Pipeline Squashing：把混合批次压缩成一次并行扇出
 
-试想一下，如果客户端在一个 TCP 包里送来一条 16 命令 pipeline，而一个朴素的 thread-per-core 服务器逐条派发跨核消息会发生什么：
-
-- 第 0 条跳去 Core 7 → Core 0 挂起等回包；
-- 第 1 条跳去 Core 3 → Core 0 挂起等回包；
-- 第 2 条跳去 Core 11 → Core 0 挂起等回包；
-- ……如此循环 15 轮。
-
-入口核要白白承受 15 次串行跨核往返、15 次通道唤醒、15 次 cache-line 弹跳和 15 轮异步 poll。这样跑出来一定会比单线程 Valkey 还慢。
-
-Rudis 的破局方案实现在 `src/connection/client_loop.rs` 与 `src/connection/squash.rs` 中：**把单次 socket 读出的整批命令压缩成一次并行扇出**——我们称之为 **Pipeline Squashing**。
-
-### 逐步跟踪一条真实的 5 命令混合 Pipeline
-
-假设连在 Core 0 上的客户端在同一个 TCP 包里发来了如下 5 条命令：
+假设连在 Core 0 的客户端在一个 TCP 包里发来如下 5 条混合命令（含单 key 读写、多 key `MGET`/`DEL`、本地/远端 key 以及写后读依赖）：
 
 ```text
 [0] SET user:101 "alice"       -> 归属 Shard 3
@@ -156,21 +279,13 @@ Rudis 的破局方案实现在 `src/connection/client_loop.rs` 与 `src/connecti
 [4] INCR hits                  -> 归属 Shard 0
 ```
 
-注意这批命令有多“刁钻”：里面混杂了单 key 读、单 key 写、多 key 读（`MGET`）、多 key 删（`DEL`）、本地 key、远端 key，甚至还夹着一条 **写后读依赖**（`[3] GET user:101` 紧跟在 `[0] SET user:101 "alice"` 后面）。
-
-来看 Rudis 如何只用一次并行跨核往返把这 5 条命令全部跑完：
-
-**第 1 步——排空 socket 缓冲并批量解析。** `client_loop.rs` 在一次循环内把当前 socket 缓冲区里的全部数据排空（上限为 `MAX_DRAIN_BATCH_CMDS = 1024` 条命令与 `MAX_DRAIN_BATCH_BYTES = 1 MiB`），一遍解析出全部 5 条命令。只要这批命令里不含事务、阻塞或控制类命令（`!has_special`），就直接进入 `try_squash_pipeline`。
-
-**第 2 步——线性归类并折叠进按 shard 分组的批次。** `squash.rs` 分配一个回复槽数组 `responses: Vec<CompactResp>`（初始长度 5，对应 5 条客户端命令），并维护每个远端 shard 一份可复用的 `remote_batches[target_shard]`，随后线性遍历这 5 条命令一次：
-
-1. **`[0] SET user:101 "alice"`** 归属远端 Shard 3。Core 0 并不立刻发送，而是把 `(slot=0, hash, Command::Set { ... })` 追加到 `remote_batches[3]`，并标记 Shard 3 有待发任务。
-2. **`[1] MGET k:a k:b k:c`** 横跨三个 shard。`squash.rs` 不会为它另起一轮跨核 RPC，而是**直接折叠进同一批**：它在 `responses[]` 尾部追加 3 个临时槽（`5, 6, 7`），并在 `folded_mgets` 记下 `(orig_idx=1, start=5, len=3)`。因为 `k:c` 就在 Core 0 本地，Core 0 当场从 `local_db` 查完写入 `responses[7]`；其余两个 key 拆成普通 `Command::Get`，分别压进 `remote_batches[3]`（槽 5）和 `remote_batches[1]`（槽 6）。
-3. **`[2] DEL tmp:1 tmp:2`** 复用同一套折叠机制：尾部追加 2 个临时槽（`8, 9`），在 `folded_int_sums` 记下 `(orig_idx=2, start=8, len=2)`，把两条单 key `Del` 分别塞进 `remote_batches[1]`（槽 8）和 `remote_batches[3]`（槽 9）。
-4. **`[3] GET user:101`** 归属 Shard 3，直接追加进 `remote_batches[3]`（槽 3）——恰好排在 `[0] SET user:101` 后面！
-5. **`[4] INCR hits`** 归属 Core 0 本地，当场内联执行并写入 `responses[4]`。
-
-在任何一条跨核消息离开 Core 0 之前，这整条 5 命令 pipeline 已经被重组成了下面这副模样：
+1. **排空与批量解析（`client_loop.rs`）**：单次排空 socket 缓冲（上限 1,024 条命令或 1 MiB）。只要不含事务/阻塞/控制命令，直接进入流水线折叠器（`try_squash_pipeline`）。
+2. **单次线性折叠（`squash.rs`）**：分配回复槽 `responses: Vec<CompactResp>`（初始 5 槽）并复用按目标分片组织的发送队列（`remote_batches[target_shard]`）：
+   - `[0] SET user:101` 追加到 `remote_batches[3]`；
+   - `[1] MGET k:a k:b k:c` **直接折叠进同一批**：尾部追加 3 个临时槽（`5, 6, 7`）并记录待拼接区间，本地 `k:c` 当场执行写入 `responses[7]`，远端 `k:a`/`k:b` 拆成普通 `Command::Get` 压入 `remote_batches[3]` 与 `remote_batches[1]`；
+   - `[2] DEL tmp:1 tmp:2` 同样追加临时槽（`8, 9`）并记录求和区间，拆入 `remote_batches[1]` 与 `remote_batches[3]`；
+   - `[3] GET user:101` 紧排在 `remote_batches[3]` 里 `[0] SET` 的后面；
+   - `[4] INCR hits` 本核内联写入 `responses[4]`。
 
 ```text
 Core 0 (入口核) — squash.rs 单次线性扫描完成后：
@@ -190,43 +305,43 @@ Core 0 (入口核) — squash.rs 单次线性扫描完成后：
     └─ (slot=3) GET user:101      <-- 保证读到 "alice"！
 ```
 
-**第 3 步——一次并行扇出。** 循环结束时，Core 0 调用 `flush_remote_batches`：**总共只有 2 条批量消息**并行离开 Core 0——一条发给 Shard 1（打包了 2 条命令），一条发给 Shard 3（打包了 4 条命令）。
+3. **一次并行扇出与一次写回**：Rudis 并行刷出所有非空分片队列，总共只发 **2 条批量消息**。由于 `[0] SET` 与 `[3] GET` 操作同一 key（必同属 Shard 3）且 SPSC 环严格 FIFO，`[3] GET` 无需任何屏障即保证读到 `"alice"`。远端返回后拼接折叠的 `MGET` 数组与 `DEL` 计数，通过唯一一次 `io_uring` `write_all` 写回客户端。
 
-停下来想一下：为什么 `[3] GET user:101` 一定能读到 `[0] SET user:101` 刚写入的 `"alice"`，中间完全不需要插任何同步屏障？因为这两条命令操作的是同一个 key，必然映射到同一个分片（Shard 3），而每一条点对点 SPSC 环形队列都是**严格 FIFO** 的，Shard 3 会一字不差地按 `remote_batches[3]` 的入队顺序依次执行这 4 条命令。
+在 `MGET 10 random keys, pipeline 8`（80 个随机 key 散落 16 分片）上，为每条 `MGET` 建独立事务协调器的引擎要付出 8 个协调器、约 64 条远端消息和 8 轮屏障等待；Rudis 将 8 条 `MGET` 打平为最多 **15 条批量消息**与 **1 次跨核往返**——这正是 Rudis 跑出 **1.02M ops/s**（**2.41×** Dragonfly v2.1、**2.89×** Valkey 9.2）的核心原因。
 
-**第 4 步——拼接折叠回复，一次写回 socket。** 等 Shard 1 和 Shard 3 返回后，Core 0 把 `folded_mgets` 对应的 `responses[5..8]` 拼成一个 RESP 数组填回 `responses[1]`，把 `folded_int_sums` 对应的 `responses[8..10]` 求和填回 `responses[2]`，再把 `responses[0..5]` 编码进一整块连续写缓冲，通过唯一一次 `io_uring` `write_all` 发回客户端。
+#### 3.2 独立 `MGET`/`MSET` 的零拷贝 Scatter-Gather（`src/router.rs`）
 
-横跨 3 个物理核的 5 条命令（其中还包含两条多 key 命令），最终只付出了 **1 次并行跨核往返 + 1 次 socket 写入**。正是这套折叠机制，让 Rudis 在 16 核上把 10-key `MGET` 推到了 **1,021,404 ops/sec**（领先 Dragonfly v2.1 **+141.2%**、领先 Valkey 9.2 **+189%**），10-key `DEL` 达到 **851,234 ops/sec**（领先 Dragonfly v2.1 **+111.1%**）。
+无 pipeline 的独立 `MGET`/`MSET` 拆分为非阻塞派发与收尾，靠五个复利细节榨干开销：
+
+```text
+入口 Core 0：收到单条 MGET k0..k9
+  1. 单 shard 快路径？ --> 全部命中本核：0 channel 操作，直接写进 `out`
+  2. 从线程本地对象池借出分桶数组（0 Vec 分配）
+  3. 从池中借出 `MgetDescriptor`（预分配结果槽数组 + 原子剩余计数）
+  4. 向触达的远端 shard 非阻塞发射 `ScatterMget` 批量查询消息
+  5. 立刻在 Core 0 执行本地 key（与远端 shard 真正并行重叠！）
+  6. 先短暂自旋等待，未完成再挂起异步通知通道
+  7. 每个远端 shard 直接把结果写进各自不相交的 `descriptor.results[idx]` 槽（0 合并拷贝！）
+  8. 线性序列化 `descriptor.results[0..N]` 到 `out`，归还 descriptor 与分桶数组回对象池
+```
+
+1. **不相交槽位零拷贝写回（`UnsafeCell<Option<Bytes>>`）**：远端分片直接写入共享描述符里各自不相交的下标，并用 `Release` 递减 `remaining`，零回包 `Vec` 分配与合并拷贝。
+2. **本地查表与远端 RPC 重叠**：先发远端消息，再查本地 `LocalDb`。
+3. **自旋优先于挂起（`cross_shard_spin()`）**：SPSC 往返仅 **1–3 µs**，先极短自旋再退化到异步挂起，省去绝大部分调度唤醒开销。
+4. **线程本地对象池**：分桶 `Vec`、描述符与通知通道全链路复用。
+5. **常规路径绕开 VLL 事务调度器**：仅在连续 3 次撞上并发跨核写时才退回 VLL 锁。
 
 ---
 
-## 拯救 −98% 吞吐暴跌：4-Atomic 跨 Shard 乐观 Seqlock
+### 4. 深度工程教训
 
-Pipeline 聚合解决了常规批处理，但独立的跨 shard `MSET` 和 `MGET` 还有一道来自 Redis 契约的硬语义要求：**快照隔离（snapshot isolation）**。
+#### 教训 1：用 4-Atomic Dekker Seqlock 拯救 −98% 的跨 Shard `MSET` 锁车队崩塌
 
-看看如果没有协调会发生什么：
-- 客户端 A 执行 `MSET k1 new1 k2 new2`，其中 `k1` 在 Shard 0、`k2` 在 Shard 1；
-- 同一瞬间，客户端 B 执行 `MGET k1 k2`。
+独立跨 shard `MSET`/`MGET` 必须守住 Redis 的**快照隔离**：Client A 跨 Shard 0/1 执行 `MSET k1 new1 k2 new2` 时，并发 `MGET k1 k2` 绝不能读到撕裂态 `(new1, old2)`。
 
-由于 Shard 0 和 Shard 1 并行执行，客户端 B 的 `GET k1` 可能落在客户端 A 写完 Shard 0 *之后*，而 `GET k2` 却落在客户端 A 写 Shard 1 *之前*。客户端 B 就会读到 `(new1, old2)`——一个在单线程 Redis 里绝不可能存在的**撕裂读（torn read）**。
+初版实现沿用 Dragonfly 风格的全触达分片 VLL 锁——正确性满分，但在 16 核并发 10-key `MSET` 下，每条 `MSET` 碰触一半以上分片，任意两条并发 `MSET` 几乎必然撞车形成全局锁车队，**吞吐直接暴跌 98%**。
 
-### 为什么对触达分片加锁会导致吞吐暴跌 98%
-
-我们在第一版实现里沿用了 Dragonfly 风格的 **VLL（Very Lightweight Locking）**：无论执行跨 shard `MGET` 还是 `MSET`，协调者都先给所有触达的 shard 加上轻量意向锁。
-
-这套做法正确性 100% 满分，性能却是一场灾难。在 16 核高并发 10-key `MSET` 压测下，每条 `MSET` 都会随机碰触服务器里一半以上的 shard。任意两条并发的 10-key `MSET` 几乎必然至少在一个 shard 上撞车，结果所有 `MSET` 互相排队彻底串行化。吞吐不但没随核数扩展，反而**暴跌了 98%**。
-
-### 破局洞察：乐观 Seqlock + VLL 兜底
-
-真正救回局面的洞察（`src/router.rs:456-520`）来自一个更朴素的问题：*到底谁才真的需要和谁串行？*
-
-两个来自不同客户端、操作不相交 key 的并发 `MSET` 彼此**根本不需要互相串行**（而且 Redis 本身就不对无同步的并发写承诺执行顺序）。我们唯一必须守住的不变量只有一条：**绝不让 `MGET` 在与跨 shard `MSET` 重叠时返回撕裂读**。
-
-在系统编程里，“放手让写者自由并发，让读者检测读期间是否撞上了写”正是经典 **乐观 Seqlock** 的定义：读者在读数据前后各读一次版本号（epoch），只要版本号没变且期间没有活跃写者，这次读就一定是一份干净的一致性快照。
-
-纯 seqlock 有一个经典软肋：在持续不断的写洪峰下，读者可能反复校验失败导致**饿死**。因此 Rudis 把乐观 seqlock 与 VLL 兜底结合起来——读者最多乐观重试 `XSHARD_READ_ATTEMPTS`（`3`）次，连续撞车才退回加锁。
-
-下面是 `src/router.rs` 里的核心 4-atomic 协议实现：
+破局洞察（`src/router.rs:456-520`）很朴素：两个无外部同步、key 不相交的并发 `MSET` 彼此根本无需串行（符合 Redis 契约；需要写写严格串行可用 `MULTI/EXEC` 或 `{hash_tag}`），唯一不变量是不让 `MGET` 读到撕裂态。因此我们改用 **4-atomic 乐观 Seqlock**，并在连续 `XSHARD_READ_ATTEMPTS`（`3`）次撞车后退回 **VLL 兜底**防止读者饿死：
 
 ```rust
 static XSHARD_WRITERS: AtomicU64 = AtomicU64::new(0);
@@ -250,12 +365,7 @@ impl XShardWriteGuard {
 }
 ```
 
-### 为什么头两行的先后顺序绝不能颠倒
-
-请仔细盯住 `lock_free()` 的前两行——把它们调换顺序，就会埋下一个只在高并发下偶发触发的隐蔽并发 Bug。
-
-- **写端**进入 `lock_free()` 时，**先**用 `SeqCst` 递增 `XSHARD_LOCKFREE_WRITERS`，**再**用 `SeqCst` 读取 `XSHARD_LOCKED_READERS`。
-- **读端**在连续撞车退回加锁路径（`XShardLockedRead::begin()`）时，执行完全对称的镜像动作：**先**用 `SeqCst` 递增 `XSHARD_LOCKED_READERS`，**再**循环等待 `XSHARD_LOCKFREE_WRITERS == 0`（每轮通过 `monoio::time::sleep` 异步休眠 20 µs，绝不阻塞本核 `io_uring` 事件循环）。
+前两行构成经典的 **Dekker store-then-load** 内存序屏障：
 
 ```text
 写端 (lock_free)                          读端 (XShardLockedRead::begin)
@@ -265,150 +375,93 @@ impl XShardWriteGuard {
 
 Dekker 保证：双方至少有一方必然看到对方的递增！
   • 若写端看到 LOCKED_READERS > 0   ──► 写端主动退回获取 VLL 锁
-  • 若读端看到 LOCKFREE_WRITERS > 0 ──► 读端等待在途写端 Drop 守卫后继续
+  • 若读端看到 LOCKFREE_WRITERS > 0 ──► 读端异步让出 (20 µs) 等待写端释放守卫
 ```
 
-这就是教科书级的 **Dekker store-then-load** 内存序屏障。因为 `SeqCst` 在全局建立了一条严格全序，数学上绝不可能出现*两边读到的都是 `0`* 的情况：要么写端看到 `XSHARD_LOCKED_READERS > 0` 并主动退回拿 VLL 锁，要么读端看到 `XSHARD_LOCKFREE_WRITERS > 0` 并乖乖等待这个在途无锁写完成并释放守卫。
+`SeqCst`（顺序一致内存序）保证两边绝不可能同时读到 `0`。稳态下 `XSHARD_LOCKED_READERS == 0`：并发 `MSET` 通过 **`XShardWriteGuard`**（上面的无锁写守卫）全程无锁线性扩展，并发 `MGET` 验证 `writers_before == 0 && epoch_before == epoch_after` 后一轮无锁收工；极端写洪峰下读者连续 3 次撞车才短暂进入加锁读回退路径（`XShardLockedRead::begin()`）排空在途无锁写并按规范 shard ID 顺序获取 VLL 锁。
 
-于是，在绝大多数稳态时间里，`XSHARD_LOCKED_READERS` 都是 `0`：
-- **并发 `MSET`** 全走 `lock_free()`，进出各递增一次 `XSHARD_EPOCH`，**全程零 shard 锁**，吞吐随核数线性扩展；
-- **并发 `MGET`** 在并行拉取各分片前后各拍一次 `(XSHARD_EPOCH, XSHARD_WRITERS)` 快照，只要 `writers_before == 0` 且 `epoch_before == epoch_after`，说明期间没有跨 shard 写重叠——一次往返零锁收工；
-- **极端写洪峰下**，只有当读者连续 `XSHARD_READ_ATTEMPTS`（3 次）撞车失败，才会短暂进入 `XShardLockedRead::begin()` 排空在途无锁写，并按规范 shard ID 顺序获取 VLL 锁（杜绝死锁），保证读请求永不饿死。
+#### 教训 2：`BytesMut::split_to` 导致的 984 KiB 连接级内存驻留陷阱
 
----
+在排查 Redis 官方 `unit/lazyfree` 30% 偶发失败时（另一半 `slowlog` 泄漏见[第 2 篇](02-storage-engine-and-memory.md)），我们在 `client_loop.rs` 抓出了一个隐蔽的缓冲驻留 Bug。
 
-## 深潜 `MGET` 与 `MSET`：为什么 Rudis 比 Dragonfly 快 +141%
-
-在 16 核基准测试里，`MGET 10 random keys, pipeline 8` 是 Rudis 拉开最大身位的一项：**1,021,404 ops/sec 对比 Dragonfly v2.1 的 423,544 ops/sec（+141.2%）**，以及 Valkey 9.2 的 352,942 ops/sec（+189%）。
-
-这么大的差距绝不是编译参数调出来的，而是源自 Rudis 为 `MGET`/`MSET` 精心设计的**两条独立执行路径**（`src/connection/squash.rs` 与 `src/router.rs:2387-2755`），以及热路径上刻意省掉的所有分配与调度开销。
-
-### 路径 A：Pipeline 场景的全局折叠（`src/connection/squash.rs`）
-
-先算一笔账：`MGET 10 random keys, pipeline 8` 在网络层上到底是什么？一次 TCP `read()` 会一次性送来 **8 条 `MGET` = 80 个随机 key**，均匀散落在 16 个分片上。
-
-在一个“每条多 key 命令建一个 `Transaction` 事务协调器”的分片引擎里，这 8 条 `MGET` 会裂变成 **8 个独立的多 shard 事务**：分配 8 个协调器、跑 8 轮锁或屏障调度、发出约 `8 × 8 = 64` 条远端消息、挂起等待 8 个独立的完成屏障。
-
-Rudis 的做法截然相反。正如前文 pipeline 跟踪所见，`try_squash_pipeline` **直接把全部 8 条 `MGET` 打平折叠进同一套 `remote_batches[0..16]`**。80 个 key 按目标分片统一分桶，本地 key 当场在入口核查完，整批 8 条 `MGET` **最多只发出 15 条批量消息**，共享**唯一一次跨核往返等待**，而不是 8 次。
-
-### 路径 B：独立 `MGET`/`MSET` 的零拷贝 Scatter-Gather（`begin_mget_resp` / `begin_mset`，`src/router.rs`）
-
-即便客户端没开 pipeline、只发了一条独立 `MGET` 或 `MSET`（或者走 `write_mget_resp_atomic` / `mset_atomic`），Rudis 也把执行拆成非阻塞的**派发阶段**（`begin_mget_resp` / `begin_mset`）与**收尾阶段**（`finish_mget_resp` / `finish_mset`），把每一微秒的分配、拷贝与唤醒开销都榨干：
-
-```text
-入口 Core 0：收到单条 MGET k0..k9
-  1. 单 shard 快路径？ --> 全部命中本核：0 channel 操作，直接写进 `out`
-  2. 从线程本地 `mget_batch_pool` 借出分桶数组（0 Vec 分配）
-  3. 从池中借出 `MgetDescriptor { results: [UnsafeCell<Option<Bytes>>; N], remaining: AtomicUsize }`
-  4. 向触达的远端 shard 非阻塞发射 `ShardMessage::ScatterMget`
-  5. 立刻在 Core 0 执行 `local_keys`（与远端 shard 真正并行重叠！）
-  6. `wait_completed(cross_shard_spin(), &notify_rx)`（先短暂自旋再决定是否异步挂起）
-  7. 每个远端 shard 直接把结果写进各自不相交的 `descriptor.results[idx]` 槽（0 合并拷贝！）
-  8. 线性序列化 `descriptor.results[0..N]` 到 `out`，归还 descriptor 与分桶数组回对象池
-```
-
-五个细微的工程优化在这里叠加产生了惊人的复利：
-
-1. **不相交槽位的零拷贝写回（`UnsafeCell<Option<Bytes>>`）**：远端 Shard 4 查完属于自己的 2 个 key（比如原命令下标为 `2` 和 `7`）后，**不分配任何回包 `Vec`**，也不通过通道把结果拷回来，而是直接把 `Option<Bytes>` 写进 `descriptor.results[2]` 和 `descriptor.results[7]`（其他 shard 绝不会碰这两个槽），再以 `Release` 内存序递减 `remaining`（`finish_shard()`）。入口核以 `Acquire` 观察到 `remaining == 0` 后，直接线性顺序读取 `results[0..total_keys]`，全程零中间分配与合并拷贝。
-2. **本地查表与远端 RPC 重叠执行**：Core 0 先把所有 `ScatterMget`/`ScatterMset` 消息全发出去，*然后*再回头查自己的 `local_db`。等 Core 0 查完本地 key，远端 shard 早就已经在并行探测各自的段了。
-3. **自旋优先于挂起（`cross_shard_spin()`）**：一次核间 SPSC 环形往返只需大约 **1–3 µs**。如果立刻把异步任务挂起到 channel 或内核 futex 上，调度与唤醒开销比远端哈希查表本身还贵。`descriptor.wait_completed` 先极短自旋再退化到 `notify_rx.recv().await`，绝大多数请求连一次异步唤醒都省了。
-4. **全链路线程本地对象池**：`mget_batch_pool`、`mget_keys_pool`、`mset_batch_pool`、`MgetDescriptor` 与通知 channel 全部在入口核复用，单条命令几乎零堆分配抖动。
-5. **常规路径彻底绕开 VLL 事务调度器**：Dragonfly 的多 shard `MGET`/`MSET` 每次都要走通用 VLL `Transaction` 框架（建事务协调对象、跨核调度 hop、操作每 shard 的 `IntentLock` 表）；而 Rudis 凭借 `XShardWriteGuard` 在绝大多数场景下 **100% 无锁直通**，只有连续 3 次撞上并发跨核写才退回 VLL 锁。
-
-**坦诚说明取舍**：在 Rudis 的无锁 `mset_atomic` 路径下，两个来自不同客户端、未做外部同步且 key 重叠的并发 `MSET` 之间不保证严格写写串行顺序（但 `MGET` 依然绝对不会读到撕裂的半个 `MSET`）。这与 Redis 本身对无同步并发写的契约完全一致；如果业务需要严格的多 key 写写串行，使用 `MULTI/EXEC` 或 `{hash_tag}` 同分片即可。
-
----
-
-## 16 核真实基准：赢在哪，又输在哪
-
-我们使用 `scripts/benchmark_multicore_suite.py` 在 32 物理核 Linux 虚拟机上做多核实测：16 个物理核绑给服务端，16 个物理核绑给 `memtier_benchmark`，超线程（SMT）兄弟核全部留空以消除噪声抖动；64 连接、1 KB value、3 轮 5 秒交错跑取中位数，对比最新 **Dragonfly v2.1** 与 **Valkey 9.2.0**（`--io-threads 16`）：
-
-| 负载（16 核） | Rudis | Dragonfly v2.1 | Valkey 9.2.0 | Rudis vs. Dragonfly |
-|---|---:|---:|---:|---:|
-| `SET`, pipeline 16 | **2,614,721 ops/s** | 2,380,912 ops/s | 563,486 ops/s | +9.8% |
-| `GET`, pipeline 16 | **2,394,607 ops/s** | 1,626,119 ops/s | 1,315,410 ops/s | +47.3% |
-| `SET`, 无 pipeline | **543,710 ops/s** | 462,336 ops/s | 323,410 ops/s | +17.6% |
-| `GET`, 无 pipeline | **597,478 ops/s** | 471,751 ops/s | 507,509 ops/s | +26.7% |
-| `MGET` 10 随机 key, pipeline 8 | **1,021,404 ops/s** | 423,544 ops/s | 352,942 ops/s | **+141.2%** |
-| `DEL` 10 随机 key, pipeline 8 | **851,234 ops/s** | 403,231 ops/s | 651,653 ops/s | **+111.1%** |
-
-*（顺带一提，讲究实事求是：早期 README 曾拿 Dragonfly v1.39 做对比，而 v1.39 对 >64 B 的 pipeline `GET` 存在一条慢路径，让 Rudis 看起来像快了 ~5×。换用 Dragonfly v2.1 重跑后，上面 +47.3% 才是真实差距。）*
-
-同样值得摊开讲清楚的，是 Rudis 目前**没赢**的两个区间——它们恰恰暴露了 thread-per-core 架构真实的物理代价：
-
-1. **8 核下的无 pipeline `SET` 与 10-key `DEL`，Valkey 9.2 小幅反超 Rudis。** 核数不大、又没有 pipeline 来摊薄跨核跳转时，Valkey 单主线程零跨核跳转的优势非常扎实。Thread-per-core 的优势在“核数足够多打满单线程”或“有 pipeline 摊薄 Mesh 成本”时才会全面爆发。
-2. **8 核下的 64 KB–256 KB 大 value `SET`，Rudis 处于 Valkey 的 0.82×–0.88×。** 罪魁祸首是 **跨线程 jemalloc 释放**。当一条 128 KB 的写入从 Core 0 进来、目标 key 归属 Core 5 时，Core 0 的 `query_buf` 从 Core 0 的 jemalloc arena 里分配出底层 `Bytes` 缓冲，再把所有权通过 SPSC 队列交给 Core 5；之后该 key 被覆盖或删除时，是 Core 5 去释放原本属于 Core 0 arena 的内存——8 次写入里有 7 次要承受一次跨线程 jemalloc `free`。不过一旦 payload 放大到 **4 MB**（例如 vLLM KV-Cache 块），纯内存带宽压过分配器开销，Rudis 再次反超 Valkey（**5.26 GB/s vs. 5.03 GB/s，1.05×**）。
-
----
-
-## 一个值得分享的连接层内存陷阱
-
-在排查 Redis 官方 `unit/lazyfree` 30% 偶发失败时（另一半 `slowlog` 泄漏的故事留在第 2 篇讲），我们在 `client_loop.rs` 里顺藤摸瓜抓出了一个非常隐蔽的 `BytesMut` 内存驻留 Bug。
-
-在 Rust 的 `bytes` crate 里，`BytesMut` 底层由一块引用计数的堆缓冲支撑。当客户端发来一条 1.04 MiB 的 `SADD` 命令时，该连接的 `BytesMut` 读缓冲自动翻倍到 **2 MiB** 来容纳报文；解析命令时调用 `buf.split_to(1.04 MiB)` 切走了前 1.04 MiB 给命令参数——结果剩下的 **984 KiB** 空闲容量依然挂在连接的 `buf` 上。
-
-每轮批处理结束时，我们的缓冲收缩逻辑本来是用来回收超大读缓冲的：
+客户端发来 1.04 MiB 的 `SADD` 时，连接的 `BytesMut` 读缓冲自动翻倍到 **2 MiB**。解析调用 `buf.split_to(1.04 MiB)` 切走命令参数后，剩余 **984 KiB** 空闲容量仍挂在 `buf` 上。批处理结束时的收缩判断会检查缓冲容量是否超过每连接保留上限（`QUERY_BUF_KEEP_BYTES`）：
 
 ```rust
 if buf.capacity() >= QUERY_BUF_KEEP_BYTES { /* 丢弃并换回新的小缓冲 */ }
 ```
 
-偏偏当时 `QUERY_BUF_KEEP_BYTES` 设的是 `1 MiB`，`984 KiB < 1 MiB` 刚好从阈值眼皮底下溜了过去！结果每一条*曾经*收过一次 1 MiB 大命令的连接，之后哪怕完全空闲也会在整条连接生命周期里一直钉着近 1 MiB 内存不放。把 `QUERY_BUF_KEEP_BYTES` 降到 **512 KiB**（`5db23c2`），并在释放大缓冲后主动刷新 jemalloc 线程缓存（`df147da`），彻底堵死了这个隐性驻留。
+由于 `QUERY_BUF_KEEP_BYTES` 设为 `1 MiB`，`984 KiB < 1 MiB` 刚好从阈值眼皮底下溜走！每条曾经收过 ~1 MiB 大命令的连接，在其整个生命周期里都会一直钉着近 1 MiB 内存。把 `QUERY_BUF_KEEP_BYTES` 降到 **512 KiB**（`5db23c2`）并在释放大缓冲后刷新 **jemalloc**（Rudis 使用的内存分配器）线程缓存（`df147da`），彻底堵死了该泄漏。
 
 ---
 
-## 小结
+### 5. 基准测试、坦诚权衡与复现
 
-在 16 核及以上硬件上，`io_uring` + Thread-per-Core 为写密集与 pipeline 负载打开了巨大的扩展空间，而 Rust 的 `!Send` + `Rc<RefCell<LocalDb>>` 把 shared-nothing 隔离从脆弱的人工约定变成了编译器强制守卫的铁律。但真正难啃的硬骨头从来不是启动 `N` 个事件循环，而是三件事：用 **pipeline squashing** 把跨核税压成每批一次并行扇出、用 **4-atomic 乐观 seqlock** 保住跨 shard `MSET`/`MGET` 的线性扩展与快照隔离，以及时刻盯紧跨核内存在哪条线程分配、又在哪条线程释放。
+测试环境：**32 物理核 Linux 虚拟机**（16 物理核绑给服务端，16 物理核绑给 `memtier_benchmark`，SMT 超线程兄弟核留空，64 连接、1 KiB value，3 轮 5 s 交错取中位数），对比 **Dragonfly v2.1** 与 **Valkey 9.2.0**（`--io-threads 16`）：
 
-在[第 2 篇](02-storage-engine-and-memory.md)里，我们再往下一层，直接拆开 Rudis 的存储引擎：看看它如何把 key、40-bit 过期时间和 SWAR 压缩字符串严丝合缝塞进 40 字节条目和 16 路 SIMD `RawSegment`，又是怎么在 1 KiB key 场景下做到比 Valkey 省 15% 内存的。
+| 负载（16 核） | Rudis (ops/s) | Dragonfly v2.1 (ops/s) | Valkey 9.2 (ops/s) | vs. Dragonfly | vs. Valkey |
+|---|---:|---:|---:|---:|---:|
+| `SET`, pipeline 16 | **2.61M** | 2.38M | 563K | 1.10× | **4.64×** |
+| `GET`, pipeline 16 | **2.39M** | 1.63M | 1.32M | 1.47× | **1.82×** |
+| `SET`, 无 pipeline | **544K** | 462K | 323K | 1.18× | **1.68×** |
+| `GET`, 无 pipeline | **597K** | 472K | 508K | 1.27× | **1.18×** |
+| `MGET` 10 随机 key, pipeline 8 | **1.02M** | 424K | 353K | **2.41×** | **2.89×** |
+| `DEL` 10 随机 key, pipeline 8 | **851K** | 403K | 652K | **2.11×** | **1.31×** |
+
+*（方法说明：早期对比 Dragonfly v1.39 时触发了 v1.39 >64 B pipeline `GET` 慢路径，曾显得快 ~5×；换用 Dragonfly v2.1 重跑后，`+47.3%` / `1.47×` 才是真实差距。）*
+
+#### 坦诚权衡：Rudis 目前依然跑输的两个区间
+
+1. **8 核无 pipeline `SET` 与 10-key `DEL`**：Valkey 9.2 小幅反超。核数不足以打满单主线程、又没有 pipeline 摊薄跨核跳数时，Valkey 的零跳转优势很扎实。
+2. **8 核 64 KiB–256 KiB 大 value `SET`（Valkey 的 0.82×–0.88×）**：根因是**跨线程 jemalloc 释放**——Core 0 的 `query_buf` 从 Core 0 arena 分配 `Bytes`，之后由归属核 Core 5 覆盖释放，7/8 写入承受跨线程 `free`。当 payload 增至 **4 MiB**（如 vLLM KV-Cache 块）时，内存带宽主导性能，Rudis 重新反超 Valkey（**5.26 GB/s vs. 5.03 GB/s，1.05×**）。
+
+#### 本地复现
+
+```bash
+cargo build --release
+python3 scripts/benchmark_multicore_suite.py
+```
 
 ---
 
-# 第 2 篇：存储引擎揭秘 — DashTable、40 字节条目与每字节内存攻坚
+*上一篇：[序章：为什么我用 AI Agent + Rust 从零写了一个 Redis 兼容数据库](00-why-we-built-rudis.md) · [返回系列目录](README.md) · 下一篇：[第 2 篇：存储引擎揭秘 — DashTable、40 字节条目与每字节内存攻坚](02-storage-engine-and-memory.md)*
+
+---
+
+## 第 2 篇：存储引擎揭秘 — DashTable、40 字节条目与每字节内存攻坚
 
 *《[Rudis 内部原理](README.md)》系列第 2 篇。*
 
-对于内存数据库而言，**每个 key 多占的字节数就是真金白银的云账单**。即便你的吞吐领先竞品两倍，如果存 1 亿个 key 要多烧 30% 内存，生产团队依然会用脚投票。更棘手的是，内存问题往往不会在 5 秒微基准测试里露头——它们会伪装成凌晨三点的 RSS 缓慢爬升、全表扩容引发的长尾延迟毛刺，或者一个差点被当成“时序抖动”放过去的 30% CI 偶发失败。
-
-更重要的是，内存布局不仅是“容量”问题，它同样是**速度**问题。在现代硬件上，一次 L1 缓存命中大约只需 1 纳秒，而一次未命中去读主存（DRAM）需要 50–100 纳秒。哈希表每沿着堆指针多跳一次，CPU 就要停下来再等一条 64 字节的缓存行从内存搬回来。把元数据压紧、让查找路径连续，就能**同时赢下内存占用和查询吞吐**。
-
-在[第 1 篇](01-thread-per-core-and-io-uring.md)里，我们看到每个 Rudis 核心独占一份无锁的 `Rc<RefCell<LocalDb>>`。这一篇直接把 `src/table.rs` 和 `src/compact.rs` 拆到比特级：
-- 为什么经典链式哈希表同时伤害 CPU 缓存与内存水位，以及**可扩展哈希（extendible hashing）**如何消灭全局 rehash。
-- Rudis 的 **`RudisFlatTable`** 与 Dragonfly `DashTable` 的本质分歧，以及一次 `GET` 如何用 SIMD 并行探测 16 个控制字节。
-- `CompactKey` 与 `CompactStr` 如何把 key、40-bit 毫秒级过期时间和 SWAR 压缩字符串严丝合缝塞进编译期锁死的 **40 字节 `RudisEntry`**。
-- 为什么 1 KiB 场景下 Rudis 比 Valkey 9.2 **少用 15.2% 内存**（一个关于 jemalloc size class 的故事），以及在 32 B 场景下为何多花约 5 字节。
-- 两个真实的生产级排障故事：30% CI 偶发失败背后藏着的 3.5 MiB/条慢日志泄漏，以及批量导入时 Rust `Vec` 2× 倍增烧掉 150+ MiB 内存的陷阱。
-
 ---
 
-## 为什么选择 `RudisFlatTable`：对比 Valkey `dict` 与 Dragonfly `DashTable`
+### 1. 背景：每 Key 字节数既是云账单，也是延迟预算
 
-设计单 shard 哈希表时，摆在我们面前有三条现实路线：照搬 Redis/Valkey 经典的链式 `dict`、复刻 Dragonfly 基于位移（displacement）的 `DashTable`，或者结合 Rust 所有权模型与无 `fork()` 快照需求，设计一套混合结构。把三者并排拆开，就能一眼看懂我们为什么选择了 **`RudisFlatTable`**（`src/table.rs:2604`）：
+对于内存数据库而言，**每个 key 多占的字节数就是真金白银的云账单**。即便吞吐领先竞品 2×，如果存 100M key 要多烧 30% 内存，生产团队依然会用脚投票。更棘手的是，内存问题很少在 5 s 微基准里露头——它们会伪装成凌晨三点的 **RSS**（Resident Set Size，进程实际占用的物理内存）缓慢爬升、全表 **rehash**（哈希表扩容搬迁）的长尾抖动，或一个藏着 3.5 MiB 泄漏的 CI 偶发失败。
+
+内存布局同样是**速度**问题。L1 缓存命中仅 ~1 ns，而未命中访问主存 DRAM 需要 50–100 ns。哈希表每沿着堆指针多跳一次，CPU 就要停下来再等一条 64 字节缓存行。压紧元数据、保持查找路径连续，就能同时赢下内存与吞吐。
+
+设计单分片哈希表（`src/table.rs:2604`）时，我们在三条路线中权衡：照搬 Valkey 链式 `dict`、复刻 Dragonfly 基于桶内位移（displacement）的 **`DashTable`**（分段式哈希表），或结合 Rust 所有权与无 `fork()` 快照打造解耦混合结构 **`RudisFlatTable`**（Rudis 自研的单分片平铺哈希表）：
 
 | 对比维度 | Valkey 9.2 (`dict` / `kvstore`) | Dragonfly (`DashTable`) | Rudis (`RudisFlatTable`) |
 |---|---|---|---|
-| **扩容机制** | 全局 2 倍扩容（`ht[0]` → `ht[1]` 双表渐进式 rehash） | 可扩展哈希：单段分裂（~48 KiB） | 可扩展哈希：单个 1,024 槽 `RawSegment` 分裂（~48 KiB）+ buddy 自动合并 |
+| **扩容机制** | 全局 2× 倍增（`ht[0]` → `ht[1]` 渐进式 rehash） | 可扩展哈希：单段分裂（~48 KiB） | 可扩展哈希：单个 1,024 槽叶分段分裂（~48 KiB）+ buddy 自动合并 |
 | **冲突与探测** | 堆分配链表指针跳转（`dictEntry*`） | 2-choice 14 槽桶 + 类 Cuckoo **displacement 位移** + 4 stash 桶 | **16 字节 SwissTable SIMD** 线性组探测 + 4 stash 槽（零位移） |
-| **条目存放** | 独立堆分配 `dictEntry` + `robj` + `sds` | 直接**内联**在桶槽位里 | **探测与存储解耦**：3 B 探测元数据（`ctrl` + `slot_idx`）+ 稠密 `entries` arena |
-| **空槽内存成本** | 8 B 桶指针 + 分配器碎片 | 整个桶槽宽度（~16–24 B） | **仅 3 字节**（`1 B ctrl + 2 B slot_idx`） |
-| **快照遍历** | 链表指针跳转 + OS `fork()` | 跨段扫描稀疏桶槽 | **连续遍历 `Vec<RudisEntry>`**（天然跳过空哈希槽！） |
+| **条目存放** | 独立堆分配 `dictEntry` + `robj` + `sds` | 直接**内联**在桶槽位里 | **探测与存储解耦**：3 B 探测元数据 + 稠密 `entries` arena |
+| **空槽内存成本** | 8 B 桶指针 + 分配器碎片 | 整个桶槽宽度（~16–24 B） | **仅 3 B**（1 B 指纹 + 2 B 下标） |
+| **快照遍历** | 链表指针跳转 + OS `fork()` | 跨段扫描稀疏桶槽 | **连续遍历条目数组**（天然跳过空哈希槽） |
 
-### 为什么不用 Valkey 的 `dict`？
+经典链式哈希表要交两笔重税：`bucket -> dictEntry -> sds -> robj -> sds`（链表节点、字符串头与对象包装层）的多层指针跳转摧毁缓存局部性，全局倍增扩容期间 `ht[0]` 与 `ht[1]` 同时驻留拉高内存峰值。
 
-经典 Redis 与 Valkey 用一张 2 的幂次**链式哈希表**存储整个数据库：顶层是桶指针数组，冲突的桶挂成一条由独立堆分配的 `dictEntry` 组成的单链表。这套结构简单、历经十五年实战检验，但在现代硬件上要交两笔很重的税：
+---
 
-1. **指针跳转（pointer chasing）摧毁 L1/L2 缓存**：一次 `GET` 要依次解引用桶数组 → `dictEntry` → `sds` key 字符串 → `robj` 值包装 → `sds` value 本体。每一跳都可能落在不同的缓存行上，把一次查表变成一连串相互依赖的 DRAM 等待。
-2. **全局倍增扩容拉高内存峰值**：当 5,000 万 key 的表装满时，Redis 必须分配一张两倍大的新桶数组 `ht[1]`，并在随后数百万条命令中渐进式把 `ht[0]` 搬到 `ht[1]`。整个扩容期间两张表同时驻留内存。
+### 2. 架构与数据结构：`RudisFlatTable` 与 40 字节 `RudisEntry`
 
-### 第一性原理：什么是可扩展哈希（Extendible Hashing）？
+#### 2.1 可扩展哈希：告别全局 Rehash
 
-Dragonfly 和 Rudis 都用**可扩展哈希**绕开了全局 rehash。它不再维护一张铺平的巨型桶数组，而是拆成两级结构：
+Rudis 与 Dragonfly 一样采用**可扩展哈希（Extendible Hashing）**两级索引：
+- 顶层小**目录数组 `directory`**（长度 $2^{\text{global\_depth}}$），由哈希高位索引；
+- 容量封顶的叶节点小表 **`RawSegment`**（每段 ~48 KiB，恰好待在 L1/L2 缓存里）。
 
-- 一张很小的顶层**目录数组 `directory`**，长度为 $2^{\text{global\_depth}}$，用 64 位 key 哈希的**高 `global_depth` 位**索引；
-- 若干个容量封顶的叶节点小表——在 Rudis 里叫做 **`RawSegment`**（每个约 ~48 KiB，恰好能舒适地待在 L1/L2 缓存里）。
-
-在某个 `RawSegment` 还没装满之前，多个相邻目录项可以共享指向同一个 `RawSegment`。当该分段达到装载上限时，Rudis 只新分配**一个**兄弟 `RawSegment`，把两者的 `local_depth` 各加 1，按下一位哈希比特把这 ~896 个 key 一分为二，再更新目录指针：
+相邻目录项可共享同一个 `RawSegment`；当分段填满（约 ~896 存活 key）时，仅分配**一个**兄弟 `RawSegment`，将两者 `local_depth` 加 1，只拆分这 ~896 个 key 并更新目录指针：
 
 ```text
 分裂前 (global_depth = 2):                 Segment A 分裂后 (local_depth 1 → 2):
@@ -425,28 +478,11 @@ directory (4 槽)                           directory (4 槽)
 └────┘                                     └────┘
 ```
 
-只有当分裂发生在 `local_depth == global_depth` 时，顶层 `directory` 才会翻倍（翻倍的只是极小的 `Rc` 指针数组，而不是 key 本身）。分片里其余上万个分段纹丝不动，每次分裂在几微秒内完成，彻底告别全局停顿。
+仅当 `local_depth == global_depth` 时顶层 `directory` 才翻倍（只是极小的指针数组）。每次分裂微秒级完成，彻底消除全局停顿。
 
-### `RudisFlatTable` 与 Dragonfly `DashTable` 的本质差异（以及为何这样选）
+#### 2.2 解耦 `RawSegment` 与 `GET "user:42"` 逐比特推演
 
-虽然 Dragonfly 和 Rudis 在顶层都采用可扩展哈希，但**在 segment 内部，两者的设计完全分道扬镳**。
-
-Dragonfly 的 `DashTable` 把 key 和 value *直接内联*在固定 14 槽的桶里，靠 2-choice 探测加上**displacement 位移**（类似 Cuckoo 哈希：主桶满时把已有 key 腾挪到它的备选桶腾位置）把桶装载率推到 ~85–90%。这让它在极小 value 上非常紧凑，但代价是插入路径的位移变更更复杂，快照遍历时也得扫过稀疏桶槽。
-
-Rudis 则在每个 `RawSegment`（`SEG_CAP = 1024`、`STASH_CAP = 4`）里把**探测元数据**与**数据存储本体**彻底解耦。这一刀切下去，换来了四个相互叠加的工程收益：
-
-1. **零位移复杂度，最坏插入延迟稳如磐石**：探测采用 16 字节 **SwissTable SIMD** 线性组扫描（`ctrl: [u8; 1024 + 16]`）配合 4 个溢出 stash 槽。插入永远不需要把已有 key 在桶间搬来搬去，最坏写入延迟可预测，也让用户态写时复制（CoW）快照游标简单得多。
-2. **空哈希槽只花 3 字节，而非 42 字节**：在传统内联开放寻址表里，留出 30% 空槽就意味着浪费 30% 完整的 42 字节键值对槽位。由于 Rudis 把 40 字节 `RudisEntry` 与 2 字节 `last_access` 稠密存放在 `entries` arena 中（删掉的空位通过 `holes: Vec<u64>` 位图 O(1) 复用），哈希探测层可以舒舒服服运行在 **65–70% 装载率**——此时线性 SIMD 探测平均只需 **~1.05 组**（几乎总是一次 16 字节 L1 读取搞定！）——与此同时，40 字节的 `entries` arena 依然保持 **~95% 稠密**，根本不需要 displacement。
-3. **探测期极致缓存友好**：检查 16 个候选槽只读同一条缓存行里连续的 16 个 `u8` 指纹字节，只有 7-bit H2 指纹真正命中时才去碰 40 字节的 `RudisEntry`。
-4. **连续内存遍历，天生契合无 `fork()` 快照（`BGSAVE` / `FULLRESYNC` / `ASM`）**：做快照导出或 `SCAN` 时直接线性扫描稠密 `Vec<RudisEntry>`，既不追链表指针（Valkey），也不必跳过稀疏空桶。大规模删除后，只要一对 buddy segment 合计条目降到 `<= MERGE_MAX_ITEMS`（`256` 项，远低于 7/8 分裂线，绝不会反复分裂/合并抖动），`shrink_step` 就会自动将它们合并回收。
-
-**坦诚说明与 Dragonfly 的取舍**：在 32 B 极小 key 上，Dragonfly 的内联 DashTable + LZF 压缩依然略占优势（不可压缩随机字节下 **87 B/key vs. Rudis 的 94.1 B/key**，高度可压缩重复文本差距更大）；而 Rudis 的解耦 arena 换来了更快的 pipeline `GET`/`MGET`（16 核 +47% / +141%）以及更干净的无 `fork()` 快照遍历。
-
----
-
-## 跟踪一次 `GET` 如何穿过 `RawSegment`
-
-如果你第一次打开 `src/table.rs`，**`RawSegment`** 是最值得先吃透的核心结构体。每个 `RawSegment` 都是一个自包含、容量封顶的迷你哈希表，最多存放约 ~896 个存活 key（底层配 `1,024` 个 SwissTable 探测槽 + 4 个 stash 溢出槽），由 5 个紧凑并行数组把高频探测元数据与 key-value 实体隔开：
+与 Dragonfly 将条目内联在 14 槽桶里做位移不同，Rudis 在每个 **`RawSegment`**（固定容量的叶节点小表，含 1,024 主槽与 4 个溢出 stash 槽）中将**探测元数据与数据本体彻底解耦**：
 
 ```text
 RawSegment (1,024 主槽 + 4 溢出 stash 槽)
@@ -460,31 +496,45 @@ RawSegment (1,024 主槽 + 4 溢出 stash 槽)
 └──────────────────────────────────────────────────────────┘
 ```
 
-*（注意 `ctrl` 长度里的 `+ 16` 镜像填充：把前 16 个控制字节复制到数组尾部，让任意起始偏移的 16 字节 SIMD 加载都能直接读出连续 16 字节，无需任何回绕判断分支。）*
+*（将 `ctrl[0..16]` 镜像复制到 `ctrl[1024..1040]`，让任意偏移 `0..1023` 的 16 字节 **SIMD**——单指令多数据向量指令——读取零回绕分支。）*
 
-现在看一条带着预计算 64 位哈希 `h`（从第 1 篇的 SPSC Mesh 一路带过来，不必对 `"user:42"` 二次哈希）的 `GET "user:42"` 如何落地：
+这一刀解耦换来四个复利收益：
+1. **零位移复杂度**：插入从不搬迁已有 key，最坏写入延迟可预测，用户态写时复制（CoW）快照游标极简。
+2. **空哈希槽仅花 3 B 而非 42 B**：探测层可运行在舒适的 **65–70% 装载率**（平均仅 ~1.05 组 SIMD 探测），同时 40 B `entries` **arena**（稠密连续的存活条目数组）保持 **~95% 稠密**（借助 `holes` 位图 O(1) 复用已删空位）。
+3. **缓存友好 SIMD 探测**：单次 L1 读出 16 个 1 字节指纹（`ctrl`），仅在 7-bit H2 指纹命中时才读 40 B **`RudisEntry`**（单条键值记录）。
+4. **连续快照遍历**：`BGSAVE`/`FULLRESYNC`/`SCAN` 直接线性扫稠密 `entries`，不追链表也不跳空桶。
+
+对照源码（`src/table.rs:2295-2340, 2777-2895`）推演一次 **`GET "user:42"`**（设 `global_depth = 3`、`dir_mask = 7`、混合哈希 `h = 0x5A00_0000_0000_1694`）：
 
 ```text
-64 位 key 哈希 `h`：
-┌──────────────────────┬─────────────────────────────┬─────────────┐
-│ 高 global_depth 位    │           中段比特           │   低 7 位    │
-└──────────┬───────────┴──────────────┬──────────────┴──────┬──────┘
-           │                          │                     │
-           ▼                          ▼                     ▼
-   directory[idx]             ctrl 中的 16 槽起始组     H2 指纹 (1 字节)
-   -> RawSegment              (单次 16 字节 SIMD 读取)   同时比对 16 个槽
+64 位混合哈希 h 的精确比特切分（高位 -> 低位）：
+┌─────────────────────────┬──────────────────────────────┬─────────────────────────┐
+│  高 7 位 (bits 63..57)  │  中段 global_depth 位(12..10)│   低 10 位 (bits 9..0)  │
+│  (h >> 57) & 0x7F       │  (h >> 10) & dir_mask (7)    │   h & 1023 (SEG_CAP-1)  │
+│  = 0x2D (45)            │  = 5                         │   = 660                 │
+└────────────┬────────────┴──────────────┬───────────────┴────────────┬────────────┘
+             │                           │                            │
+             ▼                           ▼                            ▼
+    1 字节 H2 指纹                 directory[5] -> seg_id=3     ctrl 里的起始槽位
+    tag = 0x2D                    -> &self.segments[3]         idx = 660
 ```
 
-1. **目录定位（1 次数组访问）**：取 `h` 的高 `global_depth` 位索引 `self.directory`，直接拿到归属的 `RawSegment`。
-2. **16 路 SIMD 指纹探测（`probe_group_match_del_empty`，`src/table.rs:1796`）**：取 `h` 低 7 位作为 1 字节 H2 指纹 `tag`，中段比特选出 `ctrl` 里的 16 槽起始组。`ctrl` 中每个字节要么是 `EMPTY`、要么是 `DEL`（墓碑）、要么是已占槽位的 7-bit H2 指纹。Rudis 用一条 SIMD 指令把 `tag` 同时与 `ctrl[group..group+16]` 的 16 个字节比对，产出 16 位 `match_mask` 与 `empty_mask`。只有 `match_mask` 置位的槽才会继续检查——大约 127/128 的不匹配 key 连 `entries` 都不用碰就被直接过滤掉！一旦 `empty_mask != 0`，探测链立刻终止，确认 key 不存在。
-3. **间接寻址到稠密 Arena**：对 `match_mask` 命中的候选槽，读取 2 字节下标 `i = self.slot_idx[slot] as usize`，再比对 `self.entries[i].key` 是否等于 `"user:42"`。因为 `entries` 是稠密存放的（删除留下的空洞由 `holes` 位图 O(1) 复用），空哈希槽只浪费 **3 字节**（`ctrl` + `slot_idx`），而不是 42 字节。
-4. **原地打访问时钟**：命中后原地更新 2 字节 `self.last_access[i]` 并返回——如果 key 和 value 都在内联长度内，整次 `GET` 甚至不会解引用任何一个堆指针。
+1. **定位分段**：`self.directory[5]` → `&self.segments[3]`。
+2. **2 条指令完成 16 路 SIMD 筛选（`pcmpeqb` + `pmovmskb`）**：一次性把 `seg.ctrl[660..676]` 读入 128 位 XMM 寄存器，与 `0x2D` 并行比对：
+   ```text
+   组内偏移:   0    1    2    3    4    5    6    7    8    9   10   11   12   13   14   15
+   实际槽号: 660  661  662  663  664  665  666  667  668  669  670  671  672  673  674  675
+   ctrl 值: [0x11,0x7A,0x80,0x2D,0x05,0xFF,0xFF,0x19,0x2D,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF]
+                             ^^^^                     ^^^^
+                         指纹命中！               指纹命中！(1/128 偶发碰撞)
+   ```
+   `match_mask` 仅第 3、8 位为 1，**瞬间排除 14/16 槽**，完全不碰 `slot_idx` 与 `entries`。
+3. **验证稠密 Arena**：`trailing_zeros()` → `offset = 3` → `slot = 663` → `arena_i = seg.slot_idx[663] = 412`。核对 `seg.entries[412].key == "user:42"`，命中即原地更新 `seg.last_access[412]` 并返回。
+4. **遇 `EMPTY` 立即终止**：若候选均未匹配且 `empty_mask != 0`（665 号槽为 `0xFF`），直接返回 `None`。在 65–70% 装载率下，**约 95% 查询在第一组 16 字节内一步结束**。
 
----
+#### 2.3 编译期锁死 40 字节的 `RudisEntry`
 
-## 比特级压榨：编译期锁死 40 字节的 `RudisEntry`
-
-一旦查表落到 `entries[i]`，结构体里每多出 1 字节都在乘以千万级放大——1,000 万 key 下哪怕无意多出 8 字节对齐填充，就会白白吃掉 80 MB 内存。Rudis 用编译期断言把核心结构体尺寸死死钉住（`src/table.rs:1426, 1661`，`src/compact.rs:84, 496`）；未来任何重构只要多引入 1 字节填充，代码直接拒绝编译：
+在 10M key 规模下，8 字节意外填充就会多吃 80 MB 内存。Rudis 用编译期断言锁死核心尺寸（`src/table.rs:1426, 1661`，`src/compact.rs:84, 496`）：
 
 ```rust
 const _: () = assert!(std::mem::size_of::<CompactKey>() == 24);
@@ -494,57 +544,22 @@ const _: () = assert!(std::mem::size_of::<RudisValue>() == 16);
 const _: () = assert!(std::mem::size_of::<RudisEntry>() == 40);
 ```
 
-留意第二行：`Option<CompactKey>` 依然是 **24 字节**而非 32 字节。这得益于 Rust 编译器的 **niche 优化**——由于 `CompactKey` 内部枚举标签并没有用满 256 个字节值，编译器直接借用一个未使用的标签值来表示 `Option::None`，零额外字节开销。
+*（Rust 的 **niche 优化**会复用类型内部未使用的比特模式来表示 `Option::None`，因此 `Option<CompactKey>` 不多占 1 字节。）*
 
-### `CompactKey`（24 字节）：内联 Key，同时内联 40-Bit 过期时间
-
-在 Redis 和 Valkey 里，只要给 key 设置了 TTL（`EX` / `PX`），引擎就必须在另一张独立的 `expires` 哈希表里再插一条记录——多付一个桶指针、一个 key 指针和 8 字节时间戳，读写删除时还要多查一次哈希表。
-
-Rudis 彻底取消了 `expires` 表，把过期截止时间直接嵌进 24 字节的 `CompactKey` 里：
-
-- **不带 TTL 且长度 ≤23 字节的 key** 直接内联在 `Inline23([u8; 23])` + 1 字节枚举标签里：**0 堆分配、0 TTL 开销**。
-- **带 TTL 且长度 ≤18 字节的 key** 走 `InlineTtl18 { data: [u8; 18], ttl: [u8; 5] }`。尾部 5 字节存一个 **40-bit 毫秒级过期时间戳**（`pack_ttl_ms`，覆盖约 34.8 年，精确对齐 Redis 1 ms 过期精度）。像 `"session:9f82a1"` 加上 `EX 3600` 依然是 **0 堆分配、0 额外哈希表项**。
-- **更长的 key** 退回 `Heap(Box<[u8]>)` 或 `HeapTtl(Box<[u8]>)`。其中 `HeapTtl` 把 8 字节纳秒时间戳直接前置在同一块堆内存头部，查找时一次缓存未命中就能把 key 字节和过期时间一起带回来。
-
-### `CompactStr`（16 字节）：内联 + SWAR 5/6/7-Bit 压缩 + 惰性 `Bytes`
-
-16 字节的 `RudisValue` 封装了 `CompactStr`（以及 Hash/List/Set/ZSet/Stream 和 NVMe `TieredPointer` 的带标签句柄）。为了在不拖慢 CPU 的前提下把字符串压到极致，`CompactStr` 按长度分成四档，并引入了 **SWAR（SIMD Within A Register，寄存器内并行）** 位压缩——利用无分支移位与掩码，在单个 64 位整数寄存器里一次打包或解包 8 个字节：
-
-1. **原始内联（≤15 字节）**：任意二进制字节直接存进 `Inline15([u8; 15])`，0 堆分配。
-2. **内联 6-bit / 5-bit ASCII 压缩（16–24 字节）**：现实里的短字符串（UUID 片段、JSON 键、数字串、短 ID）很少用到全部 256 个字节值。`CompactStr` 按每字符 5 或 6 bit 压缩进 `Packed6A/B`、`Packed5A/B`，**最长 24 字节直接塞进 16 字节栈句柄，0 堆分配**。
-3. **SWAR 7-bit 堆压缩（`HeapPacked`）**：标准 ASCII 字节的最高位永远是 `0`——等于每 8 位里白白浪费了 1 位。对更长的 ASCII 字符串（`25..SHARE_MIN`），`pack7_u64` 用三次无分支移位掩码把 8 字节压成 7 字节。最关键的一步是 `heap_pack_pays` 会先检查 `alloc_class(packed_len(n)) < alloc_class(n)`。为什么？因为 **jemalloc** 这类分配器会把每次分配向上取整到固定的 **size class**（例如 32 B、48 B、64 B 等档位）。把 40 字节压成 35 字节省不下 1 字节内存，因为 40 B 和 35 B 都会落进 jemalloc 的 48 B bin，不值得付出解包 CPU；但把 36 字节压成 32 字节就能从 48 B bin 掉进 32 B bin，每个 key 实打实省下 16 字节！
-4. **惰性 `Shared(Box<Bytes>)`**：`>= SHARE_MIN` 的大 value 采用引用计数共享，`GET` 与主从复制零拷贝。
-
-### 2 字节时钟同时服务 LRU 与 LFU（`src/table.rs:1821-1860`）
-
-当内存触达 `maxmemory` 上限时，Redis 兼容服务会按 **LRU**（最近最少使用，记录*何时*访问）或 **LFU**（最不经常使用，按对数衰减记录*访问频次*）淘汰 key。Valkey 为每个对象留了 24-bit（3 字节）的淘汰时钟。
-
-Rudis 在 `last_access` 里每条存活记录只花 **2 字节**（`u16`），并且让这 16 位无缝服务两套策略：
-- **LRU 策略**下，`last_access[i]` 存 16-bit 粗粒度秒表（`lru_now().wrapping_sub(last)`，精确覆盖约 18.2 小时）；
-- 切换到 **`*-lfu` 策略**（`LFU_ACTIVE = true`）后，同一份 2 字节原地切换为 Redis 风格拆分：高 8 位存上次衰减分钟（`mod 256`），低 8 位存对数计数器（初始 `LFU_INIT_VAL = 5`，衰减公式对齐 Redis 的 `LFUDecrAndReturn`）。
-
-切换淘汰策略的额外内存成本是 **0 字节**。
+- **`CompactKey`（24 B，内联 TTL 的键结构）**：Redis/Valkey 为带过期时间的键单独维护一张 `expires` 哈希表，Rudis 直接把过期时间嵌进键本身：
+  - 不带 TTL 且 `<= 23 B` 的 key 内联于 `Inline23([u8; 23])`（0 堆分配）；
+  - 带 TTL 且 `<= 18 B` 的 key 走 `InlineTtl18 { data: [u8; 18], ttl: [u8; 5] }`——尾部 5 B 存 **40-bit 毫秒级过期时间戳**（覆盖约 34.8 年，1 ms 精度），依然 0 堆分配；
+  - 更长 key 退回 `Heap` / `HeapTtl`（将 8 B 截止时间前置在同一堆块头部，一次缓存未命中同时取回 key 与 TTL）。
+- **`CompactStr`（16 B，位压缩字符串值结构）**：任意二进制 `<= 15 B` 直接内联，受限 ASCII/十六进制最长内联至 30 B（详见[第 3 篇](03-collection-data-structures-and-memory-packing.md)），跨 jemalloc 分档时触发 **SWAR**（寄存器内并行位打包，用普通 64 位整数位移打包多字节）堆压缩，`>= 256 B` 惰性晋升为 `Shared(Box<Bytes>)` 实现零拷贝 `GET`/复制，并支持可选**自适应 LZF**（快速无损压缩，内存 `>= 80%` 时 `AUTOTUNE` 可自动开启，JSON/日志省 40%–95%）。
+- **2 字节双模 LRU/LFU 时钟（`src/table.rs:1821-1860`）**：`last_access: Vec<u16>` 仅花 2 B（Valkey 需 3 B），原地切换 16-bit **LRU**（最近最少使用）秒表（约 18.2 h）或 Redis 风格高 8 位分钟 + 低 8 位对数 **LFU**（最不经常使用）计数器（`LFU_INIT_VAL = 5`），切换零额外内存。
 
 ---
 
-## 内存实测：为何 1 KiB 省 15%，而 32 B 多花 5 字节
+### 3. 瓶颈与优化：分配器分档边界与 Buddy 自动合并
 
-内存基准测试是最容易被“玩坏”的。例如 Redis 自带的 `DEBUG POPULATE` 会用同一个重复字节填满所有 value，这会让 Dragonfly 的 LZF 压缩把 1 KiB 数据压成寥寥几个字节，彻底扭曲对比结果。
+#### 3.1 为什么 1 KiB 场景比 Valkey 省 204 B/key（−15.2%）
 
-我们用 `scripts/benchmark_memory.py`（8 线程，全部填充**不可压缩的随机二进制字节**）做了公平实测：
-
-| 数据集 | Rudis | Valkey 9.2.0 | Dragonfly v1.39 |
-|---|---:|---:|---:|
-| **1,000 万 key × 32 B** | **94.1 B/key** (0.90 GiB) | 89 B/key (0.85 GiB) | **87 B/key** (0.87 GiB) |
-| **100 万 key × 1 KiB** | **1,142 B/key** (1.09 GiB) | 1,346 B/key (1.27 GiB) | **1,116 B/key** (1.10 GiB) |
-
-这两行数字背后是一笔极其直观的分配器算术。
-
-### 为什么 1 KiB 场景下 Rudis 每 key 比 Valkey 省 204 字节（−15.2%）
-
-在 **1 KiB** 场景，Rudis 的占用是 **1,142 B/key**，而 Valkey 9.2 是 **1,346 B/key**——每个 key 实打实少花 **204 字节（−15.2%）**，距 Dragonfly 仅差 2.3%。
-
-原因全在 jemalloc 的分档边界上：
+真实 RSS 往往由 **jemalloc 分档（size class）** 决定：内存分配器会把每次堆申请向上取整到固定规格的档位（如 32 B、48 B、1,024 B、1,280 B），只要多出 1 字节就会白白浪费整个尾部。在 **1 KiB** 随机二进制场景下，Rudis 为 **1,142 B/key**，Valkey 9.2 为 **1,346 B/key**（−15.2%）：
 
 ```text
 Valkey 9.2 (1,024 B value):
@@ -557,102 +572,282 @@ Rudis (1,024 B value):
   └── 严丝合缝落进 jemalloc 1,024 B bin ──► 0 B 分档浪费！
 ```
 
-因为 Valkey 会给每个字符串套上 `sds` 头部（5–9 字节）与 C 风格 `\0` 终止符（外加独立的 `robj` 结构体），原本整齐的 1,024 字节被顶到了 `~1,034 B`——刚好跨过 jemalloc 1,024 B 门槛，被强行向上取整到 **1,280 字节 size class**，每个 key 凭空浪费 246 字节。而 Rudis 的裸 `Box<[u8]>` 不带任何头部和 `\0`，严丝合缝落进 1,024 B bin。
+我们在判断堆压缩是否划算的函数（`CompactStr::heap_pack_pays`）中贯彻同样纪律：把 40 B 压成 35 B 省不下 1 字节（都落入 jemalloc 48 B bin），故跳过压缩省 CPU；把 36 B 压成 32 B 能从 48 B bin 掉进 32 B bin，每 key 实省 16 B。
 
-### 32 B 场景的逐字节账本
+#### 3.2 Buddy 自动合并与空闲紧缩
 
-在 **32 B 随机二进制**场景下，Rudis `94.1 B/key` RSS（`used_memory` 为 `85.3 B/key`）的每一字节去向都清清楚楚：
+大规模删除后，一对相邻的兄弟分段（buddy segments）合计条目降至 `<= 256`（远低于 ~896 分裂线防止反复抖动）时，后台收缩步骤（`shrink_step`）自动将其合并回收。
+
+---
+
+### 4. 深度工程教训
+
+#### 教训 1：30% 偶发失败的 `unit/lazyfree` 背后藏着 3.5 MiB/条 `slowlog` 泄漏
+
+Redis 官方 `unit/lazyfree` TCL 用例先用一条 100K 参数的 `SADD` 建大集合，再调用 `UNLINK`（异步后台删除）并断言 RSS 显著下降。连续数周它在 CI 中有 ~30% 失败率。我们没有调大 sleep 糊弄过去，而是在 `UNLINK` 后拉出分配器统计：100K 集合确实已释放，却有 **3.5 MiB 永久钉在进程里**。
+
+追查调用栈直指 `src/slowlog.rs`（记录超时慢命令的环形缓冲）：那条巨型 `SADD` 触发了慢日志，记录函数先把全部 100K 参数克隆进 `Vec<Bytes>`，再调用 `argv.truncate(31)`——**忘了缩容**。Rust 的 `Vec::truncate` 只降 `len` 不降 `capacity`，导致每条大参数慢命令都在慢日志环形队列里拖着 3.5 MiB 空壳容量，直到被 128 条新慢日志挤掉。
+
+三处精准改动彻底根治：
+1. 克隆*之前*先截断 `argv`（`2819ba4`），源头不超过 31 槽；
+2. lazyfree `UNLINK`/`FLUSH` 后主动刷新 jemalloc 线程缓存（`thread.tcache.flush`，`df147da`）；
+3. 调整 jemalloc 归还空闲页的衰减计时器 `dirty_decay_ms=1000, muzzy_decay_ms=0`（`d6eb604`），顺带把 10M key 稳态 RSS 压低 ~10%。
+
+#### 教训 2：消灭 `RawSegment` 分裂后 150+ MiB 的 `Vec` 倍增尖峰（`5326374`）
+
+10M key 规模下 `RudisFlatTable` 有 ~15,000 个独立 `RawSegment`，任何单段过度分配都会被放大 15,000×。批量导入时我们发现峰值 RSS 远高于稳态 `used_memory`。
+
+审计分段插入逻辑（`RawSegment::insert_at`）揪出了 Rust `Vec` 默认倍增陷阱：分段从 ~896 key 分裂成两个 ~448 key 子段后，子段恰好按 448 槽精确预留容量。紧接着**下一条** `self.entries.push(entry)` 看到 `len == capacity == 448`，立刻触发 **2× 倍增**，容量瞬间跳到 `896`——每段白白多分配 **448 个空 40 B 槽（~18 KiB/段）**，全表烧掉 **150+ MiB**！
+
+改为有界 **64 槽 `reserve_exact` 步进扩容**（后续在[第 3 篇](03-collection-data-structures-and-memory-packing.md)进一步升级为 jemalloc 分档精确对齐）并把空闲回收（`trim_step`）阈值从 12.5% 收紧到 6.25% 后，倍增尖峰彻底消失，10M key 导入耗时仍稳定在 **4.9 s**。
+
+---
+
+### 5. 基准测试、坦诚权衡与复现
+
+使用 `scripts/benchmark_memory.py`（8 线程，填充**不可压缩随机二进制字节**，避开 `DEBUG POPULATE` 用全同占位符扭曲压缩对比）：
+
+| 数据集 | Rudis (B/key) | Valkey 9.2 (B/key) | Dragonfly v1.39 (B/key) | vs. Valkey |
+|---|---:|---:|---:|---:|
+| **10M × 32 B** | **94.1** | 89.0 | **87.0** | +5.7% |
+| **1M × 1 KiB** | **1.14K** | 1.35K | **1.12K** | **−15.2%** |
+
+*（进程总 RSS：10M × 32 B 为 Rudis 0.90 GiB、Valkey 0.85 GiB、Dragonfly 0.87 GiB；1M × 1 KiB 为 Rudis 1.09 GiB、Valkey 1.27 GiB、Dragonfly 1.10 GiB。1 KiB 精确单键均值为 1,142 vs. 1,346 vs. 1,116 B/key。）*
+
+#### 坦诚权衡：32 B 场景的逐字节账本
+
+32 B 随机二进制下 `94.1 B/key` RSS（`used_memory` `85.3 B/key`）的精确拆解：
 - `40 B` — `RudisEntry`（`24 B` `CompactKey` + `16 B` `RudisValue`）
 - `2 B` — `last_access` LRU/LFU 时钟
-- `~4.5 B` — 约 65–70% 装载率摊薄后的 `ctrl` + `slot_idx`
-- `~2.5 B` — `entries` arena 冗余空间
-- `32 B` — 堆上 `Box<[u8]>`，正好落入 jemalloc 32 B bin
-- `~13 B` — 目录数组、段头以及 jemalloc 页元数据
+- `~4.5 B` — 65–70% 装载率摊薄后的 `ctrl` + `slot_idx`
+- `~2.5 B` — `entries` arena 冗余
+- `32 B` — 堆上 `Box<[u8]>`（精确落入 jemalloc 32 B bin）
+- `~13 B` — 目录数组、段头与 jemalloc 页元数据
 
-这比 Valkey 每 key 多花约 5 字节，但导入全部 1,000 万 key 仅需 **3.7–4.9 秒（Valkey 需 14.3 秒）**。
+Dragonfly 的内联 DashTable 在极小 32 B 不可压缩值上仍领先 ~7 B/key；作为回报，Rudis 导入 10M key 仅需 **3.7–4.9 s（Valkey 需 14.3 s，快 2.92×–3.86×）**，并在 1 KiB 场景比 Valkey 省 **15.2%**（204 B/key）。
 
----
+#### 本地复现
 
-## 两个真实的生产级排障故事
-
-没有任何内存架构能在第一次直面真实负载时全身而退。我们最宝贵的两次内存优化，都始于拒绝把“看起来有点怪”的数字当成正常抖动放过去。
-
-### 故事 1：30% 偶发失败的 `unit/lazyfree` 背后竟是 3.5 MiB/条的泄漏
-
-Redis 官方的 `unit/lazyfree` TCL 用例用来验证异步删除（`UNLINK`）是否真的把内存归还给了操作系统：用例先用一条包含 10 万参数的巨型 `SADD` 建一个大集合，再对它执行 `UNLINK`，最后断言服务端进程 RSS 显著下降。
-
-连续好几周，`unit/lazyfree` 在 CI 里有大约 30% 的概率失败。最省事的做法本来是把锅甩给 jemalloc 后台衰减时序、然后把测试里的等待时间调长。但我们没有妥协，而是在 `UNLINK` 后立刻拉出了分配器统计——结果看到一个诡异现象：那 10 万元素的集合**确实已经彻底释放了**，但进程里却死死钉着 **3.5 MiB** 怎么都降不下去。
-
-顺着分配调用栈一路追查，线索直指 `src/slowlog.rs`。因为那条 10 万参数的 `SADD` 执行耗时超过了慢日志阈值，触发了慢日志记录；而在记录函数里，代码先把全部 10 万个参数克隆进了 `Vec<Bytes>`，再按 Redis 的 31 参数展示上限调了一句 `argv.truncate(31)`——**忘了调用 `shrink_to_fit()`**。在 Rust 中，`Vec::truncate` 只会 drop 尾部元素并减小 `len`，**底层 `capacity` 纹丝不动**。于是每一条带巨量参数的慢命令，都在慢日志环形队列里拖着一块 3.5 MiB 的空壳数组容量，直到后面再进来 128 条新慢日志把它挤掉为止！
-
-我们用三处精准改动彻底根治了问题：
-1. 在克隆*之前*先截断 `argv`（`2819ba4`），让慢日志从源头就不会分配超过 31 个槽；
-2. 在 lazyfree `UNLINK`/`FLUSH` 完成后主动刷新 jemalloc 的线程本地缓存（`thread.tcache.flush`，`df147da`），避免刚释放的页滞留在线程缓存里；
-3. 将 jemalloc 页衰减参数调为 `dirty_decay_ms=1000, muzzy_decay_ms=0`（`d6eb604`），让空闲页更快归还操作系统。
-
-改完之后，`unit/lazyfree` 从 30% 偶发挂掉变为 **100% 稳定全绿**，这套 jemalloc 衰减调优还顺带把 1,000 万 key 稳态 RSS 压低了约 10%。
-
-### 故事 2：消灭 `RawSegment` 分裂后的 150+ MiB `Vec` 倍增尖峰（`5326374`）
-
-在 1,000 万 key 规模下，`RudisFlatTable` 会切出大约 **15,000 个独立的 `RawSegment`**，这意味着每个分段里哪怕一点点过度预分配，都会被乘以 15,000 倍。批量导入压测时，我们注意到进程峰值 RSS 远高于稳态 `used_memory`，尽管按条目算的账本严丝合缝。
-
-逐行审计 `RawSegment::insert_at` 后，我们揪出了一个 Rust `Vec` 默认扩容策略带来的昂贵陷阱。当一个 `RawSegment` 涨到 ~896 个存活 key 并分裂成两个 ~448 key 的子段时，每个子段精打细算地调用 `reserve_entries_exact(448)`。听起来很节俭——直到**紧接着的下一条**插入落到这个子段里：`self.entries.push(entry)` 看到 `len == capacity == 448`，立刻触发 Rust `Vec` 标准的 **2× 倍增策略**，容量直接从 `448 → 896`！
-
-就这一记 `push`，每个刚分裂完的子段瞬间凭空多分配了 **448 个空的 40 字节槽（每段白白浪费 ~18 KiB）**。在 1,000 万 key 导入期间乘以上万个分段，这一步倍增就烧掉了**超过 150 MiB** 的闲置内存。
-
-我们把 `entries` 和 `last_access` 的 2× 倍增改成了有界的 **64 槽 `reserve_exact` 步进扩容**（每次只多申请 ~2.5 KiB，上限封顶为 `SEG_CAP + STASH_CAP`），同时把 `trim_step` 的空闲回收阈值从 12.5% 收紧到 6.25%。改完后，批量导入的倍增尖峰彻底消失，1,000 万 × 32 B 稳态 RSS 稳稳落在 **94.1 B/key**（`used_memory` **85.3 B/key**），全量导入耗时保持 **4.9 s**、吞吐零回退。
+```bash
+cargo build --release
+python3 scripts/benchmark_memory.py
+```
 
 ---
 
-## 小结
-
-内存优化归根结底是对 CPU 缓存行与分配器 size class 的敬畏，以及绝不把任何“看起来像偶发抖动”的测试失败轻易放过。可扩展哈希消灭了全局 rehash 停顿，把 3 字节 SIMD 探测元数据与稠密 40 字节 `entries` arena 解耦既保住了查询速度又免去了位移复杂度，内联 40-bit TTL 干掉了 `expires` 哈希表，裸 `Box<[u8]>` 让我们在 1 KiB 场景比 Valkey 少用 15.2% 内存。
-
-下一篇[第 3 篇](03-forkless-persistence-and-3x-full-sync.md)我们走出内存，看持久化和主从复制：Rudis 如何在零 `fork()` 下生成时间点一致的 RDB、如何把全量同步提速 **3.14×** 到 594 MB/s，以及为什么纯内存 `Vec<u8>` 无盘缓冲反而比落盘慢 35%、最终靠 Linux `memfd_create` 翻盘。
+*上一篇：[第 1 篇：Thread-per-Core、`io_uring` 与跨 Shard Mesh](01-thread-per-core-and-io-uring.md) · [返回系列目录](README.md) · 下一篇：[第 3 篇：集合数据结构、位压缩小字符串与原生扩展](03-collection-data-structures-and-memory-packing.md)*
 
 ---
 
-# 第 3 篇：无 `fork()` 快照、3× 全量同步加速与 `memfd_create` 反杀 `Vec<u8>`
+## 第 3 篇：集合数据结构、位压缩小字符串与原生扩展
 
 *《[Rudis 内部原理](README.md)》系列第 3 篇。*
 
-十五年来，Redis 做持久化与主从复制的杀手锏一直是一个 Unix 系统调用：`fork()`。每当 Redis 需要落一份时间点 RDB 快照（`BGSAVE`）、重写压缩 AOF 日志，或者给新加入的从节点发送全量数据时，它就调用一次 `fork()`。Linux 虚拟内存子系统借助写时复制（Copy-on-Write，简称 CoW）页表冻结出一份时间点视图，新生成的子进程负责慢慢把快照写到磁盘或发往网络，父进程则继续处理客户端请求。
+---
 
-在单线程 C 进程里，`fork()` 无疑是一个极其巧妙的设计——你几乎“白嫖”了操作系统内核来实现一致性快照。但在现代多线程 `io_uring` 引擎里，`fork()` 是绝对禁区：活跃的 `io_uring` 提交/完成环（ring）以及 16 条运行中的工作线程根本无法安全跨越 `fork()`。而且即便在单线程的 Redis 和 Valkey 自身上，`fork()` 也暗藏着每位生产运维迟早会在凌晨三点撞上的隐性成本：页表复制停顿，以及 4 KiB 写时复制内存尖峰——在写入最繁忙的时刻把 RSS **直接打翻倍**，瞬间击穿长尾延迟。
+### 1. 背景：小对象密度与大集合扩展性的钢丝
 
-本篇会从第一性原理出发，先讲清楚**为什么 `fork()` 在高写入负载下如此伤筋动骨**以及 Redis 的 `PSYNC2` 复制协议究竟如何工作，再拆解 Rudis 如何在**零 `fork()`** 下产出严格时间点一致的 RDB 快照与全量同步流。接着，我们跟着一次真实的 Profile 排查把全量同步耗时砍掉 **3.14×**（3.049 s → 0.970 s，**594 MB/s**），复盘为什么我们第一版号称“零磁盘 I/O”的 `Vec<u8>` 无盘缓冲竟然比写临时文件**慢了 35%**、直到换成 Linux `memfd_create` 才彻底翻盘，最后分享两个在高写入压测与集群 CI 中暴露的真实复制 Bug。
+在[第 2 篇](02-storage-engine-and-memory.md)里，我们拆解了 `RudisFlatTable` 如何用可扩展哈希与 40 字节 `RudisEntry` 让顶层键空间既快又紧凑。但真实生产远不止 `GET` 和 `SET`：业务缓存和队列塞满了**小字符串**（UUID、十六进制摘要、短 Token）、带字段级 TTL 的 **Hash**、有界队列 **List**、**Set**、**Sorted Set（ZSet）**、**阻塞弹出**与 **`SORT`**，以及越来越多的 **JSON 文档**与**概率过滤器**。
+
+每一种集合数据结构都是在两股相反力量间走钢丝：
+1. **小对象密度**：千万级 10 字段 Hash、20 元素 List 或 64 B 字符串中，多套一层 `Box`、一次 `Vec` 倍增或踩中 **jemalloc 分档（size class）** 边界（分配器会把每次堆申请向上取整到固定规格，浪费多余尾部），都会让内存暴涨 20%–50%。
+2. **大集合扩展性**：单个 Hash、Set 或 ZSet 膨胀到几十万成员时，`HSET`、`SPOP`、`ZADD` 绝不能退化成 `O(N)` 延迟悬崖。
 
 ---
 
-## 为什么 `fork()` 写时复制在高写入下会失控？
+### 2. 架构与数据结构
 
-要想理解为什么放弃 `fork()` 反而是因祸得福，我们不妨顺着 Linux 内核的视角，看看一个数据库进程调用 `fork()` 的那一瞬间到底发生了什么。
+#### 2.1 多字母表位压缩小字符串（`CompactStr`，`src/compact.rs`）
 
-Linux 上的每个进程都维护着一套多级**页表（Page Table）**，负责把虚拟地址（也就是哈希表和字符串里的指针）映射到物理 DRAM 里的 4 KiB 内存页框。当一个占满 64 GiB 内存的 Redis 实例调用 `fork()` 时，内核并*不会*立刻拷贝 64 GiB 数据——那样会让服务卡死好几秒。内核的做法是把父进程的页表项复制一份给子进程，并把双方所有可写内存页都标记为**只读（read-only）**。
+`RudisValue`（Rudis 统一的值枚举，`src/table.rs:1381`）与 **`CompactStr`**（Rudis 字符串值结构，`src/compact.rs:713`）在编译期均锁死在 **16 字节**（1 B 标签 + 15 B 负载）。通过**位压缩（bit-packing）**——把受限字符集中的每个字符压进 4–7 比特而非完整的 8 比特字节——Rudis 最多能**零堆分配直接内联** 30 个字符：
 
-听起来很轻量，直到以下两件事接连发生：
+| 编码层级 | 长度 (B) | 位宽 (bit/字符) | 字符集与说明 | 堆分配 |
+| :--- | :--- | :--- | :--- | :--- |
+| 内联原始 (`Inline15`) | `0..=15` | 8 | 任意二进制字节 | **0 B** |
+| 内联 7-bit (`Packed17`) | `16..=17` | 7 | 全 ASCII（`0x00..=0x7F`），64 位寄存器并行打包（SWAR） | **0 B** |
+| 内联 6-bit (`Packed6A`/`6B`) | `18..=20` | 6 | 字母数字 + `:-` 或 `_.` | **0 B** |
+| 内联 5-bit (`Packed5A`/`5B`) | `21..=24` | 5 | 十六进制/ISO 时间戳，或小写 + `:-_./ ` | **0 B** |
+| 内联 4-bit (`Packed4`) | `25..=30` | 4 | 小写十六进制 `0-9a-f` | **0 B** |
+| 堆上位压缩 (`HeapPacked*`) | `25..=255` | 4–7 | 仅在压缩后落入**更小一级 jemalloc 档位**时启用 | 紧凑堆块 |
+| 自适应 LZF (`HeapCompressed`) | `256..=16 MiB` | LZF | 可选（`string-compression yes` 或 `AUTOTUNE`）；需省 `>= 20%` 且跨档位 | 压缩堆块 |
+| 原始堆 / 共享 (`Heap`/`Shared`) | 任意 / `>= 256` | 8 | `Shared(Box<Bytes>)` 首次读取惰性晋升以支持零拷贝回包 | 原始字节 |
 
-1. **`fork()` 调用本身的停顿。** 一个使用标准 4 KiB 页的 64 GiB 堆，大约对应 1,600 万条页表项（约 128 MiB 页表内存）。遍历并复制这些页表是在 `fork()` 系统调用里同步完成的，在此期间整个 Redis 事件循环完全冻结。在大内存实例上，仅仅这一次停顿就可能让客户端请求卡住几十甚至几百毫秒。
-2. **每一次写入触发的 4 KiB 页错误（Page Fault）。** `fork()` 返回、父进程恢复接流后，每一次 `SET`、`INCR`、`EXPIRE` 甚至更新 LRU 元数据，都会触碰被标为只读的内存页。CPU 立刻陷入内核触发**缺页异常**；内核不得不分配一块全新的 4 KiB 物理页，把旧页里的全部 4,096 字节完整拷贝过去，再更新父进程页表，最后才恢复执行。
+#### 2.2 Hash：`SmallHash` → 基于 `PageStore` 的 `PackedHash`（`src/smallhash.rs`、`src/packedhash.rs`）
 
-注意这里惊人的粒度错配：假设客户端只是给一个 8 字节计数器加 1，或者改写一个 16 字节的小 key。由于硬件 MMU 只能以 **4 KiB 内存页** 为最小单位控制写权限，改动 16 字节就会逼迫内核分配并拷贝整整 **4,096 字节**——高达 **256 倍的内存放大**！更糟糕的是，哈希表里的 key 随机散落在整个堆里，在持续 5 秒的 `BGSAVE` 期间，哪怕只有 5%–10% 的 key 被改写，也往往足以把进程里*几乎每一张 4 KiB 内存页*都写脏。这正是为什么 Redis 生产运维手册总是叮嘱你“机器内存至少留一半空闲”——否则一次 `BGSAVE` 就可能直接唤来 Linux OOM Killer。
+遵循 `hash-max-listpack-entries`（默认 **512**）与 `hash-max-listpack-value`（默认 **64 B**）两层切换：
 
-而对于 Rudis 这样的 shared-nothing、thread-per-core 引擎，还有第三道死锁：多线程进程调用 POSIX `fork()` 时，子进程里只会存活发起调用的那*一条*线程，其余 15 条线程持有的锁、分配器 arena 以及内核 `io_uring` 句柄都会处于残缺或不可用状态。因此，我们从一开始就需要一套彻底不依赖 `fork()` 的持久化架构。
+- **小 Hash 层（`SmallHash`，Rudis 的单块紧凑小哈希）**：仅持一个 8 B 裸指针（`NonNull<u8>`），指向单次精确堆分配 `[count: u32][len: u32][pairs...]`（每对用 **varint** 变长整数——小长度仅占 1 B——编码为 `[varint flen][field][varint vlen][value]`）。去掉 `Box<Vec<...>>` 省下 32 B 与一次指针跳转，5 B field + 5 B value 总计 **12 B**。
+- **大 Hash 层（`PackedHash`，Rudis 的分页大哈希）**：打包进 4 KiB **`PageStore`**（Rudis 的分页内存池，`src/pagestore.rs:21`）页，由 `hashbrown::HashTable<H>` 存放 4 B `u32` 句柄（`page << 12 | offset`，超过 $2^{20}$ 页自动升级 `u64`），第 0 页直接内联。等长 `HSET` 原地覆写；半页失效时 `PageStore::compact` 原地紧缩并重指桶。
+- **零开销字段 TTL（`HEXPIRE` / `HPEXPIRE` / `HTTL` / `HPERSIST`）**：存放在稀疏侧表（`hash_field_expires`）。无字段 TTL 的 Hash 付 0 字节，读取仅一次 `is_empty()` 短路，过期触发标准 `hexpired`/`del` 键空间通知。
+
+#### 2.3 List：`PackedList` 与 `SmallCollectionArena`（`src/packedlist.rs`、`src/allocator.rs`）
+
+相比 `VecDeque<Bytes>` 每元素 32 B 句柄，**`PackedList`**（Rudis 的分块双端列表）采用针对 jemalloc 调优的 `VecDeque<Chunk>`：
+
+```text
+PackedList { chunks: VecDeque<Chunk>, len: usize }
+  ├── Chunk::Packed(Vec<u8>)   // <= 63 B 短元素，最大 4,092 B 负载 + 4 B 头 = 精确 4,096 B
+  │     [count: u16][head: u16][ ... 头部预留空隙 ... ][len][bytes][rev_len][len][bytes][rev_len]
+  │                                                    ▲ buf[head..]
+  └── Chunk::Big(Bytes)        // > 63 B 长元素：直接零拷贝共享 Bytes
+```
+
+每条短元素编码为 `[varint len][bytes][reversed varint len]`，支持两端 O(1) 遍历；`LPUSH` 写向 `head` 前空隙，`LPOP` 前移 `head`。4 B 头嵌在 `Vec<u8>` 内部让 `Chunk::Packed` 保持 24 B（免装箱放入 32 B 枚举），满块精确卡在 **4,096 B**（避开 5,120 B 进位）。
+
+#### 2.4 Set：`SmallSetEntry` → `Box<PackedSet>`（`src/table/set.rs`、`src/packedset.rs`）
+
+在 `SMALL_SET_LIMIT = 64` 处晋升：
+
+```rust
+pub enum RudisSet {
+    Small(Vec<SmallSetEntry>),               // <= 64 成员：{ hash: u64, member: CompactKey }
+    Full(Box<crate::packedset::PackedSet>),  // > 64 成员：加 Box 将 RudisSet 锁在 24 B
+}
+```
+
+`Small` 缓存 64 位 `hash` 做整数预过滤；`Full` 将成员打包进 `PageStore` 并以 4 B `u32` 句柄索引。
+
+#### 2.5 Sorted Set（ZSet）：`PackedZSet` → `Box<ZIndex>`（`src/packedzset.rs`、`src/zindex.rs`）
+
+- **小 ZSet 层（`PackedZSet`，Rudis 的单块连续有序集合，`<= 128` 项且成员 `<= 64 B`）**：按 `(score, member)` 严格升序压进单块连续缓冲：`[score: 8 B f64 LE][mlen: varint][member: mlen bytes]`。20 个 16 B 成员仅占 **500 B**（精确落入 512 B 档位）。
+- **大 ZSet 层（`ZIndex`，Rudis 的单拷贝大有序集合索引）**：每条 `(score, member)` 在 `PageStore<H>` 中**只存一份**，配两套 4 B 句柄索引：哈希表支持 O(1) `ZSCORE`，两级有序句柄段（每段最多 127 个句柄，预分配 128 × `u32` = 精确 **512 B** jemalloc 档位）支持范围查询。`ZADD` 改分原地写 8 B 并只挪 4 B 句柄，`ZPOPMIN`/`ZPOPMAX` O(1)，`ZRANK`/`ZRANGE` 按段跳跃 `O(len / 127)`。
+
+#### 2.6 跨分片阻塞唤醒（`BlockHub`）与 `SORT`（`src/block.rs`、`src/connection/command/keys.rs`）
+
+所有阻塞命令（`BLPOP`/`BRPOP`/`BLMPOP`、`BLMOVE`、`BZPOPMIN`/`BZPOPMAX`、`XREAD BLOCK`）由每端口 **`BlockHub`**（Rudis 的阻塞等待注册表）统一协调：
+- **无阻塞零锁快路径**：检查是否存在等待者仅需一次最轻量的 `Relaxed` 原子读（无内存屏障），空闲时 `LPUSH`/`RPUSH`/`ZADD`/`XADD` 完全不碰互斥锁。
+- **FIFO 唤醒与跨分片 `BLMOVE`**：等待者挂入按 `(db_idx, key)` 组织的 `flume`（Rust 多生产者通道库）通道；跨分片 `BLMOVE` 先预留元素再唤醒客户端在双分片锁下原子搬运。
+- **集群槽迁移防死等（`unblock_lost_slots`）**：槽位迁走时立刻以 `-MOVED` 唤醒阻塞客户端，杜绝 `timeout = 0` 永久挂起。
+
+`SORT` / `SORT_RO` 统一支持 List、Set、ZSet，完整实现集群槽校验、`BY` 字符串/Hash 模式解析、数值/`ALPHA` 排序、`LIMIT`、多 `GET` 投影与原子 `STORE`。
+
+#### 2.7 原生 Rust JSON 与概率数据结构（`src/json.rs`、`src/probabilistic.rs`）
+
+在 Redis 生态里，`JSON.*`、**布隆过滤器**（`BF.*`，无假阴性的紧凑成员检测结构）、**布谷鸟过滤器**（`CF.*`，支持删除的概率成员过滤器）、**Count-Min Sketch**（`CMS.*`，流式频次估算结构）与 **Top-K**（`TOPK.*`，有界内存热项追踪器）是**外部 C 模块**（`RedisJSON`、`RedisBloom`），带来 **FFI**（跨语言调用接口）开销与额外持久化适配。Rudis 将它们**原生编译进 Rust 核心引擎**：
+- **零模块边界**：直接存于 `LocalDb`，原生支持 RDB/AOF、`PSYNC2` / `DFLY FLOW` 复制与 `ASM` 在线槽迁移。
+- **抗恶意输入加固**：`JSON.*` 强制 128 层路径段数与递归深度上限防止栈溢出 DoS；概率结构提前校验容量与误判率边界，防止恶意参数触发数 GB OOM。
+- **取舍**：内置编译使二进制略增 ~2 MB；需要严格标准 Redis 命令面时可通过 `--enable-experimental-commands no` 关闭。
 
 ---
 
-## 没有 `fork()` 的时间点快照（`AofImage` 用户态 CoW）
+### 3. 瓶颈与优化
 
-不用 `fork()`、也不把服务停顿好几秒，怎么在 8 个甚至 16 个 shared-nothing shard 上冻结出严格一致的时间点快照？
+1. **分段扩容函数 `RawSegment::grow_arena` 的 jemalloc 分档精确对齐（`src/table.rs:2111-2136`）**：该函数负责扩容哈希分段的稠密条目数组。固定步长常向 jemalloc 申请尴尬字节数（如 25,000 B），被向上取整到 28 KiB/32 KiB 造成**每段高达 8 KiB 尾部浪费**。将目标字节数直接对齐到 jemalloc 档位（512 B / 2 KiB / 4 KiB / 8 KiB 阶梯）再除以 `40`（`size_of::<RudisEntry>()`），使 64 B ASCII 字符串 **ΔPSS**（加载数据后进程实际新增的按比例分摊物理内存）从 `139 B/key` 降至 **`118 B/key`（−15.4%）**。
+2. **零分配 `HGETALL` 与 `CompactStr` 直写 RESP**：
+   - 旧 `HGETALL` 返回 10 字段 Hash 需 **41 次堆分配**（1 个 `Vec` + 20 个 `Bytes` 拷贝 + 临时缓冲）；流式序列化函数（`write_hgetall_resp`）直接写出借用的 `&[u8]` 切片，实现 **0 堆分配**。
+   - `GET` 命中堆上位压缩字符串时由 `write_resp_bulk` 直接解码写入连接发送缓冲；`SET` 等长覆写由 `try_overwrite_in_place` 原地重打包，零 `malloc`/`free`。
+3. **`PackedList` 精确预分配与 `SmallCollectionArena` 回收**：两端写入辅助函数为单块批量写入精确预分配；清空集合时外壳回收到分片私有的 **`SmallCollectionArena`**（空集合外壳复用池），避免高频队列撞击分配器。
 
-先回到本质：时间点快照到底承诺了什么？假设快照在逻辑时刻 $T$ 启动，数据库里的每一个 key 都必须以它在时刻 $T$ 的值出现在快照中——既不能是写了一半的脏值，也不能是 $T + 1$ 时刻的新值。如果某个 key 在快照期间从未被修改，后台扫描线程什么时候扫到它、直接读出来都没问题。**唯一的风险在于后台扫描线程与前台写入之间的竞态**：如果客户端在后台扫描到达某个 key *之前*就把它覆盖或删掉了，时刻 $T$ 的旧值就会永远丢失。
+---
 
-Rudis 完全在用户态用三步**Key 级写时复制快照**（`src/aof.rs` 与 `src/replication.rs` 中的 `AofImage`）解决了这个问题：
+### 4. 深度工程教训
+
+#### 教训 1：Rust 枚举膨胀与 `PackedZSet`（ZSet ΔPSS 直降 −28.5%）
+
+Rust 枚举体积由**最大变体**决定。给 `RudisSet::Full` 和 `RudisZSet::Full` 装箱之前，每个 3 元素小 Set 或 20 元素小 ZSet 都背负着完整的 `size_of::<ZIndex>()`（~256 B）空壳！装箱 `Full(Box<ZIndex>)` 将 `RudisZSet` 压回 **32 B**，叠加用连续 `PackedZSet`（500 B）替代 `Vec<(OrderedScore, CompactKey)>`（1,024 B），把 50K×20 ZSet ΔPSS 从 `48.0 MB` 砍到 **`34.3 MB`（−28.5%）**，追平 Dragonfly v2.1（`33.9 MB`）。
+
+#### 教训 2：`PackedSet::spop` 的 1.50 ms p99 尾延迟悬崖
+
+压测中用 `SPOP 200` 排空 200K 成员 Set 时，同核其他客户端的 p99 飙升至 **1.50 ms**。根因是每次 `SPOP` 都从开放寻址表的 0 号桶重头扫过已被挖空的前半张表！引入持久化扫描游标（`pop_cursor`，`src/packedset.rs:30, 108-120`）后，整个排空过程大约只扫描表一遍。
+
+---
+
+### 5. 基准测试、坦诚权衡与复现
+
+测试环境：**32 物理核 Linux 虚拟机**（独立冷启动进程、关闭持久化、jemalloc dirty-page decay 后采集 Linux `/proc/<pid>/smaps_rollup` 的 ΔPSS）：
+
+#### 5.1 小字符串 ΔPSS（500K Keys，4 分片）
+
+| 负载（500K keys） | Rudis (B/key) | Valkey 9.2 (B/key) | Dragonfly v2.1 (B/key) | 编码方式 | vs. Valkey |
+| :--- | ---: | ---: | ---: | :--- | ---: |
+| **15 B ASCII** | **69.6** | — | — | 内联（0 堆分配） | — |
+| **30 B hex** | **69.4** | — | — | 4-bit 内联（0 堆分配） | — |
+| **32 B hex** | **86.0** | — | — | 4-bit 堆压缩（16 B 档） | — |
+| **48 B ASCII** | **103** | 102 | — | 7-bit 堆压缩 | +1.0% |
+| **64 B ASCII** | **118** | 117 | 119 | 7-bit 堆压缩 | +1.0% |
+| **64 B hex** | **103** | 117 | — | 4-bit 堆压缩（32 B 档） | **−12.2%** |
+
+*（64 B ASCII 在 `grow_arena` 档位对齐后由 139 B/key 降至 118 B/key；64 B hex 比 Valkey 9.2 省 14.2 B/key。）*
+
+#### 5.2 全量集合 ΔPSS（8 线程，[`docs/benchmarks/memory_footprint.md`](../../benchmarks/memory_footprint.md)）
+
+| 场景 | 净负载 (MB) | Rudis (MB) | Valkey 9.2 (MB) | Dragonfly v2.1 (MB) | vs. Valkey | vs. Dragonfly |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **200K Strings × 1 KiB** | 197 | 217 | 254 | **193**\* | **−14.8%** | +12.4% |
+| **100K Hashes × 10 字段** | 39.0 | 53.2 | **47.1** | 51.9 | +12.9% | +2.4% |
+| **50K ZSets × 20 成员** | 23.3 | 34.3 | **23.5** | 33.9 | +46.0% | +1.2% |
+| **50K Lists × 20 元素** | 30.9 | 48.3 | **38.7** | 51.9 | +24.8% | **−7.0%** |
+
+*\* 1 KiB 场景写入全同字符 `"v" * 1024`，触发 Dragonfly 内联压缩；面对不可压缩随机 1 KiB 数据时 Dragonfly 回到 1.0× 以上，Rudis 稳定 1.10×。*
+
+#### 坦诚权衡：Valkey 至今占优势的三个结构原因
+
+1. **`listpack`（Valkey 用于小集合的紧凑字节数组）变长整数编码**：在 `50K ZSets × 20`（**23.5 MB** vs. Rudis **34.3 MB**）中，Valkey 用 1–4 B 编码小整数分数；Rudis 保留定长 8 B `f64` 换取无分支比较与精确浮点往返。
+2. **单表 `kvobj`（Valkey 融合键/值的对象头）vs. 每分片段余量**：Valkey 9.2 将元数据融合进单张全局表；Rudis 付出少量每分片 `RawSegment` + `SmallCollectionArena` 余量，换取无锁多核扩展与无 `fork()` 快照。
+3. **纯整数 Set**：Rudis 暂未特化 `intset`（Redis 专为纯整数集合设计的有序数组），在 100% 整数 Set 上牺牲少许内存换取统一的集合操作路径。
+
+#### 本地复现
+
+```bash
+cargo build --release
+python3 scripts/benchmark_memory.py
+python3 scripts/benchmark_subsystems.py
+```
+
+---
+
+*上一篇：[第 2 篇：存储引擎揭秘 — DashTable、40 字节条目与每字节内存攻坚](02-storage-engine-and-memory.md) · [返回系列目录](README.md) · 下一篇：[第 4 篇：无 `fork()` 持久化、并行复制与零停机在线迁移](04-persistence-replication-and-zero-downtime-migration.md)*
+
+---
+
+## 第 4 篇：无 `fork()` 持久化、双通道复制与零停机迁移
+
+*《[Rudis 内部原理](README.md)》系列第 4 篇。*
+
+十五年来，Redis 做持久化与主从复制的杀手锏一直是一个 Unix 系统调用：`fork()`。每当 Redis 需要落一份时间点 **RDB**（Redis 二进制全量快照）文件（`BGSAVE`）、重写压缩 **AOF**（Append-Only File，逐条记录写命令的追加日志），或给新从节点发送全量数据时，它就调用一次 `fork()`，借助 Linux 虚拟内存的**写时复制（Copy-on-Write，CoW）**页表——父子进程先共享物理内存页，只有发生写入时内核才拷贝被改动的页——冻结时间点视图，让子进程慢慢落盘或发往网络，父进程继续接流。
+
+在单线程 C 进程里，`fork()` 极其巧妙；但在现代多线程 **`io_uring`**（Linux 异步 I/O 环形队列接口）引擎里，`fork()` 是绝对禁区——活跃的 `io_uring` 提交/完成环与 16 条工作线程根本无法安全跨越 `fork()`。即便在单线程 Redis/Valkey 中，`fork()` 也隐藏着高写入负载下的致命税负：页表复制停顿与 4 KiB 页级 CoW 内存尖峰，常常在流量最高峰把 **RSS**（常驻物理内存占用）打翻倍并击穿尾延迟。
+
+本篇沿五段式工程脉络完整拆解 Rudis 的无 `fork()` 持久化与复制引擎：
+
+1. **背景原理：** 为什么 `fork()` 页级 CoW 在高写入下失控，以及 **`PSYNC2`**（Redis 增量/全量复制同步协议）在线上的工作方式。
+2. **核心架构：** 用户态 Key 级 CoW（`AofImage`）、双通道复制、零落盘流式 RDB 解复用与分片直连 **`DFLY FLOW`**（Dragonfly 的每分片并行复制协议）。
+3. **瓶颈与优化：** 全量同步提速 **3.14×**（`3.05 s` → `0.97 s`，`594 MB/s`）与 SIMD 向量化 **LZF**（Redis RDB 内置的快速无损压缩算法）解压（>3× 提速）。
+4. **深度工程教训：** 为什么内存 `Vec<u8>` 比临时文件 `mmap`（内存映射文件 I/O）慢 35% 直到换上 **`memfd_create`**（创建纯内存匿名文件描述符的 Linux 系统调用）、共享 `AofImage` 的多库 `SELECTDB` 帧污染，以及 60 MB/s 写入下的单连接重连风暴。
+5. **基准实测：** 正面对比 Valkey 9.2.0 / 8.1.9 与 Dragonfly v2.1 / v1.39，包含 **659 MB/s** 在线 Valkey 迁移实测。
+
+---
+
+### 1. 背景原理：为什么 `fork()` 伤筋动骨，以及 `PSYNC2` 如何工作
+
+#### `fork()` 页级 CoW 的隐性代价
+
+Linux 进程通过多级页表将虚拟地址映射到 4 KiB 物理 DRAM 页框。64 GiB 的 Redis 实例调用 `fork()` 时，内核虽然不会立刻拷贝 64 GiB 数据，但会复制父进程页表并将所有可写页标为只读。两重代价接踵而至：
+
+1. **`fork()` 同步停顿：** 64 GiB 堆对应约 16M 条页表项（约 128 MiB 页表），复制它们发生在 `fork()` 内部，事件循环会被完全冻结数十至数百毫秒。
+2. **256× 写入内存放大：** 硬件 MMU 以 **4 KiB** 为最小权限粒度。改动一个 8 字节计数器或 16 字节 Key 会触发缺页中断，逼迫内核分配并拷贝整张 4,096 字节内存页。由于哈希表 Key 随机散落，5 秒 `BGSAVE` 期间只要改写 5%–10% 的 Key，往往就会把进程几乎每一张页都写脏——这就是 Redis 运维手册要求“至少预留 50% 空闲内存”的根源。
+
+而在 shared-nothing、thread-per-core 引擎中，POSIX `fork()` 只保留发起调用的那一条线程，其余核心的分配器 arena 与内核 `io_uring` 环全部失效。我们必须从零构建彻底无 `fork()` 的持久化与复制体系。
+
+#### `PSYNC2` 协议机制
+
+Rudis 与 Redis/Valkey 的 `PSYNC2` 保持 100% 双向协议兼容。从节点连接主节点后发送 `PSYNC <replid> <offset>`：
+
+- **部分重同步（`+CONTINUE`）：** 主节点维护固定大小的环形复制积压缓冲区（replication backlog）。只要从节点的 `<offset>` 仍在缓冲区内，主节点只需补发缺失字节流。
+- **全量同步（`+FULLRESYNC <replid> <offset>`）：** 新节点或落后过多的从节点需要先接收完整的时间点 RDB 快照，再紧跟快照期间产生的实时写入命令。在**无盘复制**模式下，主节点以 `$EOF:<40-hex-mark>\r\n<rdb bytes><40-hex-mark>` 帧直接流式写入 TCP socket，随后无缝衔接实时 RESP 流。
+
+---
+
+### 2. 核心架构：用户态 Key 级 CoW、双通道复制与零落盘流式加载
+
+#### 用户态 Key 级 CoW（`AofImage`）
+
+时间点 $T$ 的快照只需防住一种竞态：客户端在后台游标扫到某个 Key *之前*将其覆盖或删除。Rudis 在用户态通过 `AofImage`（Rudis 的用户态 Key 级快照迭代器，位于 `src/aof.rs`、`src/replication.rs`）以三步彻底解决：
 
 ```text
   传统 Redis/Valkey：fork() 页级 CoW
   ─────────────────────────────────────────────────────────────────────
-  客户端改动 16 B key ──► 硬件缺页中断 ──► 内核拷贝整张 4,096 B 内存页
+  客户端改动 16 B Key ──► 硬件缺页中断 ──► 内核拷贝整张 4,096 B 内存页
   （最高 256× 内存放大；高写入下 RSS 往往接近翻倍）
 
   Rudis：用户态 Key 级 CoW（AofImage）
@@ -666,199 +861,206 @@ Rudis 完全在用户态用三步**Key 级写时复制快照**（`src/aof.rs` �
           ▲
           └── 游标按小步长向前推进
 
-  3. 实时写入的旧值钩子（仅当被改 key 位于游标前方时触发）
+  3. 实时写入的旧值钩子（仅当被改 Key 位于游标前方时触发）
      客户端执行 SET k "new_val"
        ├─► 先将 k 的旧值（"old_val"）序列化写入快照缓冲
        ├─► 为 k 打上“epoch T 已导出”标记
        └─► 再将 SET k "new_val" 真正写入 DashTable
 ```
 
-把这三步拆开来看：
+1. **极短协调切点（`ReplicationHub::apply_token`）：** 通过不到 1 ms 的同步屏障短暂挡住跨 shard 写入，让所有分片在完全一致的逻辑切点登记 epoch $T$，确保跨核 `MSET` 与 `MULTI/EXEC` 绝不被撕裂。
+2. **每 Shard 增量遍历：** 各分片在服务正常请求的间隙按小步长扫描本地 `RawSegment`（分片哈希表的定长连续内存段），核间完全无锁，持续产出 ~2 MiB 的标准 RDB v11 分块。
+3. **Key 级旧值钩子：** 写入命中游标前方的 Key 时，先序列化变更前旧值并标记已导出，再应用新写入。同一套迭代器也直接驱动 **Multipart AOF** 无 `fork()` 重写。
 
-1. **极短的协调切点（`ReplicationHub::apply_token`）：** 快照启动前，Rudis 短暂挡住跨 shard 写入不到 1 毫秒，让所有 shard 在同一个逻辑切点登记快照 epoch。得益于这道轻量屏障，跨 shard 的 `MSET` 和 `MULTI/EXEC` 事务要么完整落进 RDB 快照，要么完整排在后续的 AOF / 复制流里，绝不会被撕裂在两个 shard 之间。
-2. **每 Shard 增量遍历：** Epoch 登记完毕后，所有写入立刻恢复全速。各 shard 在处理正常客户端请求的间隙，按小步长遍历各自的 `RawSegment`（即第 2 篇介绍的 DashTable 存储段），持续序列化出 ~2 MiB 的标准 RDB v11 分块。因为每个 shard 只访问本地内存，核间完全无锁。
-3. **Key 级旧值钩子（Pre-Image CoW）：** 快照进行期间，一旦有客户端修改、覆盖、过期或删除某个*尚未被快照游标扫到*的 key，**shard 会先把该 key 变更前的旧值序列化进快照缓冲**，为其打上当前 epoch 的已导出标记，然后才应用本次新写入。等后台扫描稍后走到这个 key 时，看到已导出标记直接跳过即可。
+#### 双通道复制（`repl-rdb-channel yes`，默认开启）
 
-这套无 `fork()` 机制同样支撑着 Rudis 的 **Multipart AOF** 重写（`src/aof.rs` 中的 `AofImage`）：无需 `fork()` 子进程去压缩日志，Rudis 直接复用同一套用户态 CoW 迭代器生成新的基线快照，同时把期间的新写入无缝追加到增量 AOF 分片文件中。
+传统单连接 `PSYNC2` 在传输 RDB 期间无法发送实时写入，增量命令只能不断堆积在主节点的 `client-output-buffer-limit replica`（主节点为落后从节点排队写命令的内存上限，超限即强断连接）中。Rudis 实现了兼容 Valkey 8 / Redis 8 的**双通道复制**（默认开启）：从节点建立第二条专用于大块 RDB 传输的 TCP 连接，让主复制连接得以实时排空前台写入命令。
 
-对比 `fork()` 的取舍非常清晰：快照进行期间，每次写入只多了一次极轻的分支判断（“当前是否在快照中、该 key 是否还在游标前方？”），换来的是**零子进程、零页表拷贝停顿、零内核缺页中断，以及严格仅与“快照期间实际被改动 key 数量”成正比的内存开销**——绝不会因为改了一个 16 字节的 key，就牵连整张 4 KiB 内存页被复制。
+#### 零落盘流式 RDB 解复用与分片直连 `DFLY FLOW`
 
-### 实测 `BGSAVE` 与冷启动加载对比（100 万 × 1 KB 随机数据，8 物理核）
-
-理论再漂亮，持久化方案终究要在真实 NVMe 磁盘与高写入并发下接受检验。我们在 8 物理核 + 真实 NVMe 磁盘上跑了 **100 万 × 1 KB 不可压缩随机数据（~1 GB）** 的 5 组实测（脚本 `scripts/benchmark_rdb.py`，完整报告见 [`docs/benchmarks/rdb_snapshot.md`](../../benchmarks/rdb_snapshot.md)），横向对比单进程 **Valkey 8.1.9 (1×8)**、单机 **8 进程 Valkey (8×1)** 以及 **Dragonfly v1.39**（标准 `.rdb` 与私有 `.dfs`）：
-
-| 引擎（8 物理核） | 空闲 `BGSAVE` | 写入下 `SET`（保留率） | 写入下 p99 / p99.9 | 写入下 CoW `+PSS` | 冷启动加载 |
-|---|---:|---:|---:|---:|---:|
-| **Rudis 0.1.0 (RDB)** | **1.97 s** (503.5 MB/s) | **1,311,704 /s (90.5%)** | **1.01 / 2.72 ms** | **+52.5 MB (+4.8%)** | **1.04 s** |
-| **Valkey 8.1.9 (1×8 RDB)** | 7.88 s (126.2 MB/s) | 194,114 /s (45.4%) | 7.78 / 16.89 ms | +224.1 MB (+17.1%) | 2.97 s |
-| **Valkey 8.1.9 (8×1 多进程)** | 1.25 s (791.8 MB/s) | 1,642,152 /s (87.0%) | 0.75 / 3.71 ms | **+941.4 MB (+70.6%!)** | 0.40 s |
-| **Dragonfly v1.39 (RDB)** | 17.40 s (57.1 MB/s) | 728,005 /s (80.2%) | 1.18 / 4.00 ms | +729.1 MB (+67.0%) | 2.78 s |
-| **Dragonfly v1.39 (Native DFS)** | 4.52 s (196.6 MB/s) | 624,114 /s (72.0%) | 1.65 / 5.38 ms | +29.0 MB (+2.7%) | 0.38 s |
-
-表里最有说服力的一行是 **Valkey 8×1 多进程**：在一台机器上拆成 8 个独立进程确实能让空闲保存（1.25 s）和冷启动加载（0.40 s）跑出 8 路并行，代价是失去单一入口与跨 key 原子命令。更致命的是，一旦在写入负载下触发 `BGSAVE`，8 个进程同时 `fork()`，几乎把整份 1 GB 数据集全部写脏——整机峰值内存从 **1,332.5 MB 暴涨到 2,273.9 MB（+941.4 MB，接近 2 倍内存）**！
-
-反观 Rudis，它始终保持单进程单端口与标准 `dump.rdb`，写入下吞吐保留率最高（**90.5%**）、p99.9 延迟最低（**2.72 ms**）、写入下保存仅 **2.02 s**，峰值内存增量只有 **+52.5 MB**——比 Valkey 8×1 省下 **18 倍** CoW 尖峰、比 Dragonfly RDB 省下 **13.9 倍**。
-
----
-
-## 复制协议 `PSYNC2` 原理——以及如何把全量同步提速 3.14×
-
-在展开全量同步提速之前，先快速梳理一下 Redis/Valkey 复制协议（`PSYNC2`）在网络线上的工作方式——Rudis 与其保持 100% 双向协议兼容。
-
-从节点连上主节点后，会发送 `PSYNC <replid> <offset>`：
-
-- **部分重同步（`+CONTINUE`）：** 主节点在内存中维护一块固定大小的环形**复制积压缓冲区（replication backlog）**，记录近期写入命令及其单调递增的字节偏移量。如果从节点只是短暂断网几秒钟，且它的 `<offset>` 仍落在主节点积压缓冲区内，主节点只需补发漏掉的字节流，完全不需要重做快照。
-- **全量同步（`+FULLRESYNC <replid> <offset>`）：** 如果从节点是全新节点，或落后得太远已被积压缓冲区覆盖，主节点就必须先发一份完整的时间点 RDB 快照，再紧接着发送快照传输期间到达的所有实时写入命令。在**无盘复制（diskless replication）**模式下，主节点甚至不会先把 RDB 落盘，而是直接以 `$EOF:<40-hex-mark>\r\n<rdb bytes><40-hex-mark>` 的帧格式流式发往 TCP socket，紧随其后无缝衔接实时 RESP 命令流。
-
-### 首次 Profile：本机回环竟要 3.049 秒
-
-我们的第一版全量同步顺利跑通了 Redis 官方复制 TCL 测试套和与 Valkey 的双向 RDB 兼容测试，正确性完全过关。但一测真实规模的数据集——**100 万 key × 512 B（524 MB RDB / 577 MB RAM）**、8 核主到 8 核从本机回环同步——耗时竟高达 **3.049 秒**（仅 ~189 MB/s），对于一台 8 核 Rust 服务器跑本机回环来说慢得离谱。
-
-我们没有凭感觉瞎猜，而是同时对主从双端做了 Profile。三个触目惊心的瓶颈立刻浮出水面，几乎平分了这 3 秒钟：
-
-1. **主节点逐 shard 串行序列化：** `stream_full_sync` 先找 Shard 0 要一块数据，等 TCP `write_all` 彻底写完再去找 Shard 1。7 个核全程围观 1 个核干活，而且 CPU 序列化与网络发送完全没有重叠。
-2. **从节点跑了 5.24 亿次 `memcmp`：** 还记得无盘复制的 `$EOF:<40-hex-mark>` 帧格式吗？因为事前不知道 RDB 总长度，从节点必须扫描收到的每一个字节来寻找那 40 字节的随机 EOF 标记。我们最初在每个收包缓冲上用了朴素的 `buf.windows(40).position(|w| w == mark)`，扫描 524 MB 数据活生生烧掉了 **~1.5 秒纯 CPU**！
-3. **加载阶段 8× 重复 CRC64：** RDB 收齐后，8 个 shard 并行映射文件并各自加载归属的 key——这本是好事——结果每个 shard 在解析前都各自把整份 524 MB 文件从头到尾重算了一遍 CRC64 校验和！
-
-### 三管齐下的优化（`9825e1c`）
-
-有了 Profiler 给出的铁证，修复方案既干净又直接：
+经典全量加载有两重叠加开销：先等整份 RDB 落盘/缓冲完毕，再让每个分片从头扫完 100% 的 RDB 并丢弃 $(N-1)/N$ 的 Key。Rudis 用两条互补路径同时消灭它们（`src/redis_rdb.rs`、`src/replication.rs`）：
 
 ```text
-  主节点（8 Shard 并行流水线）                      从节点（流式接收 → 并行加载）
-  ───────────────────────────                      ───────────────────────────────────────────
-  Shard 0 ─► [0xFE 0x00 | ~2 MiB RDB] ─┐           ┌─► SIMD memchr::memmem::find（39 B carry）
-  Shard 1 ─► [0xFE 0x00 | ~2 MiB RDB] ─┼─► TCP ────┤
-  ...                                  │  发送任务  ├─► 滑动 8 B tail ──► 实时累加 CRC64
-  Shard 7 ─► [0xFE 0x00 | ~2 MiB RDB] ─┘           │
-                                                   └─► memfd_create + mmap ──► 8 Shard 并行加载
-                                                       （crc_verified = true，0 次重复校验！）
+外部迁移（Valkey / Redis -> Rudis，走 PSYNC2）：
+  TCP 分片 -> StreamingRdbDemuxer（增量 CRC64，Shard 0 零 LZF 解压）
+                ├──► Shard 0：SIMD LZF 解压 + 并行写入 staging ShardDb
+                ├──► Shard 1：SIMD LZF 解压 + 并行写入 staging ShardDb
+                └──► ... Shard N-1  ──► OP_EOF + CRC64 校验通过 ──► 原子切换！
+
+内部复制（Rudis <-> Rudis，走 DFLY FLOW，`CONFIG SET repl-parallel-flows yes`）：
+  Master Shard 0 ──TCP flow 0──► Replica Shard 0（直写 staging ShardDb，零重哈希！）
+  Master Shard 1 ──TCP flow 1──► Replica Shard 1（直写 staging ShardDb，零重哈希！）
+  ...
+  Master Shard N-1 ─TCP flow N-1─► Replica Shard N-1（全量与增量双路 100% 并行！）
 ```
 
-第一，**主端全 shard 并行流水线**：所有 `N` 个 shard 并行序列化 ~2 MiB 分块，统一喂给单个 TCP 发送任务，让多核序列化与网络发送充分重叠。因为不同 shard 的分块现在会按完成顺序交错到达，我们在每块开头插入 2 字节 RDB `SELECTDB` 指令（`0xFE <db>`）。这 2 个字节保证了合并后的交错字节流依然是 100% 合法的 RDB v11——不仅 Rudis 从节点能认，标准 Redis/Valkey 从节点也能直接加载。
-
-第二，**SIMD EOF 扫描**：把 `windows(40).position(...)` 换成 **`memchr::memmem::find`**，并在 `RdbSpool::feed_slice` 里配了一个 39 字节的 `carry` 边界缓冲。为什么是 39 字节？因为 40 字节的 EOF 标记可能恰好被两次连续的 TCP `read()` 拦腰切开（比如前一次读末尾 17 字节，后一次读开头 23 字节）。保留上一次切片的最后 39 字节，就能让 SIMD `memmem` 精准捕获任何跨包边界，零漏判、零全缓冲回头重扫。
-
-第三，**把 CRC64 校验前移到网络接收循环（`RdbSpool::write_rdb_bytes`）**。RDB v5+ 文件末尾 8 字节是覆盖前面所有字节的小端 CRC64 校验和。收包时，`RdbSpool` 用滑动数组 `tail: [u8; 8]` 永远暂留最后 8 字节，把挤出 `tail` 的字节实时喂进 `crc64_update(self.crc, ...)`：
-
-```rust
-// RdbSpool::finish() (src/replication.rs:5013)
-if bytes.len() >= 18
-    && bytes.starts_with(b"REDIS")
-    && crate::redis_rdb::header_version(&bytes).is_ok_and(|v| v >= 5)
-    && self.tail_len == 8
-{
-    let expected = u64::from_le_bytes(self.tail);
-    if expected == 0 || expected == self.crc {
-        crc_verified = true; // 8 个 shard 并行加载阶段直接跳过重复 CRC64！
-    }
-}
-```
-
-若校验失败，`crc_verified` 保持 `false`，由正常加载路径报出标准的 Redis CRC 错误；校验通过时（99.9999% 的正常同步），8 个 shard 直接跳过各自重复的 CRC64 计算。
-
-提交 `9825e1c` 落地后，全量同步耗时直接断崖式下降：
-
-| 数据集（8 核主 → 8 核从） | 优化前 | 优化后（`9825e1c`） | 提速 | 吞吐 |
-|---|---:|---:|---:|---:|
-| **100 万 × 512 B** (524 MB RDB / 577 MB RAM) | 3.049 s | **0.970 s** | **3.14×** | **594.3 MB/s** |
-| **200 万 × 64 B** (153 MB RDB / 246 MB RAM) | 1.047 s | **0.466 s** | **2.25×** | **527.9 MB/s（429 万 keys/s）** |
-
-值得注意的是，这 3.14× 提速里大约有一半功劳来自*从节点*侧（SIMD EOF 扫描与流式 CRC64），而不只是主节点的多核并行。
+- **外部迁移（`PSYNC2` + `StreamingRdbDemuxer`）：** `StreamingRdbDemuxer`（单遍流式 RDB 路由器）在收到 TCP 分片的同时即时解析 Key 头、增量计算 CRC64 校验和，并将未解压的压缩载荷直接路由至归属分片；各分片在本地并行解压并写入暂存 `ShardDb`（每核私有内存键值存储），收到 `OP_EOF` 后原子切换。
+- **Rudis 内部复制（`DFLY FLOW`）：** 主节点每个分片通过独立 TCP 连接直连从节点对应分片，运行在各自 `io_uring` 事件循环上，省去重哈希并实现全量与增量 100% 并行。
 
 ---
 
-## 为什么纯内存 `Vec<u8>` 比写磁盘慢 35%？Linux `memfd_create` 翻盘
+### 3. 瓶颈与优化
 
-全量同步提速后，我们紧接着实现真无盘加载（`repl-diskless-load=on-empty-db` 和 `swapdb`，且 `maxmemory == 0`）。原先 Rudis 总是先把收到的 RDB 写进 `dir` 目录下的临时文件再 `mmap` 给 8 个 shard 解析。按照直觉，直接收进纯内存 `Vec<u8>` 肯定更快：零文件系统元数据、零临时文件、零磁盘写入！
+#### 全量同步 Profile 排查：3.14× 加速（`9825e1c`）
 
-写完 `SpoolSink::Memory(Vec<u8>)`，单测和 TCL 测试全部绿灯。但一跑 545 MiB 的 3 轮 A/B 实测，结果狠狠打了我们的脸：
+初版 `PSYNC2` 在 8 线程环回同步 **1M × 512 B**（`524 MB` RDB / `577 MB` RAM）耗时 **3.05 s**（`189 MB/s`）。双端 Profile 暴露了三大瓶颈，各占约三分之一时间：
 
-| 模式（100 万 × 512 B，545 MiB RAM） | 中位数耗时 | 吞吐 | 磁盘 I/O |
-|---|---:|---:|---|
-| `disabled`（临时文件 + `mmap`） | 1.127 s | 483.7 MiB/s | 写 524 MB 临时文件 |
-| `on-empty-db`（`Vec<u8>`） | **1.516 s（慢了 35%！）** | 359.5 MiB/s | 零 |
-| **`on-empty-db`（`memfd_create` + `mmap`）** | **1.248 s（比 `Vec` 快 21%）** | **436.9 MiB/s** | **零** |
+1. **主节点串行序列化：** `stream_full_sync` 逐分片拉取并同步 `write_all`，7 个核心空转且 CPU 与网络 I/O 无法重叠。
+2. **从节点 524M 次 `memcmp`：** 用朴素 `buf.windows(40).position(|w| w == mark)` 查找 `$EOF:<40-hex-mark>` 吃掉了约 1.5 s 纯 CPU。
+3. **8× 重复全量 CRC64：** 8 个分片各自对 524 MB 映射文件独立跑了一遍完整 CRC64 校验。
 
-纯内存怎么可能比写临时文件**慢了 35%**？！
-
-罪魁祸首还是 `$EOF:` 帧格式。无盘主节点一边生成快照一边发，事先不知道总字节数，只能发 `$EOF:<mark>` 而非 `$<len>`。结果 `Vec::with_capacity(1 MiB)` 无法预分配最终大小，只能一路几何倍增——在 2、4、8、16、32、64、128、256、512、**1,024 MiB** 反复扩容重分配。每一次倍增，jemalloc 都必须申请一块更大的连续超大内存区（huge extent），再把整个缓冲 `memcpy` 过去。为了接收 524 MB 的 RDB 数据，`Vec<u8>` 竟然向系统申请了超过 1 GiB 内存，白白 `memcpy` 了 **~1.5 GB 内存**，顺手还把 jemalloc 的大块池搅得支离破碎！
-
-反过来，为什么写临时文件反而这么快？因为在 Linux 上，向临时文件 `write()` 根本不需要等 NVMe 落盘——数据直接以 4 KiB 内存页形式落进 **Linux page cache**（零扩容、零拷贝），随后的 `mmap()` 只需 O(1) 把这批现成的物理页映射到进程地址空间即可。
-
-看清根因后，Linux 上的原生解法呼之欲出（`2e65902`，`src/replication.rs:4800`、`src/aof.rs:1553`）：**`libc::memfd_create`**。
-
-1. `RdbSpool::in_memory` 调用 `libc::memfd_create(c"rudis-rdb-spool".as_ptr(), libc::MFD_CLOEXEC)` 创建一个匿名纯内存文件描述符——不碰任何挂载文件系统、在只读容器里也能正常工作，做到**绝对零磁盘 I/O**。
-2. 收到 socket 分片后直接 `file.write_all(slice)`，内核按 4 KiB 匿名 `shmem` 页平滑增长——**零几何扩容、零 `memcpy`**。
-3. 接收完毕调用 `finish()`，`MappedFile::from_file(&file)` 以 O(1) 完成映射（`mmap(PROT_READ, MAP_PRIVATE)` + `madvise(MADV_SEQUENTIAL)`），包进 `Bytes::from_owner(map)` 后立刻关闭 fd。8 个 shard 加载完、最后一个 `Bytes` 句柄 `drop` 的瞬间，`munmap` 立刻把 100% 内存归还给内核。
-
-在 100 万 × 512 B 测试中，`memfd_create` 把无盘同步耗时从 **1.516 s 直接拉低到 1.248 s**——速度追平临时文件 `mmap`，同时实现**零磁盘 I/O、零临时文件、零 jemalloc 碎片**。
-
----
-
-## 两个真实的复制生产 Bug
-
-### Bug 1：60 MB/s 写洪峰下，单连接 `PSYNC` 连续断连 13–18 次
-
-全量同步期间，主节点必须同时兼顾两件事：一边向新从节点传输时间点 RDB 快照，一边把传输期间到达的所有实时写入暂存下来。在传统的单连接 `PSYNC` 里，这些实时写入必须等整份 RDB 发完才能发，因此全部堆积在主节点的从库输出缓冲中，并受到 `client-output-buffer-limit replica` 上限的约束。
-
-当我们用 **60 MB/s** 的持续写洪峰配合 32 MB `client-output-buffer-limit replica` 做压测时，故障模式非常惨烈：RDB 还没传完，主节点的输出缓冲就撞穿了 32 MB 红线。主节点为了自保直接踢掉从库连接；从库立刻重连并从头发起 `PSYNC`，接着再次撞墙。高负载下，这个死循环**连续断连 13–18 次**，从库始终无法成功建链。
-
-修复方案是实现对齐 Valkey 8 / Redis 8 的**双通道复制**（`dual-channel-replication-enabled` / `repl-rdb-channel`）：从库单独建立第二条 TCP 连接专收 RDB 块，腾出主复制连接，让主节点把实时写入第一时间流式推送进从库自身的缓冲。在完全相同的 60 MB/s 写洪峰和 32 MB 限流下，从库现在**首次尝试约 ~2.3 秒即稳定建链**，0 次输出缓冲踢线。
-
-### Bug 2：并行快照引发的 ASM `SELECTDB` 串流回归（`2249e22`）
-
-共享抽象能省代码，直到两个调用方期望截然不同的协议格式。`AofImage`（`src/shard.rs`）是 Rudis 统一的用户态写时复制快照游标，同时服务三个子系统：`BGSAVE`（输出二进制 RDB）、主从全量同步（输出二进制 RDB）以及 Redis 8.4 原子槽迁移（`AofImage::start_migration`，输出文本 RESP `RESTORE` 命令流）。
-
-并行分片全量同步上线当晚——我们在每块 RDB 前插入了 2 字节二进制 `SELECTDB`（`0xFE 0x00`）以保证多 shard 交错分片合法——CI 的 `unit/cluster/atomic-slot-migration` 立刻飘红。原因正是 `AofImage::start_migration` 复用了同一套分块迭代器，导致这 2 字节原始二进制数据被直接塞进了 ASM 的文本 RESP 流里，瞬间破坏了目标端的帧解析。
-
-为 `SELECTDB` 写入加上 `self.migration.is_none()` 守卫后，二进制 RDB 指令只在 RDB 快照路径发出、绝不进入 RESP 迁移流。`unit/cluster/atomic-slot-migration` 在下一轮立刻恢复 100% 通过——也再次印证了每次存储或复制重构都用 Redis 官方完整集群 TCL 测试套兜底的价值。
-
----
-
-## 小结
-
-永远不要凭直觉假设“纯内存”一定比“page cache + `mmap`”快——未知长度流上的 `Vec<u8>` 倍增会悄悄拷贝 3 倍数据，而 `memfd_create` 能让你同时拿到零磁盘 I/O 与内核页缓存的零拷贝红利。优化全量同步时也要盯紧链路两端：我们 3.14× 的提速里有一半功劳来自从节点的 SIMD EOF 扫描与流式 CRC64，而不只是主端并行。
-
-下一篇[第 4 篇](04-cluster-ha-and-atomic-slot-migration.md)，我们上升到集群拓扑与高可用：从第一性原理讲清楚 Redis Cluster 的 16,384 哈希槽与 gossip 协议，看 Rudis 如何在零 Sentinel 进程下把 1M+2R 自动切主 RTO 压到 **3.42 秒**且零丢写、步进式 CoW 如何实现无阻塞原子槽迁移，以及 `redis-py 8` 和 `kind` Kubernetes 实测抓出的三个生产级 Bug。
-
----
-
-# 第 4 篇：零 Sentinel 1M+2R 高可用、Redis Cluster 与原子槽迁移
-
-*《[Rudis 内部原理](README.md)》系列第 4 篇。*
-
-如果你在生产上想跑一套最经典的“1 主 + 2 从”高可用架构，传统 Redis/Valkey 会立刻向你收一笔每位 SRE 都深恶痛绝的运维税：要么在 3 个数据节点之外再额外部署 **3 个独立 Redis Sentinel 进程**（进程数翻倍、两套配置语法、两套监控告警、两套 TLS 证书轮换），要么咬牙上 **6 节点 Redis Cluster**（3 主 3 从，因为 Redis Cluster 规定只有持槽主节点才有投票权）。
-
-Rudis 既完整实现了分片 Redis Cluster（含 Redis 8.4 原子槽迁移），也把 1M+2R 高可用直接内建进了 3 个 Rudis 节点本身，彻底省掉 Sentinel 集群。本篇先从第一性原理拆解 Redis Cluster 的四大基石——16,384 哈希槽、Gossip 协议、故障转移投票以及 `MOVED`/`ASK` 重定向——让后续架构水到渠成；接着以毫秒为单位跟踪一次 `SIGKILL` 切主在 `src/cluster.rs` 里的完整状态流转，拆解少数派 `CLUSTERDOWN` 脑裂隔离；然后解释为什么朴素槽迁移会丢写或卡死客户端，复盘步进式 CoW 如何把原子槽迁移的 `PING` 卡顿从 **2.4 秒压到 <0.5 秒**；最后分享 `redis-py 8` 和 `kind` Kubernetes 实机测试抓出的三个真实生产 Bug。
-
----
-
-## 从第一性原理看 Redis Cluster
-
-在深入 Rudis 源码之前，先建立一个清晰的全局心智模型：Redis Cluster 不依赖 ZooKeeper 或 etcd 等外部协调器，全靠四个核心机制运转。
-
-### 1. 16,384 哈希槽与 Hash Tag
-Redis Cluster 没有把 key 直接哈希到节点 IP（否则一增删节点就会大面积雪崩），而是引入了一层恰好 **16,384 个逻辑哈希槽（hash slot）**（`0..16383`）的间接层。任意 key 都通过下面的公式确定归属槽位：
+三管齐下（`9825e1c`）：
 
 ```text
-slot = CRC16(key) mod 16384
+  主节点（8 Shard 并行）                            从节点（流式接收 → 并行加载）
+  ─────────────────────                             ───────────────────────────
+  Shard 0 ─► [0xFE 0x00 | ~2 MiB RDB] ─┐            ┌─► SIMD memchr::memmem::find（39 B carry）
+  Shard 1 ─► [0xFE 0x00 | ~2 MiB RDB] ─┼─► TCP ─────┤
+  ...                                  │   Writer   ├─► 滑动 8 B 尾部 ──► 边收边算 CRC64
+  Shard 7 ─► [0xFE 0x00 | ~2 MiB RDB] ─┘            │
+                                                    └─► memfd_create + mmap ──► 8 Shard 并行加载
+                                                        （crc_verified = true，零重复校验！）
 ```
 
-如果 key 中包含花括号——例如 `user:{42}:profile` 和 `user:{42}:cart`——集群只会对第一对 `{...}` 里的子串（`42`）计算哈希。这种 **Hash Tag** 机制能保证相关联的 key 必然落进同一个槽，从而让多 key 命令（`MGET`、`MSET`、`MULTI/EXEC`、Lua 脚本）在单节点内原子执行。每个主节点掌管一部分槽位，所有主节点合起来完整覆盖全部 16,384 个槽。
+- **主节点并行序列化 + `SELECTDB` 前缀：** 所有分片并发序列化 ~2 MiB 分块并汇聚到统一 TCP Writer，每块前缀 2 字节 RDB `SELECTDB`（`0xFE <db>`，用于告知加载器后续 Key 所属的逻辑数据库编号），确保乱序汇聚的字节流对 Rudis/Redis/Valkey 均保持 100% 合法 RDB v11。
+- **SIMD `memmem` + 39 字节边界 Carry：** 用 `memchr::memmem::find` 配合 39 字节 `carry` 缓冲区捕获跨越相邻 TCP `read()` 的 40 字节 EOF 标记，零回扫。
+- **收包循环内流式 CRC64：** `RdbSpool`（从节点 RDB 接收缓冲器）用 8 字节滑动尾数组 `tail: [u8; 8]` 边收边算 `crc64_update`，校验通过后设置 `crc_verified = true`，所有 8 个分片直接跳过重复校验。
 
-### 2. Gossip 协议（`PING`/`PONG` 与 `PFAIL` → `FAIL`）
-每个节点都会在客户端端口加 10000 的位置监听**集群总线（cluster bus）**端口，周期性地与其他节点交换二进制 `PING`/`PONG` 心跳包。每条心跳都会顺带八卦（gossip）几个其他节点的健康状态、角色和 epoch 信息。
+结果：**1M × 512 B** 从 **3.05 s → 0.97 s**（**3.14×**，**594 MB/s**）；**2M × 64 B**（`153 MB` RDB / `246 MB` RAM）从 **1.05 s → 0.47 s**（**2.25×**，**528 MB/s** / **4.29M keys/s**）。
 
-为了防止单条网络链路抖动引发误切主，故障检测采用两阶段仲裁：
-- **`PFAIL`（主观下线）：** 如果节点 A 超过 `cluster-node-timeout` 没收到节点 B 的 `PONG`，A 在本地把 B 标为 `PFAIL` 并通过 gossip 向外广播这个判断。
-- **`FAIL`（客观下线）：** 一旦**超过半数的投票节点**都认为 B 处于 `PFAIL`，B 就会升级为全网公认的 `FAIL`，并广播 `FAIL` 包，正式授权 B 的从节点发起切主选举。
+#### 向量化 LZF 解压
 
-### 3. Epoch 与故障转移投票
-集群里的拓扑变更由单调递增的逻辑时钟 **epoch** 排序：`currentEpoch` 是节点见过的全集群最大纪元，`configEpoch` 则是某主节点宣称当前槽位归属时的纪元。主节点进入 `FAIL` 后，其从节点递增 `currentEpoch` 并广播 `FAILOVER_AUTH_REQUEST`。每个投票者在同一 epoch 内最多投一票，且优先投给复制偏移量（offset）最新的候选者。胜出者抬高自己的 `configEpoch`、接管故障主的槽位并全网通告。
+将 RDB LZF 解压中的逐字节 `Vec::push` 替换为安全 Rust SIMD 原语——`resize`（`back == 1` 走 `memset`）、`extend_from_within`（`back >= len` 走 `memcpy`）与倍增拷贝——使 RDB 加载 CPU 开销下降 **>3×**，同时将 Adaptive LZF 在 JSON 负载下的 `GET` 额外开销压至 **+8%**，换取 **−80.8% `used_memory`** 与 **−64.4% RSS** 节省。
 
-### 4. 客户端重定向：`MOVED` 与 `ASK`
-支持 Cluster 的客户端会在本地缓存一份 16,384 槽位路由表，平时一跳直达目标主节点。当拓扑发生变化时，服务端用两种不同的重定向错误引导客户端：
+---
+
+### 4. 深度工程教训
+
+#### 教训 1：为什么内存 `Vec<u8>` 比落盘 `mmap` 慢 35% — 以及 `memfd_create` 的逆转（`2e65902`）
+
+实现无盘加载（`repl-diskless-load=on-empty-db`）时，直觉告诉我们把 RDB 留在内存 `Vec<u8>` 里必然比写临时文件再 `mmap` 更快。但 `545 MiB`（`1M × 512 B`）3 轮 A/B 实测狠狠打了脸：
+
+| 无盘加载缓冲方案（`1M × 512 B`，`545 MiB` RAM） | 耗时 (s) | 吞吐 (MiB/s) | 磁盘写入 (MB) | 提升 |
+| :--- | ---: | ---: | ---: | ---: |
+| `disabled`（临时文件 + `mmap`） | 1.13 | 484 | 524 | 基线 |
+| `on-empty-db`（`Vec<u8>`） | 1.52 | 360 | 0 | −35% |
+| **`on-empty-db`（`memfd_create` + `mmap`）** | **1.25** | **437** | **0** | **+21% vs. `Vec`** |
+
+根因正是 `$EOF:<mark>` 帧格式：无盘主节点事先不知道总长度，`Vec::with_capacity(1 MiB)` 只能一路几何倍增（2 → 4 → … → 512 → **1,024 MiB**）。每次扩容 jemalloc 都要申请新的连续大块并整块 `memcpy`，接收 524 MB 数据竟在内存里搬运了 **~1.5 GB**！而 `write()` 写临时文件实际直接落入 Linux Page Cache，按 4 KiB 增量分配、零拷贝，随后 `mmap()` O(1) 映射。
+
+Linux 原生解法（`2e65902`）是 **`libc::memfd_create`**（创建纯内存、无磁盘路径的匿名文件描述符）：创建匿名纯内存 fd（`MFD_CLOEXEC`，零磁盘 I/O、只读容器可用），socket 数据直接 `write_all` 按 4 KiB `shmem` 页无拷贝增长，收尾 O(1) `mmap(PROT_READ, MAP_PRIVATE)` + `madvise(MADV_SEQUENTIAL)` 包装为 `Bytes::from_owner`，加载完毕 drop 后 `munmap` 立即 100% 归还内核。
+
+#### 教训 2：多库 `SELECTDB` 帧与共享 `AofImage` 流污染（`2249e22`）
+
+并行分片 RDB 汇聚要求每块前缀 2 字节 `SELECTDB`（`0xFE <db>`），以保证多 DB 场景下标准 RDB 加载器与 `StreamingRdbDemuxer` 均严格合法。但该优化合入当晚，`unit/cluster/atomic-slot-migration` CI 立刻挂掉：因为 `AofImage` 被 `BGSAVE`（二进制 RDB）、从节点全量同步（二进制 RDB）与原子槽迁移（`AofImage::start_migration`，输出文本 RESP `RESTORE`）三处复用，2 字节二进制 `0xFE 0x00` 被直接插进了 ASM 的文本 RESP 流，瞬间破坏目标端协议帧。
+
+用 `self.migration.is_none()` 守卫 `SELECTDB` 输出后问题彻底修复——这也印证了共享流式迭代器必须把线协议格式边界显式编码在状态机中。
+
+#### 教训 3：60 MB/s 写入下的单连接 `PSYNC` 断开风暴
+
+在 **60 MB/s** 持续写入 + 32 MB `client-output-buffer-limit replica` 压测下，单连接 `PSYNC` 在 RDB 发完前就撑爆了主节点输出缓冲，主节点断开从节点防 OOM，从节点立刻重连重头全量同步，连续循环 **13–18 次**始终无法建链。启用双通道复制（`repl-rdb-channel yes`）后，实时写入通过主通道即刻排空，从节点**首次尝试约 2.30 s 即完成建链**，零断开。
+
+---
+
+### 5. 基准实测与取舍
+
+#### 高写入并发下双通道全量同步（对比 Valkey 9.2.0 与 Dragonfly v2.1）
+
+测试环境：**32 物理核 Linux VM**（`taskset` 隔离：Master 6 核、Replica 6 核、`memtier_benchmark` 6 核；`400K × 256 B` 数据集，同步全程持续 `SET` 写入；完整报告见 [`docs/benchmarks/replication_dual_channel.md`](../../benchmarks/replication_dual_channel.md)）。**ΔPSS**（按比例分摊常驻内存增量）衡量同步期间主节点实际新增的物理内存：
+
+| 引擎 / 模式 | 全量同步 (s) | Master ΔPSS (MB) | 复制缓冲 (MB) | 前台写入 (ops/s) | P99 (ms) | 相对 Valkey 提升 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Rudis 0.1.0（双通道 ON，默认）** | **0.535** | 45.3 | **4.45** | **845K** | 0.99 | **13.1×** |
+| **Rudis 0.1.0（双通道 OFF）** | **0.254** | 68.8 | 14.1 | 795K | 1.10 | **27.5×** |
+| **Valkey 9.2.0** | 6.99 | 261 | 215 | 556K | 1.03 | 1.00× |
+| **Dragonfly v2.1** | 0.618 | **23.9** | N/A\* | 703K | **0.82** | 11.3× |
+
+> \* Dragonfly 未填充 `INFO memory` 的 `mem_total_replication_buffers` 字段，其主节点物理内存峰值增量直接取自 `/proc/<pid>/smaps_rollup`（`23.9 MB`）。
+
+- **双通道 ON vs. OFF：** 主节点峰值复制缓冲降低 **−68.4%**（`14.1 MB` → `4.45 MB`），峰值 ΔPSS 降低 **−34.1%**（`68.8 MB` → `45.3 MB`），前台写入提升 **+6.2%**，p99 降低 **−10.2%**。
+- **对比 Valkey 9.2.0：** 全量同步快 **13.1×**，复制缓冲小 **48.3×**（Valkey 几乎触及 256 MB 强断阈值），主节点 ΔPSS 低 **5.75×**，前台写入高 **+52.0%**。
+- **对比 Dragonfly v2.1：** 全量同步快 **13.5%**，前台写入高 **+20.2%**；Dragonfly 借助每分片 `DFLY FLOW` 拥有更低的主节点 ΔPSS（`23.9 MB` vs. `45.3 MB`）。
+- **坦诚取舍：** 在 ~100 MB 小数据集上，单通道因为直接走增量流式解复用而更快（`254 ms` vs. `535 ms`），双通道则先写入 `memfd_create` 再并行加载；但在多 GB 高写入场景下，双通道是防止 `client-output-buffer-limit` 断开风暴的关键保障。
+
+#### 写入并发下的无 `fork()` `BGSAVE` 与冷加载（历史对比：Valkey 8.1.9 与 Dragonfly v1.39）
+
+测试集：**1M × 1 KB** 不可压缩随机数据（~1 GB，8 物理核 + 真实 NVMe；完整报告见 [`docs/benchmarks/rdb_snapshot.md`](../../benchmarks/rdb_snapshot.md)）：
+
+| 引擎（8 物理核） | 空闲保存 (s) | 保存带宽 (MB/s) | 写入 `SET` (ops/s) | 保留率 (%) | P99 (ms) | P99.9 (ms) | CoW +PSS (MB) | 冷加载 (s) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Rudis 0.1.0 (RDB)** | **1.97** | 504 | **1.31M** | **90.5** | **1.01** | **2.72** | **52.5** | **1.04** |
+| **Valkey 8.1.9 (1×8 RDB)** | 7.88 | 126 | 194K | 45.4 | 7.78 | 16.9 | 224 | 2.97 |
+| **Valkey 8.1.9 (8×1 多进程)** | 1.25 | 792 | 1.64M | 87.0 | 0.75 | 3.71 | 941 | 0.40 |
+| **Dragonfly v1.39 (RDB)** | 17.4 | 57.1 | 728K | 80.2 | 1.18 | 4.00 | 729 | 2.78 |
+| **Dragonfly v1.39 (Native DFS)** | 4.52 | 197 | 624K | 72.0 | 1.65 | 5.38 | 29.0 | 0.38 |
+
+Valkey 8×1 多进程虽能并行提速空闲保存与冷加载，但在写入并发下 8 进程同时 `fork()` 导致峰值内存暴涨 **+941 MB**（`+70.6%`，接近 2× 内存）；Rudis 保持单端口与标准 `dump.rdb`，写入保留率 **90.5%**，CoW 增量仅 **+52.5 MB**（`+4.8%`，比 Valkey 8×1 省 **17.9×**，比 Dragonfly RDB 的 `+729 MB` / `+67.0%` 省 **13.9×**）。
+
+#### 零停机 Valkey 迁移与并行 `DFLY FLOW`（8 核）
+
+| 场景（8 线程） | 基线耗时 (s) | 基线带宽 (MB/s\*) | 优化后 (s) | 优化带宽 (MB/s\*) | 提升 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Valkey → Rudis 在线迁移**（`201K` Keys，`133 MB`） | 0.33 | 401 | **0.20** | **659** | **1.64×** |
+| **Rudis → Rudis 流式 `PSYNC2`**（`1M × 512 B`，`544 MiB`） | 1.25 | 436 | **0.85** | **641** | **1.47×** |
+| **Rudis → Rudis 原生 `DFLY FLOW`**（`1M × 512 B`，`544 MiB`） | 1.25 | 436 | **0.69** | **790** | **1.81×** |
+
+> \* 第 1 行为十进制 MB/s；第 2–3 行为 `544 MiB` 数据集的二进制 MiB/s。
+
+- **Valkey → Rudis 在线迁移：** 比 Dragonfly v1.39 快 **1.06×**，切流写停顿仅 **0.39 ms**（快 **75×**），并支持反向复制自动回滚。
+- **Rudis → Rudis `DFLY FLOW`：** 比缓冲 `PSYNC2` 快 **1.81×**，比零落盘流式 `PSYNC2` 快 **+23.2%**。
+- **取舍：** `DFLY FLOW` 要求主从两端均为 Rudis；从 Redis/Valkey 迁移或复制时，Rudis 自动回退至标准 `PSYNC2` + 零落盘流式 RDB 解复用。
+
+#### 自行复现
+
+```bash
+cargo build --release
+## 高写入下双通道全量同步（对比 Valkey 9.2.0 与 Dragonfly v2.1）
+python3 -u scripts/benchmark_replication_dual_channel.py \
+  --keys 400000 --val-size 256 --threads 6 \
+  --master-cpus 0-5 --replica-cpus 6-11 --client-cpus 12-17
+## Valkey -> Rudis 在线零停机迁移
+python3 scripts/test_valkey_migration.py \
+  --rudis-bin target/release/rudis \
+  --valkey-bin /path/to/valkey-server \
+  --dragonfly-bin /path/to/dragonfly
+## 端到端复制与 DFLY FLOW 测试套件
+cargo test --release --test e2e_replication -- --test-threads=1
+```
+
+---
+
+*上一篇：[第 3 篇：集合数据结构与内存紧凑编码](03-collection-data-structures-and-memory-packing.md) | 下一篇：[第 5 篇：内建 Sentinel 高可用、原子槽迁移与 250 ms 在线集群弹性扩缩容](05-cluster-ha-and-live-autoscaling.md) | [系列目录](README.md)*
+
+---
+
+## 第 5 篇：内建 Sentinel 高可用、原子槽迁移与 250 ms 在线集群弹性扩缩容
+
+*《[Rudis 内部原理](README.md)》系列第 5 篇。*
+
+在生产环境用 Redis 或 Valkey 跑一套经典的“1 主 + 2 从”（**1M+2R**）高可用架构，SRE 必须面对一笔众所周知的运维税：要么在 3 个数据节点外再额外部署 **3 个独立 Redis Sentinel 进程**（Redis 的外部监控守护进程，负责监测主节点故障并提升从节点，使进程数、配置语法、监控告警与 TLS 证书轮换全部翻倍），要么直接上 **6 节点 Redis Cluster**（3 主 3 从，因为 Redis Cluster 规定只有持槽主节点才有投票权）。
+
+即便上了分片集群，在线弹性扩缩容也是下一个痛点：流量洪峰需要在线**扩容（`3M → 4M`，即 3 主扩至 4 主）**，低谷期需要在线**缩容（`4M → 3M`）**降本，但传统逐 Key `MIGRATE` 每迁 25 MB 动辄耗时数十秒，还会用 `-TRYAGAIN` 撕裂多 Key 命令并引发 `ASK` 重定向风暴。
+
+本篇按五段式结构拆解 Rudis 的高可用与集群弹性扩缩容体系：
+
+1. **背景原理：** Redis Cluster 四大基石、1M+2R 为何被迫依赖 Sentinel，以及传统 `MIGRATE` 的痛点。
+2. **核心架构：** 零 Sentinel 1M+2R 高可用（`cluster-replica-votes yes`，在主节点少于 3 个时允许从节点参与故障切换投票的配置项）、少数派 `CLUSTERDOWN` 脑裂隔离，以及无 `fork()` 步进式 CoW 原子槽迁移（ASM）。
+3. **瓶颈与优化：** 将 ASM `PING` 卡顿从 `2.40 s` 压至 `<0.50 s`、`250 µs / 128 KiB` 协作式节流，以及从写暂停窗口摘除同步 `fsync()`（强制将缓冲数据刷入物理磁盘的系统调用）。
+4. **深度工程教训：** 不阻塞 `io_uring` 的掉电安全 `nodes.conf` 持久化，以及步进式 CoW 迁移中的协作式分片与 64 MiB 背压。
+5. **基准实测：** 3 轮 `SIGKILL` 混沌切主（`3.42 s` **RTO**——恢复时间目标，即主节点宕机到新主恢复可写的耗时；零 **`WAIT 1`** 丢写，其中 `WAIT 1` 要求每条写入阻塞至至少 1 个从节点确认）与三方在线扩缩容实测（扩容 `0.24 s`，**3.66×** Dragonfly / **107×** Valkey；缩容 `0.23 s`，**1.36×** Dragonfly / **360×** Valkey）。
+
+---
+
+### 1. 背景原理：Redis Cluster 基石与传统重分片痛点
+
+#### Redis Cluster 的四个核心原语
+
+Redis Cluster 不依赖 ZooKeeper 或 etcd，完全靠四个机制自洽运转：
+
+1. **16,384 哈希槽与 Hash Tag：** Redis Cluster 将整个键空间划分为 16,384 个固定逻辑分区（**哈希槽**），任意 Key 通过 `slot = CRC16(key) mod 16384` 映射归属槽。包含花括号（如 `user:{42}:profile`、`user:{42}:cart`）时仅哈希第一对 `{...}` 内子串，确保关联 Key 落入同一槽以支持原子多 Key 命令。
+2. **Gossip 协议（`PING`/`PONG`、`PFAIL` → `FAIL`）：** 节点通过集群总线端口（`client_port + 10000`）交换心跳。超时未回 `PONG` 标为主观下线 `PFAIL`，超过半数投票节点达成共识后升级为客观下线 `FAIL` 并全网广播。
+3. **Epoch 与按复制进度选举：** 单调递增的 `currentEpoch` / `configEpoch` 为拓扑变更定序。主节点 `FAIL` 后，从节点递增 `currentEpoch` 发起 `FAILOVER_AUTH_REQUEST`，投票者每 epoch 仅投一票且优先选复制偏移量最新者。
+4. **`MOVED` 与 `ASK` 客户端重定向：**
 
 ```text
   客户端 ──► GET user:42 (slot 1042) ──► 节点 A（不拥有 slot 1042）
@@ -866,23 +1068,27 @@ slot = CRC16(key) mod 16384
      │  -MOVED 1042 10.0.0.2:6379             │  （永久变更：slot 1042 已归节点 B；
      └────────────────────────────────────────┘   客户端更新本地槽位路由表）
 
-  客户端 ──► GET user:42 (slot 1042) ──► 节点 A（slot 1042 正迁往节点 B，该 key 已迁走）
+  客户端 ──► GET user:42 (slot 1042) ──► 节点 A（slot 1042 正迁往节点 B，该 Key 已迁走）
      ▲                                        │
      │  -ASK 1042 10.0.0.2:6379               │  （临时跳转：客户端向节点 B 发送 ASKING + GET
      └────────────────────────────────────────┘   仅此一次，暂不覆盖本地槽位路由表）
 ```
 
-二者的区别非常关键：**`MOVED`** 表示“槽位已经永久归节点 B 了，请更新本地路由缓存”；**`ASK`** 则表示“这个槽*正在迁移中*，请带上 `ASKING` 前缀去问一次节点 B，但迁移彻底完成前不要改写本地路由表”。
+#### 1M+2R 的投票死结与传统 `MIGRATE` 的瓶颈
+
+标准 Redis Cluster 中**只有持槽主节点有投票权**。1 主 2 从场景下主节点一死，剩余投票者为 0，两个存活从节点永远凑不够**法定多数派（quorum，批准切主所需的严格过半票数）**，只能外挂 3 个 Sentinel 进程。
+
+同时，传统逐 Key 迁移（`CLUSTER SETSLOT MIGRATING/IMPORTING` + `MIGRATE`）存在三大顽疾：逐 Key 同步往返阻塞事件循环、半迁移槽上的多 Key 命令报 `-TRYAGAIN`，以及持续的 `ASK` 重定向风暴。Redis 8.4 引入**原子槽迁移（ASM）**（`CLUSTER MIGRATION IMPORT/CANCEL/STATUS`），以整段槽为原子单位执行快照、增量追赶与瞬间交接，彻底消除半迁移态。
 
 ---
 
-## 零 Sentinel 的 1M+2R 高可用（`src/cluster.rs`）
+### 2. 核心架构：零 Sentinel 高可用与步进式 CoW ASM
 
-理解了上面的原理，你立刻就明白为什么标准 Redis Cluster 逼着你至少起 **6 个节点**（3 主 3 从）：在标准 Redis Cluster 里，**只有持槽主节点才有投票权**。如果你只有 1 主 2 从，全集群就只有 1 个投票者（主节点自己），一旦主节点宕机，剩余投票者数量为 0——两个存活从节点永远凑不够多数派，根本选不出新主！这也是单分片业务不得不额外搭 3 个 Sentinel 进程的根源。
+#### 零 Sentinel 1M+2R 高可用（`src/cluster.rs`）
 
-Rudis 干净利落地消灭了这笔 Sentinel 运维税。只需给 3 个 Rudis 节点加上 `--cluster-enabled yes --cluster-replica-votes yes`，把 `0..16383` 全槽分给节点 0，让节点 1 和节点 2 执行 `CLUSTER REPLICATE`（或者直接跑 `scripts/setup_ha.sh`）。没有任何 Sentinel 进程，但这 3 个节点已经组成了一套自愈且原生兼容 Sentinel 协议的高可用组。
+给 3 个 Rudis 节点加上 `--cluster-enabled yes --cluster-replica-votes yes`，把 `0..16383` 全槽分给 `n0`，让 `n1`/`n2` 执行 `CLUSTER REPLICATE`（或运行 `scripts/setup_ha.sh`）。无需任何 Sentinel 进程，3 个节点即组成原生兼容 Sentinel 协议（`SENTINEL MASTERS`/`REPLICAS`/`GET-MASTER-ADDR-BY-NAME`、`+switch-master` Pub/Sub 及 HTTP `/readyz/master`）的自愈高可用组。
 
-整套机制的核心就藏在 `ClusterHub::replicas_vote` 这一行判断里（`src/cluster.rs:4385`）：
+核心逻辑浓缩在 `ClusterHub::replicas_vote`（`src/cluster.rs` 中的集群投票资格判断）一行代码中：
 
 ```rust
 pub fn replicas_vote(&self, me_serves: bool, nodes: &HashMap<String, ClusterNodeInfo>) -> bool {
@@ -890,505 +1096,1332 @@ pub fn replicas_vote(&self, me_serves: bool, nodes: &HashMap<String, ClusterNode
 }
 ```
 
-只要开启 `cluster-replica-votes` **且当前持槽主节点少于 3 个**（如 1M+2R），组内所有节点（主+从）都拥有投票权，多数派仲裁阈值为 `3 / 2 + 1 = 2`。更妙的是，一旦未来业务扩容成 3 主以上的标准分片集群，`masters_serving` 达到 3，`replicas_vote` 自动关闭，无缝切回标准 Redis Cluster 的仅主节点投票语义——完全不需要改配置！
+当开启 `cluster-replica-votes` 且持槽主节点少于 3 个时，所有节点（主+从）均参与投票，多数派阈值为 `3 / 2 + 1 = 2`；一旦未来扩容至 3 主以上标准分片集群，`replicas_vote` 自动关闭，零配置切回标准主节点投票语义。
 
-### 毫秒级时间线：当 `n0` 吃下一记 `SIGKILL`
-
-我们跟着 `scripts/soak_ha.py` 的真实混沌演练（`cluster-node-timeout 2000`、持续 `WAIT 1` 确认写入）走一遍完整切主链路：
+#### 毫秒级 `SIGKILL` 切主与脑裂隔离
 
 ```text
-  t=0.00s        t≈2.00s            t≈2.50–3.20s          t≈3.29s              t≈3.38s
-  ───────        ───────            ────────────          ───────              ───────
+  t=0.00 s       t≈2.00 s           t≈2.50–3.20 s         t≈3.29 s             t≈3.38 s
+  ────────       ────────           ─────────────         ────────             ────────
   n0 被 SIGKILL  n1 & n2: PFAIL     FAILOVER_AUTH_REQ     n1: make_master()    Shard 0 推送
   复制 TCP 断开  pfail+me >= 2 ──►  按复制 offset 投票    接管 0..16383 全槽   +switch-master
   PONG 中断      广播 FAIL <n0_id>  n1 胜出（票数 >= 2）  /readyz/master=200   Sentinel SDK 切流
 ```
 
-1. **`t = 0.00 s` — 主节点骤死：** `n0` 瞬间被 `SIGKILL` 干掉。`n1` 和 `n2` 与 `n0` 的复制 TCP 连接立刻断开并开始重连，同时集群总线 gossip 循环不再收到 `n0` 的 `PONG`。
-2. **`t ≈ 2.00 s` — `PFAIL` → `FAIL` 仲裁（`note_unreachable`，`src/cluster.rs:4705`）：** 一旦 `now - node.pong_recv > cluster_node_timeout`，存活的 `n1` 与 `n2` 各自把 `n0` 标为 `PFAIL` 并通过 gossip 互相通告。当 `pfail_reports + me >= 2`（两个存活投票者达成共识），`n0` 升级为 `FAIL` 并全网广播 `FAIL <n0_id>`。
-3. **`t ≈ 2.50–3.20 s` — 按复制进度选举：** 存活从节点递增 `current_epoch`，携带自己的复制 offset 广播 `FAILOVER_AUTH_REQUEST`。每个投票者在同一 epoch 内只投一票，且只投给复制进度不落后于自己的候选者。在 `n1` 和 `n2` 的投票下，数据最新的从节点拿到 `votes >= 2` 胜出。
-4. **`t ≈ 3.29 s` — 原子晋升与全网宣告：** 胜出者（`n1`）停掉旧同步线程、调用 `repl.make_master()`、将自身角色切为 `"master"`、接管 `0..16383` 全槽、往 `+switch-master` 队列压入事件，并广播 `FAILOVER_ANNOUNCE <n1_id> <epoch> 0-16383`。与此同时，`n1` 的 HTTP `/readyz/master` 从 `503` 翻成 `200`，所有存活节点上的 `SENTINEL GET-MASTER-ADDR-BY-NAME mymaster` 全部指向 `n1`。
-5. **`t ≈ 3.38 s` — `+switch-master` Pub/Sub 推送：** Shard 0 上每 100 ms 运行一次的后台协程（`src/server.rs:2937`）排空 `hub.take_switch_master_events()`，向 `+switch-master` 频道发布 `mymaster <old_ip> <old_port> <new_ip> <new_port>`。订阅该频道的 Sentinel SDK 毫秒级切流，无需干等轮询周期。
-6. **旧主复活自动降级回流（`rejoin = 0.16–0.53 s`）：** `n0` 重启（或网络恢复）后看到 `n1` 带着更高的 `config_epoch` 掌管着 `0..16383`，自动通过 `take_follow()` 降级为从节点追赶 `n1`，并把 `/readyz/replica` 翻为 `200`。
+1. **`t = 0.00 s`：** `n0` 骤死，`n1`/`n2` 复制链路断开且停止收到 `PONG`。
+2. **`t ≈ 2.00 s`：** 超过 `cluster-node-timeout`（`2000 ms`）后双方标 `PFAIL`，满足 `pfail_reports + me >= 2` 升级为 `FAIL` 并全网广播。
+3. **`t ≈ 2.50–3.20 s`：** 从节点递增 `current_epoch` 按复制进度投票，数据最新者拿到 `votes >= 2` 胜出。
+4. **`t ≈ 3.29 s`：** 胜出者 `n1` 提升为新主（`repl.make_master()`）、接管全槽、广播 `FAILOVER_ANNOUNCE`、将 HTTP 就绪探针 `/readyz/master` 翻为 `200`，并更新 Sentinel 发现接口。
+5. **`t ≈ 3.38 s`：** Shard 0 每 100 ms 排空待发切主事件并推送 `+switch-master`，触发 Sentinel SDK 毫秒级切流。
+6. **旧主自动降级回流（`0.16–0.53 s`）：** `n0` 恢复后见 `n1` 更高 `config_epoch`，自动降级为从节点追赶新主。
 
-### 脑裂怎么办？少数派分区隔离（`update_cluster_state`）
+**少数派脑裂隔离（`update_cluster_state`，Rudis 的集群健康度评估器）：** 网络分区导致的**脑裂**（被孤立的旧主在多数派选出新主后仍继续接收写入）比 `SIGKILL` 更危险。持槽主节点一旦发现 `reachable_voters < total_voters / 2 + 1`（1M+2R 即 `1 < 2`），立即标记集群不可用、拒绝所有写入（`-CLUSTERDOWN`）并将 `/readyz/master` 翻为 `503`。即便网络恢复，旧主仍维持 `rejoin_delay = node_timeout.clamp(500, 5000)` ms 隔离窗口，确保通过 gossip 学到新主 epoch 并降级后才重新接流。
 
-`SIGKILL` 其实是最简单的故障形态；真正会让数据库悄悄丢数据的，是**网络分区把 `n0` 孤立却没杀掉它的进程**。如果 `n0` 在少数派分区里继续接收写入，而多数派那边已经选出 `n1` 当新主，两边数据就会彻底分叉；等网络恢复 `n0` 降级成从节点时，它在分区期间接收的写入会全部蒸发。
+#### 无 `fork()` 步进式 CoW 原子槽迁移
 
-Rudis 严格执行少数派隔离规则（`src/cluster.rs:4746`）：只要持槽主节点发现 `reachable_voters < total_voters / 2 + 1`（1M+2R 下即 `1 < 2`），立刻置位 `cluster_down = true`。从那一刻起，`n0` 拒绝一切写命令返回 `-CLUSTERDOWN`，并把 `/readyz/master` 翻为 `503` 让 Kubernetes Service 和负载均衡立刻摘流。哪怕网络恢复，旧主还会维持 `rejoin_delay = node_timeout.clamp(500, 5000)` ms 的隔离窗口，确保通过 gossip 学到新主的更高 epoch 并干净降级后，才重新对外接流。
-
-`scripts/soak_ha.py` 3 轮连续强杀实测输出如下：
+Rudis 的 ASM 直接复用[第 4 篇](04-persistence-replication-and-zero-downtime-migration.md)中的用户态 Key 级 CoW 快照引擎（`AofImage`）：
 
 ```text
-[Round 1] killed n0(:19100) -> elected n1(:19110) | sentinel=3.29s write=3.29s /readyz=3.29s +switch-master=3.38s rejoin=0.16s | verified=260/260 keys (0 loss)
-[Round 2] killed n1(:19110) -> elected n2(:19120) | sentinel=3.54s write=3.54s /readyz=3.54s +switch-master=3.59s rejoin=0.53s | verified=517/517 keys (0 loss)
-[Round 3] killed n2(:19120) -> elected n1(:19110) | sentinel=3.44s write=3.44s /readyz=3.45s +switch-master=3.45s rejoin=0.53s | verified=775/775 keys (0 loss)
-
-HA CHAOS PASSED: 3/3 failovers, 0 lost writes (775 verified keys), write-ready RTO avg=3.42s max=3.54s
+  源节点（N Shard）                                       目标节点
+  ────────────────                                        ────────
+  1. 步进式 CoW 快照（250 µs / 128 KiB 切片，
+     与正常客户端命令穿插执行）─────────────────────────►  批量 RESTORE 流
+     [64 MiB 背压上限防止源节点 OOM]                       （每应用 32 条命令主动让出）
+  2. 尚未导出 Key 的实时写入：
+     先导出旧值快照 + 写入追加进增量缓冲 ───────────────►  严格保序的增量流
+  3. 尾段极短写暂停（窗口内零 fsync！）─────────────────►  原子槽位交接
+                                                          （零多 Key 撕裂！）
 ```
 
 ---
 
-## 为什么朴素槽迁移伤筋动骨——以及步进式 CoW 原子槽迁移（ASM）
+### 3. 瓶颈与优化
 
-在业务不停服的前提下把哈希槽从一个分片搬到另一个分片，是所有分布式数据库里最棘手的操作之一。
+#### 从 2.40 s 卡顿压到 <0.50 s：步进式 CoW 重构
 
-在经典 Redis Cluster 里，扩缩容靠 `CLUSTER SETSLOT MIGRATING`/`IMPORTING` 配合 `MIGRATE` **逐个 key 搬运**。这套老方案有三大顽疾：
-1. **逐 key 往返与事件循环阻塞：** 每次 `MIGRATE` 都要序列化单个 key、同步发给目标端、等对方回 `OK` 再本地删除——遇到大 key 会直接卡死事件循环，百万级 key 动辄搬上几分钟。
-2. **多 key 命令撕裂失败：** 当同一个槽里一半 key 还在节点 A、另一半已经搬到节点 B 时，任何同时访问两边 key 的多 key 命令（`MGET`、`MULTI/EXEC`、Lua）都会直接报错 `-TRYAGAIN`，直到整个槽搬完。
-3. **`ASK` 重定向风暴：** 凡是已经搬走的 key，客户端都要在两个节点之间来回折腾 `-ASK` 重定向。
+初版 ASM 采用单次同步遍历导出迁移槽，虽然严格原子，但在 **100K × 1 KB** 压测下把源节点 `PING` 卡死了 **2.40 s**（约 5 s/GB）。重构为步进式用户态 CoW（`AofImage`）后，即便在 Debug 构建下最慢 `PING` 也降至 **<0.50 s**，并发 `INCR` 保持严格精确一次。
 
-为了彻底解决这些痛点，**Redis 8.4 引入了原子槽迁移（Atomic Slot Migration，ASM）**（`CLUSTER MIGRATION IMPORT/CANCEL/STATUS`）：不再逐个 key 零敲碎打，而是把整段槽位当作一个原子单元迁移——源节点先发一份时间点快照，边导入边流式推送期间的增量写入，最后极短暂地暂停写入完成交接并一次性切换槽位归属，客户端永远不会看到“搬了一半的槽”。
+#### 摘除在线扩缩容（`3M → 4M → 3M`）中的两大隐性瓶颈
 
-### 不用 `fork()` 也能做到不卡顿
+首次三方在线扩缩容压测（`scripts/benchmark_autoscaling.py`）中，Rudis 扩容已领先 Valkey 约 93×（`0.27 s` vs. `25.2 s`），但 Profile 暴露了两个延迟瓶颈：
 
-因为 Rudis 不用 `fork()`，我们的第一版 ASM 采用了一次性同步遍历待迁槽位所有 key 的方式。它在小数据单测里原子性 100% 没问题，但一跑真实压测——**10 万 × 1 KB key**——源节点 `PING` 直接被卡死 **2.4 秒**（约 5 秒/GB），在线扩缩容完全不可接受。
+1. **快照步长过粗（`1 ms / 1 MB`）：** 每分片快照步进函数（`migration_image_step`，位于 `src/shard.rs`）单步占用 `io_uring` 事件循环长达 `1 ms` / `1 MB`，将前台 p99 推高至 `8.87–12.6 ms`。
+2. **写暂停窗口内触发同步 `fsync()`：** 目标端接管槽位的 `take_slots()` 与源端 `DONE` 均同步调用 `save_config()`，两次 `sync_all()` 磁盘刷盘直接在客户端写暂停窗口里卡住 **40–50 ms**！
 
-我们随即将 ASM 重构为复用第 3 篇的**步进式用户态写时复制快照引擎**（`AofImage`）：
+三处精准修复（`src/shard.rs`、`src/asm.rs`、`src/cluster.rs`）：
+- **细粒度 ASM 协作预算：** 将单步快照预算收紧至 **`250 µs` / `128 KiB`**（`ASM_SAVE_STEP` / `ASM_IMAGE_PIECE_BYTES`，收发双端让出粒度细化 4×，目标端每应用 32 条命令主动 yield）。
+- **合并式异步落盘（`save_config_async()`）：** `take_slots()` 与 `DONE` 立即解除写暂停，由单条合并后台线程异步落盘 `nodes.conf`——**`io_uring` 线程零 `fsync()`**。
+- **低延迟交接与 3 路并发缩容：** 交接排空循环先 `8 × yield_now()` 再 `100 µs` 休眠，缩容阶段开启 `M3 → M0/M1/M2` 三路并发排空。
+
+优化后扩容耗时从 `0.27 s`（`90.2 MB/s`，max `33.4 ms`）降至 **`0.24 s`（`103 MB/s`，max `24.0 ms`）**；缩容耗时直接砍半，从 `0.51 s`（`48.0 MB/s`，max `38.9 ms`）降至 **`0.23 s`（`108 MB/s`，max `18.5 ms`）**。
+
+---
+
+### 4. 深度工程教训
+
+#### 教训 1：掉电安全的 `nodes.conf` 持久化与 `io_uring` 解耦
+
+`nodes.conf` 记录节点的持久化集群身份（`currentEpoch`、`configEpoch`、节点 ID、主从关系与槽位图）。上线前持久性审计发现 `src/cluster.rs` 原本直接 `std::fs::write(&tmp)` 后立刻 `rename`，既未对临时文件 `sync_all()` 也未 `fsync` 父目录——在 `ext4`/`xfs` 延迟分配下，若 `rename` 后瞬间掉电，重启后会得到 **0 字节 `nodes.conf`**。
+
+改为标准掉电安全序列（`write tmp → file.sync_all() → rename → sync_parent_dir()`）后彻底堵住了数据丢失隐患，但若在 `take_slots()` / `DONE` 里同步执行，立刻会给 ASM 交接注入 40–50 ms 磁盘刷盘卡顿。正确的系统设计必须兼顾两半：**完整 `sync_all() + sync_parent_dir()` 掉电一致性，配合单线程合并式异步队列（`save_config_async()`）**，让崩溃安全永远不阻塞 `io_uring` 主事件循环。
+
+#### 教训 2：步进式 CoW 迁移中的协作式分片与背压边界
+
+即便彻底消灭了 `fork()`，不受约束的用户态快照迭代器依然可能饿死前台协程或撑爆源节点内存。两条硬不变量守住了可预测性：
+- **亚毫秒级协作切片（`250 µs / 128 KiB`）：** 同时约束单步 CPU 时间与字节数，让正常 `GET`/`SET` 协程公平共享 `io_uring` 循环，将最大交接尖峰压低最高 52%。
+- **64 MiB 强背压上限：** 发送流水线最多领先目标端确认进度 `64 MiB`，慢网络或高负载目标节点绝不会拖垮源节点内存。
+
+---
+
+### 5. 基准实测与取舍
+
+#### 零 Sentinel 1M+2R 高可用混沌演练（`scripts/soak_ha.py`）
+
+连续 3 轮强杀当前主节点（`SIGKILL`，`cluster-node-timeout 2000`），全程持续 `WAIT 1` 确认写入：
 
 ```text
-  源节点（N 个 Shard）                                    目标节点
-  ──────────────────────                                  ────────────────
-  1. 步进式 CoW 快照（每 shard ~1 ms 切片，
-     与正常客户端请求穿插执行） ───────────────────────►  批量 RESTORE 流
-     [64 MiB 背压上限，防止慢目标撑爆源节点 OOM]
-  2. 写入尚未导出的 key：
-     先导出旧值进快照 + 将新写按序追加进增量缓冲 ──────►  有序增量流
-  3. 尾部极短写暂停 ───────────────────────────────────►  原子切换槽归属
-                                                          （0 次多 key 撕裂！）
+[Round 1] killed n0 -> elected n1 | sentinel=3.29s write=3.29s /readyz=3.29s +switch-master=3.38s rejoin=0.16s | verified=260/260 keys (0 loss)
+[Round 2] killed n1 -> elected n2 | sentinel=3.54s write=3.54s /readyz=3.54s +switch-master=3.59s rejoin=0.53s | verified=517/517 keys (0 loss)
+[Round 3] killed n2 -> elected n1 | sentinel=3.44s write=3.44s /readyz=3.45s +switch-master=3.45s rejoin=0.53s | verified=775/775 keys (0 loss)
+
+HA CHAOS PASSED: 3/3 failovers, 0 lost writes (775 verified keys), write-ready RTO avg=3.42 s max=3.54 s
 ```
 
-- **~1 ms 协作式步进：** 每个 shard 以约 1 ms 的小步长在正常客户端请求的间隙遍历待迁槽位，常规 `GET`/`SET`/`PING` 顺滑放行。
-- **64 MiB 背压硬顶：** 快照流水线领先目标端已消费进度的在途缓冲绝不超过 **64 MiB**，即使目标端或网络很慢，也绝不会把源节点撑爆 OOM。
-- **精准一次（Exact-Once）的实时写入：** 迁移期间若客户端改写尚未导出的 key，shard 先把该 key 的旧值吐进快照流，再把本次新写入按序送入目标同步缓冲。临近尾声、增量缓冲几乎排空时，Rudis 短暂暂停待迁槽位的写入、排干最后几个字节，并在所有 shard 上原子切换槽位归属。
+#### 三方在线集群扩缩容对比（`3M → 4M → 3M`，历史对比：Dragonfly v1.39 与 Valkey 8.1.9）
 
-在完全相同的 10 万 × 1 KB 迁移压测下，源节点最慢 `PING` 从 **2.4 秒骤降到 <0.5 秒**（甚至是在 debug 构建下！），期间并发 `INCR` 全部精准落地，零丢失、零重复。
+测试环境：**32 物理核 Linux VM**（Master 绑核 `[8-15]`、HA 模式 Replica 绑核 `[16-23]`、压测端 `[0-7]`；数据集 `100K × 1 KB`，在线持续 50:50 `SET`/`GET` 流量下迁移 **4,096 槽 / 24.9K Keys / 24.4 MB**；完整报告见 [`docs/benchmarks/autoscaling.md`](../../benchmarks/autoscaling.md)）。全部四组测试均实现 **0 丢 Key、0 报错**。
 
----
+##### 在线扩容（`3M → 4M`，4,096 槽 / 24.4 MB）
 
-## 真实 SDK 与 `kind` 实测抓出的 3 个生产 Bug
+| 引擎 | 耗时 (s) | 带宽 (MB/s) | 吞吐保留 (%) | P99 (ms) | 最大尖峰 (ms) | 相对 Valkey 提升 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Valkey 8.1.9（`MIGRATE`） | 25.2 | 1.0 | 56.7 | 15.4 | 31.0 | 1.00× |
+| Dragonfly v1.39（`DFLYCLUSTER`） | 0.87 | 28.1 | **86.8** | **3.99** | 53.2 | 29.0× |
+| Rudis 0.1.0（优化前） | 0.27 | 90.2 | 76.2 | 8.87 | 33.4 | 93.3× |
+| **Rudis 0.1.0（优化后）** | **0.24** | **103** | 79.7 | 8.05 | **24.0** | **107×** |
 
-只靠单元测试测高可用永远会漏网——单测只能验证*你自己*写进去的假设。下面三个货真价实的生产 Bug，全是在真实外部 SDK、掉电持久性审计与 Kubernetes 实机集群里浮出水面的：
+##### 在线缩容（`4M → 3M`，4,096 槽 / 24.4 MB）与 4M 稳态
 
-### Bug 1：`redis-py 8.1` RESP3 Sentinel 崩溃（`a0dc8f8`）
+| 引擎 | 耗时 (s) | 带宽 (MB/s) | 吞吐保留 (%) | P99 (ms) | 最大尖峰 (ms) | 4M 稳态 (ops/s) | 相对 Valkey 提升 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Valkey 8.1.9（`MIGRATE`） | 80.9 | 0.3 | 62.0 | 13.8 | 32.7 | 965K | 1.00× |
+| Dragonfly v1.39（`DFLYCLUSTER`） | 0.31 | 79.5 | 83.3 | **4.16** | 55.6 | 388K | 261× |
+| Rudis 0.1.0（优化前） | 0.51 | 48.0 | 74.8 | 12.6 | 38.9 | 1.01M | 159× |
+| **Rudis 0.1.0（优化后）** | **0.23** | **108** | **83.4** | 8.18 | **18.5** | **981K** | **360×** |
 
-Rudis 在服务端内建了 Redis Sentinel 发现命令（`SENTINEL MASTERS`、`SENTINEL REPLICAS`、`SENTINEL GET-MASTER-ADDR-BY-NAME`），让现有 Sentinel 客户端无需部署独立 Sentinel 进程即可开箱即用。
+- **对比 Dragonfly v1.39：** 扩容快 **3.66×**（`0.24 s` vs. `0.87 s`），缩容快 **1.36×**（`0.23 s` vs. `0.31 s`），4M 稳态集群吞吐高 **2.53×**，最大延迟尖峰低 **2.22×–3.00×**。
+- **对比 Valkey 8.1.9：** 扩容快 **107×**、缩容快 **360×**，吞吐保留率高 **+23.0 pp**，p99 低 **−47.6%**。
+- **坦诚取舍：** Dragonfly 通过更保守的迁移速率（`28.1 MB/s` vs. `103 MB/s`）在迁移期间维持了更低的稳态 p99（`3.99–4.16 ms` vs. `8.05–8.18 ms`）；Rudis 则快 **3.66×** 完成扩缩容，且最大交接延迟尖峰显著更低（`24.0 ms` vs. `53.2 ms`）。
 
-然而首次跑 7-SDK 兼容矩阵的 Sentinel 场景时，`redis-py 8.1` 当场抛出 `AttributeError: 'list' object has no attribute 'items'`。排查原因：与老版本 RESP2 客户端不同，`redis-py 8` 默认协商 **RESP3**（`HELLO 3`），要求每条 Sentinel 元数据记录返回 RESP3 `%N` map；而我们原先的处理函数无论连接协商了什么协议版本，都一律吐 RESP2 `*2N` 扁平数组。
+#### 生产 HA 副本同步与多核节点扩缩容
 
-在 `write_kv_map` 里检查 `CURRENT_CLIENT_RESP3`——RESP3 连接吐 `%N` map、RESP2 连接吐 `*2N` 数组——只花了 6 行代码。修复后，`redis-py 8.1` 以及全部 7 个 SDK 的 13 项兼容场景全线绿灯。
+| 拓扑（`4,096` 槽 / `24.4 MB`） | 阶段 | 耗时 (s) | 带宽 (MB/s) | P99 (ms) | 稳态吞吐 (ops/s) | 丢 Key |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **HA（`3M+3R ↔ 4M+4R`）** | 在线扩容 | **0.35** | 69.1 | 6.41 | 1.10M | 0 |
+| **HA（`3M+3R ↔ 4M+4R`）** | 在线缩容 | **0.25** | 98.1 | —\* | 1.10M | 0 |
+| **多核节点（`3M×4T ↔ 4M×4T`）** | 在线扩容 | **0.17** | 147 | 7.51 | 1.64M | 0 |
+| **多核节点（`3M×4T ↔ 4M×4T`）** | 在线缩容 | **0.16** | 153 | 6.40 | 1.64M | 0 |
 
-### Bug 2：`nodes.conf` 掉电 0 字节截断风险（`src/cluster.rs:997`）
+> \* HA 扩容前台吞吐保留 **82.0%**，缩容最大延迟尖峰 **26.0 ms**；多核节点（`12 → 16` 核）迁移速率 **150K–156K keys/s**；主从全检 **0 丢 Key**。
 
-无论 Redis Cluster 还是 Rudis HA，`nodes.conf` 都保存着节点最关键的持久化集群身份：`currentEpoch`、`configEpoch`、节点 ID、主从关系和持槽位图。如果重启丢了 `nodes.conf`，节点会带着 epoch 0 和空白拓扑重新入群，极易引发集群混乱。
+#### 自行复现
 
-上线前的持久性审计中，我们发现 `nodes.conf` 的落盘逻辑只是 `std::fs::write(&tmp)` 后立刻 `std::fs::rename(&tmp, &path)`——既没有对临时文件调用 `file.sync_all()`，也没有对父目录做 `fsync`。在开启延迟分配的 `ext4`/`xfs` 文件系统上，如果 `rename` 之后瞬间掉电，目录项可能先于数据块落盘，导致重启后磁盘上只剩一个 **0 字节的 `nodes.conf`**。
-
-我们将其替换为与 `aof.rs` 一致的崩溃安全落盘流：写临时文件 → `file.sync_all()` → `std::fs::rename` → `sync_parent_dir()`。至此，集群拓扑状态获得了与 RDB / AOF 完全同等级别的掉电一致性保障。
-
-### Bug 3：Docker `-p 9121:9121` 健康探针被拒（`8fa36c5`）
-
-Rudis 在 `9121` 端口提供 `/healthz`、`/readyz`、`/readyz/master` 与 Prometheus `/metrics`，供 Docker 和 Kubernetes 探活并把客户端流量精准路由到当前主节点。
-
-但 `.github/workflows/release.yml` 首次跑通实机 `docker run -p 6379:6379 -p 9121:9121` 冒烟测试（`smoke-e2e`）时，`curl http://127.0.0.1:9121/healthz` 直接报 `exit 56`（Connection reset by peer）。原来 `Dockerfile:67` 的默认 `CMD` 写了 `--metrics-bind 127.0.0.1` 而非 `0.0.0.0`，导致容器内的 HTTP 监听器把所有宿主机端口转发进来的探测连接统统拒之门外！
-
-将 `Dockerfile:67` 的默认 `--metrics-bind` 从 `127.0.0.1` 改为 `0.0.0.0` 后，问题迎刃而解。实机 `docker run` 探针校验与 3-Pod `kind` Kubernetes `mode=ha` `kubectl delete pod --grace-period=0 --force` 强杀主 Pod 自动切主冒烟测试，在任何一个外部用户拉取 `v0.1.0` 镜像之前全部一次绿灯通过。
-
----
-
-## 小结
-
-高可用并不一定意味着多养一套 Sentinel 集群。通过“少于 3 主时开放从节点投票 + 原生兼容 RESP2/RESP3 的 Sentinel 发现 API + 角色感知 `/readyz/master` HTTP 探针”，3 个 Rudis 节点就能在零额外进程下跑出 ~3.4 s 自动切主与零 `WAIT 1` 丢写。而当业务真正需要横向扩展到多分片集群时，复用我们的步进式用户态 CoW 快照引擎，还能在零 `fork()` 的前提下让 Redis 8.4 原子槽迁移顺滑无阻塞。
-
-下一篇[第 5 篇](05-nvme-tiering-and-ai-workloads.md)我们走出纯内存边界：聊聊 DRAM 与 NVMe SSD 的成本与物理特性，看 Rudis 如何用 `io_uring` + 4 KiB `SmallBins` + 双水位防抖动把冷数据无缝下沉到 NVMe，如何以 5.26 GB/s 承载 1–4 MiB vLLM KV-Cache，以及 RediSearch BM25 和多 shard HNSW 向量检索如何做到 0.71 ms p50 语义缓存。
-
----
-
-# 第 5 篇：超越内存 — NVMe 分层存储、HNSW 向量检索与 AI / vLLM 场景
-
-*《[Rudis 内部原理](README.md)》系列第 5 篇。*
-
-过去十几年里，Redis 的典型负载高度可预测：几百万个几十字节的小 key（用户会话、限流计数器、排行榜），稳稳放进 DRAM。但现代 AI 推理基础设施彻底颠覆了这个假设——跑 **vLLM + LMCache** 的推理集群会产生海量 **1–4 MiB 的 KV-Cache 张量块**，迅速打爆 GPU 显存和主机内存；而 Agent 与大模型网关则需要**亚毫秒级向量相似度检索**配合元数据预过滤，把语义相同的 prompt 拦在昂贵的模型推理之前。
-
-Rudis 没有让团队去拼凑三套独立系统（缓存 + NVMe 溢出库 + 向量库），而是把 per-shard NVMe 分层存储和多 shard HNSW 向量检索直接做进了同一个 thread-per-core 引擎。本篇先从 DRAM 与 NVMe SSD 的成本和物理现实出发，打开 `src/tiering.rs` 看 Rudis 如何在不阻塞热内存请求、不产生 4 KiB 写放大、不触发内存抖动的前提下，通过 `io_uring` 把冷数据无缝下沉到 NVMe；接着拆解 16 核无锁全局 `maxmemory` 记账与 vLLM KV-Cache 实测表现；然后从零讲清楚 RediSearch（倒排索引 + BM25）与 HNSW 向量图 + 向量量化的核心概念，再落回 `src/search.rs` 的多 shard 实现；最后分享 `v0.1.0` 前后封堵的三个多租户 OOM 与安全加固案例。
+```bash
+cargo build --release
+## 三方在线扩缩容基准（Rudis vs. Dragonfly vs. Valkey）
+python3 scripts/benchmark_autoscaling.py
+## 零 Sentinel 1M+2R 高可用混沌测试（3 轮 SIGKILL + WAIT 1 校验）
+python3 scripts/soak_ha.py
+```
 
 ---
 
-## 为什么纯内存扛不住——以及为什么 OS Swap 行不通
-
-看看现代云主机或物理机的硬件经济学：**每 GB DRAM 的成本大约是企业级 NVMe SSD 的 10–20 倍**，且单机内存插槽容量上限很低；与此同时，一块 Gen4/Gen5 NVMe SSD 就能提供 **5–14 GB/s** 的吞吐与数十万随机 IOPS、微秒级延迟。对于典型的“热工作集 + 庞大冷长尾”场景（用户会话、特征库、LLM 前缀 KV-Cache），把所有冷数据死死钉在 DRAM 里纯粹是在烧钱。
-
-那为什么不直接靠 Linux Swap 把冷内存换到 NVMe 上呢？因为 **OS Swap 对内存数据库来说是灾难性的**：
-1. **缺页中断卡死整条工作线程：** 一旦线程访问到被换出的内存页，整个 OS 线程都会同步阻塞在内核里等 SSD 读盘。在 thread-per-core 架构下，卡死一条工作线程就意味着把复用到该核心上的**成千上万条热内存连接**全部连坐拖死！
-2. **Page Cache 变相双倍占内存：** 如果你用普通的缓冲文件 I/O（而非 `O_DIRECT`）把冷值写到磁盘，Linux 内核会把这些“冷”文件块重新缓存在 OS page cache 里——冷数据转了一圈又占回 DRAM，完全失去分层意义。
-
-Rudis 给出的答案，是在 `src/tiering.rs` 里实现**应用层自主管控的异步 `io_uring` NVMe 分层存储**。
+*上一篇：[第 4 篇：无 `fork()` 持久化、双通道复制与零停机迁移](04-persistence-replication-and-zero-downtime-migration.md) | 下一篇：[第 6 篇：驯服数据倾斜、1.19M tx/s 分片事务与每核无锁 Lua 沙箱](06-taming-skew-transactions-and-lua-sandbox.md) | [系列目录](README.md)*
 
 ---
 
-## Per-Shard NVMe 分层存储（`src/tiering.rs`）
+## 第 6 篇：驯服数据倾斜、1.19M tx/s 分片事务与每核无锁 Lua 沙箱
 
-配置 `--maxmemory` 与 `--tier-path /mnt/nvme/rudis` 后，每个 shard 各自打开一份私有的 NVMe 数据文件并运行独立的 `TierManager`——从网络、内存一直到 NVMe 队列，全程 shared-nothing，零共享磁盘锁。
+*《[Rudis 内部原理](README.md)》系列第 6 篇。*
+
+在均匀随机 Key 分布下，任何 thread-per-core 数据库都能轻松跑出漂亮的线性扩展曲线。但真实生产流量从来不是均匀的，它总会在四个经典场景下击穿朴素的 shared-nothing 架构：
+
+1. **Hot-Slot 热点槽倾斜（`{tenant_a}:*`）：** 在 Redis Cluster 中，`{hash_tag}` 会把带相同标签的 Key 固定到 16,384 个哈希槽中的同一个槽；单个热门标签把 100K 个 Key 全部打进 1 个核，另外 7 个核围观，同时把同核上所有“吵闹邻居”槽的 p99 尾延迟拖爆。
+2. **Single Hot Key 单极热 Key（`config:global`）：** 单个字符串 Key 吃掉 50%+ 的 `GET` 流量，7/8 的连接每次读都要跨核发 mailbox。
+3. **跨分片原子 Lua 与 `MULTI/EXEC`：** Key 分布在不同核心上，脚本与事务既要严格原子性，又不能在逆序并发下死锁或形成 **2PL（两阶段锁）锁护航**（事务拿着一把锁干等另一把锁，导致多核退化为串行排队）。
+4. **80% `MGET` / 20% `MSET` 混合流水线：** 全局乐观版本号在纯读或纯写下表现优异，一旦读写并发立刻雪崩退化。
+
+本篇按五段式结构复盘 Rudis 如何在守住**线性一致性**（每次读取都能按统一全局顺序看到最新完成的写入）的同时逐一攻克这四大难题：
+
+1. **背景原理：** 为什么朴素 shared-nothing 在倾斜与跨核原子场景下会崩盘。
+2. **核心架构：** 每核独立无锁 **Lua VM**（在数据库内部原子执行用户 `EVAL` 脚本的嵌入式 Lua 虚拟机）与沙箱加固、`ShardTxLock` 无护航 **VLL**（Very Lightweight Locking，按序获取分片/Key 锁的极轻量事务锁协议）、两层自动热点槽打散、每核强一致热 Key 阴影缓存，以及 Key 分条**顺序锁（seqlock**，读者在读写前后校验版本号、仅在并发写入递增版本时重试）+ 流水线 VLL `MULTI/EXEC`。
+3. **瓶颈与优化：** 跨核原子 Lua 提速 **+7.00×**（`89.0K ops/s`）、混合 `MGET`/`MSET` 提速 **+7.40×**（`377K ops/s`）、流水线 `MULTI/EXEC` 冲上 **`1.19M tx/s`**（**4.61×** Dragonfly）。
+4. **深度工程教训：** 发版前捕获 100% 可复现的流水线跨核 `MSET` **撕裂读**（读者看到只写了一半的多 Key 原子写入）Bug，以及并发 `EXEC` ACL 绕过与多线程 Cluster 快路径路由回归。
+5. **基准实测：** 8 物理核正面对比 Valkey 8.1.9 与 Dragonfly v1.39，并给出坦诚的架构取舍。
+
+---
+
+### 1. 背景原理：Shared-Nothing 引擎的四大软肋
+
+单线程 Redis/Valkey 天然具备跨 Key 原子性，代价是撞上单核 CPU 天花板；thread-per-core 释放了多核线性扩展，却引入四个结构性挑战：
+
+- **多核事务的 2PL 锁护航：** 在 $N = 8$ 核、每脚本 2 把分片锁下，利特尔法则直接锁死吞吐上限 $\text{Throughput} \le N / (2 \times T_{\text{hold}})$。只要持着 `s0` 空等 `s1`，或每次加解锁触发 `eventfd` + `io_uring_enter` 唤醒，峰值吞吐就会断崖下跌。
+- **Hash Tag 热点槽：** Cluster 模式下 `{hot}:user_1 .. {hot}:user_100000` 全落同一个 CRC16 槽（`6093`），把 CPU 密集型 Lua 全部压在 1 个核上。
+- **单 Key 扇入瓶颈：** 即便开启流水线合并，100% 读 `hotkey:1` 仍有 7/8 的连接必须跨核访问。
+- **全局版本号伪冲突：** 50K Key 上的 10-Key `MGET` 与 10-Key `MSET` 实际 Key 重叠率仅 **0.2%**，但单个全局写版本号计数器（`XSHARD_EPOCH`）会导致几乎每次 `MGET` 乐观校验失败并回退独占锁。
+
+---
+
+### 2. 核心架构：每核 Lua、无锁 VLL、抗倾斜体系与分条事务
+
+#### 每核独立无锁 Lua VM 与沙箱加固（`src/scripting.rs`）
+
+| 设计维度 | Redis / Valkey | Dragonfly | Rudis（`src/scripting.rs`） |
+| :--- | :--- | :--- | :--- |
+| **Lua VM 归属** | 主线程 1 个全局 Lua 5.1 VM | 每核独立 VM；跨核脚本走全局协调屏障 | **每核 1 个私有 Lua 5.1 VM**（零全局 VM 锁） |
+| **单核 `EVAL`** | 与所有其他命令串行排队 | 归属核本地执行 | **100% 归属核本地执行**，随物理核线性扩展 |
+| **跨核 `EVAL`** | 单线程天然原子 | 跨核全局屏障 | **无护航 VLL**（`ShardTxLock` / `KeyTxLocksGuard`，**89.0K ops/s**） |
+| **沙箱加固** | 基础移除 `os`/`io` | 基础沙箱 | 严格沙箱：剥离 `os`/`io`/`debug`/`dofile`/`loadfile`，强制指令与内存上限、隔离 panic |
+
+当声明的 `KEYS[1..n]` 全落同一分片时（带 `{hash_tag}` 的 99% 场景），脚本直接操作本地 `LocalDb` 零跨核跳转。与 Redis 7+ 一致，Rudis 将 Lua 脚本的**确定性写入副作用**包装在单个 `MULTI ... EXEC` 块中复制给从节点，而非在从节点重跑脚本。
+
+#### 无锁 `ShardTxLock` 与无护航 2-Shard Try-Lock（`src/router.rs`）
 
 ```text
-  Shard 工作线程（单核，独占 1 个 io_uring 环）
+客户端所在核 c  ──(若 c ∈ {s0, s1}: 零跳转!)──► Coordinator（8 核均匀分布）
+                                                      │
+                     1. Try-lock s0（~5 ns AtomicBool）│  彻底省掉 mailbox 唤醒！
+                     2. Try-lock s1（~5 ns AtomicBool）│  若 s1 忙：立即释放 s0，
+                                                      │  异步等 s1 再试拿 s0（消除护航！）
+                     3. 本地跑 Lua，远程 redis.call 走 ScriptExec（8,192 次自旋）
+                     4. 释放 s1, s0（~5 ns AtomicBool，FIFO 直接交接所有权）
+```
+
+- **~5 ns 无竞争快路径（`ShardTxLock`，Rudis 的每分片事务锁）：** 无竞争时仅一次 `AtomicBool` 操作（零堆分配、零 `io_uring` 唤醒）；有竞争时通过无锁原子交接进入 cancel-safe FIFO 等待队列，释放时直接交接所有权。
+- **无护航 2-Shard Try-Lock：** 拿到 `s0` 但 `s1` 忙时立即释放 `s0` 再等 `s1`；4 次重试后回退严格升序加锁（`s0 < s1 < ...`），数学上保证零死锁、零饥饿。
+- **8 核均匀 Coordinator 放置：** 客户端连接核在脚本涉及集合内时本地协调，否则按 `(s0 + s_last) % len` 均匀分摊至全部核心。
+
+#### 两层自动 Hot-Slot 打散与核间再均衡
+
+复用 `Router::slot_owners`（跨核同步的 16,384 项槽位路由表）、跨核 `MGET`/`MSET` 与无护航 VLL Lua，节点内零客户端改动、零拓扑变更治理热点槽：
+
+```text
+普通槽（99.9%）        : slot_owners[s] = shard_id        ──► 单核零开销快路径
+Tier 2（吵闹邻居隔离）  : rebalance_slot_intra_node(s, id) ──► 原子搬槽到空闲核
+Tier 1（单槽多核打散）  : slot_owners[s] = SUBSHARDED_SLOT ──► 绕开 {...} 整 Key 哈希打散至全部 8 核！
+                                                              （同槽 Lua 走 VLL 保持原子；
+                                                               不同槽依然严格返回 -CROSSSLOT）
+```
+
+- **零竞争采样：** 每核维护线程本地 `[u64; 16384]` 计数器，每 100 ms 上报热点槽。
+- **Tier 1（自动 Hot-Slot Sub-Sharding）：** 单槽超 `50.0K ops/s` 且占本核 ≥50% 负载时，Shard 0 加 `ShardTxLock` 抽干该槽（完整保留 RDB 编码与毫秒 TTL），按完整原始 Key 哈希（忽略 `{...}`）打散至全部核心并原子标记为子分片状态（`SUBSHARDED_SLOT`）。
+- **Tier 2（吵闹邻居核间均衡）：** 当 `max_shard >= 1.5 × avg_shard`（≥`10.0K ops/s`）时自动将最忙核的热槽迁至最闲核。由 `CONFIG GET/SET hot-slot-rebalance yes|no`（默认 `yes`）控制。
+
+#### 每核强一致 Hot-Key 阴影缓存（`src/hot_cache.rs`）
+
+针对单个极热 Key（`hotkey:1`），Rudis 内建 64 桶强一致阴影缓存（`CONFIG GET/SET hot-key-cache yes|no`，默认 `yes`）：
+
+- **冷负载零开销：** 全局原子开关（`HOT_KEY_CACHE_ANY`）默认为 `false`（冷路径仅 ~0.3 ns relaxed 读取）。
+- **1/64 远程 `GET` 采样：** 采样命中 16 次（约 1,024 次远程读）后晋升，直接缓存预编码好的 RESP 批量字符串（`$N\r\n<val>\r\n`）。
+- **零锁 L1 读 + 线性一致：** 各核从本地 64 槽线程本地 L1 数组读取并用对应桶的原子版本号校验。`SET` 原地更新缓存并递增版本号后才返回 `+OK`；`DEL`/`INCR`/`EXPIRE`/`FLUSH`/淘汰先递增版本号清桶。晋升前记录版本号防陈旧写覆盖，且带 TTL 的 Key 绝不晋升以彻底消除惰性过期竞态。
+
+#### Key 分条顺序锁与流水线 VLL 事务（`src/connection/tx.rs`）
+
+- **Key 分条顺序锁（`KEY_STRIPES`）：** 最初 1,024 条，后扩展至 **65,536 条（512 KiB）**以彻底消除生日悖论哈希碰撞；每条高 16 位存活跃写计数、低 48 位存单调写版本号。互不相交的 `MGET`/`MSET` 跨全核 100% 无锁并行。
+- **1,024 条 Key 级 VLL 锁（`KeyTxLocksGuard`）+ 流水线事务合并（`try_execute_tx_pipeline_squashed`）：** 配合每核缓存行对齐原子计数消除 8 核锁护航；对包含 `≥2` 个完整 `[MULTI, <GET/SET/INCRBY>, EXEC]` 的干净流水线，按升序一次性获取所有涉及 Key 条锁并将 `K` 个事务合并为 **1 次跨核 RTT** 下发（严格保持同核 FIFO 读己之写语义）。
+
+---
+
+### 3. 瓶颈与优化
+
+1. **跨核原子 Lua（`12.7K` → `89.0K ops/s`，`+7.00×`）：** 对初版 Shard-0 协调器做 4 秒 `perf` 采样发现 8 核仅跑满 2.0 核且每次锁耗时 ~45 µs `eventfd` 唤醒。历经分布式 VLL（`46.2K`）→ 无锁 `ShardTxLock` + 均匀 Coordinator（`55.6K`）→ 无护航 2-Shard Try-Lock，最终达到 **`89.0K ops/s`**，领先 Dragonfly v1.39（`82.4K ops/s`）**+8.0%**；单核 Lua 保持 **`354K–378K ops/s`**（**2.19×–2.38×** Dragonfly）。
+2. **80% `MGET` / 20% `MSET` 混合流水线（`50.9K` → `377K ops/s`，`+7.40×`）：** 此前流水线合并器（`src/connection/squash.rs`）对 83.2% 的混合 P=8 批次禁用了合并，叠加全局 `XSHARD_EPOCH` 伪冲突把 `MGET` 逼进 20 µs 休眠重试循环。引入 Key 分条顺序锁 + 混合流水线折叠后，p50 延迟从 `4.77 ms` 降至 **`0.50 ms`**，吞吐飙升至 **`377K ops/s`**（**1.73×** Valkey 8.1.9，**1.56×** Dragonfly v1.39）。
+3. **流水线跨核 `MULTI/EXEC`（`1.19M tx/s`，`4.61×` Dragonfly）：** `perf` 显示流水线 `MULTI/EXEC` 有 **60% CPU 闲置在 `io_uring` 事件循环等待**逐事务跨核 RTT。实现流水线事务合并（`try_execute_tx_pipeline_squashed`）并修正并行执行守卫（`can_parallel`）仅在真正超出 `maxmemory` 时回退后，`32c, P=4` 达 **`696K tx/s`**（**3.22×** Dragonfly），`32c, P=16` 达 **`1.19M tx/s`**（**4.61×** Dragonfly）。
+
+---
+
+### 4. 深度工程教训
+
+#### 教训 1：发版门禁拦截 100% 可复现的流水线 `MSET` 撕裂读 Bug
+
+晋升前全量跨核原子性 E2E 门禁抓出了一个单命令测试永远测不出的严重并发 Bug：
+
+- **根因：** 单条 `MSET` 走 `router.mset_atomic()`（受 `XShardKeyWriteGuard`——Key 分条顺序锁的写守卫保护），但流水线里的 `[MSET, PING]` 命中了 `src/connection/squash.rs` 中的写入快路径却**漏加写守卫**，导致并发 `MGET` 出现 **40%–99% 撕裂读**（约 `6,000 / 13,000` 次读到写了一半的 `MSET`）。
+- **修复：** 保留 1-RTT `MSET` 流水线折叠，同时持锁至远端分片批次全部刷出完成；补充与在途 `MGET` 快照的条锁重叠检查；将 `KEY_STRIPES` 扩至 **65,536 条**（512 KiB）消灭生日悖论伪冲突，并将无锁写者计数按核分片。
+- **结果：** `MSET` 与 `EXEC` 撕裂读双双从 `~6,000 / 13,000` 归零至 **`0 / 13,000`（100% 通过）**，且零性能回退。
+
+#### 教训 2：每一条快路径都必须守住慢路径的安全与路由不变量
+
+另外两次上线前拦截印证了同一条铁律：
+- **并行 `EXEC` ACL 绕过（`src/connection/tx.rs`）：** 安全审计发现 `default` 用户配置自定义 ACL 时并行事务快路径（`can_parallel`）存在绕过风险，补加 `HAS_CUSTOM_ACL` 原子检查后在默认配置零开销下彻底封堵。
+- **多线程 Cluster 快路径路由回归（`88a413d`）：** 编写 `scripts/benchmark_hot_slot.py` 跑基线时第一时间发现单端口多线程 Cluster 模式下 `GET`/`SET`/`INCREX` 与 `squash.rs` 误调了单机哈希路由而非集群感知的 `router.target_shard`，导致 7/8 连接读不到其他核写入的 Key。快路径绝不能绕开统一的路由与权限守卫。
+
+---
+
+### 5. 基准实测与取舍
+
+以下基准均在 **32 物理核 Linux VM**（Server 绑 8 个独占物理核 `[8-15]`，Client 绑 `[0-7]`）上实测，历史对比 **Valkey 8.1.9**（`--io-threads 8`）与 **Dragonfly v1.39**（`--proactor_threads=8`）。下文中 `32c, P=16` 表示 32 个并发客户端连接、每批流水线深度 16。
+
+#### 流水线跨核 `MULTI/EXEC` 事务（每事务 2 个互不相交跨核 Key，8 物理核）
+
+| 并发 / 流水线 | Dragonfly v1.39 (tx/s) | **Rudis 0.1.0 (tx/s)** | 相对 Dragonfly 提升 |
+| :--- | ---: | ---: | ---: |
+| `1c, P=1` | 4.90K | **9.20K** | **1.88×** |
+| `8c, P=1` | 50.0K | **124K** | **2.48×** |
+| `32c, P=4` | 216K | **696K** | **3.22×** |
+| `32c, P=16` | 258K | **1.19M** | **4.61×** |
+
+#### 跨核原子 Lua 演进（P=8，2-Key `DECR+INCR`，87.5% 跨核，8 物理核）
+
+| 阶段 / 引擎 | 吞吐 (ops/s) | 相对基线提升 |
+| :--- | ---: | ---: |
+| Rudis — Shard-0 bitmask 协调器 | 12.7K | 1.00× |
+| Rudis — 分布式 VLL（mailbox 锁） | 46.2K | 3.63× |
+| Rudis — 无锁 `ShardTxLock` + 均匀 Coordinator | 55.6K | 4.37× |
+| **Rudis — 无护航 2-Shard Try-Lock（最终版）** | **89.0K** | **7.00×** |
+| Dragonfly v1.39（8 核） | 82.4K | — |
+| Valkey 8.1.9（单核执行引擎） | 280K | — |
+
+> 最终版 Rudis 在任意 2-Key 跨核 Lua 上领先 8 核 Dragonfly v1.39 **+8.0%**。
+
+#### 热点槽、单热 Key 与 80/20 混合 `MGET`/`MSET` 总览（8 物理核）
+
+下表中 `HOT-GET` 读取集中在单个 `{hot}` 槽的 Key；`NOISY-NEIGHBOR` 衡量与该热槽同核的无关槽位尾延迟；`HOT-LUA-1K` / `HOT-LUA-2K` 分别在热槽上执行单 Key / 双 Key 原子 Lua 脚本。
+
+##### 吞吐 (ops/s)
+
+| 压测模式 | Rudis 基线 (ops/s) | **Rudis 0.1.0 (ops/s)** | Valkey 8.1.9 (ops/s) | Dragonfly v1.39 (ops/s) | 相对 Dragonfly 提升 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 热点槽 `GET`（`HOT-GET`，P16） | 4.10M | **3.87M** | 1.03M | 1.30M | **2.97×** |
+| 热点槽单 Key Lua（`HOT-LUA-1K`，P8） | 77.1K | **371K** | 327K | 223K | **1.67×** |
+| 热点槽双 Key Lua（`HOT-LUA-2K`，P8） | 64.4K | **86.5K** | 244K | 164K | 0.53× |
+| 单热 Key `100% GET`（P16） | 3.29M | **4.17M** | 1.06M | 911K | **4.58×** |
+| 单热 Key `95:5 GET:SET`（P16） | 3.34M | **4.01M** | 1.04M | 903K | **4.44×** |
+| 混合 80/20 `MGET`/`MSET`（P8） | 50.9K | **377K** | 218K | 241K | **1.56×** |
+
+##### 延迟 (ms)
+
+| 压测模式（指标） | Rudis 基线 (ms) | **Rudis 0.1.0 (ms)** | Valkey 8.1.9 (ms) | Dragonfly v1.39 (ms) | 相对 Dragonfly 改善 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 热点槽 `GET`（P99，P16） | 0.49 | **0.54** | 1.71 | 4.80 | **8.9×** |
+| 吵闹邻居槽（P99，P1） | 0.37 | **0.22** | 0.95 | 3.12 | **14.2×** |
+| 单热 Key `100% GET`（P99，P16） | 1.74 | **0.46** | 1.59 | 5.02 | **11×** |
+| 单热 Key `95:5 GET:SET`（P99，P16） | 1.71 | **0.55** | 1.63 | 5.12 | **9.3×** |
+| 混合 80/20 `MGET`/`MSET`（P50，P8） | 4.77 | **0.50** | 1.14 | 0.97 | **1.94×** |
+
+- **相对 Rudis 基线自身提升：** `HOT-LUA-1K` 提升 **+4.82×**（领先 Valkey **+13.5%**），`HOT-LUA-2K` 提升 **+34.3%**（跨 8 核严格原子），`NOISY-NEIGHBOR` P99 降低 **−40.5%**（优于 Valkey **4.3×**），混合 80/20 `MGET`/`MSET` 提升 **+7.40×**（领先 Valkey **1.73×**）。
+
+#### 坦诚取舍
+
+- **任意 2-Key 跨核 Lua 仍由单线程 Valkey 领跑**（`280K ops/s` vs. Rudis `89.0K ops/s`、Dragonfly `82.4K ops/s`），因为单线程无需任何核间加锁或远程执行协调；生产中尽可能用 `{hash_tag}` 将同一 Lua 脚本的 Key 共置同核，即可释放 Rudis `354K–378K ops/s` 单核快路径。
+- **热 Key 阴影缓存不缓存带 TTL 的 Key**，以彻底避免读到已过期的惰性清理 Key。
+
+#### 自行复现
+
+```bash
+cargo build --release
+## 热点槽、单热 Key、跨核 Lua 与混合 MGET/MSET 压测套件
+python3 scripts/benchmark_hot_slot.py
+## 跨核 MSET 与 MULTI/EXEC 撕裂读 E2E 回归验证
+cargo test --release --test e2e_transactions -- test_cross_shard_mget_sees_mset_and_exec_whole_e2e
+```
+
+---
+
+*上一篇：[第 5 篇：内建 Sentinel 高可用、原子槽迁移与 250 ms 在线集群弹性扩缩容](05-cluster-ha-and-live-autoscaling.md) | 下一篇：[第 7 篇：NVMe 分层存储与 AI KV-Cache 引擎](07-nvme-tiering-and-ai-kv-cache.md) | [系列目录](README.md)*
+
+---
+
+## 第 7 篇：超越内存 — Per-Shard NVMe 分层存储与 AI KV-Cache 卸载
+
+*《[Rudis 内部原理](README.md)》系列第 7 篇。*
+
+过去十几年里，Redis 的典型负载高度可预测：几百万个几十字节的小 key（会话、限流计数器、排行榜），稳稳放进 DRAM。现代 AI 推理基础设施彻底打破了这个假设——运行 **vLLM + LMCache** 的集群会产生海量 **1–4 MiB 的 KV-Cache 张量块**（大模型在 prompt 预填充阶段算出的 Key-Value 注意力缓存，由 LMCache 在多台 vLLM worker 之间共享以避免重复计算），迅速打爆 GPU 显存和主机内存；而大规模特征库与会话缓存则带着庞大的冷长尾，把每个字节都死死钉在 DRAM 里会多烧 10–20 倍的硬件成本。
+
+Rudis 不需要团队额外维护第二套存储系统。通过把 shared-nothing、thread-per-core 的 **`io_uring`** 架构（Linux 异步 I/O 环形队列接口，可在不阻塞工作线程的前提下提交和收割磁盘读写）一路延伸到 NVMe SSD（`src/tiering.rs`），每个 shard 都能通过 **`O_DIRECT`**（绕过操作系统 page cache、让用户态缓冲区直连 SSD 的文件标志）异步下沉冷数据——既不阻塞热内存请求，也不产生 4 KiB 写放大或晋升抖动。
+
+---
+
+### 1. 背景：为什么纯内存扛不住——以及为什么 OS Swap 更糟
+
+看看现代云主机或物理机的硬件经济学：**每 GB DRAM 的成本大约是企业级 NVMe SSD 的 10–20 倍**，且单机内存容量上限很低；与此同时，一块 Gen4 或 Gen5 NVMe SSD 就能提供 **5–14 GB/s** 的顺序带宽与数十万随机 IOPS、微秒级延迟。
+
+那为什么不直接靠 Linux Swap 把冷页换出到 NVMe？因为 **OS Swap 对 thread-per-core 数据库来说是灾难性的**：
+
+1. **同步缺页中断卡死整条工作线程：** 一旦访问到被换出的内存页，整个 OS 线程都会同步阻塞在内核里等待 SSD 返回。在 thread-per-core 引擎里，卡死一条工作线程等于把复用到该核心上的**成千上万条热内存连接**全部连坐拖死。
+2. **Page Cache 变相双倍占内存：** 若用普通缓冲文件 I/O 而非 `O_DIRECT` 下沉冷数据，Linux 会把这些“冷”文件块重新缓存进 OS page cache——刚刚省出来的 DRAM 转一圈又被内核吃回去。
+3. **4 KiB 写放大：** `O_DIRECT` 绕过了 page cache，但要求每次读写严格按 `PAGE_SIZE = 4,096` 字节对齐。把一个 400 字节的冷值单独写进 4 KiB 磁盘块，会直接浪费 90% 的 SSD 容量与写入寿命。
+
+Rudis 的答案是**应用层自主管控的 per-shard 异步 `io_uring` NVMe 分层存储**。
+
+---
+
+### 2. 架构设计：Per-Shard NVMe 分层存储（`src/tiering.rs`）
+
+配置 `--maxmemory` 与 `--tier-path /mnt/nvme/rudis` 后，每个 shard 各自打开私有 NVMe 数据文件，并运行两个线程局部组件：负责管理本 shard 冷文件、打包页与磁盘 extent 的 **`ShardTierManager`**，以及负责追踪和去重在途异步磁盘 I/O 的 **`OpManager`**。从网络、内存到 NVMe 队列，全程 shared-nothing，零共享磁盘锁。
+
+```text
+  Shard 工作线程（1 个物理核，1 个私有 io_uring 环）
   ──────────────────────────────────────────────────────────────────────────
   热 Key GET ──► RudisFlatTable（内存）──► CompactStr ──► 立即返回
                                                          （绝不等待 NVMe！）
 
   冷 Key GET ──► RudisFlatTable（内存）──► TieredPointer（文件偏移 + 长度）
                         │
-                        ▼（非阻塞 io_uring SQE，O_DIRECT）
-                  私有 NVMe 文件：
-                    ├── SmallBins（4 KiB 打包页，<= 2 KiB 小值，带 "TIER" 头）
-                    └── 直接 Extent（多页对齐，> 2 KiB / 1–4 MiB KV-Cache 块）
+                        ▼ OpManager::read_page_coalesced（单飞 4 KiB 读合并）
+                  非阻塞 io_uring SQE（O_DIRECT）
                         │
-                        ▼（io_uring CQE 返回；期间同核其他连接零停顿）
+                        ▼ 私有 NVMe 文件
+                    ├── SmallBins（4 KiB 打包页，<= 2 KiB 小值，带 "TIER" 头）
+                    └── Direct Extents（多页对齐，> 2 KiB / 1–4 MiB KV-Cache 块）
+                        │
+                        ▼ io_uring CQE 返回（期间同核其他连接零停顿）
                   内存 < 80%？  ──► 提回内存 + 返回客户端
                   内存 >= 80%？ ──► streaming_reads：直出 socket（不提回内存！）
 ```
 
-### 用 `SmallBins` 消灭 4 KiB 写放大
+#### 2.1 `SmallBins` 与 Direct Extents
 
-高性能 NVMe 分层必须走 **`O_DIRECT` I/O**，绕过 OS page cache，避免冷数据在内核页缓存里变相再占一遍内存。但 `O_DIRECT` 要求每次读写严格按 `PAGE_SIZE = 4096` 字节对齐：如果把一个 400 字节的冷 value 单独写进 4 KiB 磁盘块，90% 的 SSD 容量和写入带宽就白白浪费了。
+Rudis 以 `2,048` 字节（`src/tiering.rs` 中的 `SMALL_VALUE_LIMIT`）切分冷值：
 
-Rudis 以 `SMALL_VALUE_LIMIT = 2048`（`src/tiering.rs:20`）一刀切分：
-- **小冷值（`<= 2 KiB`）：** 打包进 4 KiB **`SmallBins`** 页（带 4 字节 `TIER` magic header）批量刷盘，保住 SSD 空间利用率并摊薄 IOPS；
-- **大冷值（`> 2 KiB`，如 1–4 MiB KV-Cache 块）：** 直接按多页对齐 extent 写入，零额外打包拷贝。
+- **小冷值（`<= 2 KiB`）：** 聚合进内存中的 4 KiB 暂存页（`SmallBins` 打包器内的 **`ActiveBin`**），附带 4 字节 `TIER` magic header 后一次对齐 `O_DIRECT` 刷盘，保住 SSD 空间利用率并摊薄 IOPS。
+- **大冷值（`> 2 KiB`，例如 1–4 MiB KV-Cache 张量块）：** 直接作为多页对齐 extent 落盘，零额外打包拷贝。
 
-Value 下沉到 NVMe 后，key 本身依然留在内存 `RudisFlatTable` 里，16 字节 `RudisValue` 从 `CompactStr` 切换为紧凑的 `TieredPointer`（文件偏移 + 字节长度）。正因 key 留在内存里，元数据命令（`EXISTS`、`TTL`、`EXPIRE`、`SCAN`）全程都是纯内存操作；只有真正读值（`GET`）时才向本 shard 的 `io_uring` 环提交异步 `O_DIRECT` 读盘请求，期间当前核心照常高速处理同核所有其他连接的热内存请求，绝不阻塞。`DEL`/`UNLINK` 会标记死块交由后台 GC 回收，`BGSAVE` 则透明回源拉取冷值写出标准 RDB，保证备份 100% 可移植。
+Value 下沉到 NVMe 后，key 本身依然留在内存哈希表（`RudisFlatTable`）中，16 字节的值槽位（`RudisValue`）则从内存字符串（`CompactStr`）切换为紧凑的磁盘指针（`TieredPointer`，记录文件偏移与字节长度）。因此元数据命令（`EXISTS`、`TTL`、`EXPIRE`、`SCAN`）全程仍是纯内存操作；只有真正读值（`GET`）时才向本 shard 的 `io_uring` 环提交异步 `O_DIRECT` 读盘请求，期间当前核心照常高速处理同核所有热内存连接。`DEL`/`UNLINK` 会标记死块交由后台打洞 GC 回收，`BGSAVE` 则透明回源拉取冷值写出标准 RDB，保证备份完全可移植。
 
-### 双水位防抖动：彻底杜绝“读一个挤一个”的磁盘风暴
+#### 2.2 `OpManager`：单飞读合并与写入背压
 
-朴素分层存储最怕**晋升抖动（promotion thrashing）**。假设 `maxmemory` 为 64 GiB、当前内存已经吃到 99%。此时客户端读了一个 NVMe 上的冷 key，服务端把它提回内存，瞬间把内存顶破 100%，迫使*另一个* key 立刻被挤回 NVMe——每一次读都演变成一读一写的写放大风暴，迅速磨穿 SSD 寿命并拖垮吞吐。
+当数百个并发客户端同时请求落在同一个 4 KiB `SmallBins` 页中的冷 key（或同一个热点冷 key）时，朴素异步分层会对同一磁盘页发起大量重复 `O_DIRECT` 读盘，白白浪费 IOPS 和 DMA 缓冲区。
 
-Rudis 用两条独立水位线（`src/tiering.rs:47-48`）彻底化解：
-1. **`offload_threshold_pct`（默认 `60%`）：** 内存越过 `maxmemory` 的 60% 时，后台温和启动冷降，提前把冷 value 写到 NVMe 并释放 RAM，不等到顶满内存才手忙脚乱。
-2. **`upload_threshold_pct`（默认 `80%`）：** 一旦内存超过 `maxmemory` 的 80%，冷 `GET` 自动切为**流式冷读（`streaming_reads`）**——直接从 NVMe 读出并流式发进客户端 socket，**不再提回内存**！热工作集纹丝不动，冷扫描既不会冲垮内存，也不会把 SSD 写爆。
+每个 shard 内置的 `OpManager`（`src/tiering.rs`）同时解决读风暴与写泛洪：
 
-### 16 核无锁全局 `maxmemory` 记账（`CachePadded<ShardRealMem>`）
+- **单飞 4 KiB 页读合并（`read_page_coalesced`）：** 按对齐页偏移（`page_start`）维护在途读表。只有首个协程提交 `io_uring` DMA 读盘（`read_exact_at`）；其余并发等待者挂载到同一等待队列，待单个完成事件（CQE）返回时直接共享引用计数缓冲区（`Rc<Vec<u8>>`）——零重复 IOPS、零重复 DMA 分配。
+- **在途下沉背压（`pending_stash_bytes`）：** 实时统计在途写入 NVMe 的总字节数，单 shard 超过 `16 MiB` 时触发背压，防止后台冷降打满 `io_uring` 提交队列（SQ）或撑爆 DMA 缓冲内存。
 
-Shared-nothing 下 `maxmemory` 是*全局*上限，但每次 `SET` 显然不可能发 7–15 次跨核 RPC 去汇总内存。更微妙的是：入口 Core 0 分配的 `Bytes` 往往在归属 Core 5 释放，单个 shard 的净分配值甚至可能是**负数**！
+#### 2.3 双水位防抖动与 `streaming_reads`
 
-Rudis 的解法是一张每 shard 独占一条 64 字节 cache line（零伪共享）的原子记账数组（`src/tiering.rs:61-94`）：
+朴素分层存储极易陷入**晋升抖动（promotion thrashing）**：当内存停在 `maxmemory` 的 99% 时，每次冷 `GET` 把 key 提回内存，都会把内存顶破 100% 并立刻挤出另一个 key——把读负载变成一读一写的磁盘风暴。
+
+Rudis 用两条独立水位线把“下沉”和“提回”彻底解耦：
+
+1. **`offload_threshold_pct`（默认 `60%`）：** 全局内存越过 60% 时，后台温和启动冷降，提前留出充裕余量。
+2. **`upload_threshold_pct`（默认 `80%`）：** 内存超过 80% 后，冷 `GET` 自动切为 **`streaming_reads`**——从 NVMe 读出后直接流式写入客户端 socket，**不再提回内存**。热工作集稳如磐石，冷扫描不会触发驱逐风暴。
+
+#### 2.4 面向 1–4 MiB vLLM / LMCache 的零拷贝大值共享
+
+在大模型推理中，长 prompt 的 KV 注意力张量计算（prefill）开销高昂。**LMCache** 通过标准 Redis `SET`/`GET` 卸载前缀 KV-Cache 块（每块 **1–4 MiB**），让多台 vLLM worker 共享已预填充的状态。
+
+Rudis 的两项设计让 1–4 MiB 大值端到端保持高速：
+
+1. **零拷贝大值（`CompactStr::Shared(Box<Bytes>)`）：** 超过大值共享阈值（`SHARE_MIN`）的载荷存入引用计数共享缓冲区，在 `GET`、`BGSAVE` 和复制路径上零拷贝复用，彻底消除热路径上的多 MB `memcpy` 尖刺。
+2. **NVMe 直接对齐 Extent：** 当 L2 DRAM 写满时，1–4 MiB KV-Cache 块直接以多页对齐 extent 下沉到 L3 NVMe，不经过 `SmallBins` 二次打包。
+
+---
+
+### 3. 工程攻坚：跨核无锁全局 `maxmemory` 记账
+
+在 shared-nothing 引擎中，`maxmemory` 是*全局*上限，但每次 `SET` 绝不可能发跨核 RPC 汇总内存。更棘手的是：入口核分配的 `Bytes` 往往在归属核释放，单个 shard 的净分配值甚至可以为**负数**。
+
+Rudis 在 `src/tiering.rs` 中用每 shard 独占 64 字节 cache line（零伪共享）的 `CachePadded<ShardRealMem>` 原子数组解决这一问题：
 
 ```rust
 pub struct ShardRealMem {
     /// 本 shard 线程累计分配减去释放的字节数（allocator::thread_net_bytes）。
-    /// 当入口线程分配的内存被本线程释放时，该值可以为负！
+    /// 当入口线程分配的内存被本线程释放时，该值可以为负。
     pub net: AtomicI64,
     /// 本 shard 哈希表内已分配但可立即复用的空洞/冗余字节；扣除后
-    /// 驱逐 key 立刻腾出额度，不必干等 jemalloc 异步衰减归还。
+    /// 驱逐或下沉 key 立刻腾出额度，不必干等 jemalloc 异步衰减归还。
     pub slack: AtomicI64,
 }
 ```
 
-各 shard 在写批次和 cron tick 后只更新自己的槽位；任意 shard 把 `N` 条 cache line 的 `net - slack` 求和，加上每 100 ms 与 jemalloc 全局 `stats.allocated` 校准一次的 `unattributed`，再扣除 `aof_buffer_bytes`（对齐 Redis，AOF 缓冲不触发驱逐），即可拿到 **O(1)、无锁、不漂移** 的全局真实内存视图——且驱逐或冷降一个 key 立刻腾出额度，不必等 jemalloc 把脏页还给操作系统。
+每个 shard 仅在批写入与周期性维护 tick 后更新自己的 cache line。将各 shard 的 `net - slack` 求和，加上每 `100 ms` 对齐一次 jemalloc `stats.allocated` 的 `unattributed` 修正项，再减去待刷盘的 AOF 缓冲字节（`aof_buffer_bytes`），每个核心都能以 **O(1)、无锁、无漂移** 拿到全局内存视图——并且冷值一旦下沉到 NVMe，释放出的额度**立刻生效**，不必等待 jemalloc 异步归还脏页。
 
 ---
 
-## vLLM / LMCache KV-Cache 卸载实战
+### 4. 经验总结与权衡
 
-在大模型推理中，为长 prompt 计算 Key-Value（KV）注意力张量（即 prefill 阶段）极其耗费算力。**LMCache** 通过标准 Redis `SET`/`GET` 卸载前缀 KV-Cache 块（通常每块 **1–4 MiB**），让多台 vLLM 推理机跨请求复用预填充状态，免去重复计算。
-
-Rudis 的两项特性正好切中要害：
-1. **大值零拷贝（`CompactStr::Shared(Box<Bytes>)`）：** `>= SHARE_MIN` 的大块采用引用计数而非深拷贝，`GET`、`BGSAVE` 和主从复制路径上彻底消灭数 MB 的 `memcpy` 抖动；
-2. **多核带宽扩展：** 4 MiB `SET` 实测达 **5.26 GB/s**，反超 Valkey 的 **5.03 GB/s（1.05×）**。即便只用零依赖单进程 Python 压测脚本（`examples/lmcache_bench/kv_cache_bench.py`，8 线程、1 MiB 块），依然跑出 **SET 2.77 GB/s（p50 = 1.80 ms）** 与 **GET 2.31 GB/s（p50 = 2.39 ms）**。
-
-完整的 L2（内存）+ L3（NVMe）容量规划、K8s HA 与 `SIGHUP` TLS 无中断证书轮换（`3631ea2`）见 [`docs/vllm-kv-cache.md`](../../vllm-kv-cache.md)。
+1. **Key 留内存、仅 Value 下沉。** 把 key 和元数据留在 `RudisFlatTable` 中，保证 `EXISTS`、`TTL`、`EXPIRE`、`SCAN` 永远不碰盘，且冷 `GET` 一次内存查找即可拿到精确 `(offset, len)`。代价是分层收益在平均 value 大小超过 ~256 B 时最显著；若全是 8 字节极小值，key 元数据本身仍会限制内存容量。
+2. **读合并与防抖动比裸盘带宽更关键。** 现代 NVMe 的顺序带宽很少是瓶颈，真正拖垮尾延迟的是晋升抖动与重复 4 KiB 读盘。`OpManager` 单飞读合并与 60%/80% 双水位滞回让混合读写下的 p99 保持平稳。
+3. **扣除分配器空洞可避免误驱逐风暴。** 若不计入 `slack`，jemalloc 的惰性衰减会滞后于高速下沉，导致引擎误判内存压力而过度驱逐热 key。
 
 ---
 
-## 全文检索、HNSW 向量图与语义缓存（`src/search.rs`）
+### 5. 基准测试与复现
 
-在拆解 Rudis 如何在 shared-nothing 多 shard 上运行检索之前，先用最直观的方式把 `src/search.rs` 里的两套检索引擎——**RediSearch 全文检索**和 **HNSW 向量检索**——以及现代向量库的**量化压缩**原理讲透。
+#### 5.1 内存压力下的 NVMe 分层存储：Rudis vs. Dragonfly `v2.1`
 
-### 1. RediSearch：倒排索引与 BM25
-假设你在 Redis Hash 或 JSON 里存了一百万条商品描述或 Agent 文档，每次查询都全表扫描做子串匹配是 O(N)，根本跑不动。
+在 32 物理核 Linux VM 上测试，服务端绑定 **4 个物理核**、`maxmemory = 1,024 MB`，写入 **350K × 4 KB key（`1.43 GB` 数据集）** 强制持续触发 NVMe 下沉与冷读（`docs/benchmarks/results/kafka_pubsub_iggy_s3_results.json`）：
 
-全文检索靠**倒排索引（Inverted Index）**破局：写文档时就先分词，维护一张从 `词项 -> 有序 DocId 倒排链（posting list）`（附带词频和字段权重）的映射表。查同时包含 `"rust"` 和 `"uring"` 的文档，就变成了两条有序倒排链的高速求交。
+| 负载（`350K × 4 KB`，4 核） | Rudis 吞吐 (K/s) | Dragonfly 吞吐 (K/s) | Rudis 带宽 (GB/s) | Dragonfly 带宽 (GB/s) | Rudis P99 (ms) | Dragonfly P99 (ms) | 提升 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`SET`（活跃 NVMe 下沉）** | **352** | 217 | **1.39** | 0.856 | — | — | **1.63×** |
+| **`GET`（分层冷读）** | **354** | 158 | **1.40** | 0.625 | **5.54** | 12.9 | **2.24×** |
+| **`MIX 1:1`（混合 `SET`/`GET`）** | **414** | 146 | **1.63** | 0.578 | **7.81** | 14.3 | **2.83×** |
 
-为了给命中的文档按相关性打分，搜索引擎普遍采用 **BM25** 算法，融合了三个符合直觉的因子：
-- **词频饱和（TF Saturation）：** 文档里出现 5 次 `"uring"` 比出现 1 次更相关，但出现 500 次绝不该比出现 5 次高 100 倍——BM25 会让高频词的边际收益迅速趋平；
-- **逆文档频率（IDF）：** 越稀有的词（如 `"memfd_create"`）权重越高，高频虚词（如 `"the"`）权重越低；
-- **文档长度归一化：** 在 20 字标题里命中关键词，权重高于在一万字长文里顺带提到一次。
+在混合读写压力下，Rudis 达到 **`414K ops/s`（Dragonfly v2.1 的 `2.83×`）**，同时把 `GET` p99 延迟压低了一半以上（`5.54 ms` vs. `12.9 ms`）。
 
-元数据字段（`TAG` 用于精确枚举过滤如 `@model:{gpt4o}`，`NUMERIC` 用于范围过滤如 `@timestamp:[1700000000 +inf]`）则会维护紧凑的索引集合，在打分前先把候选集迅速收窄。
+#### 5.2 vLLM / LMCache KV-Cache 吞吐实测
 
-### 2. HNSW 向量图与向量量化
-关键词检索遇到“同义不同词”（比如 *"重置密码"* 与 *"忘记登录口令"*）就会失灵。现代 AI 流水线把文本编码成高维**语义向量（Embedding）**（例如 64 到 1,536 维浮点数），语义越接近，向量在空间里的几何距离越近（`COSINE` 余弦、`L2` 欧氏距离或 `IP` 内积）。
+- **4 MiB `SET` 带宽：** Rudis 达到 **`5.26 GB/s`**，对比 Valkey **`5.03 GB/s`（`1.05×`）**。
+- **1 MiB KV-Cache 压测（`examples/lmcache_bench/kv_cache_bench.py`，8 并发线程）：** **`2.77 GB/s` `SET`**（p50 `1.80 ms`）、**`2.31 GB/s` `GET`**（p50 `2.39 ms`）。
 
-如果暴力遍历所有向量算精确最近邻（KNN），复杂度是 $O(N \cdot d)$——一千条向量轻松搞定，一千万条向量就彻底超时。**HNSW（Hierarchical Navigable Small World，分层可导航小世界图）**通过构建多层邻近图，像高维空间里的**跳表 / 高速公路网**一样解决这个问题：
-- **高层图**是稀疏的长途高速：查询从顶层出发，几大步贪心跳跃就直抵目标所在的大致区域；
-- **底层图（Layer 0）**包含所有向量和稠密的局部连接：落到第 0 层后做有界束搜索（beam search），只需约 $O(\log N)$ 次距离计算就能找出 Top-K 近似最近邻；
-- 三个核心旋钮平衡速度、召回率与内存：**`M`**（每个节点最大邻居数，默认 `16`）、**`EF_CONSTRUCTION`**（建图时的搜索宽度，默认 `200`）以及 **`EF_RUNTIME`**（查询时的搜索宽度，默认 `10`）。
+生产环境 L2（RAM）+ L3（NVMe）容量规划与 Kubernetes 部署指南详见 [`docs/vllm-kv-cache.md`](../../vllm-kv-cache.md)。
 
-**为什么量化对向量内存至关重要：** 一条 1,536 维的 `FLOAT32` 向量，光原始数据就占 $1536 \times 4 = 6,144$ 字节（6 KiB），还不算图连接开销——1,000 万条向量仅原始浮点就要吃掉约 60 GiB 内存。向量引擎通常借助**量化（Quantization）**大幅瘦身：
-- **半精度（`FLOAT16` / `BFLOAT16`）：** 每维 2 字节（**省 2× 内存**），对现代神经网络 embedding 几乎无损；
-- **标量量化（`SQ8` / `INT8` / `UINT8`）：** 把每个浮点映射到 8 位整数（**省 4× 内存**），召回率损失极小；
-- **乘积量化（`PQ`）与二值量化（`BQ`）：** `PQ` 把向量切分成子段映射到码本中心（省 8×–32× 内存），`BQ` 甚至把每维压缩成 1 个符号位（省 32× 内存），以一定召回率换取极限压缩（常配合精排使用）。
+#### 本地复现
 
-### 3. Rudis 的多 Shard HNSW 与混合检索实现（`src/search.rs`）
+```bash
+cargo build --release
+## 以 1 GB 内存上限 + NVMe 分层启动 Rudis
+./target/release/rudis --threads 4 --maxmemory 1024mb --tier-path /mnt/nvme/rudis
+## 运行零依赖 1 MiB vLLM/LMCache KV-Cache 压测
+python3 examples/lmcache_bench/kv_cache_bench.py --host 127.0.0.1 --port 6379
+```
 
-开启 `--enable-experimental-commands yes` 后，Rudis 内建 `FT.CREATE`、`FT.SEARCH`、完整的 `TEXT`（BM25）/`NUMERIC`/`TAG` 索引、HNSW 向量索引（`COSINE`/`L2`/`IP`，原生支持 **`FLOAT32`、`FLOAT64`、`FLOAT16`、`BFLOAT16`、`INT8`、`UINT8`** 向量元素类型）、`TAG` 预过滤以及 BM25 + KNN **倒数排名融合（`RRF`）**混合排序。
+---
 
-延续 shared-nothing 设计，**每个 shard 只为本地 key 维护自己的 HNSW 图与倒排索引**（`Hash`/`JSON`），`HSET` 写入建索引全程在本核无锁完成——零全局索引锁！
+## 第 8 篇：全文检索、HNSW 向量图、向量量化与 `perf` 性能攻坚
+
+*《[Rudis 内部原理](README.md)》系列第 8 篇。*
+
+现代 AI 应用早已不再只需要简单的键值读写。Agent 流水线与 RAG 后端普遍要求**混合检索**——把精确元数据过滤（`@model:{gpt4o}`、`@price:[10 50]`）、关键词相关性排序（**BM25**，全文检索最经典的概率相关性打分公式）和**亚毫秒级向量相似度检索（HNSW**，用于近似最近邻搜索的多层近邻图）融为一体，并用**语义缓存**在昂贵的大模型推理之前拦截语义等价的 prompt。
+
+Rudis 直接在同一个 shared-nothing、thread-per-core 二进制中用纯 Rust 实现了全文倒排索引与 HNSW / **乘积量化（PQ**，将高维向量切分为子向量并以紧凑的 8-bit 聚类中心编码替代的压缩技术）向量引擎（`src/search.rs`、`src/vector.rs`）。本篇从第一性原理讲透核心数据结构，再完整复盘如何借助 Linux `perf` 一步步把 Rudis 从基线落后优化到**四大查询负载全面反超 Dragonfly**（BM25 `24.1K QPS`、纯 HNSW KNN-10 `20.3K QPS` 且保持 **`99.2%` Recall@10**——即近似索引命中的真实 Top-10 近邻占比）、索引写入提速 **`22.2×`**、内存占用骤降 **`−69.2%`**（总 **PSS** 仅 `90.7 MB`，PSS 即 Proportional Set Size，衡量进程实际占用的物理内存）。
+
+---
+
+### 1. 背景：为什么纯关键词匹配与暴力向量扫描都行不通
+
+对百万级文档逐条做子串扫描是 $O(N)$，远满足不了交互式检索；但纯关键词匹配又无法识别“用词不同、语义相同”的表达（例如 *“重置我的密码”* 与 *“我忘记登录凭证了”*）。把文本映射成稠密**嵌入向量**（64–1,536 维浮点）后，语义相似性就转化为几何距离（`COSINE`、`L2`、`IP`），但精确暴力 KNN 每次查询需要 $O(N \cdot d)$ 次浮点运算，在百万级规模下同样不可用。
+
+另一方面，以外部 C 模块挂接检索会带来 FFI 序列化开销、全局写锁串行化以及割裂的内存管理。以下是 Rudis 原生 Rust 引擎与 RediSearch、Dragonfly Search 的架构对比：
+
+| 设计维度 | RediSearch（C 模块） | Dragonfly Search | Rudis（`src/search.rs` + `src/vector.rs`） |
+|---|---|---|---|
+| **集成方式** | 外部 C 模块（`RM_*` API + 全局锁） | 原生 C++ 分片索引 | **纯 Rust 原生内置**，零 FFI / 模块边界 |
+| **索引分片** | 单一全局倒排 + HNSW 索引 | 分片本地倒排 + HNSW，scatter-gather | **分片本地**倒排 + HNSW/Flat/PQ；并行 scatter-gather + Top-K 归并 |
+| **向量数据类型** | `FLOAT32`, `FLOAT64`, `FLOAT16`, `BFLOAT16` | `FLOAT32` | **`FLOAT32`, `FLOAT64`, `FLOAT16`, `BFLOAT16`, `INT8`, `UINT8`** |
+| **内存压缩** | 原始浮点向量 | 原始浮点向量 | 内置 **标量量化（`INT8`）+ 乘积量化（`PQVector`，8×–32× 内存压缩）** |
+| **大模型语义缓存** | 外部应用层封装 | 外部封装 | **一等公民 `SEMANTIC.*` 命令族**（内置 TTL 与作用域隔离） |
+
+---
+
+### 2. 架构设计：倒排索引、HNSW、向量量化与语义缓存
+
+#### 2.1 倒排索引与 BM25（`src/search.rs`）
+
+在写入（`HSET` 或 `JSON.SET`）时，Rudis 对 `TEXT` 字段分词并更新分片本地倒排索引（`term -> 有序 DocId 倒排链`，附带词频与字段权重），查询阶段用 **BM25** 计算相关性：
+
+- **带饱和度的词频（TF）：** 出现 5 次比 1 次更相关，但出现 500 次不会得分高 100 倍。
+- **逆文档频率（IDF）：** 罕见词（`"memfd_create"`）权重远高于高频停用词（`"the"`）。
+- **文档长度归一化（`dl / avgdl`）：** 10 字标题命中一次，排名高于万字长文命中一次。
+
+`TAG` 字段构建精确标签倒排集合，`NUMERIC` 字段构建有序范围映射，用于在打分前高速预过滤候选集。
+
+#### 2.2 HNSW 近邻图与乘积量化（`src/vector.rs`）
+
+**HNSW（Hierarchical Navigable Small World）**把向量组织成多层近邻图，如同高维空间里的“跳表高速公路网”：
+
+- **高层稀疏图**提供长距离快速跳跃，迅速逼近目标邻域；
+- **底层（Layer 0）**包含全部节点与稠密局部连边，通过有界束搜索（beam search）在近似 $O(\log N)$ 次距离计算内找出 Top-$k$ 近邻；
+- 三个核心旋钮权衡速度、召回与内存：**`M`**（每节点最大连边，默认 `16`）、**`EF_CONSTRUCTION`**（建图束宽，默认 `200`）与 **`EF_RUNTIME`**（查询束宽，默认 `10`）。
+
+**为什么量化至关重要：** 单条 1,536 维 `FLOAT32` 向量不含图连边就占 `6,144 B`，1,000 万条即需 `61.4 GiB`。Rudis 提供三档压缩：
+
+- **半精度（`FLOAT16` / `BFLOAT16`）：** 每维 2 字节（**2× 压缩**），几乎无损。
+- **标量量化（`SQ8` / `INT8` / `UINT8`）：** 每维 1 字节（**4× 压缩**），召回损失极小。
+- **乘积量化（`PQ`，由 `ProductQuantizer` / `PQVector` 实现）：** 将高维向量切分为多个子向量，并用 8-bit 编号指向最近的 k-means 聚类中心（**8×–32× 压缩**），查询时通过非对称距离查表（ADC）高速估算距离。
+
+#### 2.3 多 Shard 并行 Scatter-Gather、混合 RRF 与 `SEMANTIC.*` 缓存
+
+每个 shard 仅维护归属本核 key 的本地倒排与 HNSW 图——写入路径**零全局锁**。执行 `FT.SEARCH`、BM25 + KNN **倒数排名融合（`RRF`**，通过累加 `1 / (k + rank)` 融合关键词与向量两路排序）或 `SEMANTIC.*` 时，协调 shard 并行广播到全部核心，各核独立完成本地过滤与 HNSW 搜索后回传 Top-$k$ 堆归并：
 
 ```text
-  客户端 ──► FT.SEARCH idx:llm_cache "@model:{gpt4o}=>[KNN 1 @embedding $vec]"
+  Client ──► FT.SEARCH idx:llm_cache "@model:{gpt4o}=>[KNN 1 @embedding $vec]"
                     │
-                    ▼ 协调 Shard（并行扇出）
+                    ▼ 协调 Shard（并行广播）
         ┌───────────┼───────────┬───────────┐
         ▼           ▼           ▼           ▼
     [Shard 0]   [Shard 1]   [Shard 2]   [Shard 3]
-    TAG 预过滤  TAG 预过滤  TAG 预过滤  TAG 预过滤
+    TAG 预过滤   TAG 预过滤   TAG 预过滤   TAG 预过滤
     + 本地      + 本地      + 本地      + 本地
     HNSW KNN    HNSW KNN    HNSW KNN    HNSW KNN
         │           │           │           │
         └───────────┴─────┬─────┴───────────┘
                           ▼
-               归并各 Shard Top-K 堆 ──► 返回结果（p50 = 0.71 ms）
+               归并各 Shard Top-K 堆 ──► 返回客户端（p50 = 0.71 ms）
 ```
 
-收到如下带过滤条件的语义检索请求时：
+运行 `examples/semantic_cache/semantic_cache.py`（4 shard、503 条 64 维向量），端到端延迟达到 **`0.71 ms` p50**、**`1.77 ms` p99**。
 
-```redis
-FT.SEARCH idx:llm_cache "@model:{gpt4o}=>[KNN 1 @embedding $vec]" PARAMS 2 vec <f32-bytes> WITHSCORES NOCONTENT
+---
+
+### 3. `perf` 性能攻坚：从基线落后到全面反超
+
+为保证压测客观，我们构造了 **20,000 条文档**（6 词 `TEXT` 标题 + 10 桶 10% 选择率 `TAG` + **128 维单位归一化聚类 `FLOAT32` 向量**，`M=16`、`EF_CONSTRUCTION=64`、`COSINE`），在 8 个独占物理核上运行服务端（客户端绑定在另外 8 个物理核），以 100 条查询对比精确暴力余弦检索验证 Recall@10。
+
+基线跑分中，Rudis 的 **`99.1%` Recall@10** 远高于 Dragonfly 的 `72.9%`，但吞吐明显落后（纯 HNSW KNN-10 `2.78K` vs. `15.5K QPS`；BM25 `2.08K` vs. `16.2K QPS`），写入仅 `1.06K docs/s`，内存高达 `12.1K B/doc`。
+
+我们拒绝盲猜，每一轮优化都直接挂上 Linux `perf`：
+
+```bash
+perf record -e task-clock:u -F 999 -g --call-graph dwarf -p <pid> -- sleep 10
 ```
 
-协调 shard 并行扇出到全部 shard，各核先执行 `TAG` 预过滤再在本地图上跑 HNSW，最后由协调 shard 归并各核 Top-K 堆。运行零依赖示例 `examples/semantic_cache/semantic_cache.py`（503 条 64 维向量、4 shard）端到端延迟低至 **p50 = 0.71 ms、p99 = 1.77 ms**。
+`-e task-clock:u` 在云主机上无需 root 权限、零丢样，`999 Hz` 避开与 1,000 Hz 内核时钟共振，精准定位热点 Rust 符号。
 
----
+#### 阶段 1：清除隐藏的 O(N) 扫描（`155710b`）
 
-## 多租户防 OOM 与 Lua 沙箱加固
+首轮审计就揪出四个算法缺陷：向量检索（`knn_search`）每次查询都线性扫描全部 20K 条文档元数据（`DocMeta`），只为判断是否存在多块向量文档；标签过滤器（`TagFilter`）没有倒排索引、每次全表扫 20K 文档；BM25 打分（`bm25_score`）在倒排内循环重复计算 `ln()`；哈希写入（`add_hash_document`）把 512 字节二进制向量按 UTF-8 有损解码成 ~1.5 KB 乱码字符串，还把单块向量重复拷进了多向量映射表。
 
-当同一套集群同时承载多个业务线的缓存、KV-Cache 卸载与向量检索时，异常或恶意客户端输入就成了头号稳定性威胁。在 `v0.1.0` 发布前后，生产安全审计与 Fuzzing 陆续封堵了三个高危多租户风险点：
+修复这四处——用 O(1) 计数器追踪多块字段、补建标签倒排索引（`tag_index`）、把 `idf` 和平均文档长度倒数提到循环外、改用局部选择算法（`select_nth_unstable_by`）并删掉乱码与冗余拷贝——后，`KNN-10` 立刻飙升 **`3.35×`**（`2.78K → 9.32K QPS`）、`TAG+KNN` **`5.53×`**（`1.22K → 6.74K QPS`）、`BM25` **`3.58×`**（`2.08K → 7.47K QPS`），内存下降 **`−29.7%`**。
 
-### Bug 1：全局 `SCRIPT_CACHE` 无界膨胀（`74ff0d9`）
+#### 阶段 2：HNSW 内循环 — 预计算 `inv_norm` 与 `VisitedTable`（`74cd336`）
 
-Rudis 按 SHA-1 在进程级 `SCRIPT_CACHE` 中缓存 `EVAL` 脚本源码，避免后续 `EVALSHA` 重复传输。但在真实业务里，开发偶尔会把动态用户 ID 或时间戳直接拼进 `EVAL` 源码（而不是走 `ARGV` 传参），结果源源不断生成上百万个不同 SHA-1，导致 `SCRIPT_CACHE` 无限膨胀直至触发 OOM。
+对纯 HNSW KNN-10 采样的 `perf` 显示两大热点吞掉了 **60% CPU**：
 
-为 `SCRIPT_CACHE` 加上 **10,000 条 / 64 MiB** 的 FIFO 硬上限后，异常动态 `EVAL` 流量被死死锁在 64 MiB 以内，热点 `EVALSHA` 脚本依然常驻缓存。
+1. **SIMD 余弦距离（`cosine_distance_avx2`，`49.8%` CPU）：** 朴素余弦距离 $1 - \frac{a \cdot b}{\|a\|\|b\|}$ 每条边都要算**三次** 128 维点积加一次 `sqrt`——但节点向量 $b$ 入库后永不改变，查询向量 $a$ 在整次检索中也不变。在图节点（`HnswNode`）入库时预存向量长度倒数 `inv_norm = 1.0 / ||v||`，每条边瞬间坍缩为**单次 AVX2 FMA（256-bit SIMD 融合乘加）点积**：`1.0 - dot_avx2(q, node) * q_inv_norm * node.inv_norm`（零 `sqrt`、SIMD 加载量砍掉三分之二）。
+2. **图遍历中的 `HashSet<usize>`（`search_layer`，`10.1%` CPU）：** 每次查询都新建 `HashSet` 并对稠密整数节点 ID `0..N` 跑密码学 SipHash。改用线程局部**版本号标记表 `VisitedTable`**（复用的 `Vec<u32>` + 单调 `epoch` 计数器），查询间重置退化为一次整数自增（`epoch += 1`）——零堆分配、零 `memset`、零 SipHash：
 
-### Bug 2：Lua 暴走分配与沙箱逃逸缺口（`src/scripting.rs`）
+```rust
+struct VisitedTable {
+    marks: Vec<u32>,
+    epoch: u32,
+}
 
-`EVAL` 和 `FCALL` 通过 `mlua` 内嵌 Lua 5.4；早期代码用 `Lua::new()`（`StdLib::ALL_SAFE`）建 VM，只手动清掉了 `dofile`、`loadfile`、`print` 和 `os.*`（保留 `os.clock`）。安全审计发现了两处致命隐患：
-1. 仅靠 `lua-time-limit` 挡不住在 200 ms 超时触发前就狂拼几 GB 字符串的脚本；
-2. `mlua` 的 `StdLib::ALL_SAFE` 仍暴露了 `io`（`io.open`/`io.popen`）、`package`（`package.loadlib`/`require`）以及接受二进制字节码的原生 `load()`（预编译 Lua 5.4 字节码可能绕过 VM 安全不变量）。
+impl VisitedTable {
+    fn reset(&mut self, num_nodes: usize) {
+        if self.marks.len() < num_nodes { self.marks.resize(num_nodes, 0); }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 { self.marks.fill(0); self.epoch = 1; }
+    }
 
-我们改为通过 `new_sandboxed_lua()` 调用 `Lua::new_with(TABLE | STRING | UTF8 | MATH | COROUTINE | OS)`，从根源上**不加载** `IO`、`PACKAGE`、`DEBUG` 到 C Lua 状态机；包装 `load` 强制纯文本 `"t"` 模式拦截字节码；并加上 **256 MiB** 硬堆上限 `set_memory_limit`。如今失控脚本只会返回干净的 Lua OOM 报错而不会触发内核 OOM Killer；`test_lua_sandbox_blocks_unsafe_globals_and_bytecode_e2e` 也端到端验证了 `EVAL` 与 `FCALL` 均彻底封堵 `io`、`package`、`require`、`debug`、`os.execute`、二进制 `load` 及 `_G` 篡改。
+    #[inline]
+    fn visit(&mut self, id: usize) -> bool {
+        let slot = &mut self.marks[id];
+        if *slot == self.epoch { return false; }
+        *slot = self.epoch;
+        true
+    }
+}
+```
 
-### Bug 3：Fuzzing 抓出的 `FT.SEARCH KNN 9223372036854775807` OOM（`e2e_commands.rs`）
+结果：纯 HNSW KNN-10 提升 **`4.1×–5.4×`**（`11.4K–15.1K QPS`，保持 **`99.1%` Recall@10**），`TAG+KNN` 升至 `7.70K QPS`，内存降至 `8.48K B/doc`。
 
-`FT.SEARCH` 解析 `[KNN <K> @vec $param]` 后会按 `K` 预分配 Top-K 结果堆。Fuzzing 一上来就构造出 `KNN 9223372036854775807`（`i64::MAX`），直接触发超大堆分配崩溃。我们在解析期、任何内存分配发生前对 `K` 施加严格上限，确保恶意或畸形 `KNN` 查询在入口即返回标准 RESP 错误，零多余内存分配。
+#### 阶段 3：全文 BM25 — **`8.86×`** 冲上 **`18.5K QPS`**（`29246bf`）
 
----
+BM25 的 `perf` 火焰图把 **77% CPU** 锁定在三处：查询语法树求值（`evaluate_ast`，`47.3%`）每条倒排都要查 `HashMap<u32, DocMeta>` 元数据表只为读一个 `u32` 文档长度；Rust 默认 `std::collections::HashMap` 的 SipHash（`16.2%`）在给内部顺序 `u32` 文档 ID 做防哈希碰撞加密；字段限定查询（`QueryAst::FieldScope`，`13.7%`）每次新建第二个 `HashMap` 并重新哈希拷贝。
 
-## 小结
+引入稠密文档长度数组（`doc_lens: Vec<u32>`）、将内部整数表切换为 `hashbrown` 搭配快速非加密哈希 `foldhash`，并用 `sub_scores.retain(...)` 原地过滤字段得分后，**全文 BM25** 较基线暴涨 **`8.86×`** 达到 **`18.5K QPS`**（p50 `1.47 ms`），反超 Dragonfly（`16.2K QPS`）；`Text+KNN` 升至 **`11.7K QPS`**（`8.52×`）。
 
-Shared-nothing 并不止步于内存。把同样的每核隔离向下贯通到 `io_uring` NVMe 文件（配合 `SmallBins`、60%/80% 双水位和 cache-line 隔离全局记账），向上延伸到多 shard 倒排索引与 HNSW 向量图，让同一套 Rudis 集群能同时承接传统缓存、1–4 MiB vLLM KV-Cache 卸载与亚毫秒语义缓存。
+#### 阶段 4：`1.49K docs/s` 悬案 — 消灭全局 `SEARCH_INDICES` 双写（`af2551f`）
 
-下一篇[第 6 篇](06-testing-and-engineering-discipline.md)我们揭开守护这一切正确性的 5 层测试金字塔：89 套官方 Redis TCL、7 大 SDK、24/7 混沌 Soak、16 分钟并行 CI，以及 6 分钟原生多架构发版。
+尽管查询已反超，但 20K 文档索引写入仍卡在 **`1.49K docs/s`**（`13.4 s`），8 核仅跑满 ~1.5 核，内存仍高达 `8.48K B/doc`（`182 MB` PSS）。
 
----
-
-# 第 6 篇：5 层测试金字塔、85→16 分钟 CI 与 87→6 分钟多架构发版
-
-*《[Rudis 内部原理](README.md)》系列第 6 篇。*
-
-任何内存数据库都能截出一张漂亮的 5 秒 `memtier_benchmark` 柱状图——起几个线程、塞进一张哈希表、给 `SET` 回个 `OK`、给 `GET` 回段缓冲区，跑分看起来就会很亮眼。数据库工程真正难的地方，是在凌晨三点赢得信任：证明一次 `kill -9` 不会丢掉任何已确认写入、原子槽迁移之后从节点不会悄悄漂移、恶意畸形 RESP 报文不会打崩 shard，以及一次日常重构不会悄悄让 `GET` 延迟回退 8%。
-
-这一篇我们从根上讲清楚：**为什么测试一个基于 `io_uring`、thread-per-core 架构的 Redis 兼容数据库格外棘手**；我们如何搭建**5 层验证金字塔**去拦截每一类 Bug；一次提交如何走过 `staging` → `ci_nightly.sh` → `main` 的晋升流水线；我们怎么用 Linux 网络与 PID 命名空间把本地全量 CI 从 **85 分钟压到 ~16–20 分钟**；以及如何把 GitHub Actions 从 QEMU 模拟切到原生 ARM64 runner，把包含实机 `docker run` 和 `kind` K8s 切主冒烟的多架构发版从 **87 分钟压到 6 分钟**。
-
----
-
-## 为什么测试 `io_uring` Thread-per-Core 数据库格外难？
-
-传统单线程 Redis 在测试上有一个天然红利：**确定性**。每条命令都在同一条事件循环里按到达顺序完整执行完毕。但一旦转向无共享、thread-per-core 且跑在 Linux `io_uring` 之上的引擎，就会冒出四类普通单元测试根本抓不到的 Bug：
-
-1. **线级协议与客户端 SDK 边缘情况。** Redis 兼容远远不止实现 `GET` 和 `SET`。生产客户端同时使用 RESP2 与 RESP3、以任意组合做 pipeline 批处理、默认协商 `HELLO 3`、严格解析错误前缀，并对 `SENTINEL`、`CLUSTER`、Lua 和 ACL 有大量隐含约定。一个能通过自写 Rust 测试客户端的微小编码差异，可能让 `redis-py 8` 在第一次建连时直接崩溃。
-2. **跨 shard 并发与时序竞态。** 在 Rudis 中，key 按哈希分散在各个物理核上，多 key 命令和集群槽迁移在无全局锁的情况下通过 shard mailbox 互相通信。在高强度 pipeline 或并行负载下，细微竞态就会暴露出来——比如 1 ms 截止时间舍入偏差，或者本地快路径与跨核批处理之间的顺序边界。
-3. **崩溃恢复与主从复制持久性。** 由于 Rudis 不使用 `fork()`，RDB 快照、AOF 重写、`PSYNC2` 全量同步以及原子槽迁移（ASM）全靠进程内状态机与确定性写命令重编码来保证一致性。这里的 Bug 几乎不会在单节点功能测试里报错，只会在写到一半强杀主节点、从 AOF 重启恢复，或几小时后比对主从 `DEBUG DIGEST` 时才现形。
-4. **静默的性能回退。** 在每秒数百万次操作的量级下，性能 Bug 对功能测试完全不可见。热路径上无意间多出的一次堆分配、一次 `Vec` 扩容拷贝，或一把多余的锁，不会触发任何断言失败，却足以悄悄吃掉 5%–10% 的吞吐。
-
-没有任何单一测试层能同时抓住这四类问题：单测抓不到线级协议细节，协议测试抓不到长时运行竞态，混沌压测抓不到 6% 的 CPU 回退。因此 Rudis 没有押注某一个巨型测试套，而是叠了**五层互补防线**。
-
----
-
-## 5 层验证金字塔
-
-| 层级 | 运行内容 | 实际拦截过的真实 Bug |
-|---|---|---|
-| **1. Rust 单测、E2E 与 Miri** | 811 个单测 + `io_uring`/`epoll` 双驱动跨线程与 E2E + `compact.rs`/`smallhash.rs` Miri 检查 | `unsafe` 未定义行为、`io_uring` 与 `epoll` 行为差异、分配器/生命周期回归 |
-| **2. 89 套未修改 Redis/Valkey TCL** | 全数据类型、Lua、Function、ACL、驱逐、`WAITAOF`、RDB/AOF、`PSYNC2`、Cluster 切主、ASM（`scripts/ci_local.sh`） | 3.5 MiB `slowlog` 泄漏（`unit/lazyfree`）、`SELECTDB` 串进 ASM 流、1 ms 截止时间舍入偏差 |
-| **3. 7 大主流 SDK 兼容矩阵** | `redis-py 8.1`、`go-redis v9.23`、`ioredis 5.6`、`node-redis 5.5`、`valkey-glide 1.3`、`jedis 5.2`、`lettuce 6.5` × 13 场景 | `redis-py 8` RESP3 `%N` Sentinel map 崩溃、`slave_for` `READONLY` 语义 |
-| **4. 24/7 混沌 Soak 与 Fuzzing** | 6 节点集群混沌（`soak_cluster.py`）+ 1M+2R HA 混沌（`soak_ha.py`）+ 全协议解析器 Fuzzing（`RESP`、`RESTORE`、RDB/AOF、集群总线） | 切主竞态、`KNN 2^63` OOM 解析漏洞、主从 `DEBUG DIGEST` 一致性校验 |
-| **5. 自动化 `memtier` A/B 门禁** | `scripts/check_perf_regression.py` 每次晋升前与 `origin/main` 交错对比 | 无意引入的热路径堆分配、锁竞争、`Vec` 倍增退化 |
-
-下面逐层展开每一层到底在测什么，以及它为什么不可或缺。
-
-### 第 1 层：Rust 单测、双 I/O 驱动 E2E 与 Miri
-
-金字塔底座是快速且确定性的 Rust 测试：**811 个单元测试**覆盖数据结构、RESP 解析、AOF 编码、集群状态机和存储引擎细节，再配合跨线程与 TCP 端到端集成测试（`e2e_commands`、`e2e_cluster`、`e2e_replication`、`e2e_persistence`、`e2e_memory`）。
-
-这一层有两个容易被忽略、但极其关键的细节：
-
-- **`io_uring` 与 `epoll` 双驱动覆盖。** Rudis 在现代 Linux 内核上走 Monoio 的 `io_uring` 后端，在旧内核或受限容器里则回退到传统 `epoll` 驱动。每次全量 CI 都会在 `io_uring` 上跑 release 版 E2E，同时在 `epoll` 上跑 debug/覆盖率版 E2E。完成式 I/O（`io_uring`）与就绪式 I/O（`epoll`）在缓冲区所有权、任务取消和边界唤醒上的语义存在微妙差异，双驱动全测可以把驱动专属 Bug 拦在发版之前。
-- **针对手写 `unsafe` 内存布局跑 Miri。** 第 2 篇讲过，为了把内存开销压到 Valkey 以下，Rudis 对 key 和小哈希做了极致的紧凑打包。凡是改动 `src/compact.rs` 或 `src/smallhash.rs`，都会通过 `scripts/miri_compact.sh` 和 `scripts/miri_smallhash.sh` 在 Rust Miri 解释器下严格校验指针来源（provenance）、对齐和别名规则——把那些在 x86_64 常规测试里蒙混过关、一开 LTO 或换 ARM64 就炸掉的未定义行为彻底清零。
-
-### 第 2 层：89 套未修改 Redis/Valkey TCL 套件（与 `scripts/tcl_skips/` 纪律）
-
-自己写兼容性测试有一个天然盲区：你往往只会测自己记得实现过的边界情况。检验一个 Redis 兼容数据库是否真正过硬的试金石，是直接跑上游 Redis/Valkey **原汁原味**的 TCL 套件——全部 **89 套未修改用例**，覆盖全数据类型、Lua 脚本、Functions、ACL、驱逐策略、`WAITAOF`、RDB/AOF 恢复、`PSYNC2` 复制、Cluster 切主与原子槽迁移（ASM）。
-
-这套用例屡次揪出了我们自测没抓到的深层问题：
-- `unit/lazyfree` 暴露出的 **单条 3.5 MiB `slowlog` 内存泄漏**（详见第 2 篇）；
-- **`SELECTDB` 意外混入 ASM 迁移流**，导致槽导入数据错位；
-- 只有在多套测试并发争抢 CPU 时才会现形的 **1 ms 截止时间舍入偏差**。
-
-借用官方 TCL 套件，前提是**绝不对失败作弊**。Rudis 严格执行 **`scripts/tcl_skips/` 纪律**：每一条跳过的 TCL 用例都必须登记在 `scripts/tcl_skips/` 中，并在条目正上方用注释写明**架构原因**——例如强杀 `fork()` 出来的 `BGSAVE` 子进程（Rudis 无 `fork()`），或者测试未发布的 Redis 类型（`ARSET`）。凡是因为 Rudis 自身行为不对而挂掉的用例，绝不允许跳过，必须修到绿。
-
-### 第 3 层：真实客户端抓出 TCL 测不到的线级 Bug（7 大 SDK 矩阵）
-
-官方 TCL 套件非常宝贵，但它有一个硬伤：它通过 Redis 自带的 TCL 客户端走 RESP2。而生产环境里的应用用的是各语言主流 SDK，它们默认协商 RESP3、积极复用连接池、缓存集群拓扑，并维护自己的 Sentinel 发现状态机。
-
-为了补齐这块拼图，我们维护了 `scripts/client_compat/run.py`，用 **13 个端到端场景**持续验证四大生态的 **7 款主流 SDK**：
-
-- **Python：** `redis-py 8.1`
-- **Go：** `go-redis v9.23`
-- **Node.js：** `ioredis 5.6`、`node-redis 5.5`
-- **Java：** `jedis 5.2`、`lettuce 6.5`
-- **Valkey 官方 Rust 内核客户端：** `valkey-glide 1.3`
-
-这套矩阵上线当天就值回了票价。刚把内建 Sentinel HA 场景加进去，`redis-py 8.1` 就当场报错：它默认协商 RESP3，期待 `SENTINEL` 发现接口返回 RESP3 `%N` map，而不是 RESP2 `*2N` 扁平数组；同时还暴露了 `slave_for` 下 `READONLY` 的微妙约定。修掉 RESP3 map 编码只花了 6 行 Rust 代码，却替所有未来 Python 用户提前排掉了第一天就会踩的雷。
-
-### 第 4 层：对抗性解析器 Fuzzing 与 24/7 持续混沌 Soak
-
-功能测试验证的是“按剧本走”时的正确性，而第 4 层验证的是**输入充满恶意、节点随时暴毙、集群连跑数小时**时系统会不会崩。
-
-- **对抗性解析器 Fuzzing（`scripts/run_fuzz_tests.sh`）：** 运行 `cargo test --test test_fuzz_parsers`，用成千上万条变异报文、截断帧和极端长度值持续轰炸 `RESP`（RESP2/RESP3）、`RESTORE`、RDB/AOF、JSONPath、RediSearch 查询以及集群总线解析器。核心红线只有一条：**零 panic、零 OOM 崩溃**。正是这一层抓出了经典的 `KNN 2^63` 向量查询解析漏洞——恶意输入试图在边界校验之前预分配天文数字的内存。
-- **1M+2R HA 混沌压测（`scripts/soak_ha.py`）：** 在 3 节点内建 Sentinel HA 拓扑上持续施加读流量和 `WAIT 1` 写流量，周期性强杀主节点，校验自动选主、`/readyz/master` 就绪切换以及已确认写入零丢失。
-- **24/7 持续 6 节点集群 Soak（`scripts/soak_continuous.sh` + `scripts/soak_cluster.py`）：** Rudis 不是只在发版前临时跑一次长稳压测，而是在后台常驻一个紧跟 `origin/main` 的持续 Soak 守护进程。每 **6 小时一个周期**，`soak_continuous.sh` 拉取最新 `origin/main`，在独立的 detached git worktree 里编译，然后拉起 6 节点集群，在持续 `memtier` 流量下叠加周期性故障注入：
-  - 为了让 Soak 与本地 CI、性能测试互不干扰，它固定绑定在专用物理核 **24–31（CCX 3）** 上，本地 CI 和 perf A/B 会显式避开这组核。
-  - 每个 6 小时周期结束后，脚本自动解析 `report.md` 输出判定结果：检查零异常（`Anomalies == None`）、**计数器增量零丢失**、大 value 校验和零失配、所有主从节点 **`DEBUG DIGEST` 完全一致**、最后 1 小时探针 p99 延迟，以及预热后的 `used_memory` 增长斜率（MB/h）——专门捕捉 10 分钟测试永远看不出来的慢性内存泄漏。
-
-### 第 5 层：自动化 `memtier` A/B 性能门禁（`--perf-ab`）
-
-性能回退在 CI 里极难卡死，因为绝对吞吐会随内核版本、CPU 睿频温度和宿主机后台噪声波动。拿今天编译的结果去对比上个月存下来的静态 JSON 基准，要么天天误报，要么阈值放宽到连 10% 的真回退都放过去了。
-
-Rudis 用 `scripts/check_perf_regression.py`（通过 `scripts/ci_local.sh --perf-ab <base> <tip>` 调用）解决这个问题——在候选提交和 `origin/main` 之间跑**自动化交错 A/B 对比**：
-
-1. **交替启动抵消宿主机漂移。** 两个版本都在干净的 worktree 中编译，并按交替顺序（先 A 后 B、再先 B 后 A）背靠背拉起；每次启动前等待宿主机空闲。任何温度或系统层面的漂移会同时落在两边，自动抵消。
-2. **`--cpu` 模式压倒吞吐噪声。** 在共享开发机上，原始吞吐的变异系数（CV）动辄 10%–40%。开启 `--cpu` 模式后，门禁不再比吞吐，而是比服务端执行固定数量 `SET`/`GET` 请求所消耗的总 CPU 时间（`user + sys`）：每次启动取 3 轮最小值，连续跑 **6 到 24 轮交替对比**，直到轮次均值距离 **5% 回退红线**（`--max-cpu-increase-pct`）达到两个标准误以上。哪怕宿主机并不完全安静，这套方法也能稳定分辨出 **2%–3% 的真实回退**——在合入 `main` 之前就拦住无意引入的热路径堆分配、锁竞争或 `Vec` 倍增退化。
-3. **宁可 `INCONCLUSIVE` 也不瞎猜。** 如果宿主机竞争过于剧烈导致方差超标（例如吞吐模式 CV > 8%），门禁会明确报 `INCONCLUSIVE` 并拒绝放行，绝不稀里糊涂给构建盖通过章。
-
----
-
-## 一次提交如何进入 `main`：`staging → main` 自动晋升流水线
-
-开发者从不直接推送 `origin/main`。每次改动都走一条分阶段自动化门禁：轻快的检查守住日常开发效率，重型全量验证与性能 A/B 在夜间异步把关，只有全绿才会推进 `main`：
+排查写入钩子揭开了历史包袱：**双写**。早年检索迁移到分片无锁索引表（`ShardDb::search_indices`）后，`HSET`、`JSON.SET`、`DEL` 与 `FT.CREATE` 回填居然*仍然*在抢占旧版全局索引注册表（`SEARCH_INDICES`）的 `RwLock.write()`！
 
 ```text
-  开发者本地提交 Commit(s)
-         │
-         ▼
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │ 1. 本地推送前门禁：scripts/ci_local.sh --pre-push                    │
-  │    逐 commit 执行：cargo fmt、clippy（双 feature 集）、               │
-  │                   811 个单测、编译所有测试目标（约 1 分钟/commit）    │
-  └─────────────────────────────────────────────────────────────────────┘
-         │  (exit 0)
-         ▼
-  git push origin staging
-         │
-         ├──────────────────────────────────────────────┐
-         ▼                                              ▼
-  ┌──────────────────────────────────────────┐   ┌────────────────────────────┐
-  │ 2a. 夜间 Cron：scripts/ci_nightly.sh      │   │ 2b. GitHub Actions CI      │
-  │                                          │   │     (.github/workflows/    │
-  │  • 本地全量 CI（约 16–20 分钟）：          │   │      ci.yml) 同 SHA 运行   │
-  │    统一编译一次 → 5 路并行流水线           │   └────────────────────────────┘
-  │    （Linux 网络/PID 命名空间硬隔离）：      │                 │
-  │     [1] release（io_uring 单测+E2E）     │                 │
-  │     [2] coverage（debug epoll+llvm-cov） │                 │
-  │     [3] tcl-core                         │                 │
-  │     [4] tcl-repl                         │                 │
-  │     [5] tcl-persist-cluster              │                 │
-  │  • 性能 A/B 门禁（--perf-ab vs main）：   │                 │
-  │    交错 memtier / CPU A/B 回归检测        │                 │
-  └──────────────────────────────────────────┘                 │
-         │  (100% 通过)                                        │ (completed success)
-         └──────────────────────┬──────────────────────────────┘
-                                ▼
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │ 3. Fast-Forward 晋升：git push origin <sha>:main                     │
-  │    （仅允许 fast-forward；若 main 非祖先则拒绝）                      │
-  └─────────────────────────────────────────────────────────────────────┘
-                                │
-                                ▼
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │ 4. 24/7 持续集群 Soak：scripts/soak_continuous.sh                    │
-  │    在 CCX 3 上连续跑 6 小时一轮的 6 节点 soak_cluster.py              │
-  └─────────────────────────────────────────────────────────────────────┘
+优化前（遗留全局 RwLock 双写）：
+  Shard 0..7 ──► 本地无锁 ShardDb::search_indices   （FT.SEARCH 真正查询的索引）
+       │
+       └───────► 全局 SEARCH_INDICES RwLock.write() （把 8 核串行化成 ~1.5 核！）
+                 + 额外构建一份完全没用的 20K HNSW 图（~63 MB 死内存，污染 L3/TLB）
+
+优化后（8 Shard 全无锁并行索引）：
+  Shard 0..7 ──► 本地无锁 ShardDb::search_indices   （8 核满速并行索引！）
+  全局 SEARCH_INDICES ──► 仅保留轻量 schema 注册表（零文档、零写锁）
 ```
 
-一旦某次提交在 `ci_nightly.sh` 中失败，脚本会把失败日志最后 40 行写入 `$HOME/ci-nightly/FAILED-<sha>`，第二天早上打开终端一眼就能看到，而 `origin/main` 稳稳停留在上一个已知全绿的提交上。
+将 `SEARCH_INDICES` 降级为纯 schema 注册表并将 `FT.INFO` / `FT.ADD` 改为分片路由后，效果立竿见影：
+
+- **写入吞吐**暴涨 **`14.0×`**（`1.49K → 20.8K docs/s`，耗时 `0.96 s`）；
+- **内存占用**骤降 **`−43.5%`**（`8.48K → 4.79K B/doc`，PSS `111 MB`）；
+- **所有查询再次跃升**：少了 63 MB 死图抢占 L3 缓存，纯 HNSW KNN-10 升至 **`19.7K QPS`**，BM25 达 **`21.8K QPS`**。
+
+#### 阶段 5：写入 `perf`、软件预取与结构体瘦身（`5d6800d`、`6ec3b2b`）
+
+最后两轮精准打磨榨干了剩余的 CPU 与内存红利：
+
+1. **写入与预过滤接入快速距离：** 将预计算 `inv_norm` 接入 HNSW 邻居剪枝（`prune_neighbors`，原占写入 CPU `18.8%`）与 ≤10% 低选择率的暴力预过滤（`distance_to_key_fast`）；把稳定排序 `sort_by` 换为原地 `sort_unstable_by` 并预分配候选堆（`BinaryHeap::with_capacity(ef + 2)`）。
+2. **稠密 Bitset 预过滤与 `_mm_prefetch`：** 将图内过滤从每节点两次 `HashMap` 查找换为单周期稠密位图测试（`search_filtered_by_bitset`），并在 `search_layer` 内为下一个邻居向量发出 x86_64 `_mm_prefetch` 软件预取指令，提前把数据拉进 L1/L2 缓存以掩盖 L2/L3 延迟。
+3. **瘦身文档与图节点结构体：** 去掉每次写入的 schema 克隆与文档元数据（`DocMeta`）里的 512 B 冗余向量拷贝，将很少用到的可选 `HashMap` 与量化字段装箱（`Box`），每文档再省 ~306 B。
 
 ---
 
-## 本地全量 CI：从 85 分钟压到 ~16–20 分钟
+### 4. 经验总结与权衡
 
-跑一次要 85 分钟的测试套注定会被人绕过。早期串行执行全量编译、Rust E2E、覆盖率报告和 89 套官方 TCL 要花近一个半小时，日常迭代根本等不起。
-
-我们通过三项具体改造，把 `scripts/ci_local.sh` 压到了 **16–20 分钟**：
-
-1. **干净 worktree、`flock` 互斥与“编译一次、5 路扇出”：** `ci_local.sh` 把目标提交检出到独立的 detached worktree（`target/ci-worktree`），并用 `flock` 防止并发冲突，绝不污染你的工作区。随后集中编译 release 二进制、release 测试可执行文件（按耗时从长到短排序：`e2e_replication`、`e2e_persistence`、`e2e_memory`、`e2e_commands`、`e2e_cluster`）以及 `cargo-llvm-cov` 覆盖率产物，再并发扇出 **5 条流水线**：`release`（`io_uring` 单测 + 跨线程 + E2E）、`coverage`（debug `epoll` + 覆盖率报告）、`tcl-core`、`tcl-repl` 和 `tcl-persist-cluster`。
-2. **Linux 网络 + PID 命名空间硬隔离并绑不重叠物理核：** 过去同机并行跑 5 套 Redis 测试简直是灾难——硬编码端口互撞、`pkill` 误杀隔壁流水线的进程。`ci_local.sh` 用了两层轻量命名空间封装彻底终结了这个问题：
-   - `netns()`（`unshare -rn`）给每个 Rust E2E 二进制分配独立的私有回环网络命名空间，彻底杜绝固定端口冲突；同时保留宿主机 PID，避免并行的 release 与 coverage 进程在 `/tmp/*_<pid>` 临时路径上撞车。
-   - `tcl_netns()`（`unshare -rnpf --mount-proc`）给每条 TCL 流水线同时套上私有网络命名空间**和**私有 PID 命名空间，并绑定互不重叠的物理 CPU 核。流水线间互相干扰彻底归零，任何孤儿 `redis-cli` 或 `rudis` 子进程在流水线退出瞬间就会被内核自动回收——而且在真实多核并发压力下，还顺带逼出了过去串行慢跑掩盖掉的真时序 Bug（比如那条 1 ms 截止时间舍入偏差）。
-3. **按变更范围智能裁剪：** 跑 `--series` 或 `--pre-push` 时，`ci_local.sh` 会先看实际改动了什么：纯文档改动跳过重型测试，纯 workflow 改动只做 YAML 校验，只有改动了 `src/` 才触发 `--perf-ab`（必要时可传 `CI_FULL=1` 强制全跑）。
+1. **先采样，别臆测。** 没人会凭空猜到 `FieldScope` 吃掉 BM25 `13.7%` CPU，或 `prune_neighbors` 绕过 `inv_norm` 吃掉写入 `18.8%` CPU。10 秒一次的 `task-clock:u` 采样从不说谎。
+2. **先修架构，再调 SIMD。** `inv_norm` 让 HNSW 内循环快了数倍，但删掉一把遗忘的全局 `RwLock` 直接带来 **`14.0×`** 写入飞跃，还靠更干净的 L3 缓存把所有查询一并拉高。
+3. **稠密整数内循环绝不付 SipHash 或堆分配代价。** 版本号 `VisitedTable`、稠密 `doc_lens` 与 `foldhash` 把内存密集型循环变成了可预测的 L1/L2 命中。
+4. **分片本地索引的权衡（`K` vs. `K/N`）：** 每个 shard 必须返回本地 `K` 条候选（而非 `K/N`）才能保证全局精确 Top-K 归并；这换来了写入随核心线性扩展与大扫描并行加速，代价是对 `< 1,000` 条极小数据集存在 ~15–30 µs 的 scatter-gather 固定开销。
 
 ---
 
-## 多架构发版：从 87 分钟（QEMU）压到 6 分钟（原生 ARM64 + `kind` 实机冒烟）
+### 5. 基准测试与复现
 
-发版不只是单测全绿——更要证明用户直接从 `README.md` 复制粘贴的二进制、Docker 镜像和 Helm Chart 在 `x86_64` 与 `ARM64` 上都能开箱即用。
+完整压测报告见 `docs/benchmarks/search_hnsw.md`（20K × 128 维聚类向量，8 物理核）：
 
-初版多架构（`linux/amd64` + `linux/arm64`）GHCR 发版在 `.github/workflows/release.yml` 里用 QEMU 用户态模拟在 `x86_64` runner 上交叉编译 ARM64 Rust 代码。虽然跑通了，但整整耗时 **1 小时 26 分 49 秒**——每次打 tag 等一个半小时，紧急修复根本受不了。
+**查询吞吐与延迟（20K × 128D，8 核）：**
 
-切到 **GitHub 原生 runner**（`ubuntu-22.04` 编 `x86_64-linux-gnu`、`ubuntu-24.04-arm` 编 `aarch64-linux-gnu`）后，整条流水线直接压到 **6 分 32 秒**：
+| 查询负载 | 基线 (K QPS) | 基线 P50 (ms) | 第 4 轮 (K QPS) | Rudis 最终版 (K QPS) | Rudis P50 (ms) | Dragonfly v1.39 (K QPS) | Dragonfly P50 (ms) | 提升 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **全文 BM25** | 2.08 | 13.9 | 21.8 | **24.1** | **1.11** | 17.0 | 1.81 | **11.6×** |
+| **纯 HNSW KNN-10** | 2.78 | 10.6 | 19.7 | **20.3** | **1.27** | 17.9 | 1.70 | **7.31×** |
+| **文本预过滤 KNN-10** | 1.38 | 21.2 | 15.6 | **16.4** | **1.53** | 14.4 | 2.10 | **11.9×** |
+| **TAG 预过滤 KNN-10（10% 选择率）** | 1.22 | 23.6 | 11.6 | **10.5** | **2.67** | 5.46 | 5.63 | **8.60×** |
 
-1. **`build`（并行约 4m20s）：** 在 `x86_64` 与 `ARM64` 上原生并行编译 fat-LTO release 二进制，打包 `.tar.gz` 与 `.sha256` 校验资产。
-2. **`release`（12s）：** 从 `CHANGELOG.md` 提取对应版本的更新日志并发布 GitHub Release。
-3. **`docker-build` + `docker-merge`（缓存下约 45s）与 `helm`（11s）：** 原生构建 `linux/amd64` 与 `linux/arm64` 镜像，通过 `docker buildx imagetools create` 合并为统一 OCI 多架构索引推送到 `ghcr.io`，同时推送 OCI Helm Chart 到 `oci://ghcr.io/warrenzhu25/charts/rudis`。
-4. **`smoke-e2e`（1m03s）：** 在全新 runner 上实跑 `README.md` 里的用户命令，全部通过才宣告发版健康：
-   - 拉取 `ghcr.io/warrenzhu25/rudis:v0.1.0`，执行 `docker run -p 6379:6379 -p 9121:9121`，校验非 root 的 UID `1000`、6379 端口 `SET`/`GET` 正常，以及 9121 端口 `/healthz`、`/readyz`、`/metrics` 返回 HTTP 200。
-   - 拉起真实的 **`kind` Kubernetes 集群**，直接从已发布的 OCI 仓库 `helm install` 部署 `standalone` 与 **3-Pod `mode=ha`**，然后执行 `kubectl delete pod rudis-ha-0 --grace-period=0 --force` 强杀主 Pod，断言从节点自动晋升、`/readyz/master` 探针翻转，且 `WAIT 1` 确认写入零丢失。
+**召回率、索引写入与内存占用（20K × 128D，8 核）：**
 
-正是这个 `smoke-e2e` 任务在首次运行时就抓出了 `Dockerfile` 里的 `--metrics-bind 127.0.0.1` Bug——容器内只监听回环地址导致宿主机端口转发和 K8s 探针连不上 `/metrics` 与 `/healthz`，直接把它拦在了外部用户拉取镜像之前。
+| 指标 | Rudis 基线 | Rudis 第 4 轮 | Rudis 最终版 | Dragonfly v1.39 | 提升 |
+|---|---:|---:|---:|---:|---:|
+| **Recall@10（100 次查询，%）** | 99.1 | 99.3 | **99.2** | 73.5 | — |
+| **索引写入速率 (K docs/s)** | 1.06 | 20.8 | **23.6** | 36.1 | **22.2×** |
+| **索引写入耗时 (s)** | 18.8 | 0.96 | **0.85** | 0.55 | — |
+| **单文档内存 (KB/doc)** | 12.1 | 4.79 | **3.73** | 2.63 | **−69.2%** |
+| **总内存 PSS (MB)** | 251 | 111 | **90.7** | 104 | — |
+
+Rudis 在**全部四项查询负载**上均领先 Dragonfly v1.39（BM25 `+41.5%`、纯 HNSW KNN-10 `+13.2%` 且 Recall@10 为 **`99.2%` vs. `73.5%`**、Text+KNN `+13.7%`、TAG+KNN **`1.92×`**），同时总 PSS 内存比 Dragonfly 还低 **`13.0 MB`**（`90.7 MB` vs. `104 MB`）。
+
+#### 本地复现
+
+```bash
+cargo build --release
+## 全文 BM25 + HNSW + TAG/Text 预过滤压测（docs/benchmarks/search_hnsw.md）
+python3 scripts/benchmark_search_hnsw.py
+## 亚毫秒级 LLM 语义缓存示例（p50 = 0.71 ms）
+python3 examples/semantic_cache/semantic_cache.py
+```
 
 ---
 
-## 小结
+## 第 9 篇：消息与流处理 — Thread-per-Core Pub/Sub、Streams 与原生 Kafka `9092`（分块 NVMe/S3 分层）
 
-测试不是引擎写完后再补的装饰品，它本身就是产品。把 Rust 单测与 Miri、双 I/O 驱动 E2E、89 套官方 TCL、7 大真实 SDK、24/7 混沌 Soak、交错 `memtier`/CPU A/B 门禁以及实机 `docker run` + `kind` 切主冒烟叠在一起，才能把每一次激进重构从赌博变成日常动作。
+*《[Rudis 内部原理](README.md)》系列第 9 篇。*
 
-准备好提你的第一个 PR 了吗？下一篇[第 7 篇：贡献者地图 — 代码结构、端到端新增命令与工程红线](07-contributing-guide-and-codebase-map.md)直接带你上手代码。
+现代后端往往要同时维护两套有状态消息集群：用 Redis/Valkey 跑亚毫秒级 Pub/Sub 与 Streams，再额外维护一套 Kafka、Redpanda 或 Apache Iggy 承接持久化分区日志。但揭开底层看，**Rudis 跑的本就是与 Apache Iggy / Redpanda 同源的 shared-nothing、thread-per-core `monoio`（`io_uring`）运行时**（基于 Linux 异步 I/O 环形队列接口的 Rust 异步运行时）——自带 **`SO_REUSEPORT`** 入口（允许每个核心在同一端口直接 `accept` 连接，消除中心接入瓶颈）、原生流引擎（`RudisStream`）、零自旋 **`BlockHub`** 长轮询唤醒（每 shard 的异步等待注册表，用协程而非 OS 线程挂起阻塞读请求）以及 **`O_DIRECT`** NVMe 分层存储（绕过操作系统 page cache 的直通磁盘 I/O）。
 
----
-
-# 第 7 篇：贡献者地图 — 代码结构、端到端新增命令与工程红线
-
-*《[Rudis 内部原理](README.md)》系列第 7 篇。*
-
-前 6 篇讲的是 Rudis **为什么**这样设计——从 thread-per-core `io_uring` 引擎、40 字节紧凑哈希条目，到无 `fork()` 快照、内建高可用、NVMe 分层存储以及 5 层测试金字塔。这第 7 篇面向真正动手写代码的你。
-
-无论你是想修一个隐蔽 Bug、补一条缺失的 Redis 命令（比如 Issue #1 `CONFIG GET` 或 Issue #2 `CLUSTER MYSHARDID`），还是想从热路径里再抠出几十纳秒，直接空降一个体量不小的系统级 Rust 仓库往往无从下手。这篇指南给出完整的心智模型、单条命令的全链路追踪、模块地图、6 步接入清单以及 5 条工程红线，帮你干净利落地合入第一个 PR。
+本篇将 **内存 Pub/Sub（1→100 扇出 `9.27M deliv/s`，4 核 `1.88M ops/s`）**、**持久化 Pub/Sub（`645K ops/s`，`20.2 MB` ΔRSS）**、**Redis Streams（`1.41M ops/s` `XADD`）**与**原生 Kafka `9092` 网关 + Apache Iggy 风格不可变分块 NVMe/S3 分层**串成一条完整技术主线——在同配置 4 核压测中，Rudis 在 **Produce（`1.33M msgs/s`，`1.14×`）与 Fetch（`1.55M msgs/s`，`1.63×`）上双杀官方 Apache Iggy `v0.10.0`**，同时 **RSS 内存低 `5.1×–8.4×`**。
 
 ---
 
-## 代码导览：一条命令的完整生命周期
+### 1. 背景：为什么多核消息扇出与持久化日志很难兼得
 
-熟悉 Rudis 代码库最快的方法，是跟着一条请求走完它从 TCP 字节流进入网卡、落盘/改表，再把响应写回客户端的全过程。
+把实时消息与流日志搬进 shared-nothing 多核架构，会立刻撞上两道硬墙：
+
+1. **跨 Shard Pub/Sub 扇出难题：** 单线程 Redis 里 `PUBLISH` 只需查一张全局订阅表。但在 $N$ 核 shared-nothing 架构中，发布者在 Shard 0，订阅者却散落在 Shard 3 和 Shard 7。若每次发布都无条件广播到全部 $N$ 核，吞吐会随核数增长崩塌；若退回全局 `RwLock<HashMap>`，又会在每次命令上引发跨核缓存行抖动。
+2. **整 Key 分层不适配追加日志：** 普通 KV 的 NVMe 分层把整个 key 当作单个对象下沉。但对追加写入的 Stream 或 Kafka 分区而言，要么整条日志永远赖在内存里直到 OOM，要么下沉后下一次 `XADD`/`Produce` 就被迫把整条日志重新读回内存。
+
+Rudis 的解法分别是**分段无锁存在位图 + 流水线合并（squash）**，以及**不可变分块 NVMe/S3 分层日志**。
+
+---
+
+### 2. 架构设计：Pub/Sub、Streams、Kafka `9092` 与分块分层
+
+#### 2.1 Thread-per-Core Pub/Sub 与分片 Pub/Sub（`src/pubsub.rs`、`src/router.rs`）
+
+每个 shard 的订阅表（线程局部的 `PubSubHub`，分别保存精确频道、通配符模式与分片频道）**100% 线程局部（`RefCell`，零锁）**。为了让发布者跳过根本没有订阅者的 shard，Rudis 维护一张极小的**分段原子存在位图（presence bitmask）**——由一组 64 位整数组成，若第 `i` 个 shard 在某哈希分段下存在活跃订阅者，则对应第 `i` 位为 `1`，发布者只需一次原子读即可跳过所有空闲核心：
+
+```text
+PUBLISH "orders:us" payload   （到达 Shard 0）
+   │
+   ├── 1. 对频道哈希 -> stripe = hash("orders:us") & (STRIPES - 1)
+   ├── 2. 1 次原子读 u64: mask = CHANNEL_PRESENCE[stripe] | PATTERN_PRESENCE
+   │      假设 mask = 0b0000_1000_0001  （仅 Shard 0 和 Shard 7 有订阅者！）
+   ├── 3. Shard 0 本地直接投递（Bytes 引用计数零拷贝）
+   └── 4. 仅向 Shard 7 发送 SPSC 邮箱消息！
+          （Shard 1–6 全程零唤醒！）
+```
+
+（跨核投递走无锁单生产者/单消费者 **SPSC 邮箱**环形队列。）对于 **Redis 7 分片 Pub/Sub（`SPUBLISH` / `SSUBSCRIBE`）**——把每个频道严格绑定到单个集群哈希槽（`CRC16(channel) % 16384`）而非全局广播——消息点对点直达**唯一归属 shard**，零位图扫描、零 `PSUBSCRIBE` 干扰。
+
+#### 2.2 `io_uring` 上的 Redis Streams（`src/table.rs`、`src/block.rs`）
+
+每条 Stream key 归属唯一 shard，非阻塞 `XADD`/`XRANGE`/`XACK`/`XCLAIM` 全程在归属核无锁执行。阻塞式 `XREAD BLOCK` / `XREADGROUP BLOCK` 在 **`BlockHub`**（每 shard 的长轮询等待表）注册轻量异步通知句柄后，以 Monoio 协程挂起在各自的 `io_uring` 环上（**零 OS 线程开销**）。一旦 `XADD` 写入新条目，归属 shard 在微秒级精准唤醒等待协程。
+
+#### 2.3 原生 Kafka `9092` 网关与 Redis Stream 实时互通（`src/kafka/`）
+
+```mermaid
+flowchart LR
+    KC["Kafka 客户端 (9092)<br/>Produce / Fetch / Consumer Groups"] --> KGW["Kafka 二进制网关<br/>Per-Shard SO_REUSEPORT"]
+    RC["Redis 客户端 (6379)<br/>XADD / XREAD / XRANGE / XLEN"] --> RGW["RESP2/3 网关<br/>Per-Shard SO_REUSEPORT"]
+    KGW -->|"__kafka:{topic}:{partition}"| SHARD["归属 Rudis Shard（单核无锁）"]
+    RGW --> SHARD
+    SHARD --> TAIL["热内存尾部（RudisStream）"]
+    SHARD -->|"封存 >= 256 KB"| NVME["O_DIRECT NVMe 分层（ShardTierManager）"]
+    NVME -->|"异步 PutObject"| S3["S3 / MinIO / R2 归档"]
+    SHARD <-->|"max_wait_ms / XREAD BLOCK"| HUB["BlockHub（零自旋唤醒）"]
+```
+
+- **分区到 Shard 确定性绑定：** 每个 Kafka `(topic, partition)` 映射为 Stream key `__kafka:{topic}:{partition}`，该分区的所有 `Produce`、`Fetch`、`ListOffsets` 全部落在同一核无锁执行。
+- **$O(1)$ Offset 映射：** Kafka 整数 offset（`0, 1, 2, ...`）直接映射为合法的 Redis `StreamId { ms: 0, seq: offset + 1 }`（`0-1`、`0-2`…），范围读取直接走 `BTreeMap::range`。
+- **零自旋长轮询：** 带 `max_wait_ms > 0`（Kafka 协议等待新消息到达的长轮询超时参数）的 Kafka `Fetch` 直接复用 `BlockHub`，无论是 Kafka `Produce` 还是 Redis `XADD` 追加新消息都能瞬间唤醒等待中的消费者。
+- **双协议实时互通与 `ConsumerGroup` 支持：** 9092 端口写入的消息可立刻在 6379 端口用 `XLEN`/`XRANGE` 读取；Kafka **`ConsumerGroup`（消费者组）**协议——负责在多个消费者之间分配分区并持久化消费进度（`FindCoordinator`、`JoinGroup`、`SyncGroup`、`Heartbeat`、`LeaveGroup`、`OffsetCommit`、`OffsetFetch`）——把 offset 存成标准 KV key（`__kafka_offset:{group}:{topic}:{partition}`），天然继承 RDB、AOF 与主从复制。**Kafka `RecordBatch v2`**（Kafka 标准线缆与落盘二进制容器，将多条消息与帧头、起始 `base_offset` 和校验和打包在一起）编解码与 **Castagnoli `CRC32C`** 校验全部原生 Rust 实现，零外部 Kafka crate 依赖。
+
+#### 2.4 不可变分块 NVMe 与 S3 分层（Streams / Kafka / 持久化 Pub/Sub）
+
+借鉴 Apache Iggy 的分段日志模型，Rudis 的流引擎（`RudisStream`）将日志拆为两层：
+
+- **热内存尾部（`entries`）：** 仅最新写入驻留 DRAM。
+- **已封存冷分块（`sealed_chunks`）：** 活跃尾部达到 `stream_chunk_bytes`（默认 `256 KB`）时，排空最旧条目编码为紧凑不可变分块，经每 shard 的 NVMe 分层管理器（`ShardTierManager::stash_record`）异步写入 `io_uring` `O_DIRECT` 4 KB 对齐 extent（附 XXH3-64 校验和）。
+- **透明冷读与空间回收：** Kafka `Fetch`（二分查找每个冷分块的 `first_offset`）和 Redis `XRANGE`/`XLEN` 透明拼接 NVMe 冷分块与热尾部。过期清理通过 Linux 原地打洞系统调用 `fallocate(FALLOC_FL_PUNCH_HOLE)` 回收本地磁盘块，并在开启 `--s3-snapshot-uri` 时异步触发 S3 `DELETE`。**持久化 Pub/Sub** 直接复用同一套分块 NVMe 引擎，实现低内存持久化发布。
+
+---
+
+### 3. 性能优化实战：`perf` 与热路径逐项攻坚
+
+#### 3.1 Pub/Sub 流水线合并（`6740198`）
+
+优化前，Rudis 在无订阅者 `PUBLISH` 上已达 `3.38M ops/s`，但 **1→100 扇出**仅 `2.66M deliv/s`（落后 Dragonfly 的 `6.14M`），**64ch/64sub `PUBLISH`** 仅 `394K ops/s`。
+
+`perf record -e task-clock:u` 揪出元凶：**超过 22% CPU** 耗在跨线程 `flume` 响应通道与 `io_uring` 事件循环挂起（`IoUringDriver::inner_park`）。原来 `PUBLISH` 和 `SPUBLISH` 尚未接入 Rudis 的流水线合批层（`src/connection/squash.rs`，按目标 shard 聚合流水线命令），导致 P8/P16 流水线里的每条 `PUBLISH` 都在逐条走跨核 `flume` 往返，未能合并为单次跨核批消息（`ShardMessage::Batch`），订阅端 socket 也无法合并写入。
+
+```text
+优化前（未合并的 P8/P16 PUBLISH 流水线）：
+  发布连接 ──► cmd 1 ──► Router::publish ──► flume send/await（每条唤醒一次）
+          ──► cmd 2 ──► Router::publish ──► flume send/await（22% CPU 烧在 flume！）
+
+优化后（合并进 remote_batches + BatchResponder）：
+  发布连接 ──► [cmd 1..16] ──► squash.rs 按 presence_table 分组目标 shard
+                           ──► 每个活跃 shard 仅 1 个 ShardMessage::Batch
+                           ──► 无锁 BatchResponder + 订阅端合并为 1 次 io_uring write！
+```
+
+将 `Publish` / `Spublish` 接入 `squash.rs` 及其无锁 `BatchResponder`，并把连接 ID 与 RESP3 协议判断提至订阅者循环外后，**1→100 扇出暴涨 `3.48×` 至 `9.27M deliv/s`**（端到端 p99.9 延迟骤降 `−37.5%` 至 **`564 µs`**），**64ch/64sub `PUBLISH` 提升 `2.56×` 至 `1.01M ops/s`**，**`SPUBLISH` 提升 `2.15×` 至 `1.06M ops/s`**。
+
+#### 3.2 Kafka `9092`、持久化 Pub/Sub 与 S3 热路径优化
+
+在与官方 Apache Iggy `v0.10.0` 对标压测过程中，我们定位并完成了六项核心热路径优化（覆盖 Kafka 编解码、冷读、S3 归档内存以及 WAL 落盘持久性）：
+
+| 优化项 | 指标 | 优化前 | 优化后 | 提升 |
+|---|---|---:|---:|---:|
+| **1. 批量时间戳缓存**（`src/kafka/mod.rs`） | Produce (K msgs/s) | 662 | **967** | **+46.0%** |
+| | Produce P99 (ms) | 3.69 | **0.91** | **−75.4%** |
+| **2. `pread` 文件句柄缓存 + 4 槽分块 LRU**（`tiering.rs`） | 冷 Fetch (K msgs/s) | 604 | **773** | **+28.0%** |
+| | 冷 Fetch P50 (ms) | 5.51 | **4.55** | **−17.4%** |
+| **3. 硬件 SSE4.2 CRC32C + 零拷贝组帧**（`protocol.rs`） | Produce (M msgs/s) | 0.966 | **1.33** | **+37.6%** |
+| | Fetch (M msgs/s) | 0.956 | **1.55** | **+61.9%** |
+| **4. 持久化 Pub/Sub 并行跨核扇出**（`squash.rs`） | Durable `PUBLISH` (K ops/s) | 435 | **645** | **+48.2%** |
+| | Durable `PUBLISH` P99 (ms) | 8.38 | **4.51** | **−46.2%** |
+| **5. 4 Worker 并行 S3 上传池**（`s3.rs`） | NVMe + S3 ΔRSS (MB) | 26.3 | **8.91** | **−66.1%** |
+| | NVMe + S3 P99 (ms) | 2.92 | **2.27** | **−22.4%** |
+| **6. Raw RecordBatch v2 +「WAL 即冷段」**（`log.rs`，`wal=none → write`） | Produce (M msgs/s) | 1.33 | **3.00** | **2.26×** |
+| | Fetch (M msgs/s) | 1.55 | **3.63** | **2.34×** |
+
+这些优化在 Kafka 热路径上环环相扣：
+
+- **零拷贝解析与硬件校验：** 批量时间戳缓存消除了逐条取系统时钟的开销；每 shard 缓存 `pread()` 文件句柄（`pread` 是按显式偏移读取文件的 POSIX 系统调用，无需移动共享文件游标也无需加锁）替代了反复 `open()`/`close()`；零拷贝切片（`Bytes::slice_ref`，直接引用网络收包缓冲区而不重新分配）与硬件 **SSE4.2 `CRC32C`** 指令（`_mm_crc32_u64`）消除了逐条拷贝与软件校验瓶颈。
+- **Raw `RecordBatch v2` 直通 +「WAL 即冷段」（`src/kafka/log.rs`）：** **WAL（预写日志，Write-Ahead Log）** 是磁盘上的追加式持久化日志——在 `write` 模式下通过单次向量写系统调用 `writev()`（一次把帧头与载荷合并写出，免拷贝）刷进 OS page cache（进程崩溃不丢数据，对齐 Apache Iggy 默认模式）；在 `fdatasync` 模式下每批额外执行 `fdatasync()` 强制落盘到物理 SSD（机器断电不丢数据）。Rudis 不再把每条 Kafka 消息拆包再二次编码写入分层文件，而是只做一次 `CRC32C` 校验，原地回填 8 字节 **`base_offset`**（该批次的起始分区偏移，位于帧头 `[0..8]`，恰好落在 CRC 覆盖范围 `[21..]` 之外，校验和无需重算），单次 `writev()` 写入每分片 WAL；热尾超限时直接把内存字节淘汰为 24 字节 WAL 指针（**`WalBatchRef`**，记录文件偏移与长度），**零二次写盘**；冷读直接通过 `pread()` 透传 socket；重启自动扫描恢复并截断断电撕裂尾帧。
+- **主流第三方 SDK 实测验证：** 默认开箱即用的 Go Kafka SDK `franz-go v1.22.4` 零特殊参数全链路通过，涵盖 **KIP-511** `ApiVersions` 协议版本协商（兼容 v3+ 握手中的客户端元信息字段）、**`InitProducerId`**（为幂等生产者分配服务端 ID 与 epoch）、LZ4 压缩以及完整 **`ConsumerGroup`** 生命周期。
+
+---
+
+### 4. 经验总结与权衡
+
+1. **分段存在位图以极低误报换取零锁。** 两个不相关频道偶尔可能哈希到同一位，最多多做一次空操作检查，**绝不丢消息**（零漏报）。
+2. **批合并永远胜过单条微调。** 无论是 Pub/Sub 流水线合并（`3.48×` 扇出）还是 Kafka 原地组帧（`+61.9%` Fetch），最大收益都来自跨批次摊薄系统调用、跨核唤醒与内存分配。
+3. **Kafka 网关的适用边界与「WAL 即冷段」复盘：** Rudis 原生 Kafka `9092` 网关面向单节点及主从复制的 Redis+Kafka 融合场景，不追求替代数百 TB 级别的多节点 Raft/KRaft 分布式集群。初版 WAL 在 4 KB 大包持久写上曾落后 Iggy `1.47×`（`196K` vs. `288K msgs/s`），根因是同一份大包先写 WAL 又封段进 `O_DIRECT` 分层文件造成了双写放大；将 WAL 直接统一为冷段（24 字节 `WalBatchRef` + 直接 `pread`，零二次写盘）后，4 KB 持久写 Produce 直接暴涨 **`+85.6%`** 达 `364K msgs/s`（与 Iggy 持平），同时总 RSS 压低至 **`28.0 MB`**（比 Iggy 低 `9.20×`）。对于服务级或边缘侧事件总线，Rudis 已能将两套集群直接收敛为一个二进制。
+4. **跨分片 `XREAD BLOCK` 的取舍：** 阻塞监听跨 shard 的多条 Stream 时，会在涉及的 shard 上各挂一个轻量等待句柄并在首次唤醒时取消其余句柄——以极小的登记开销换取独立 Stream 的全核并行吞吐。
+
+---
+
+### 5. 基准测试与复现
+
+全部 4 核 Kafka、Pub/Sub 与 Streams 数据来自 `docs/benchmarks/results/kafka_pubsub_iggy_s3_results.json`（32 物理核 Linux VM，服务端绑定 4 物理核，客户端绑定独立核）；8 核扇出数据来自 `docs/benchmarks/pubsub.md`。
+
+#### 5.1 Rudis Kafka（`9092`）vs. 官方 Apache Iggy `v0.10.0`（同口径持久性对测，4 核，4 分区）
+
+**场景 A — 小消息（`200K × 256 B`，100 条/批，同口径 WAL 持久性对比）：**
+
+| 引擎与模式 | Produce (M msgs/s) | Produce 带宽 (MB/s) | Produce P50 (ms) | Fetch (M msgs/s) | Fetch 带宽 (MB/s) | Fetch P50 (ms) | RSS (MB) | Fetch 提升 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Rudis 0.2.0（`wal=none`）** | 1.93 | 471 | **0.078** | 2.22 | 543 | 0.099 | 56.1 | **2.22×** |
+| **Rudis 0.2.0（`wal=write`，对齐 Iggy）** | **3.00** | **732** | 0.114 | **3.63** | **886** | **0.072** | 26.8 | **3.63×** |
+| **Rudis 0.2.0（`wal=fsync`，每批落盘）** | 2.58 | 631 | 0.115 | 2.91 | 710 | 0.110 | **26.6** | **2.90×** |
+| **Apache Iggy `v0.10.0`（默认 WAL）** | 1.41 | 360 | — | 1.00 | 256 | — | 250 | 1.00× |
+
+在对齐 OS 缓存 WAL 持久性（`--kafka-wal-sync write`）后，Rudis 领先 Apache Iggy `v0.10.0` **Produce `2.13×`**、**Fetch `3.63×`**，且总 RSS 低 **`9.33×`**。即便开启最严苛的每批 `fdatasync()` + 崩溃恢复（`--kafka-wal-sync fsync`），Rudis 依然以 **Produce `1.84×` / Fetch `2.90×`** 跑赢 Iggy 的默认 WAL 模式。
+
+**场景 B — 大消息与冷盘 NVMe 回放（`60K × 4 KB` ≈ `245 MB` 原始载荷，50 条/批）：**
+
+| 引擎与模式 | Produce (K msgs/s) | Produce 带宽 (GB/s) | Produce P50 (ms) | 冷 Fetch (K msgs/s) | Fetch 带宽 (GB/s) | Fetch P50 (ms) | RSS (MB) | Fetch 提升 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Rudis 0.2.0（`wal=none`）** | 257 | 1.00 | **0.290** | 399 | 1.56 | **0.266** | 68.2 | **1.25×** |
+| **Rudis 0.2.0（`wal=write`，WAL 即冷段）** | **364** | 1.42 | 0.460 | **586** | **2.29** | 0.318 | **28.0** | **1.84×** |
+| **Apache Iggy `v0.10.0`（默认 WAL）** | **364** | **1.49** | — | 319 | 1.31 | — | 258 | 1.00× |
+
+「WAL 即冷段」消除双写后，Rudis 在 4 KB 持久写 Produce 上**打平 Apache Iggy `v0.10.0`（`364K` vs. `364K msgs/s`）**，冷盘 Fetch 领先 **`1.84×`（`2.29` vs. `1.31 GB/s`）**，且 245 MB 全量数据仅占 **`28.0 MB` RSS（内存低 `9.20×`）**！
+
+开启 S3 归档（`nvme_plus_s3_4_workers`）后，Rudis 仍维持 **`439K msgs/s`**（p50 `0.66 ms`、p99 `2.27 ms`），并发上传 424 个分块（`62.4 MB`）且 `ΔRSS` 仅 **`8.91 MB`**。
+
+#### 5.2 内存 Pub/Sub、持久化 Pub/Sub 与 Streams（4 核，64 频道/流，128 B）
+
+| 负载与指标（`memtier` `-t 4 -c 16 -P 16`） | Rudis 0.1.0 | Valkey 9.2 | Dragonfly v2.1 | 提升（对比 Valkey） |
+|---|---:|---:|---:|---:|
+| **内存 `PUBLISH` (M ops/s)** | **1.88** | 1.20 | 1.72 | **1.57×** |
+| **内存 `PUBLISH` P99 (ms)** | **1.15** | 2.13 | 1.34 | **−46.0%** |
+| **持久化 `PUBLISH` (K ops/s)** | **645** | 不支持 | 不支持 | — |
+| **持久化 `PUBLISH` P99 (ms)** | **4.51** | 不支持 | 不支持 | — |
+| **持久化 `PUBLISH` ΔRSS (MB)** | **20.2** | 不支持 | 不支持 | — |
+| **Stream `XADD` (K ops/s)** | **983** | 488 | 943 | **2.01×** |
+| **Stream `XADD` ΔRSS (MB)** | — | 434 | 830 | — |
+
+持久化 `PUBLISH` 在 6 秒内将 **3.87M 条消息**落盘 NVMe，仅消耗 **`20.2 MB` ΔRSS**——内存比 Valkey `XADD` 低 **`21.5×`**，比 Dragonfly `XADD` 低 **`41.2×`**。
+
+#### 5.3 8 核 Pub/Sub 扇出与 Streams（`docs/benchmarks/pubsub.md`、`subsystems.md`）
+
+| 负载（8 物理核） | Rudis 0.1.0 | Valkey 8.1.9 | Dragonfly v1.39 | 提升（对比 Valkey） |
+|---|---:|---:|---:|---:|
+| **无订阅者 `PUBLISH`，P16 (M ops/s)** | **3.55** | 0.854 | 1.82 | **4.16×** |
+| **1→100 扇出，P8 (K ops/s)** | **104** | 34.9 | 63.1 | **2.98×** |
+| **1→100 扇出投递，P8 (M deliv/s)** | **9.27** | 3.10 | 6.25 | **2.99×** |
+| **1→100 端到端 P99.9 延迟 (ms)** | **0.564** | 0.961 | 1.07 | **−41.3%** |
+| **64ch/64sub `PUBLISH`，P16 (M ops/s)** | **1.01** | 0.558 | 0.481 | **1.81×** |
+| **64ch/64sub `SPUBLISH`，P16 (M ops/s)** | **1.06** | 0.567 | 0.513 | **1.87×** |
+| **Streams `XADD`，P16 (M ops/s)** | **1.41** | 0.322 | 1.13 | **4.38×** |
+| **Streams `XREAD`，P16 (M ops/s)** | **0.894** | 0.189 | 0.250 | **4.73×** |
+
+#### 本地复现
+
+```bash
+cargo build --release --example kafka_bench
+## 启动 Rudis：Redis (6379) + Kafka (9092) + 同口径 WAL 持久性 + NVMe 分块分层
+./target/release/rudis --threads 4 --kafka-port 9092 --kafka-wal-sync write --dir /mnt/nvme/rudis --aof false
+## 运行原生 Rust Kafka Produce + Fetch 压测（4 分区 x 500 批 x 100 条 x 256 B）
+./target/release/examples/kafka_bench 127.0.0.1:9092 4 500 100 256
+## 运行 4 KB 冷盘 NVMe 回放压测（约 245 MB 原始载荷）
+./target/release/examples/kafka_bench 127.0.0.1:9092 4 300 50 4096
+## 运行 Pub/Sub 扇出压测
+python3 scripts/benchmark_pubsub.py
+```
+
+---
+
+## 第 10 篇：自动驾驶式运维 — 硬件自动配置、`AUTOTUNE` 与云上灰故障自愈
+
+*《[Rudis 内部原理](README.md)》系列第 10 篇。*
+
+大多数内存数据库默认自带保守的单核配置（`maxmemory 0`、不绑核、不感知 NUMA、没有内置自监控），默认假设背后有一支专职 SRE 团队逐台调优。在现代多路 Linux 虚拟机或 Kubernetes Pod 上，这种假设会在两个阶段失效：
+
+1. **Day-0 启动误配：** 把两个分片线程绑到同一物理核的 **SMT**（Simultaneous Multithreading，同步多线程/超线程，即两个逻辑核共享同一物理核的执行单元）兄弟线程上会让吞吐腰斩；把 Shard 0 盲绑到网卡 **IRQ**（硬件中断）核上会拉爆长尾延迟；忽略 Linux **cgroup v2** 的 `memory.max`（Docker/Kubernetes 施加的容器内存上限）会导致容器静默 OOM Kill。
+2. **Day-2 云上灰故障：** 进程活着、`/healthz` 返回 `200 OK`，但一个卡死的 Replica 输出缓冲区正在把主节点拖向 OOM，或者同宿主机吵闹邻居抢走了单个分片 30% 的 CPU，又或者云盘抖动把 `fsync`（将数据刷入物理磁盘的系统调用）拖慢到 200 ms。
+
+Rudis 直接在二进制中内嵌了一套**自动驾驶式运维层**——涵盖启动期硬件自动配置（`src/autoconfig.rs`，在拉起分片前探测宿主机与容器拓扑）、内置 `TS.*` 自监控（`src/timeseries.rs`，内置时序存储引擎）、闭环 `AUTOTUNE`（`src/autotune.rs`，后台自调优控制器）、零热路径开销慢查询根因诊断（`src/slowlog.rs`，慢命令记录与根因分类器），以及三大零配置云上灰故障保护机制。
+
+---
+
+### 1. 架构：从设计上保证零热路径开销
+
+在亚毫秒级数据库内嵌入自监控与自愈系统，第一条铁律是**热路径零开销**。Rudis 通过将全部运维逻辑隔离到请求热路径之外来保证这一点：
+
+```mermaid
+flowchart LR
+    BOOT["启动拓扑探测 (src/autoconfig.rs)<br/>SMT / NUMA / /proc/interrupts / cgroup v1&v2"] --> PIN["物理核隔离绑定<br/>MPOL_PREFERRED + 预留 IRQ 核"]
+    TICK["Shard 0 1s 后台心跳 (src/autotune.rs)<br/>环形缓冲 (<512 KiB) + /proc/stat + IO PSI"] --> TS["内置 TS.* 指标键 (src/timeseries.rs)<br/>+ Prometheus /metrics"]
+    TICK --> LOOP["闭环 AUTOTUNE<br/>off | observe | suggest | auto"]
+    TICK --> GRAY["三大灰故障自愈保护<br/>慢副本 | CPU Steal | 慢磁盘"]
+    SLOW["仅慢路径执行 (耗时 >= slowlog 阈值)<br/>快命令 0 ns 开销"] --> DIAG["AUTOTUNE DIAGNOSE 与 REPORT JSON"]
+```
+
+整套运维层遵循四条严格边界：
+1. **零误判：** 所有告警与自动动作均采用多秒**迟滞（hysteresis）**（要求异常持续数秒而非单次毛刺才触发动作）与多信号联合门控，瞬时波动绝不会触发踢副本或迁核。
+2. **保主优先：** 当单个慢副本或慢磁盘威胁节点稳定性时，只精准隔离或降级故障组件。
+3. **零手工配置：** 灰故障保护直接复用现有配置（`maxmemory`、`client-output-buffer-limit` 与 `autoconfig` 允许的 `cpuset`——即操作系统或容器允许进程使用的 CPU 核集合），不新增运维负担。
+4. **内存严格封顶：** 内部 1 秒粒度（3,600 点 = 1 小时）与 1 分钟降采样（1,440 点 = 24 小时）环形缓冲区总计 **< 512 KiB**。
+
+---
+
+### 2. 启动期硬件自动配置（`src/autoconfig.rs`）
+
+Rudis 默认开启 `--auto-configure`，由 `src/autoconfig.rs` 在拉起分片线程前自动探测宿主机与容器硬件拓扑，生成 `AutoConfigPlan`（最终的绑核、NUMA 与内存预算方案）：
+
+| 探测维度 | 数据来源 | 自动动作 |
+|---|---|---|
+| **物理核 vs. SMT 超线程** | `/sys/devices/system/cpu/` + `sched_getaffinity` | 去重 SMT 兄弟线程，严格将每个分片绑到独立物理核，绝不让两个分片共享同一物理核。 |
+| **NUMA 亲和性** | NUMA 节点拓扑掩码 | 单 **NUMA**（Non-Uniform Memory Access，多路服务器中跨 CPU 节点访存比本地内存更慢）节点物理核充足时优先全部留在同一节点，并为每个分片设置 `MPOL_PREFERRED`（优先分配本地节点内存、不足时安全回退的 Linux 内存策略）。 |
+| **网卡 IRQ 核预留** | `/proc/interrupts` | 识别硬件/网卡中断最繁忙的核心并预留给 OS 与 SoftIRQ（内核延迟网络包处理），不再盲目把 Shard 0 绑到 CPU 0。 |
+| **容器 cgroup 限额** | cgroup v1 & v2（`cpu.max`、`memory.max`） | 计算 `effective_memory = min(host_ram, cgroup_ram)`，自动预留 OS 页缓存、分配器碎片与无 `fork()` CoW 余量后推导安全 `maxmemory`。 |
+| **内核网络与句柄限制** | `/proc/sys/net/core/somaxconn`、`RLIMIT_NOFILE` | 启用 `SO_INCOMING_CPU`（将每条连接路由到已接收其网络包的同一 CPU 核）、自动匹配 TCP backlog，对不安全的 `--threads`/`--maxmemory` 组合告警或修正，同时始终尊重用户显式合法参数。 |
+
+---
+
+### 3. 内置 `TS.*` 自监控、闭环 `AUTOTUNE` 与零开销根因诊断
+
+#### 3.1 内置 `TS.*` 自监控指标（`src/timeseries.rs`）
+运维人员不应为了查一句*“10 分钟前缓存命中率怎么掉的”*就必须先搭一套 Prometheus + Grafana。Shard 0 每秒后台心跳会把 **10 项核心实时指标**（`rudis:metrics:ops_per_sec`、`mem_pressure_pct`、`evicted_per_sec`、`hit_ratio_pct`、`connected_clients`、`slowlog_delta`、`repl_max_obuf_pct`、`repl_max_ack_lag_s` 等）写入标准 RedisTimeSeries 键（支持 `TS.GET`、`TS.RANGE`、`TS.MGET`、`TS.MRANGE`、`TS.QUERYINDEX source=rudis`），并同步暴露到 Prometheus `/metrics`。
+
+#### 3.2 闭环 `AUTOTUNE`（`src/autotune.rs`）
+`AUTOTUNE` 提供四档安全模式——`off | observe | suggest | auto`（默认 `observe`），内置迟滞判断、**30 s 冷却期**、吞吐/延迟劣化自动回滚以及完整审计日志（`AUTOTUNE HISTORY`）。
+
+在 `auto` 模式下，可安全动态调节五类运行时参数：
+- **`hot-key-cache` 与 `hot-slot-rebalance`：** 仅在持续热点倾斜时自动介入。
+- **`cross-shard-spin`：** 依据跨分片流量动态调整邮箱自旋阈值。
+- **`string-compression`：** 当内存压力达到 `maxmemory` 的 **`>= 80%`** 时自动开启自适应 LZF 压缩。
+- **`tiered-offload-threshold`：** 随内存水位自动调整 NVMe 溢出积极度。
+
+#### 3.3 零开销 `AUTOTUNE DIAGNOSE` 与 `AUTOTUNE REPORT`
+`AUTOTUNE DIAGNOSE`（实时输出慢查询根因分类的命令）与 `AUTOTUNE REPORT`（一键导出结构化健康快照的命令）实现在 `src/slowlog.rs` + `src/autotune.rs` 中。分类逻辑**仅在慢路径执行**（`duration_us >= slowlog-log-slower-than`），对快命令 **0 ns 开销**。每条慢命令都会被归类到明确根因：
+
+- `O_N_FULL_SCAN`（如 `KEYS *`、无界 `HGETALL`/`SMEMBERS`）
+- `LARGE_BATCH_OR_PAYLOAD`
+- `LUA_SCRIPT_EXECUTION`
+- `MULTI_KEY_CROSS_SHARD`
+- `MEMORY_PRESSURE_EVICTION`
+- `HIGH_CONCURRENCY_CONTENTION`
+- `EVENT_LOOP_OR_OS_STALL`
+
+执行 `AUTOTUNE REPORT` 会返回单份结构化 JSON 快照，汇总硬件拓扑、60 秒趋势、活跃告警、调优历史与慢查询根因分布——既方便人工排障和面板展示，也天然适配自动化诊断 Agent。
+
+---
+
+### 4. 三大零配置云上灰故障自愈保护
+
+以下三大精准保护机制全部挂载在 Shard 0 的 1 秒后台心跳中，热路径零开销：
+
+#### 4.1 慢副本背压 → 自动保主（Protect-Master）
+- **遥测：** `ReplicationHub::replica_health_snapshot()`（复制中枢中汇总各在线副本健康状态的接口）采样最慢在线副本的 `obuf_pct`（相对 `client-output-buffer-limit replica` 的输出缓冲区占比）与 `ack_lag_secs`，导出 `rudis:metrics:repl_max_obuf_pct` 与 `rudis:metrics:repl_max_ack_lag_s`。
+- **告警（`SLOW_REPLICA`）：** 连续 **5 秒**满足 `obuf_pct >= 75%` 或（`ack_lag >= 10 s` 且 `obuf >= 1 MiB`）时触发。
+- **保护动作：** 主节点内存健康（`< 85%`）时仅告警、绝不误踢副本；一旦主节点内存达到 **`>= 85%`** 且最慢副本连续 **3 秒**积压（`obuf_pct >= 70%` 或 `obuf >= 16 MiB && ack_lag >= 5 s`），Rudis 仅断开**那一个最慢副本**（带 **30 s 冷却期**），立即释放输出缓冲区，同时保持所有健康副本在线。
+
+#### 4.2 单核云宿主机 CPU Steal → 动态核避让
+**CPU Steal** 指云主机虚拟 CPU 因宿主机 Hypervisor 将物理核调度给其他租户虚拟机而被迫等待的时间比例。在 thread-per-core 引擎中，单个吵闹邻居核心会直接打爆某一个分片的 p99 延迟，而其他分片依然空闲。
+- **遥测：** 每个分片启动时注册 Linux 内核 `tid`（线程 ID）与绑定核；`AUTOTUNE` 每秒解析 `/proc/stat` 中各核 `steal` jiffies（耗时约 5 µs）并导出 `rudis_autotune_cpu_max_steal_pct`。
+- **告警与避让（`NOISY_NEIGHBOR_CORE`）：** 连续 **5 s** `steal >= 15%` 时输出带精确 `shard_id` 与 `cpu_id` 的告警；达到 **`>= 20%` 持续 5 s** 时，若 Rudis 允许的 `cpuset` 内存在未分配的干净空闲核（排除 IRQ 预留核与其他分片占用核，且 `steal <= 5%`、至少干净 10%），则通过 `sched_setaffinity(2)`（将线程重新绑定到指定 CPU 核的 Linux 系统调用）仅迁移该分片，并启用 **60 s 防乒乓冷却**。
+
+#### 4.3 慢磁盘 / AOF `fsync` 与 IO PSI → 自动降级
+**Linux PSI**（Pressure Stall Information，通过 `/proc/pressure/io` 暴露）用于衡量任务因等待磁盘 I/O 而停顿的时间占比。
+- **遥测：** 采集 `src/aof.rs`（Rudis 的 AOF 持久化日志写入模块）中 `file.sync_data()` 峰值耗时（`take_max_aof_fsync_ms`）与 Linux `/proc/pressure/io`（`some avg10` IO PSI）。
+- **保护动作（`SLOW_DISK_IO`）：** 连续 **3 秒**满足 `aof_fsync >= 100 ms` 或 `IO PSI >= 20%` 时，触发 `SLOW_DISK_IO` 告警并自动开启 `CONFIG SET no-appendfsync-on-rewrite yes`，在 AOF 重写期间保护前台 p99 延迟。
+
+三类灰故障指标均已预接入 `deploy/monitoring/prometheus-alerts.yaml`、Helm `PrometheusRule` 与 `deploy/monitoring/grafana-dashboard.json` 的 11–12 号面板。
+
+---
+
+### 5. 实测数据
+
+#### 自适应 LZF 字符串压缩（`100,000 × ~1 KiB` 真实 JSON，4 线程，Release 构建）
+
+| 模式 | `used_memory` (MiB) | RSS (MiB) | `SET 100K` (s) | `GET 10K` (ms) | 提升 |
+|---|---:|---:|---:|---:|---|
+| `string-compression no`（默认） | 106 | 134 | 0.721 | 46.2 | 基线 |
+| `string-compression yes`（`auto` `>= 80%` RAM 触发） | **20.3** | **47.8** | 0.810 | 49.9 | **内存 −80.8%，RSS −64.4%** |
+
+#### 灰故障自愈验证（Release 集群实测）
+
+| 保护机制 | 注入故障 | 自动动作 | 响应耗时 (s) |
+|---|---|---|---:|
+| **慢副本保主** | 健康 + 卡死 TCP 副本，主节点内存 `>= 85%` | 仅断开慢副本；健康副本零影响 | **0.20–0.40** |
+| **单核 CPU Steal 避让** | 单分片 `>= 20%` steal，存在干净空闲核 | 通过 `sched_setaffinity(2)` 迁核（60 s 冷却） | **5.0** |
+| **慢磁盘自动降级** | `aof_fsync >= 100 ms` 或 IO PSI `>= 20%` | 触发 `SLOW_DISK_IO`；开启 `no-appendfsync-on-rewrite yes` | **3.0** |
+
+---
+
+### 6. 权衡取舍、局限与复现方式
+
+- **自适应 LZF 的 CPU 代价：** 开启 `string-compression yes` 会对可压缩负载的 `SET`/`GET` 增加约 **8–12% CPU** 开销——在内存吃紧（`>= 80%`）时性价比极高，内存充裕时则无需常开。
+- **CPU Steal 迁核前提：** 动态核避让依赖 `cpuset` 内存在未分配的干净空闲核；若所有允许的核心均已被分片占满，Rudis 仅告警而不会抢占其他分片的核心。
+- **慢磁盘持久性权衡：** 自动开启 `no-appendfsync-on-rewrite yes` 会略微放宽慢盘 AOF 重写期间的宕机持久性窗口，以换取前台 p99 延迟可控。
+
+```bash
+cargo build --release
+## 验证三大灰故障自愈保护（单元测试 + 真实复制 E2E）
+cargo test --lib test_slow_replica_alert_and_master_protection
+cargo test --lib test_noisy_neighbor_steal_alert_and_core_avoidance
+cargo test --lib test_slow_disk_io_alert_and_auto_degradation
+cargo test --test e2e_replication test_slow_replica_protect_master_keeps_healthy_replica_e2e -- --exact
+```
+
+---
+
+*上一篇：[第 9 篇：Pub/Sub、Streams 与原生 Kafka 网关](09-pubsub-streams-and-kafka-gateway.md) | 下一篇：[第 11 篇：云原生 Rudis — 零依赖 S3、Kubernetes Operator 与一键开发者体验](11-cloud-native-s3-k8s-operator-and-dx.md) | [系列目录](README.md)*
+
+---
+
+## 第 11 篇：云原生 Rudis — 零依赖 S3、Kubernetes Operator 与一键开发者体验
+
+*《[Rudis 内部原理](README.md)》系列第 11 篇。*
+
+再快的存储引擎，如果本机难跑、云上难备、K8s 难管，也很难进入真实生产。但数据库周边的云原生生态往往容易走向臃肿：为了写个对象存储备份往 `monoio`（基于 Linux `io_uring` 的 thread-per-core Rust 异步运行时）引擎里塞进 400 个 crate 的 AWS SDK（外加第二套 `tokio` 工作窃取异步运行时）、维护十几个 **CRD**（Custom Resource Definition，Kubernetes 自定义资源定义）的重型 Operator，或者让新开发者在执行第一条 `SET` 前先手工拼 Docker、Prometheus 和 **seccomp**（容器用于限制系统调用的 Linux 内核过滤器）配置。
+
+本篇拆解让 Rudis 开箱即用、贴近云原生的三块核心能力：
+
+1. **零依赖 AWS SigV4 S3 客户端（`src/s3.rs`）：** Rudis 内置的对象存储客户端，统一 **RDB**（Redis 二进制时间点快照）冷启动恢复/备份与 Kafka/Stream 冷分块归档和保留期 GC。
+2. **极简 Rudis Kubernetes Operator（`deploy/k8s/operator/`）：** 轻量级 Go 控制器，借鉴 Dragonfly Operator 的单 CRD 极简体验，适配标准 `INFO replication` 与最高偏移量 `REPLICAOF` 故障切换。
+3. **一键开发者体验（`src/doctor.rs`、`docker-compose.dev.yml`、`deploy/homebrew/rudis.rb`）：** 内置诊断 CLI，涵盖主机体检、自动脱敏诊断包与全栈本地开发环境。
+
+---
+
+### 1. 架构：一套 S3 层、一个 CRD、一条本地启动命令
+
+```mermaid
+flowchart LR
+    K8S["Rudis K8s Operator (Go)<br/>单 CRD: kind: Rudis"] -->|协调 Pod 与 REPLICAOF| PODS["Rudis Pods (6379 + 9092 + 9121)<br/>io_uring Seccomp 配置"]
+    PODS -->|冷启动恢复与异步 BGSAVE| S3["零依赖 SigV4 S3 客户端 (src/s3.rs)<br/>4 并发上传池 · ring + rustls"]
+    PODS -->|封存分块与保留期 GC| S3
+    S3 -->|系统 CA HTTPS / HTTP| OBJ["AWS S3 / Cloudflare R2 / MinIO"]
+    DEV["开发者本机<br/>rudis doctor · support-bundle · compose"] --> PODS
+```
+
+三块能力遵循同一原则：**零冗余运行时依赖、最小化运维活动部件**。
+
+---
+
+### 2. 零依赖 AWS SigV4 S3 客户端（`src/s3.rs`）
+
+#### 为什么不引入 `aws-sdk-s3`
+Rudis 已经为 TLS 1.3 链接了 `ring` 与 `rustls`，并在分片线程运行 `monoio`（`io_uring`）运行时。引入 `aws-sdk-s3` 会额外拖入 `tokio`、`hyper` 与数百个传递依赖，拉长编译时间并增加阻塞分片循环的风险。因此，`src/s3.rs`（Rudis 内置的对象存储客户端）直接基于 `ring` 与 `rustls` 实现了 **约 720 行纯 Rust HTTP/1.1 + HTTPS S3 客户端**，使用 **AWS SigV4**（AWS Signature Version 4，AWS S3、Cloudflare R2 与 MinIO 通用的 HMAC-SHA256 请求签名规范）：
+
+- **系统 CA 根证书加载（`load_system_root_certs`）：** 自动读取 `/etc/ssl/certs/ca-certificates.crt`、`/etc/pki/tls/certs/ca-bundle.crt`、`/etc/ssl/cert.pem` 或 `/etc/ssl/ca-bundle.pem` 以支持 AWS S3、Cloudflare R2 与 GCS S3 兼容 HTTPS 端点，同时支持本地 MinIO 明文 HTTP。
+- **单个参数打通全链路（`--s3-snapshot-uri s3://bucket/prefix`）：**
+  1. **RDB 冷启动恢复（`restore_rdb_if_missing`）：** 空卷新 Pod 启动时，在对外开放端口前原子下载 `{prefix}/rdb/latest.rdb`（通过 `.rdb.s3tmp` 原子重命名）。
+  2. **异步 RDB 备份（`upload_rdb_async`）：** `SAVE`/`BGSAVE` 完成后由独立后台线程上传，零阻塞分片事件循环。
+  3. **冷 Stream/Kafka 分块归档与保留期 GC（`enqueue_chunk_upload`、`enqueue_chunk_delete`、`get_chunk_from_s3`）：** 封存的 256 KB NVMe 分块通过有界队列（`flume::bounded(2048)`）非阻塞入队上传至 `{prefix}/kafka/{stream}/{offset:020}.seg`；过期分块异步入队 `DELETE`；本地 NVMe 缓存缺失时冷读自动回源 S3。
+
+#### 4-Worker 并行上传池将 S3 归档 ΔRSS 压降 −66.1%
+初版 S3 上传仅使用单条后台线程。在持续 Kafka/Stream 写入压测下（**424 个封存分块 / 62.4 MB**），单条 HTTP/1.1 线程消化速度追不上 4 个分片封存分块的速度，导致待上传的 `Vec<u8>` 在内存中积压（`ΔRSS = 26.3 MB`）。
+
+改为共享有界队列的 **4-Worker 并行上传池**（`rudis-s3-<port>-0..3`）后，分块随封随传，服务端 **ΔRSS 直降 −66.1%**，写入 P99 延迟同步下降 **−22.4%**：
+
+| S3 归档模式（424 分块 / 62.4 MB） | ΔRSS (MB) | 写入 P99 (ms) | 提升 |
+|---|---:|---:|---|
+| 单线程上传 | 26.3 | 2.92 | 基线 |
+| **4-Worker 并行上传池** | **8.91** | **2.27** | **ΔRSS −66.1%，P99 −22.4%** |
+
+---
+
+### 3. 极简 Rudis Kubernetes Operator（`deploy/k8s/operator/`）
+
+**Kubernetes Operator** 是运行在集群内的控制器，通过持续执行**协调循环（reconciliation loop）**观察实际 Pod 状态并下发指令，直到集群收敛到你声明的 YAML 期望状态。许多 Redis Operator 暴露十余个 CRD 且依赖独立 Sentinel 集群。我们借鉴 **Dragonfly Operator 的单 CRD 极简体验**（`rudis.io/v1alpha1`、`kind: Rudis`、简写 `rd`），并将协调器（`internal/controller/reconciler.go`，Go 协调循环核心）适配到 Rudis 的标准协议与启动参数：
+
+| 对比维度 | Dragonfly Operator | Rudis Operator |
+|---|---|---|
+| **CRD** | `dragonflydb.io/v1alpha1` `Dragonfly` | `rudis.io/v1alpha1` `Rudis`（`rd`） |
+| **容器启动参数** | `--alsologtostderr`、`--proactor_threads`、`--admin_port` | `--port 6379`、`--threads`、`--maxmemory`、`--kafka-port`、`--s3-snapshot-uri` |
+| **主从切换与拓扑** | Dragonfly `REPLICAOF` + `DFLYCLUSTER` | 标准 `INFO replication`、`REPLICAOF <master> 6379`、`REPLICAOF NO ONE` |
+| **快照与分层** | `DFLY LOAD` / S3 | `--s3-snapshot-uri s3://...`（RDB 冷启动恢复 + 冷分块归档） |
+| **Linux `io_uring`** | 默认 seccomp | `seccompProfile: Unconfined` 或 `deploy/seccomp/rudis-io-uring.json` |
+
+#### 最高复制偏移量选主（`PlanTopology`）
+每次 Reconcile 循环中，`PlanTopology`（`reconciler.go` 中的主从选主规划器）通过 `SendRESP`（极简原生 **RESP**——Redis 序列化线协议——客户端辅助函数）向就绪 Pod 发送 `INFO replication` 并解析 `role`、`master_host` 与 `slave_repl_offset`：
+1. 若已存在就绪的 `master`，保持其为主节点，并向所有尚未指向它的就绪 Pod 下发 `REPLICAOF <master-ip> 6379`。
+2. 若当前无就绪 `master`，选举 **`slave_repl_offset` 最高**的就绪副本（同偏移量按 Pod 名称字典序确定性决胜），下发 `REPLICAOF NO ONE` 升主，将其余副本指向新主 IP，并更新 Pod 的 `role=master|replica` 标签让 Kubernetes Service 立即切流。
+
+```yaml
+apiVersion: rudis.io/v1alpha1
+kind: Rudis
+metadata:
+  name: rudis-sample
+spec:
+  image: ghcr.io/warrenzhu25/rudis:latest
+  replicas: 3
+  threads: 4
+  maxmemory: 2gb
+  kafkaPort: 9092
+  s3SnapshotUri: s3://rudis-backups/prod
+  seccompProfile: Unconfined
+```
+
+---
+
+### 4. 一键开发者体验
+
+#### `rudis doctor` 与 `rudis support-bundle`（`src/doctor.rs`）
+这两个子命令实现在 `src/doctor.rs`（Rudis 内置诊断工具模块）中：
+- **`rudis doctor [--addr host:port] [--no-connect]`：** 1 秒完成主机与在线实例体检——检查平台/CPU 核数、Linux `io_uring` 是否可用（若被容器 seccomp 拦截则直接给出 `--security-opt seccomp=./deploy/seccomp/rudis-io-uring.json` 提示）、`RLIMIT_NOFILE`（进程最大文件句柄上限，建议 `>= 10,000`）、`vm.overcommit_memory`（Linux 虚拟内存分配策略）、**透明大页（THP）**（容易引发内存延迟毛刺的内核大页合并机制），以及在线 `PING`、`INFO` 与 `SLOWLOG LEN`。
+- **`rudis support-bundle [--addr host:port] [-o file]`：** 一键收集主机信息、`INFO ALL`、`SLOWLOG GET 20`、`LATENCY LATEST` 与 `CONFIG GET *` 到单个可分享诊断文件，并在落盘前自动将敏感字段（`requirepass`、`masterauth`、`tls-key-file-pass`、`s3-snapshot-uri`）脱敏为 `<REDACTED>`。
+
+#### `docker-compose.dev.yml` 与 Homebrew（`deploy/homebrew/rudis.rb`）
+- **一条命令拉起全栈本地环境：** `docker compose -f docker-compose.dev.yml up --build` 同时启动 Rudis（`6379` RESP + `9092` Kafka + `9121` Prometheus `/metrics`，预载 `deploy/seccomp/rudis-io-uring.json`）、MinIO S3（自动创建 `rudis` 桶）、Prometheus 与预装仪表盘的 Grafana。
+- **macOS / Linux Homebrew：** `brew tap warrenzhu25/tap && brew install rudis` 安装二进制及后台服务（开放 `6379`/`9092`/`9121`），安装校验直接运行 `rudis doctor --no-connect`。
+
+---
+
+### 5. 权衡取舍、局限与复现方式
+
+- **极简 S3 客户端边界：** `src/s3.rs` 有意只实现单段 SigV4 `PUT`/`GET`/`DELETE`（每请求 `Connection: close`），不包含分片上传或 STS AssumeRole 临时凭证刷新；超大 RDB 或 IRSA/OIDC 短期凭证场景建议控制单快照体积或通过 sidecar 刷新环境变量。
+- **Operator 拓扑范围：** 初版 `rudis.io/v1alpha1` Operator 聚焦主从高可用 **StatefulSet**（为有状态 Pod 提供稳定网络名与持久卷的 Kubernetes 控制器，对标 Dragonfly Operator 核心模型）；多分片 Redis Cluster 在线扩缩容可直接使用 Rudis 原生 `CLUSTER MIGRATION` 与 Helm Chart。
+
+```bash
+## 1. 主机体检与 S3 / doctor 单元测试
+cargo run --release -- doctor --no-connect
+cargo test --lib s3::tests
+cargo test --lib doctor::tests
+
+## 2. Rudis K8s Operator 协调器单元测试
+(cd deploy/k8s/operator && go test ./...)
+
+## 3. 一键本地开发全家桶（Rudis + MinIO + Prometheus + Grafana）
+docker compose -f docker-compose.dev.yml up --build
+```
+
+---
+
+*上一篇：[第 10 篇：自动驾驶式运维 — 硬件自动配置、`AUTOTUNE` 与云上灰故障自愈](10-autotune-and-gray-failure-self-healing.md) | 下一篇：[第 12 篇：测试、混沌工程与工程纪律](12-testing-chaos-and-engineering-discipline.md) | [系列目录](README.md)*
+
+---
+
+## 第 12 篇：测试、混沌工程与工程纪律
+
+*《[Rudis 内部原理](README.md)》系列第 12 篇。*
+
+任何内存数据库都能跑出一张好看的 5 秒 `memtier_benchmark`（开源 Redis/Memcached 压测工具）截图。数据库工程真正难的部分，是赢得凌晨三点被托付生产的底气：证明 `kill -9` 绝不丢一条 `WAIT 1` 已确认写入，证明原子槽迁移或级联换主后副本绝不静默分叉，证明恶意 **RESP**（Redis 序列化线协议）报文不会让分片 panic 或 OOM，以及证明一次常规重构没有悄悄把 `GET` CPU 耗时拖慢 8%。
+
+本篇拆解 Rudis 的 **5 层验证金字塔**、**8 场景实时集群混沌工程套件**、从上游 commit 挖掘与 CI 中沉淀的**深层可靠性教训**、`staging` → `ci_nightly.sh` → `main` 晋级流水线，以及我们如何将本地全量 CI 从 **85 min 压缩到 16–20 min**、将多架构发版从 **86.8 min 压缩到 6.53 min**。
+
+---
+
+### 1. 为什么测试 `io_uring` Thread-per-Core 数据库格外困难
+
+传统单线程 Redis 在测试上有个天然优势：确定性。所有命令在同一事件循环上按到达顺序串行执行到底。一旦转向基于 Linux `io_uring` 的无共享 thread-per-core 引擎，普通单元测试根本看不见的四类缺陷便会浮现：
+
+1. **线协议与真实客户端 SDK 边界：** 生产客户端同时使用 **RESP2 与 RESP3**（Redis TCP 线协议的第 2/3 版；RESP3 原生支持 Map、Set 与带类型 Null）、激进 pipeline 批处理、缓存集群拓扑并运行 Sentinel 状态机。
+2. **跨分片并发与时序竞态：** Key 按核分区，多键命令、节点内热槽均衡与集群迁移在无全局锁的情况下经由分片邮箱流转。
+3. **崩溃恢复与复制持久性：** 无 `fork()` 快照、AOF 重写、**`PSYNC2` / `DFLY FLOW`**（Redis 部分重同步协议与 Dragonfly 并行多流全量同步协议）与**原子槽迁移（ASM）**（在不断写的情况下于集群节点间迁移哈希槽）依赖进程内状态机与确定性变更编码，缺陷往往只在 `SIGKILL`、`SIGSTOP` 脑裂或 `DEBUG DIGEST` 校验下暴露。
+4. **静默性能回退：** 在百万级 `ops/s` 下，热路径上一次意外堆分配或锁争用就能吞掉 5–10% 吞吐，而所有功能断言依然全绿。
+
+没有任何单一测试套件能覆盖全部四类故障。Rudis 将 **5 层互补验证金字塔** 与主动混沌注入叠加在一起。
+
+---
+
+### 2. 5 层验证金字塔
+
+看表前先用一句话交代四个高频测试术语：
+- **Miri：** Rust 官方解释器，专门检测 `unsafe` 代码中的未定义行为（如非法内存别名）。
+- **TCL 测试套件：** Redis/Valkey 官方用 Tcl 脚本编写的集成测试集，是衡量协议兼容性的行业金标准。
+- **Fuzzing（模糊测试）：** 向解析器持续灌入成千上万条随机或畸形报文，主动挖出崩溃、panic 与 OOM 漏洞。
+- **Chaos Soak（混沌长稳压测）：** 连续数小时在负载下注入故障，专门暴露慢速内存泄漏与偶发竞态。
+
+| 层级 | 运行内容 | 实际捕获的深层缺陷 |
+|---|---|---|
+| **1. Rust 单元测试、双驱动 E2E 与 Miri** | 811 项单元测试 + `io_uring`/`epoll` 双驱动 E2E + `compact.rs`/`smallhash.rs` Miri 校验 | `unsafe` 紧凑布局 UB/别名问题、`io_uring` 与 `epoll` 取消语义差异 |
+| **2. 89 套未修改官方 Redis/Valkey TCL 套件** | 全数据结构、Lua、Functions、**ACL**（按用户的命令/Key 权限控制）、淘汰、`WAITAOF`、RDB/AOF、`PSYNC2`、Cluster 切换、ASM | `unit/lazyfree` 暴露的 3.50 MiB/条 `slowlog` 泄漏、`SELECTDB` 渗入 ASM 流、1 ms 超时取整偏移 |
+| **3. 7 大主流 SDK 兼容矩阵** | `redis-py 8.1`、`go-redis v9.23`、`ioredis 5.6`、`node-redis 5.5`、`valkey-glide 1.3`、`jedis 5.2`、`lettuce 6.5` × 13 场景 | `redis-py 8` RESP3 `%N` Sentinel 发现映射不兼容、`slave_for` `READONLY` 语义 |
+| **4. 协议 Fuzzing 与 24/7 集群 Soak** | `test_fuzz_parsers`（`RESP`、`RESTORE`、RDB/AOF、JSONPath、`FT.*`、集群总线）+ 6 节点 Soak（`soak_cluster.py`）+ 1M+2R HA Soak（`soak_ha.py`） | `KNN 2^63` OOM 预分配漏洞、故障切换竞态、`DEBUG DIGEST` 一致性与 MB/h 内存泄漏监测 |
+| **5. 自动化 `memtier` / CPU A/B 门禁** | `scripts/check_perf_regression.py`（与 `origin/main` 交替 A/B，`--cpu` 模式测 `user + sys`） | 热路径意外堆分配、锁争用、`Vec` 扩容回退（可稳定识别 **2–3%** 回退） |
+
+两条铁律保证金字塔绝不自欺欺人：
+- **`scripts/tcl_skips/` 纪律：** 每一条跳过的上游 TCL 测试都必须写在 `scripts/tcl_skips/`（版本化的架构差异跳过清单）中，并紧挨着注明**架构原因**（例如 Rudis 无 `fork()`，无法杀 `BGSAVE` 子进程）；已支持功能的失败测试绝不允许跳过。
+- **CPU 时间 A/B 与显式 `INCONCLUSIVE` 裁决：** 共享开发机上原始吞吐波动可达 10–40% CV（变异系数）。通过 **6–24 轮交替执行**（A→B、B→A）对比服务端 CPU 耗时（`user + sys`）与 **5% 回退红线**，可清晰分辨 2–3% 真实回退；若宿主机噪声过大则直接判 `INCONCLUSIVE`，绝不蒙混放行。
+
+---
+
+### 3. 主动故障注入：8 场景实时集群混沌工程套件（`scripts/chaos_cluster.py`）
+
+通过兼容性套件只能证明功能正确，不能证明在强杀与广域网抖动下不丢数据。`scripts/chaos_cluster.py`（实时集群故障注入测试引擎）针对 Release 二进制（`target/release/rudis`）拉起 3M+3R 集群，维护严格的 `SET` + `WAIT 1` 确认账本，并在每次故障恢复后断言三条硬不变量：
+- 全部 **16,384 个槽**零空洞、零重叠（`cluster_state:ok`）；
+- **100% 的 `WAIT 1` 已确认写入**可读且值精确一致（**0 丢失、0 损坏**）；
+- 全部节点日志**零 panic / `FATAL` / `SIGSEGV`**。
+
+| # | 场景 | 注入故障 | 实测结果 | 恢复耗时 (s) | 丢写数 |
+|---|---|---|---|---:|---:|
+| **1** | 主节点 `SIGKILL` 切换 | `kill -9` Master 0（450 条确认写） | Replica 3 升主 | **3.65–3.95** | 0 |
+| **2** | 脑裂冻结与解冻 | `SIGSTOP` Master 1 持续 8 s → `SIGCONT`（600 条确认写） | Replica 4 升主；旧主降级为 `slave` | — | 0 |
+| **3** | 在线 ASM 槽迁移 | 并发写入下迁移槽 10923–12922（750 条确认写） | 2,000 槽在线迁移完成 | **0.38–0.42** | 0 |
+| **3b** | ASM 迁入中途强杀目标主 | `SIGKILL` 迁入目标 Master 2（4,000 key 在途） | Replica 5 升主；16,384 槽完整 | — | 0 |
+| **4** | Maxmemory 淘汰风暴 | 16 MiB `allkeys-lru` 节点灌入 6,000 × 4 KiB | 内存受控（淘汰 2,508 条）；`AUTOTUNE` 告警触发 | — | 0 |
+| **5** | 非对称断连部分重同步 | `SIGSTOP` + `CLIENT KILL replica`（100 条间隙写） | `PSYNC2 +CONTINUE` 部分追平（`sync_full` 不变） | **0.25–0.41** | 0 |
+| **6** | 慢副本灰故障保护 | 主内存 `>= 85%` 下健康副本 + 卡死 TCP 副本 | 仅踢慢副本；健康副本零影响 | **0.20–0.40** | 0 |
+| **7** | 高 RTT 抖动 WAN 代理 | 免 root `LatencyProxy`（80 ms ± 40 ms）+ 断流（80 key） | 经 `PSYNC2 +CONTINUE` 收敛 | **0.41** | 0 |
+
+整套 8 场景套件仅需 **36 s** 且无需 root 权限，每晚在 `.github/workflows/extended.yml`（`cluster_chaos`）自动运行。
+
+---
+
+### 4. 上游生产 Bug 挖掘与 CI 暴露的深层可靠性教训
+
+持续审计 Valkey 与 Dragonfly 的最新生产修复与 CVE，结合自有 CI，帮我们在用户踩坑前拦住了四个深层架构隐患：
+
+1. **级联复制换主漏重同步（`DFLY FLOW`，源自 Dragonfly #7913）：** `PSYNC2` 路径调用了 `attach_to_new_master()` 与 `finish_full_resync()`，但并行 `DFLY FLOW` 路径遗漏了两处调用，导致 `M1 → R1 → R2` 拓扑下 `R1` 切到 `M2` 时下游子副本残留脏数据。已在两个 `DFLY FLOW` 分支补齐并增加 `test_cascading_replication_upstream_switch_e2e`。
+2. **损坏 Stream PEL 校验（源自 Valkey #4073）：** Stream 的 **PEL**（Pending Entries List，待确认消息表）记录已投递给消费者但尚未 ACK 的消息。审计发现 Rudis 已免疫 `CVE-2026-25243`（得益于 `src/redis_rdb.rs`——Rudis 的 RDB 二进制快照加载器——的 Rust 切片边界检查）且已拒绝跨消费者共享 NACK，但在同一消费者 PEL 内会静默覆盖重复 ID。现已改为严格拒绝并补齐单元测试。
+3. **节点内热槽均衡 `INCR` 竞态：** 将热槽从 Shard 1 迁往 Shard 0 时，单键 `INCR` 可能落在 `DrainSlotKeys` 与 `SetSlotOwner` 的间隙命中空表，把计数器从 `1,973` 重置为 `1`。通过微秒级跨分片客户端暂停屏障（`set_client_pause` + `sync_slot_tables` + RAII 恢复）根治。
+4. **`cross-shard-strict` 流水线快路径绕过：** 多命令 pipeline 在 `src/connection/client_loop.rs`（单连接 TCP 读写循环）走聚合批处理路径时未检查 `cross_shard_strict()`，导致严格模式跨分片操作绕过屏障。补上一条 relaxed 原子检查即可零开销封堵。
+
+---
+
+### 5. 晋级流水线、85→16 min 本地 CI 与 86.8→6.53 min 多架构发版
+
+| 流水线 | 优化前 (min) | 优化后 (min) | 提升 |
+|---|---:|---:|---|
+| 本地全量 CI（`scripts/ci_local.sh`） | 85 | **16–20** | **4.3×–5.3× 提速** |
+| 多架构发版（`.github/workflows/release.yml`） | 86.8 | **6.53** | **13.3× 提速** |
+
+开发者从不直接推送 `origin/main`，每次提交都经过自动化多级门禁（`scripts/ci_local.sh` 负责本地预推与并行测试，`scripts/ci_nightly.sh` 负责夜间晋级，`scripts/soak_continuous.sh` 负责 24/7 集群长稳压测）：
+
+```text
+  开发者提交
+         │
+         ▼
+  1. 本地预推门禁：scripts/ci_local.sh --pre-push
+     逐提交校验：cargo fmt、clippy（双特性集）、811 单元测试（约 1 min/提交）
+         │
+         ▼
+  git push origin staging
+         ├──────────────────────────────────────────┐
+         ▼                                          ▼
+  2a. 夜间定时任务（scripts/ci_nightly.sh）    2b. GitHub Actions CI（.github/workflows/ci.yml）
+      • 单次构建 → Linux net/PID 命名空间            （须在同一 SHA 上全绿）
+        5 路并行（16–20 min）：
+        [release io_uring] [coverage epoll]
+        [tcl-core] [tcl-repl] [tcl-persist-cluster]
+      • 交替 CPU A/B 门禁（--perf-ab）
+         └──────────────────┬───────────────────────┘
+                            ▼
+  3. 快进晋级：git push origin <sha>:main
+                            │
+                            ▼
+  4. 24/7 连续 6 节点集群 Soak（scripts/soak_continuous.sh）
+     独立物理核连续跑 6 小时分段压测
+```
+
+#### 将本地全量 CI 从 85 min 压到 16–20 min（`scripts/ci_local.sh`）
+- **`flock` 独立 worktree 单次构建 + 5 路扇出：** 在 `target/ci-worktree` 一次性编译 Release 二进制、Release E2E（按耗时从长到短调度）与 `cargo-llvm-cov` 覆盖率构建，再并行扇出 **5 条测试泳道**。
+- **Linux 网络 + PID 命名空间与物理核隔离：** Linux **命名空间**（`unshare`）可免 root 为每条并行泳道分配独立的 `localhost` 端口与进程树。`netns()`（`unshare -rn`）为并行 Rust E2E 隔离回环端口且保持宿主机 PID 唯一；`tcl_netns()`（`unshare -rnpf --mount-proc`）为每条 TCL 泳道分配独立网络与 PID 命名空间，退出时由内核自动回收孤儿进程，彻底消除端口冲突。
+- **变更感知裁剪：** 纯文档提交跳过重型泳道；仅当 `src/` 变动时触发 `--perf-ab`（可用 `CI_FULL=1` 强制全量）。
+
+#### 将多架构发版从 86.8 min 压到 6.53 min（`.github/workflows/release.yml`）
+**QEMU 用户态模拟**是在 `x86_64` CPU 上用软件逐条翻译执行 `ARM64` 指令，编译 `linux/arm64` Rust 二进制比原生慢一个数量级，早期耗时高达 **86.8 min**（1 小时 26 分 49 秒）。切换为 **原生 GitHub Runner**（`ubuntu-22.04` 编 `x86_64`、原生 ARM64 机器 `ubuntu-24.04-arm` 编 `ARM64`）后，全流程缩短至 **6.53 min**（6 分 32 秒）：
+
+1. **`build`（并行，约 4.33 min）：** 原生 **Fat-LTO**（跨全量 crate 的全局链接时优化）编译双架构并打包 `.tar.gz` 与 `.sha256`。
+2. **`docker-build` + `docker-merge`（缓存约 0.75 min）与 `helm`（0.18 min）：** 原生构建并合并 `ghcr.io` 多架构 **OCI**（Open Container Initiative 容器与制品开放标准）镜像清单，推送 OCI Helm Chart。
+3. **`smoke-e2e`（1.05 min）：** 直接拉取刚发布的镜像，校验非 root UID `1000`、`SET`/`GET` 与 `/healthz`/`/readyz`/`/metrics`，再拉起真实 **`kind`**（Kubernetes IN Docker，轻量级本地 K8s 测试集群）集群，执行 **3-Pod `mode=ha`** `helm install` 并强删主 Pod（`kubectl delete pod rudis-ha-0 --grace-period=0 --force`），断言自动选主且 **0 条 `WAIT 1` 写入丢失**。
+
+---
+
+### 6. 局限与复现方式
+
+- **广域网混沌边界：** 场景 7 的 `LatencyProxy` 免 root 覆盖了真实 TCP RTT/抖动与中途断流；内核级乱序与 ECN 仍需特权宿主机上的 `tc netem`。
+- **24/7 Soak 核隔离：** 连续 Soak 需要独立预留一组物理核，避免后台流量污染本地 `--perf-ab` 基准。
+
+```bash
+## 1. 本地预推门禁（fmt、clippy、811 单元测试、编译全部测试目标）
+bash scripts/ci_local.sh --pre-push origin/main HEAD
+
+## 2. 完整 8 场景实时集群混沌套件（约 36 s，免 root）
+cargo build --release --bin rudis
+python3 scripts/chaos_cluster.py --rudis-bin target/release/rudis
+
+## 3. 协议解析器对抗 Fuzzing
+bash scripts/run_fuzz_tests.sh
+```
+
+---
+
+*上一篇：[第 11 篇：云原生 Rudis — 零依赖 S3、Kubernetes Operator 与一键开发者体验](11-cloud-native-s3-k8s-operator-and-dx.md) | 下一篇：[第 13 篇：贡献者地图 — 代码结构、端到端新增命令与工程红线](13-contributing-guide-and-codebase-map.md) | [系列目录](README.md)*
+
+---
+
+## 第 13 篇：贡献者地图 — 代码结构、端到端新增命令与工程红线
+
+*《[Rudis 内部原理](README.md)》系列第 13 篇（终章）。*
+
+前 12 篇讲的是 Rudis **为什么**这样设计——从 thread-per-core `io_uring` 引擎、40 字节条目与紧凑集合结构，到无 `fork()` 快照、在线集群扩缩容、NVMe/S3 分层、原生 Kafka 网关、自动驾驶式 `AUTOTUNE`、Kubernetes Operator 以及 5 层验证金字塔。这最后一篇面向真正动手写代码的你。
+
+无论你是想修一个隐蔽 Bug、补一条缺失的 Redis 或 Kafka 命令，还是想从热路径里再抠出几十纳秒，直接空降一个体量不小的系统级 Rust 仓库往往无从下手。这篇终章给出完整的心智模型、单条命令全链路追踪、最新模块地图、6 步接入清单以及 5 条工程红线，帮你干净利落地合入第一个 PR。
+
+---
+
+### 1. 代码导览：一条命令的完整生命周期
+
+熟悉 Rudis 代码库最快的方法，是跟着一条请求走完它从 TCP 字节流进入网卡、改表落盘，再把响应写回客户端的全过程。
 
 假设客户端发来一条单 key 写命令 `SET foo bar`，或者一条 pipeline 批处理里的 `MGET k1 k2`（其中 `k1` 落在 Shard 0，`k2` 落在 Shard 3）。这些字节在 `src/` 里的完整流转路径如下：
 
@@ -1410,715 +2443,130 @@ Rudis 用 `scripts/check_perf_regression.py`（通过 `scripts/ci_local.sh --per
          ▼
   ┌─────────────────────────────────────────────────────────────────────┐
   │ 3. Pipeline 聚合器（Squasher） —  src/connection/squash.rs           │
-  │    把连续的 pipeline 命令按目标 shard 折叠成 `remote_batches`        │
+  │    把连续 pipeline 命令按目标 shard 折叠成 `remote_batches`           │
   │    （遇到阻塞或状态变更类特殊命令时先刷出当前批次）                    │
   └─────────────────────────────────────────────────────────────────────┘
          │
          ▼
   ┌─────────────────────────────────────────────────────────────────────┐
-  │ 4. Shard 路由与跨核 Mesh  —  src/router.rs                           │
-  │    哈希定位（`target_shard_and_hash`）→ 本核快路径 或                 │
-  │    无锁跨核 Mesh（`execute_remote*`、`XShardWriteGuard` 顺序锁）     │
+  │ 4. 分片路由与跨核 Mesh  —  src/router.rs                             │
+  │    计算 key 哈希（`target_shard_and_hash`）→ 本地快路径 或           │
+  │    无锁跨分片 Mesh（`execute_remote*`、`XShardWriteGuard`）          │
   └─────────────────────────────────────────────────────────────────────┘
          │
          ▼
   ┌─────────────────────────────────────────────────────────────────────┐
-  │ 5. Shard Actor 与存储表  —  src/shard.rs → src/table.rs (& table/)   │
-  │    绑核运行的 `ShardDb` 消费 `ShardMessage`                          │
-  │    独占访问本地 `RudisTable` / `RudisFlatTable`（全程零互斥锁！）     │
+  │ 5. 分片 Actor 与存储引擎  —  src/shard.rs → src/table.rs (& table/)  │
+  │    `ShardDb` 在绑定核心上处理 `ShardMessage`                         │
+  │    独占访问 `RudisTable` / `RudisFlatTable`（零互斥锁！）             │
   └─────────────────────────────────────────────────────────────────────┘
          │
          ├───────────────────────────────┐
          ▼                               ▼
   ┌────────────────────────────────┐  ┌─────────────────────────────────┐
-  │ 6a. 持久化与主从复制            │  │ 6b. 紧凑回复回传                 │
-  │     src/aof/encode.rs          │  │     64 字节 `CompactResp`        │
-  │     src/aof.rs, replication.rs │  │     （≤30 字节内联，零堆分配）   │
+  │ 6a. 持久化与复制                │  │ 6b. 紧凑响应返回                │
+  │     src/aof/encode.rs          │  │     64 字节 `CompactResp`       │
+  │     src/aof.rs, replication.rs │  │     （<=30 B 零堆内联）         │
   │     确定性重编码               │  └─────────────────────────────────┘
   │     （`command_to_resp`）      │                 │
   └────────────────────────────────┘                 ▼
                                       ┌─────────────────────────────────┐
-                                      │ 7. RESP2/RESP3 编码与批量刷写    │
+                                      │ 7. RESP2/RESP3 编码与批量回写   │
                                       │    src/connection/resp_write.rs │
-                                      │    单次 io_uring 批量写出响应    │
+                                      │    单次 `io_uring` 批量写回     │
                                       └─────────────────────────────────┘
 ```
 
-下面逐跳拆解每一层在做什么，以及**为什么边界要划在这里**：
-
-1. **Socket 读取（`src/connection/client_loop.rs`）：** 每条接入的 TCP 连接归属某一条绑核 shard 线程上的 Monoio 异步任务。读缓冲完全线程私有，没有任何跨线程锁开销。
-2. **零拷贝解析（`src/resp.rs` 与 `src/resp/`）：** 解析器把 RESP2、RESP3 或 Memcached 帧直接解成 `enum Command` 枚举变体，参数尽量以 `Bytes` 切片复用读缓冲，而不是给每个参数新分配 `String`。参数个数不对或语法非法会在这里立刻拦截，不浪费后续 shard 调度。
-3. **Pipeline 聚合（`src/connection/squash.rs`）：** 如果客户端在一个 TCP 包里塞了 32 条命令，逐条发跨核消息会把 mailbox 淹没在原子操作开销里。`squash.rs` 会检查每条命令（通过 `is_special_pipeline_cmd` 识别 `MULTI`/`EXEC`、`BLPOP`、`SUBSCRIBE`、`SELECT`、`WAIT` 等必须充当屏障的命令），把普通命令按目标 shard 折叠进 `remote_batches`，每个目标 shard 只发一次批次消息。
-4. **路由与跨核转发（`src/router.rs` 与 `src/connection/cmd_meta.rs`）：** `cmd_meta.rs` 负责从 `Command` 里提取 key，`router.target_shard_and_hash(key)` 一次算出哈希值和归属 shard 编号。如果 key 就在**当前** shard 线程，直接本地执行；若落在别的核，则通过 `router.rs` 的无锁跨核 Mesh（`execute_remote*`）派发。对于 `MGET k1 k2` 这类跨 shard 多 key 命令，路由层向 Shard 0 和 Shard 3 扇出子请求，并用 `XShardWriteGuard` 顺序锁协调跨核一致性。
-5. **Shard 执行与查表（`src/shard.rs` → `src/table.rs` 与 `src/table/`）：** 每个物理核独占自己的 `ShardDb`（`src/shard.rs`），以单线程 actor 循环消费 `ShardMessage`，并独占本地的 `RudisTable` / `RudisFlatTable`（DashTable）——没有 `RwLock`，没有 `Mutex`，没有伪共享。各数据类型的具体实现按类型拆在 `src/table/` 子目录下（`string.rs`、`hash.rs`、`list.rs`、`set.rs`、`zset.rs`、`stream.rs`、`bitmap.rs`、`hyperloglog.rs`）。
-6. **确定性 AOF 与主从复制（`src/aof/encode.rs`、`src/aof.rs`、`src/replication.rs`）：** 所有写命令都会先经 `command_to_resp` 重编码为确定性线级命令，再追加到 AOF 缓冲并广播给从节点。
-7. **紧凑回复与批量写出（`CompactResp` → `src/connection/resp_write.rs`）：** 远端 shard 通过 64 字节的 `CompactResp` 返回结果，30 字节以内的回复（如 `OK`、整数、简单错误、短字符串）全部内联存放，跨核传递零堆分配。最后 `resp_write.rs` 按当前连接的 RESP2/RESP3 模式写入发送缓冲，把整批 pipeline 的回复合并成一次 `io_uring` 写提交刷回客户端。
-
-把这 7 步刻进脑子里，整个代码库的结构就会瞬间清晰。
+1. **网络读取（`src/connection/client_loop.rs`，单连接 TCP 读写循环）：** 每条 TCP 连接归属单个绑核分片线程上的 Monoio（`io_uring`）异步任务，零跨线程锁。
+2. **零拷贝解析（`src/resp.rs`、`src/resp/`）：** 将 **RESP2/RESP3**（Redis TCP 线协议第 2/3 版；RESP3 原生支持 Map、Set、浮点数与带类型 Null）或 Memcached 帧直接解析为 `enum Command`，基于读缓冲切片 `Bytes`。
+3. **Pipeline 聚合（`src/connection/squash.rs`）：** 当客户端使用 **Pipeline**（在单条连接上连续发送多条命令而不逐条等待响应）时，聚合器会检查屏障命令（`is_special_pipeline_cmd`，如 `MULTI`/`EXEC`、`BLPOP`、`SUBSCRIBE`、`SELECT`、`WAIT`），将其余普通命令按目标分片折叠为 `remote_batches`。
+4. **分片路由（`src/router.rs`——Rudis 的 `Router` 与跨核 Mesh，配合 `src/connection/cmd_meta.rs`）：** 提取 key、计算哈希与归属分片（`target_shard_and_hash`），本地直接执行或通过无锁跨核 Mesh（`execute_remote*`）配合 `XShardWriteGuard`（基于条纹 **Seqlock**——一种让读者无需加互斥锁即可检测并发写并重试的无锁序列号计数器——的跨分片写屏障）协调执行。
+5. **分片执行与存储（`src/shard.rs` → `src/table.rs`、`src/table/`）：** 每个核心的 `ShardDb`（独占一份 key 分区的单核分片 Actor）独占自己的 `RudisFlatTable`（Rudis 的扁平 DashTable 哈希表），无 `Mutex`、无 `RwLock`、无伪共享。
+6. **确定性 AOF 与复制（`src/aof/encode.rs`、`src/aof.rs`、`src/replication.rs`）：** 每条写命令经由 `command_to_resp`（确定性线协议重编码器）重编码后再写入 **AOF**（Append-Only File 持久化日志）并发送给副本。
+7. **紧凑响应与批量回写（`CompactResp` → `src/connection/resp_write.rs`）：** 30 字节以内响应直接内联在 64 字节 `CompactResp`（固定尺寸内联响应信封）中零分配返回，再经单次 `io_uring` 批量刷回客户端。
 
 ---
 
-## 模块地图：快速定位 `src/` 下的任何功能
+### 2. 模块地图：速查 `src/` 与 `deploy/`
 
-顺着上面这条纵向数据流，几秒钟就能定位到任何功能的归属文件：
-
-| 模块路径 | 核心职责 | 常见 PR 场景 |
+| 模块路径 | 核心职责 | 常见 PR 类型 |
 |---|---|---|
-| `src/main.rs`、`src/server.rs` | CLI 解析、shard 绑核启动、`io_uring`/epoll 初始化、cron 定时任务、`SIGHUP` TLS 热重载 | 新增启动参数或后台维护协程 |
-| `src/config.rs`、`src/connection/config.rs` | `rudis.conf` 解析、`CONFIG GET/SET/REWRITE`、`CONFIG_SET_DIRECTIVES` | 补全或修复配置项（如 Issue #1） |
-| `src/resp.rs`、`src/resp/` | 零拷贝 RESP2/RESP3/Memcached 解析器（`spec.rs`、`parse/`）与 `enum Command` | 新增命令分支或解析新参数 |
-| `src/command_info.rs`、`src/command_docs.rs`、`src/connection/cmd_meta.rs` | `COMMAND` / `INFO` / `DOCS` 元数据、key 提取（`cmd_single_key`、`for_each_cmd_key`） | 为新命令注册元数据与 key 位置 |
-| `src/connection/client_loop.rs`、`squash.rs`、`resp_write.rs` | Socket 读写循环、pipeline 聚合（`remote_batches`）、RESP2/RESP3 回复编码 | 批处理快路径、RESP3 编解码、客户端限流 |
-| `src/router.rs` | Key 哈希路由（`target_shard_and_hash`）、跨核 Mesh（`execute_remote*`）、`XShardWriteGuard` 顺序锁 | 多 key 或跨 shard 编排 |
-| `src/shard.rs` | Per-shard actor 循环（`ShardDb`、`ShardMessage`）、64 字节 `CompactResp`、命令分发 | 把新 `Command` 接到 shard 执行 |
-| `src/table.rs`、`src/table/`、`src/compact.rs`、`src/packedset.rs`、`src/zindex.rs` | `RudisFlatTable`（DashTable）、`CompactKey`（24 B）、`CompactStr`（16 B）、数据结构与 LRU/LFU | 数据类型命令、TTL、内存布局（Issue #5） |
-| `src/aof.rs`、`src/aof/encode.rs`、`src/redis_rdb.rs` | RDB v11 读写、AOF 持久化、确定性写命令重编码（`command_to_resp`） | 任何新写命令或 RDB/AOF 变更 |
-| `src/replication.rs` | `PSYNC2`、并行全量同步、双通道复制、`RdbSpool`（`memfd_create`）、`WAIT`/`WAITAOF` | 主从复制协议与同步逻辑（Issue #4） |
-| `src/cluster.rs`、`src/asm.rs` | Gossip、`CLUSTER *`、`MOVED`/`ASK`、ASM（`CLUSTER MIGRATION`）、内建 Sentinel HA | 集群命令与高可用（Issue #2、#3） |
-| `src/scripting.rs`、`src/acl.rs`、`src/acl_categories.rs`、`src/telemetry.rs` | Lua 5.4 VM & Function、ACL 权限与分类、`/metrics` 与 `/healthz`/`/readyz` 探针 | 脚本、安全、HTTP 观测 |
-| `src/tiering.rs`、`src/search.rs`、`src/vector.rs` | Per-shard NVMe 分层（`TierManager`）、多 shard HNSW 向量与全文检索（`FT.*`） | 分层存储或 AI/向量功能 |
+| `src/main.rs`、`src/server.rs` | CLI 参数解析、分片绑核、`io_uring`/epoll 启动、定时心跳、`SIGHUP` TLS 热重载 | 新增启动参数或后台维护任务 |
+| `src/autoconfig.rs`、`src/autotune.rs`、`src/timeseries.rs` | 硬件自动配置（SMT/NUMA/IRQ/cgroup）、闭环 `AUTOTUNE`、`TS.*` 自监控、三大灰故障保护 | 拓扑探测、调优策略、告警规则 |
+| `src/config.rs`、`src/connection/config.rs` | `rudis.conf` 解析、`CONFIG GET/SET/REWRITE`、`CONFIG_SET_DIRECTIVES` | 新增或修复配置项 |
+| `src/resp.rs`、`src/resp/` | 零拷贝 RESP2/RESP3/Memcached 解析器（`spec.rs`、`parse/`）与 `enum Command` | 新增命令变体或选项解析 |
+| `src/command_info.rs`、`src/command_docs.rs`、`src/connection/cmd_meta.rs` | `COMMAND`/`INFO`/`DOCS` 元数据、key 提取（`cmd_single_key`、`for_each_cmd_key`） | 注册命令元数据与 key 规格 |
+| `src/connection/client_loop.rs`、`squash.rs`、`resp_write.rs` | 连接读写循环、pipeline 聚合（`remote_batches`）、RESP2/RESP3 响应编码 | 批处理快路径、RESP3 协议格式 |
+| `src/router.rs`、`src/block.rs` | key 哈希、跨分片 Mesh（`execute_remote*`）、1,024 条带 Seqlock、零轮询 `BlockHub`（`BLPOP` 等阻塞命令的等待注册表） | 多键编排或阻塞唤醒 |
+| `src/shard.rs` | 单分片 Actor 循环（`ShardDb`、`ShardMessage`）、64 字节 `CompactResp`、命令分发 | 将 `Command` 接入分片执行 |
+| `src/table.rs`、`src/table/`、`src/compact.rs`、`src/smallhash.rs`、`src/packed*.rs`、`src/zindex.rs` | `RudisFlatTable`（DashTable）、`CompactKey`（24 B）、`CompactStr`（16 B）、紧凑集合（`SmallHash`、`PackedHash`、`PackedList`、`PackedSet`、`PackedZSet`、`ZIndex`） | 数据结构命令、TTL、内存布局 |
+| `src/aof.rs`、`src/aof/encode.rs`、`src/redis_rdb.rs` | **RDB** v11 二进制快照读写、流式增量 RDB 解析、AOF 持久化、确定性 `command_to_resp` | 新增写命令或 RDB/AOF 改动 |
+| `src/replication.rs` | `PSYNC2`、并行 `DFLY FLOW` 全量同步、双通道复制、`RdbSpool`（`memfd_create`）、`WAIT`/`WAITAOF` | 复制协议与故障切换同步 |
+| `src/cluster.rs`、`src/asm.rs` | Gossip、`CLUSTER *`、`MOVED`/`ASK`、原子槽迁移（`CLUSTER MIGRATION`）、内建 Sentinel HA | 集群命令与高可用 |
+| `src/pubsub.rs`、`src/kafka/mod.rs`、`src/kafka/protocol.rs` | 分段位图 Pub/Sub 与 `SPUBLISH`、原生 Kafka 二进制网关（`--kafka-port 9092`）、RecordBatch v2 + CRC32C、Consumer Group | 消息路由、Kafka API、Stream 互通 |
+| `src/tiering.rs`、`src/s3.rs` | 每分片 `O_DIRECT` NVMe 分层（`ShardTierManager`）、Stream/Kafka 分块卸载、零依赖 AWS SigV4 S3 客户端（4-Worker 池、RDB 恢复/备份、冷分块归档） | 分层存储、S3 对象存储 |
+| `src/search.rs`、`src/vector.rs`、`src/scripting.rs`、`src/acl.rs`、`src/telemetry.rs` | 原生 `FT.*` / **HNSW**（图向量索引）/ **PQ**（乘积量化）/ `SEMANTIC.*`、Lua 5.4 VM 与 **VLL**（超轻量锁）、**ACL**（按用户权限控制）、`/metrics` 与 `/healthz`/`/readyz` | 检索、向量 AI、Lua、安全与可观测 |
+| `src/doctor.rs` | `rudis doctor`（主机/在线体检）与自动脱敏 `rudis support-bundle`（诊断包导出） | 排障诊断与开发者体验 |
+| `deploy/k8s/operator/` | Go Kubernetes Operator（`rudis.io/v1alpha1`、`kind: Rudis` **CRD**），支持最高偏移量 `REPLICAOF` 切换与 `io_uring` seccomp | K8s CRD、Reconciler 与 **RBAC**（角色权限） |
 
 ---
 
-## 实战演练：端到端新增一条 Redis 命令
+### 3. 实战清单：端到端新增一条 Redis 命令
 
-假设你要实现一条无 key 的集群子命令（例如 Issue #2 的 `CLUSTER MYSHARDID`），或者一条全新的单 key 写命令。完整接入会依次经过以下 **6 个检查点**：
+每一条新命令都会依次经过同样的 **6 个检查点**：
 
-### 第 1 步 — 线级解析（`src/resp.rs` 与 `src/resp/`）
-在 `enum Command`（或 `ClusterSubcommand` 等子命令枚举）里新增变体，并在 `parse_command` / `build_command` 中完成解析。
-
-**避坑提示：** 务必在解析阶段就完成参数个数与类型校验，并严格对齐 Redis 的报错文案（如 `ERR wrong number of arguments for '<cmd>' command`、`ERR value is not an integer or out of range`）。Redis 官方 TCL 套件和不少客户端 SDK 会直接断言错误前缀，而不仅仅检查是否返回了错误。
-
-### 第 2 步 — 注册元数据、Key 位置与 ACL 分类（`src/connection/cmd_meta.rs`、`src/command_info.rs`、`src/acl.rs`）
-解析器认出命令后，需要让所有外围子系统同步知道它的属性：
-- 在 **`src/connection/cmd_meta.rs`** 里，把新变体加入 `cmd_single_key` / `cmd_primary_key` / `for_each_cmd_key`（只要它涉及 key）以及命令名/标志辅助函数。它同时驱动 shard 路由和 key 级 ACL 权限校验。
-- 检查 **`src/command_info.rs`** 与 **`src/acl_categories.rs`**（分别由 `scripts/gen_command_docs.py` 和 `scripts/gen_acl_categories.py` 基于上游 Valkey 命令表生成）。由于 `command_info.rs` 会动态探测 `crate::resp::build_command` 来决定暴露哪些命令，标准 Redis/Valkey 命令只要被解析器支持，就会自动同步出现在 `COMMAND`、`COMMAND INFO`、`COMMAND DOCS` 与 ACL 分类（`@read`、`@write`、`@keyspace`、`@admin`）中——你只需确认 flags（`readonly`、`write`、`fast`、`noscript`）与 ACL 分类符合预期即可。
-
-### 第 3 步 — 路由与执行（`src/connection/`、`src/router.rs`、`src/shard.rs`、`src/table.rs`）
-按命令的作用域选择对应执行路径：
-- **单 key 命令：** 通过 `router.target_shard_and_hash(key)` 路由，经由 `src/shard.rs` 的 `ShardDb` 分发，把核心数据结构逻辑写在 `RudisTable`（`src/table.rs` 或对应 `src/table/<类型>.rs`）。如果是高频单 key 命令，顺便确认它能否直接融入 `src/connection/squash.rs` 的 `remote_batches` 而无需打断批处理；反过来，如果它会改变连接状态或阻塞连接，务必加进 `is_special_pipeline_cmd` 让聚合器先刷出前序批次。
-- **无 key 服务端/集群命令（如 `CLUSTER MYSHARDID`）：** 直接在 `src/connection/command.rs` / `src/connection/local_command.rs` 或 `src/cluster.rs` 响应，无需跨 shard mailbox 跳转。
-- **多 key 命令：** 对照 [`docs/differences.md`](../../differences.md) 确认 `cross-shard-strict` 语义，使用 `router.execute_remote_many` 或 `squash.rs` 按目标 shard 聚合批处理，不要在循环里逐个 key 串行跨核往返。
-
-### 第 4 步 — 写命令确定性重编码（`src/aof/encode.rs`）
-这是所有写命令最容易踩、也最致命的坑：**Rudis 对 AOF 和主从复制没有通用兜底序列化。**
-
-每一条会修改状态的写命令，都必须在 `command_to_resp`（`src/aof/encode.rs`）里显式写一条分支，把命令重编码为**确定性**的状态变更。例如：
-- 带相对过期时间的 `SET k v EX 10`，必须改写为绝对毫秒时间戳（`PEXPIREAT <ms>`），否则一小时后重放 AOF 会把本该过期的 key 复活。
-- 带随机性的 `SPOP myset`，必须改写为 `SREM myset <实际弹出的元素>`，确保从节点删掉的与主节点是同一个元素。
-
-如果漏掉这一步，单机单测和基础 E2E 都会全绿，但一跑 AOF 重启恢复测试或主从 `DEBUG DIGEST` 校验就会静默漂移！
-
-### 第 5 步 — 兼顾 RESP2 与 RESP3 回复（`src/connection/resp_write.rs`）
-凡是返回 map（`%N`）、set（`~N`）、浮点数 double（`,`）或空值（RESP3 的 `_\r\n` vs. RESP2 的 `$-1\r\n`），务必在 `src/connection/resp_write.rs` 中检查 `CURRENT_CLIENT_RESP3`。把这里写对，默认协商 RESP3 的 `redis-py 8` 和 `valkey-glide` 才能原生解码，而不会抛出协议解析异常。
-
-### 第 6 步 — 在合适层级补齐测试
-测试范围应与改动匹配：
-- 在对应模块的 `tests.rs` 里补快速单测（如 `src/resp/tests.rs`、`src/table/tests.rs`、`src/aof/tests.rs`）；
-- 在 `tests/e2e_commands.rs`（或 `e2e_cluster.rs` / `e2e_replication.rs` / `e2e_persistence.rs`）补 TCP 端到端测试；
-- 如果上游 Redis 官方 TCL 有覆盖该特性的测试套，直接对着 release 构建跑一遍，往往能顺手扫清你想不到的边界情况。
+1. **线协议解析（`src/resp.rs` 与 `src/resp/`）：** 在 `enum Command` 新增变体并接入 `parse_command` / `build_command`。入口即校验参数数量与类型，严格对齐 Redis 原生错误前缀（`ERR wrong number of arguments for '<cmd>' command`、`ERR value is not an integer or out of range`），官方 **TCL 测试套件**（Redis/Valkey 官方 Tcl 集成兼容测试）与多个 SDK 会逐字断言错误前缀。
+2. **注册元数据、Key 规格与 ACL（`src/connection/cmd_meta.rs`、`src/command_info.rs`、`src/acl_categories.rs`）：** 在 `cmd_single_key` / `cmd_primary_key` / `for_each_cmd_key` 中补齐变体，驱动分片路由与按 key **ACL**（访问控制列表）鉴权。`command_info.rs` 会动态探测 `crate::resp::build_command`，标准上游命令接入解析器后会自动出现在 `COMMAND`、`COMMAND INFO`、`COMMAND DOCS` 与 ACL 分类中——只需核对标志位（`readonly`、`write`、`fast`、`noscript`）。
+3. **路由与执行（`src/connection/`、`src/router.rs`、`src/shard.rs`、`src/table.rs`）：**
+   - *单 key 命令：* 经 `target_shard_and_hash(key)` 路由，在 `ShardDb` 分发并在 `RudisTable` / `src/table/<type>.rs` 实现，同时核对 `squash.rs` 的 `is_special_pipeline_cmd`。
+   - *无 key 管理/集群命令：* 直接在 `src/connection/command.rs` / `local_command.rs` 或 `src/cluster.rs` 处理。
+   - *多 key 命令：* 遵守 `cross-shard-strict`（见 `docs/differences.md`），通过 `execute_remote_many` 或 `squash.rs` 按分片合批。
+4. **确定性 AOF 与复制编码（`src/aof/encode.rs`）：** **Rudis 没有通用的 AOF/复制兜底序列化器。** 每条写命令必须在 `command_to_resp` 中显式编码其确定性状态效果（例如相对过期 `EX 10` 转为绝对 `PEXPIREAT <ms>`，随机 `SPOP` 转为 `SREM`）。
+5. **区分 RESP2 与 RESP3（`src/connection/resp_write.rs`）：** 返回 Map（`%N`）、Set（`~N`）、Double（`,`）或 Null（`_\r\n` vs. `$-1\r\n`）时务必检查 `CURRENT_CLIENT_RESP3`。
+6. **分层补齐测试：** 在对应模块 `tests.rs` 加单元测试，在 `tests/e2e_*.rs` 加 TCP 端到端测试，并对 Release 构建跑对应的官方 Redis TCL 套件。
 
 ---
 
-## Review 与 CI 严格守卫的 5 条工程红线
+### 4. Reviewer 严格把关的 5 条工程红线
 
-理解这五条红线背后的原因，能帮你省下好几轮 Code Review 往返：
-
-1. **绝不阻塞 Monoio shard 事件循环。** 每条 shard 线程在同一条 `io_uring`/epoll 循环上协作复用成百上千条连接。一旦在请求协程里调用 `std::thread::sleep`、阻塞式 `std::net` 或重同步磁盘 I/O，绑在该核上的所有连接都会一起卡死，整核 p99 尾延迟瞬间失控。请统一使用 `monoio::time::sleep` 和 Monoio 异步 I/O 原语。
-2. **每个 `unsafe` 块必须带 `// SAFETY:` 注释。** 全 crate 开启了 `#![deny(clippy::undocumented_unsafe_blocks)]`，漏写安全证明直接过不了 `cargo clippy`。如果改动涉及 `src/compact.rs` 或 `src/smallhash.rs`，请额外运行 `scripts/miri_compact.sh` 或 `scripts/miri_smallhash.sh`，证明零未定义行为。
-3. **守住编译期结构体尺寸。** `RudisEntry == 40 B`、`RudisValue == 16 B`、`CompactKey == 24 B`、`CompactResp == 64 B` 都有编译期断言兜底。这些预算来之不易：`RudisEntry` 多 8 字节在千万 key 下就是 **+80 MB** 内存；`CompactResp` 一旦超过 64 字节，每次跨 shard 回传都会多踩一条 CPU cache line。
-4. **绝不把真 Bug 藏进 `scripts/tcl_skips/`。** Skip 清单只收容有据可查的架构差异（比如 Rudis 无 `fork()`），且必须在条目上方写明原因。已支持特性对应的 TCL 用例挂了，那是需要修的 Bug，不是该加的 skip。
-5. **一个逻辑改动一个 Commit，使用 Conventional Commits 标题。** 保持 commit 原子且可二分（`feat(cluster): ...`、`fix(commands): ...`、`perf(table): ...`）。因为 `ci_local.sh --pre-push` 会逐个 commit 校验你的分支，干净的原子提交能让 `git bisect` 和推送前检查都又快又省心。
+1. **绝不阻塞 Monoio 分片事件循环。** 每个分片线程在单个 `io_uring`/epoll 循环上复用成百上千条连接。在分片任务里调用 `std::thread::sleep`、阻塞 `std::net` 或同步磁盘 I/O 会直接卡死该核所有客户端。一律使用 `monoio::time::sleep` 与异步 I/O（或像 `src/s3.rs` 一样交给独立后台线程池）。
+2. **每处 `unsafe` 必须附带 `// SAFETY:` 证明。** 整个 crate 开启了 `#![deny(clippy::undocumented_unsafe_blocks)]`。改动 `src/compact.rs` 或 `src/smallhash.rs` 时必须跑通 `scripts/miri_compact.sh` / `scripts/miri_smallhash.sh`（**Miri** 是专门检测 `unsafe` Rust 未定义行为的解释器）。
+3. **守住编译期结构体尺寸红线。** `RudisEntry == 40 B`、`RudisValue == 16 B`、`CompactKey == 24 B`、`CompactResp == 64 B`（核心内存键值与响应结构体）均有编译期断言保护。`RudisEntry` 多 8 字节在 1,000 万 key 下就是 **+80 MB** 内存；`CompactResp` 超过 64 字节会让每次跨分片响应多跨一条 **CPU Cache Line**（CPU 每次从内存加载到 L1/L2 缓存的 64 字节最小单位）。
+4. **绝不用 `scripts/tcl_skips/` 遮盖真实 Bug。** `scripts/tcl_skips/`（架构差异 TCL 跳过清单）中的条目仅限有明确注释说明的架构差异（如无 `fork()`）。
+5. **每次提交只做一件事，遵循 Conventional Commits。** 使用 **Conventional Commits**（如 `feat:`、`fix:`、`perf:` 前缀）配合 `scripts/ci_local.sh --pre-push` 逐提交校验，保持 `git bisect` 快速干净。
 
 ---
 
-## 本地开发与验证循环
+### 5. 本地开发与验证循环
 
-从最快的反馈环往外逐层验证——能 10 秒查出的笔误，没必要等 20 分钟全量 CI：
+从最快的反馈循环由内向外推进：
 
 ```bash
-# 1. 快速内循环（约 10 秒：格式化、clippy、811 个单测）
+## 1. 极速内循环（约 10 s：格式、clippy、811 项单元测试）
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --lib
 
-# 2. 定向跑 TCP 端到端测试
+## 2. 定向 TCP 端到端测试
 cargo build --bin rudis
 cargo test --test e2e_commands -- my_new_test
 cargo test --test e2e_replication -- --test-threads=1
 
-# 3. 对着 release 构建跑单个 Redis 官方 TCL 测试套
+## 3. 针对 Release 构建跑单套官方 Redis TCL 套件
 cargo build --release --bin rudis
 SKIP_BUILD=1 bash scripts/run_redis_test_suite.sh 16379 unit/type/string 1
 
-# 4. 提 PR 前跑一次完整 pre-push 门禁
+## 4. 提交 PR 前跑与门禁完全一致的预推检查
 bash scripts/ci_local.sh --pre-push origin/main HEAD
+
+## 5. 若改动 deploy/k8s/operator/，运行 Go 单元测试
+(cd deploy/k8s/operator && go test ./...)
 ```
 
-> **提示：** 单个 `e2e_*` 集成测试二进制内部会绑定固定本地端口，因此直接用 `cargo test` 跑 `e2e_replication` 等套件时需要加 `--test-threads=1`。而在 `scripts/ci_local.sh` 里，每个测试二进制都会被包在独立的 Linux 网络命名空间（`unshare -rn`）中，所以多个二进制可以安全并行。
+> **提示：** 单个 `e2e_*` 测试二进制内部绑定固定本地端口，因此直接 `cargo test` 时需加 `--test-threads=1`。使用 `scripts/ci_local.sh` 时，每个二进制都会被包在独立 **Linux 网络命名空间**（`unshare -rn`，为每个进程提供隔离的 `localhost` 端口空间）中安全并行。
+
+准备好认领第一个 Issue 了吗？欢迎逛逛 GitHub 上的 [`good first issue`](https://github.com/warrenzhu25/rudis/labels/good%20first%20issue) 与 [`help wanted`](https://github.com/warrenzhu25/rudis/labels/help%20wanted)——提交 PR 后自动化预审与 CI 会立即帮你完成验证。
 
 ---
 
-## 准备好认领你的第一个 Issue 了吗？
-
-欢迎直接前往 GitHub 浏览 [`good first issue`](https://github.com/warrenzhu25/rudis/labels/good%20first%20issue) 与 [`help wanted`](https://github.com/warrenzhu25/rudis/labels/help%20wanted)。**Issue #1**（`CONFIG GET` 补全）和 **Issue #2**（`CLUSTER MYSHARDID`）边界清晰、无需大动存储引擎，正好能完整走一遍上面这套开发与验证流程——提完 PR 后，自动化 PR Pre-Review 与 CI 会立刻帮你验证。
-
----
-
-# 第 8 篇：用 Linux `perf` 全量体检与压榨每一个子系统
-
-
-只拿 `SET` 和 `GET` 跑分，会掩盖掉真实数据库一半以上的性能短板。把最简单的键值快路径调到打满万兆网卡并不难，难的是上线后发现：一做 `BGSAVE` 内存直接翻倍、Pub/Sub 扇出稍微大一点就堵死、向量检索 QPS 只有几千还吃掉两百多兆内存。
-
-在 Rudis `v0.1.0` 发布后，我们对**所有剩余核心用户态子系统**做了一次地毯式体检——涵盖 RDB 快照（包含 8 进程单机 Valkey 部署）、AOF 持久化、Pub/Sub 与分片 Pub/Sub、RediSearch 与 HNSW 向量检索、Lua 脚本、Streams、JSON、概率数据结构、阻塞 `BLPOP` 以及 ACL / TLS 1.3——并在同等硬件下正面对比 **Valkey 8.1.9** 与 **Dragonfly v1.39.0**。
-
-凡是跑输的地方，我们绝不靠拍脑袋猜：直接执行一套闭环工程流程——挂载 Linux `perf` 采样、定位消耗 CPU 的精确 Rust 符号、从第一性原理搞清硬件为什么把周期花在这里、做外科手术式修复，再跑同轮 A/B 基准复测。五轮集中剖析下来，原本落后的 **Pub/Sub** 与 **RediSearch / HNSW** 直接拿到 **2.1×–21.9×** 跨越式提速，不仅在扇出、向量检索、全文检索全面反超两位竞品，连总内存占用也压到了 Dragonfly 之下。
-
----
-
-## 测试方法论：物理核隔离与云主机零丢样 `perf`
-
-基准测试的可信度，首先取决于测试环境是否干净。本文所有数据均产自 **Linux 虚拟机** 的 8 物理核隔离环境：服务端独占 **物理核 `8–15`**，压测客户端独占 **物理核 `0–7`**。
-
-为什么要把服务端与客户端严格绑在互不相交的物理核上？原因有两点。第一，如果客户端和数据库共享同一个物理核的超线程（SMT）逻辑核，二者会争抢 L1/L2 缓存、执行端口和分支预测器，吞吐与尾延迟都会失真；第二，如果不绑核，Linux 调度器会把高负载的 shard 线程在不同核间迁移，导致每核本地缓存反复失效，掩盖真正的跨核竞争问题。
-
-一旦某个场景吞吐不理想，我们直接对运行中的服务端进程采样：
-
-```bash
-perf record -e task-clock:u -F 999 -g --call-graph dwarf -p <pid> -- sleep 10
-```
-
-注意这里的事件参数是 **`-e task-clock:u`**，而不是默认的硬件 `cycles` 计数器。大多数云主机默认配置了 `kernel.perf_event_paranoid = 2`（或虚拟化环境未开放硬件 PMU），普通用户无法直接读取硬件性能计数器。`task-clock:u` 则是内核级软件定时器，只在目标线程处于用户态执行时触发采样；频率设为 999 Hz（刻意避开 1,000 Hz 内核时钟节拍以防周期性混叠），无需 root 权限即可稳定抓取数千到数万条精确的 Rust 调用栈，**零丢样本**，直接把热点函数暴露无遗。
-
----
-
-## 全子系统基线：Rudis 已经大幅领先的领域
-
-在改动第一行热路径代码前，新增的全套子系统基准（[`rdb_snapshot.md`](../../benchmarks/rdb_snapshot.md)、[`aof_persistence.md`](../../benchmarks/aof_persistence.md)、[`subsystems.md`](../../benchmarks/subsystems.md)）先验证了 Rudis thread-per-core + `io_uring` 架构天然领跑的板块：
-
-| 子系统（8 物理核） | Rudis 0.1.0 | Valkey 8.1.9 | Dragonfly v1.39 | Rudis 核心优势 |
-|---|---:|---:|---:|---|
-| **RDB 写入下 `BGSAVE` CoW 尖峰**（1M × 1 KB） | **+52.5 MB (+4.8%)** | +224 MB (1×8) / **+941 MB (8×1!)** | +729 MB (RDB) / +29 MB (DFS) | 比 8 进程 Valkey 省 **18 倍** CoW 尖峰，吞吐保留 90.5% |
-| **AOF `everysec` / 冷启动回放**（500K × 1 KB） | **520.5K/s · 0.54 s** | 235.2K/s · 7.63 s | 不支持 | **写入 2.21×、重写下吞吐 2.92×、冷启动回放快 14.2×** |
-| **Lua `EVAL` / `EVALSHA` / `FCALL`**（P8） | **332K / 342K / 341K /s** | 299K / 328K / 346K /s | 134K / 142K / 不支持 | **2.4× Dragonfly**，`EVAL`/`EVALSHA` 领先 Valkey |
-| **Streams `XADD` / `XREAD`**（P16） | **1.41M / 894K /s** | 322K / 189K /s | 1.13M / 250K /s | **4.4–4.7× Valkey**，`XREAD` **3.57× Dragonfly** |
-| **JSON `JSON.SET` / `JSON.GET`**（P16） | **1.67M / 1.91M /s** | 不支持 | 22.9K / 22.0K /s | 原生多核 JSON 接近 200 万 ops/s |
-| **HyperLogLog `PFADD` / `PFCOUNT`**（P16） | **1.63M / 2.27M /s** | 728K / 949K /s | 1.47M / 476K /s | **2.2–2.4× Valkey**，`PFCOUNT` **4.78× Dragonfly** |
-| **概率结构（`BF`/`CMS`/`TOPK`，P16）** | **2.24M–2.50M /s** | 不支持 | 不支持 | 8 核全线突破 220 万 ops/s |
-| **ACL & TLS 1.3 开销**（P16） | **1.05M → 1.12M / 1.13M /s** | — | — | 百万级吞吐下额外开销几乎为 0 |
-
-这张基线表里，有两个架构级优势非常值得展开：
-
-1. **无 `fork` 快照彻底告别写时复制（CoW）风暴。** 传统 Redis / Valkey 的 `BGSAVE` 依赖 `fork()` 创建子进程落盘。子进程导出期间，父进程每改写一个 4 KB 内存页，内核就必须触发一次 Copy-on-Write 缺页异常把整页复制一份。在单机跑 8 进程 Valkey（`8×1`）的高写负载下，8 个地址空间同时 `fork()`，CoW 尖峰直接叠加到 **+941 MB**。Rudis 从不调用 `fork()`：每个 shard 在继续服务写入的同时增量流式导出快照，整个 `BGSAVE` 期间内存增幅仅 **+52.5 MB（+4.8%）**——比 8 进程 Valkey 省 **18 倍**——且写入吞吐仍保留 **90.5%**。
-2. **分片多段 AOF 让冷启动回放提速 14.2 倍。** Valkey 把所有写入追加进单一逻辑 AOF 流，重启恢复 50 万条 1 KB 数据时只能单核顺序回放，耗时 **`7.63 s`**。Rudis 为每个 shard 维护独立 AOF 分段，冷启动时 8 个核并行回放，仅需 **`0.54 s`**（快 **14.2×**），同时 `everysec` 写入吞吐高 **2.21×**，AOF 重写期间写入吞吐高 **2.92×**。
-
-Lua、Streams、原生 JSON、HyperLogLog、概率过滤结构以及 ACL/TLS 1.3 均已领先或接近上限，但初测也毫不留情地暴露出两块短板：**Pub/Sub** 与 **RediSearch / HNSW**。下面按时间线还原五轮 `perf` 破案全过程。
-
----
-
-## 第一轮：Pub/Sub & Sharded Pub/Sub 提速 +115% ~ +248%（`6740198`）
-
-### 现象：无订阅者飞快，一扇出就掉队
-
-在 Rudis 中，每个 shard 拥有线程局部的 `PubSubHub`（`Rc<RefCell<PubSubHub>>`），配合全局无锁的 `presence_table` 位图记录哪些 shard 上挂有某个频道的订阅者。在无订阅者快路径上，查询位图即可直接跳过所有跨核消息，Rudis 一上来就跑出 **3.38M pub/s**（Valkey 的 3.95 倍）。
-
-可一旦真有订阅者在线，画风突变：**1→100 扇出（P8）** 下 Rudis 仅交付 **2.66M deliv/s**，远低于 Dragonfly 的 **6.14M deliv/s**；**64ch/64sub `PUBLISH`（P16）** 也落后于 Valkey 和 Dragonfly（`394K` vs `556K` / `511K pub/s`）。
-
-### `perf` 抓出真凶：被漏掉的 Pipeline 折叠
-
-对扇出压测执行 `perf record -e task-clock:u`（6K 样本，0 丢样本），一个刺眼的事实立刻浮出水面：**超过 22% 的 CPU** 消耗在 `flume` 回执通道（`<flume::Sender<usize>>::send`、`RecvFut::poll_inner`、`Waker` 队列）以及 `IoUringDriver::inner_park` 休眠唤醒上。
-
-顺着调用栈往上追，根因非常清晰。Rudis 在 `src/connection/squash.rs` 中实现了一套 Pipeline 合并器，会把同一个 pipeline 里发往相同目标 shard 的命令折叠成一条 `ShardMessage::Batch`。但 `Command::Publish` 和 `Command::Spublish` 当时并没接入 `squash.rs`，于是 P8 / P16 pipeline 里的每一条发布命令都会退化回 `Router::publish` / `Router::spublish`，逐条发起跨 shard 往返：
-
-```text
-优化前（未接入 squash.rs 的 P8/P16 PUBLISH pipeline）：
-  发布者连接 ──► 第 1 条 ──► Router::publish ──► flume send/await（目标核唤醒，写 1 条）
-            ──► 第 2 条 ──► Router::publish ──► flume send/await（目标核唤醒，写 1 条）
-            ... 每个 pipeline 触发 8–16 次串行跨核往返！
-            （订阅端 socket 无法合并写；22% CPU 烧在 flume 与 inner_park 上）
-
-优化后（折叠进 remote_batches + 无锁 BatchResponder）：
-  发布者连接 ──► [第 1..16 条] ──► squash.rs 按 presence_table 分组打包
-                               ──► 每个活跃 shard 仅发 1 条 ShardMessage::Batch
-                               ──► 目标核将计数直写无锁 BatchResponder 槽位
-                               ──► 订阅端把整批消息合并成 1 次 io_uring 写！
-```
-
-逐条串行往返带来了双重惩罚：发布端线程反复在 `flume` 上挂起和唤醒，而订阅端每次只收到孤零零的一条消息，完全丧失了把整批消息合并成单次 `io_uring` socket 写的机会。与此同时，`src/pubsub.rs` 的 `PubSubHub::publish` 还在订阅者循环内部对每个订阅者重复查询 `self.client_resp3.contains(client_id)` 和线程局部变量 `CURRENT_COMMAND_CLIENT_ID.get()`，尽管一次广播过程中发布者身份从未变过。
-
-### 修复与结果
-
-提交 `6740198` 做了三处精准改动：
-
-1. 在 `src/connection/squash.rs` 中将 `Command::Publish`（结合 `presence_table` 与 `folded_int_sums` 汇总跨分片送达数）和 `Command::Spublish`（按 `target_shard_for_slot` 路由）直接折叠进 `remote_batches`。
-2. 在 `src/server.rs` 的 `ShardMessage::Batch` 处理分支直通 `cross_shard_pubsub`，把整数送达计数直接写进预分配的无锁 `BatchResponder` 槽位，彻底消灭逐条 `flume` 回执分配。
-3. 在 `src/pubsub.rs` 中将 `self_cid` 与 `has_resp3` 提到订阅者循环之外。
-
-复测完整 Pub/Sub 套件（[`docs/benchmarks/pubsub.md`](../../benchmarks/pubsub.md)），Rudis 直接从落后翻盘为全线领跑：
-
-| Pub/Sub 场景（8 物理核，64 B） | Rudis 优化前 | **Rudis 优化后** | 提升 | Valkey 8.1.9 | Dragonfly v1.39 |
-|---|---:|---:|---:|---:|---:|
-| **无订阅者 `PUBLISH`（P16）** | 3,384,962 /s | **3,554,041 /s** | +5.0% | 854,038 /s | 1,822,777 /s |
-| **1→100 扇出（P8）** | 29,979 pub/s (2.66M deliv/s) | **104,431 pub/s (9.27M deliv/s)** | **3.48× (+248%)** | 34,944 /s (3.10M) | 63,141 /s (6.25M) |
-| **64ch/64sub `PUBLISH`（P16）** | 393,581 /s | **1,006,472 /s** | **2.56× (+156%)** | 558,483 /s | 481,172 /s |
-| **64ch/64sub `SPUBLISH`（P16）** | 492,306 /s | **1,059,516 /s** | **2.15× (+115%)** | 566,505 /s | 512,933 /s |
-| **1→100 端到端 p99.9 延迟** | 902 µs | **564 µs** | **−37.5%** | 961 µs | 1,071 µs |
-
-1→100 扇出吞吐暴涨 **3.48× 至 9.27M deliv/s**（领先 Dragonfly 近 50%、领先 Valkey 近 3 倍），端到端 p99.9 延迟同时骤降 **37.5%** 至 **564 µs**。
-
----
-
-## 第二轮：RediSearch 算法排雷 + HNSW 热路径剖析（`155710b`、`74cd336`）
-
-### 测试集与 HNSW 的直觉原理
-
-为了真实衡量向量与混合检索，我们构造了 **20,000 条文档**（`doc:0`..`doc:19999`），每条包含 6 词 `TEXT` 标题、10 桶 `TAG` 分类（10% 选择率）以及一个 **128 维单位归一化聚类 `FLOAT32` 向量**（50 个语义簇，$\sigma = 0.15$），索引配置为 `VECTOR HNSW ... DISTANCE_METRIC COSINE M 16 EF_CONSTRUCTION 64`。Recall@10 以 100 条查询对全量 2 万向量的精确暴力余弦相似度为真值。
-
-基线测试呈现出鲜明反差：Rudis 的 **Recall@10 高达 99.1%**，大幅领先 Dragonfly 的 **72.9%**；但 QPS 与内存显著吃亏（纯 KNN-10 仅 **2,779** vs **15,517 QPS**，TAG+KNN 仅 **1,217** vs **4,463 QPS**，单文档内存 **12,124 B** vs **2,815 B**）。
-
-理解瓶颈前，先快速回顾 **HNSW（Hierarchical Navigable Small World，分层可导航小世界图）** 的工作原理。HNSW 本质上是建在高维向量空间上的“多层跳表”：查询从最稀疏的顶层进入，贪心地向距离更近的邻居大步跳跃，找到局部最优点后逐层下沉，直到落到最稠密的 Layer 0。在 Layer 0，核心函数 `search_layer` 借助候选优先队列和“已访问集合（visited set）”执行有界束搜索，避免重复访问同一节点。因此，一次向量检索几乎 100% 的算力都花在两件事上：**计算向量距离**，以及**判断邻居是否已访问**。
-
-### 第一层排雷：清掉隐藏的 O(N) 全表扫描（`155710b`）
-
-在碰 SIMD 之前，代码审查就在 `src/search.rs` 里抓出了四颗藏在明面上的算法地雷：
-
-- `knn_search` 每次查询居然遍历全部 **20,000 条 `DocMeta`**，只为了算出一个布尔值 `has_multi_chunks`。
-- `QueryAst::TagFilter` 根本没有倒排索引，每次按 `@category:{cat_3}` 过滤都在线性扫全表。
-- `bm25_score` 在倒排链内层循环里对每条 posting 重复哈希词项并重新计算 `ln()`。
-- `add_hash_document` 把每条 512 B 的二进制 `FLOAT32` 向量按有损 UTF-8 解码成 ~1.5 KB 满是 `\u{FFFD}` 乱码的字符串塞进 `doc.fields`，并且把单块向量又多拷贝了一份存进 `multi_vector_fields`。
-
-把这些债还清后（加入 O(1) `multi_chunk_counts` 计数器、`tag_index` 倒排索引、外提 `idf`/`inv_avgdl`、`And` 交集从小倒排链出发、`select_nth_unstable_by` Top-K 局部排序，并彻底移除向量 UTF-8 乱码与冗余副本），`KNN-10` 立刻从 **2,779 → 9,319 QPS（3.35×）**，`TAG+KNN` 从 **1,217 → 6,736 QPS（5.53×，反超 Dragonfly）**，`BM25` 从 **2,083 → 7,466 QPS（3.58×）**，内存直降 **−29.7%**。
-
-### 第二层剖析：`perf` 直击 HNSW 内循环（`74cd336`）
-
-扫清 O(N) 障碍后，对纯 HNSW KNN-10 挂载 `perf record -e task-clock:u`（10K 样本，0 丢样本），两个符号几乎吞掉了整颗 CPU：
-
-1. **`cosine_distance_avx2` 独占 49.8% CPU。** 余弦距离公式是 $1 - \frac{a \cdot b}{\|a\| \|b\|}$。朴素实现每比较一条图边，都要算 **三次** 128 维点积（$a \cdot b$、$a \cdot a$、$b \cdot b$）外加一次浮点 `sqrt`——可节点向量 $b$ 入库后永不改变，查询向量 $a$ 在整次检索中也永不改变！只要在入库时给每个 `HnswNode` 预存 `inv_norm: f32 = 1.0 / ||v||`（查询开始前算一次 `q_inv_norm`），每次边比较就退化成**单次 AVX2 FMA 点积**：`1.0 - dot_avx2(q, node) * q_inv_norm * node.inv_norm`——零 `sqrt`、SIMD 访存量砍掉三分之二，同时绕开了 `node_vector_cow`。
-2. **`HnswIndex::search_layer` 里的 `HashSet<usize>` 吃掉 10.1% CPU。** 每次查询都新建一个 `HashSet<usize>` 来记录访问过的节点，每个邻居都要走一次 `Sip13Rounds` 加密哈希，还不断触发 `RawTable::reserve_rehash` 与内存重分配（`do_rallocx`）。
-
-对于 `0..N` 连续稠密的整型节点 ID，哈希表根本是错的数据结构。我们将其替换为经典的线程局部**代际标记表 `VisitedTable`**——一段扁平的 `Vec<u32>` 配上一个单调递增的 `epoch: u32`：
-
-```rust
-struct VisitedTable {
-    marks: Vec<u32>,
-    epoch: u32,
-}
-
-impl VisitedTable {
-    /// 查询间 O(1) 复位：零堆分配、零 memset！
-    fn reset(&mut self, num_nodes: usize) {
-        if self.marks.len() < num_nodes {
-            self.marks.resize(num_nodes, 0);
-        }
-        self.epoch = self.epoch.wrapping_add(1);
-        if self.epoch == 0 {
-            self.marks.fill(0); // 每 40 亿次查询才触发一次清零
-            self.epoch = 1;
-        }
-    }
-
-    #[inline]
-    fn visit(&mut self, id: usize) -> bool {
-        let slot = &mut self.marks[id];
-        if *slot == self.epoch {
-            return false; // 本次查询已访问过
-        }
-        *slot = self.epoch;
-        true
-    }
-}
-```
-
-每次查询前复位只需要一次整数自增 `epoch += 1`：**零堆分配、零 `memset`、零 SipHash**。两项改动落地后，`Pure HNSW KNN-10` 飙升 **4.1×–5.4×**（`2,779 → 11.4K–15.1K QPS`，保持 **99.1% Recall@10**），`TAG+KNN` 达到 **7,700 QPS（反超 Dragonfly +72.5%）**，单文档内存降至 **8,479 B/doc（−30.1%）**，写入速度也提升了 **+40.4%**。
-
----
-
-## 第三轮：全文 BM25 与 `evaluate_ast` 提速 8.86× 至 18,464 QPS（`29246bf`）
-
-第二轮结束后，全文检索 BM25（`@title:(topic_k engine)`）仍停在 **7,718 QPS**，不到 Dragonfly（**16,180 QPS**）的一半。
-
-回顾一下 **BM25** 的打分逻辑：它衡量词频饱和度，并结合文档长度与语料平均长度之比（`dl / avgdl`）做归一化——短标题里的稀有词，得分要高于长段落里的常见词。这意味着打分内循环每扫过倒排链上的一个 `DocId`，都必须读取该文档的长度 `dl`。
-
-对 BM25 场景执行 `perf record -e task-clock:u`（38K 样本，0 丢样本），**超过 77% 的 CPU** 集中在 `src/search.rs` 的三个点上：
-
-- **`evaluate_ast`（47.3%）**：每条 posting 都要用 `DocId` 去查一次 `id_to_meta: HashMap<u32, DocMeta>`，只为取回一个 `u32` 长度字段。
-- **`std::collections::HashMap` 在 `u32` `DocId` 上的 SipHash（16.2%）**：Rust 标准库 `HashMap` 默认使用加密级 SipHash-1-3 来抵御恶意字符串键的哈希碰撞 DoS 攻击，可这里查的是客户端根本无法控制的*内部连续 `u32` 文档编号*！
-- **`QueryAst::FieldScope`（13.7%）**：处理 `@title:(...)` 字段作用域时，会新建第二份 `HashMap`，把命中的文档逐条重新哈希拷进去。
-
-提交 `29246bf` 的修复干净利落：
-
-1. 在 `InvertedIndex` 中增加按 `DocId` 直接下标寻址的稠密数组 `doc_lens: Vec<u32>`，读取文档长度从“SipHash 查表 + 指针跳转”变成一次命中 L2 缓存的数组直读。
-2. 将 `DocScoreMap`、`id_to_meta` 与 `key_to_id` 统一切换为 `hashbrown::HashMap`（底层使用 `foldhash`），彻底甩掉内部整型 ID 上的加密哈希开销。
-3. 将 `QueryAst::FieldScope` 改为原地 `sub_scores.retain(...)`，零二次分配、零重复哈希。
-
-复测结果（[`docs/benchmarks/search_hnsw.md`](../../benchmarks/search_hnsw.md)）：**Full-Text BM25** 从 `2,083 → 7,718 → 18,464 QPS`（较基线 **8.86×**，p50 **1.47 ms**，**反超 Dragonfly 的 16,180 QPS 达 +14.1%**）；**Text Pre-Filter KNN-10** 同步飙升至 `1,378 → 7,238 → 11,735 QPS`（较基线 **8.52×**）。
-
----
-
-## 第四轮：1,491 docs/s 悬案——消灭全局 `SEARCH_INDICES` 双写（`af2551f`）
-
-第三轮跑完，Rudis 在 BM25 和 `TAG+KNN` 上都已领先 Dragonfly，但还有两个怎么看都不对劲的现象：第一，20,000 条 HNSW+TEXT+TAG 文档的写入建索引速度死死卡在 **1,491 docs/s**（耗时 `13.42 s`，而 Dragonfly 只要 `0.56 s`），8 个核里实际只有约 1.5 个核在干活；第二，单文档内存仍高达 **8,479 B/doc**（总 PSS `181.6 MB`，Dragonfly 仅 `109.5 MB`）。
-
-顺藤摸瓜审计 `src/connection/cmd_meta.rs`、`src/connection/local_command/json.rs` 和 `src/shard.rs::init_search_index`，一个经典的架构历史遗留浮出了水面：**双写（Double-Indexing）**。早期 Rudis 曾用一把全局 `SEARCH_INDICES`（`RwLock<InvertedIndex>`）管理所有检索索引；后来架构演进为每分片本地无锁维护各自的 `ShardDb::search_indices`，`Router::ft_search` 也早已改成向 8 个分片并行 scatter-gather。然而，每次 `HSET`、`JSON.SET`、`DEL` 以及 `FT.CREATE` 历史数据回填，**依然保留着**对全局 `SEARCH_INDICES` 的 `crate::search::index_document_hook` / `delete_document_hook` 调用！
-
-```text
-优化前（第三轮——遗留全局 RwLock 双写）：
-  Shard 0..7 ──► 本地无锁 ShardDb::search_indices     （FT.SEARCH 真正查询的索引）
-       │
-       └───────► 全局 SEARCH_INDICES RwLock.write()   （把 8 核写入串行锁死在 ~1.5 核！）
-                 + 额外构建一份无人查询的 2 万节点全局 HNSW 图（约 63 MB 死内存，污染 L3/TLB）
-
-优化后（第四轮——8 分片彻底无锁并行建索引）：
-  Shard 0..7 ──► 本地无锁 ShardDb::search_indices     （8 核全速并行建索引！）
-  全局 SEARCH_INDICES ──► 仅保留轻量级 schema 注册表（零文档、零写锁）
-```
-
-每一条文档都被建了**两遍索引**：一遍在所属分片无锁写入，另一遍抢占全局写锁，不仅把 8 核写入串行化，还在内存里白白养着一份**完全无人查询的 2 万节点 HNSW 副本**（约 63 MB 死内存，持续污染 L3 缓存和 TLB）。
-
-为了彻底切断所有读写路径对全局副本的依赖，我们新增了 `SearchIndexStats` 与 `ShardMessage::SearchInfo` / `Router::ft_info`（跨分片汇总索引统计）以及 `ShardMessage::SearchAddDoc` / `Router::ft_add`（按 `doc_id` 路由到所属分片），随后将 `reindex_hash_for_search`、JSON 写路径、`DEL`/`UNLINK` 及 `init_search_index` 里所有全局 `index_document_hook` / `delete_document_hook` / `global_idx.write()` 全部移除，让 `SEARCH_INDICES` 退居为极轻量的 schema 注册表。
-
-效果立竿见影：
-
-- **写入建索引**暴涨 **13.97×**（`1,491 → 20,831 docs/s`，较基线 **19.62×**；2 万文档建索引耗时从 `13.42 s` 骤降至 **`0.96 s`**）。
-- **内存占用**直降 **−43.5%**（`8,479 → 4,791 B/doc`，总 PSS `111.4 MB`，几乎追平 Dragonfly 的 `109.5 MB`）。
-- **四项查询吞吐同步再上一个台阶**——因为那 63 MB 死图不再把活跃 HNSW 页挤出 L3 缓存：`Pure HNSW KNN-10` 飙到 **19,742 QPS**、`TAG+KNN` **11,585 QPS**、`Full-Text BM25` **21,769 QPS**、`Text+KNN` **15,647 QPS**，四项查询全面反超 Dragonfly。
-
----
-
-## 第五轮：HNSW 写入 `perf` 精修与内存压榨（`5d6800d`）
-
-拆掉全局锁后，我们对 40K 文档写入突发跑了最后一轮 `perf record -e task-clock:u`（7K 样本，0 丢样本），看看 `src/vector.rs`、`src/search.rs` 和 `src/shard.rs` 里还藏着多少油水。
-
-采样报告抓出了两项 CPU 热点，代码审计同时抓出了两项内存冗余：
-
-1. **HNSW 插入路径漏掉了快距离函数（占写入 CPU `18.8%`）：** `cosine_distance_avx2`、`dist_to_node` 和 `node_vector_cow` 竟然还吃掉了近五分之一的写入算力！原因是第二轮只把预计算 `inv_norm` 的 `dist_to_node_fast` 接进了*查询*路径，而*插入*时的 `prune_neighbors` 和 `add_quantized_ext` 上层下降仍走老路，每次邻居裁剪都在克隆 512 B 向量。
-2. **归并排序临时堆分配（占写入 CPU `~8.4%`）：** `small_sort_general_with_scratch` 和 `do_rallocx` 榜上有名，因为邻居裁剪调用了 Rust 稳定排序 `sort_by`（需要申请辅助内存）且每层都在动态扩容 `BinaryHeap`。改为原地 `sort_unstable_by` 并预分配 `BinaryHeap::with_capacity(ef + 2)` 后，这部分分配彻底归零。
-3. **砍掉每条文档的 schema 深拷贝与 512 B 冗余向量：** `add_document` 每次插入都在深拷贝整份 `self.schema`（`IndexSchema`），而且 `DocMeta::vector_fields` 在 `HnswNode::vector` 之外又永久保留了一份 512 B 的 `Vec<f32>` 副本。移除 `self.schema.clone()` 并将向量直接移入 `vector_indices`（仅在需要时通过 `VectorFieldIndex::get_vector` 读取）后，2 万文档又省下约 15 MB 内存。
-
-### 第六轮：HNSW 软件预取、高速预过滤与 `DocMeta`/`HnswNode` 瘦身（`6ec3b2b`）
-
-第五轮结束后还剩最后一小块短板：`Text Pre-Filter KNN-10` 停在 13,154 QPS（略逊 Dragonfly 的 13,563 QPS 约 3%），且 `DocMeta` 与 `HnswNode` 结构体里仍有大量空字段内联占位。我们顺藤摸瓜排查 `knn_search`（`src/search.rs`）与 `HnswIndex`（`src/vector.rs`），拿下四项精准收益：
-
-1. **Ad-hoc 预过滤 KNN 接入单点积快路径：** 当文本或标签过滤把候选集收敛到分片文档数的 10% 以内（`KNN_ADHOC_BF_RATIO = 0.1`）时，`knn_search` 会直接对候选文档做精确扫描——但这条路径此前仍在调慢速 3 次点积 + `sqrt` 的 `cosine_distance_avx2`，并且对全量候选做了完整 `sort_by`。新增 `VectorFieldIndex::distance_to_key_fast`（复用 HNSW 节点预存的 `inv_norm` 做单次 AVX2 FMA 点积）配合 `select_nth_unstable_by` Top-K 局部排序后，混合检索延迟大幅跳水。
-2. **密集 `node_id` 位图预过滤与 `_mm_prefetch` 向量预取：** 当过滤集比例超过 10% 进入图内遍历时，原先每访问一个 HNSW 节点都要查两次 `HashMap`（`key_to_id` + `filter.contains_key`）。新增 `HnswIndex::search_filtered_by_bitset` 把每次判断压成 1 条位测试指令；同时在 `search_layer` / `search_layer_filtered` 循环内对下一个邻居向量发出 x86_64 `_mm_prefetch` 预取提示，隐藏随机跳图时的 L2/L3 缓存未命中延迟。
-3. **`DocMeta` 与 `HnswNode` 紧凑装箱瘦身：** `DocMeta` 此前直接内联了 5 个 `std::collections::HashMap`（即使 `numeric_fields`/`vector_fields`/`multi_vector_fields` 全为空也占 ~304 B/doc），`HnswNode` 也把 `Option<QuantizedVector>`/`Option<Vec<u64>>`/`Option<PQVector>` 全内联在节点内（~104 B/node）。将这些可选字段改为 `Option<Box<...>>`、`DocMeta::fields` 换为 `hashbrown::HashMap` 与 `u32` `doc_len`，并在 `reindex_hash_local` 前置索引前缀检查跳过无关 `hgetall` 后，单文档内存再降 ~306 B，更多元数据得以常驻 L2/L3 缓存。
-
-### 最终 RediSearch / HNSW 成绩单（基线 → 第六轮 vs. Dragonfly）
-
-以下每一项数字均直接取自提交的基准报告（[`docs/benchmarks/search_hnsw.md`](../../benchmarks/search_hnsw.md)，20K × 128D 聚类向量，8 物理核）：
-
-| Search / HNSW 场景（20K × 128D，8 核） | Rudis 基线 | Rudis 第四轮 | **Rudis 第六轮（最终）** | 总提升 | Dragonfly v1.39 |
-|---|---:|---:|---:|---:|---:|
-| **Full-Text BM25** | 2,083 QPS (13.86 ms) | 21,769 QPS | **24,116 QPS (p50 1.11 ms)** | **11.58×** | 17,046 QPS (1.81 ms) |
-| **Pure HNSW KNN-10** | 2,779 QPS (10.57 ms) | 19,742 QPS | **20,304 QPS (p50 1.27 ms)** | **7.31×** | 17,942 QPS (1.70 ms) |
-| **Text Pre-Filter KNN-10** | 1,378 QPS (21.19 ms) | 15,647 QPS | **16,353 QPS (p50 1.53 ms)** | **11.87×** | 14,384 QPS (2.10 ms) |
-| **TAG Pre-Filter KNN-10（10% 选择率）** | 1,217 QPS (23.60 ms) | 11,585 QPS | **10,462 QPS (p50 2.67 ms)** | **8.60×** | 5,456 QPS (5.63 ms) |
-| **Recall@10（100 条查询）** | 99.1% | 99.3% | **99.2%** | — | 73.5% |
-| **写入建索引（20K HNSW+TEXT+TAG）** | 1,062 docs/s (18.83 s) | 20,831 docs/s (0.96 s) | **23,577 docs/s (0.85 s)** | **22.20×** | 36,115 docs/s (0.55 s) |
-| **内存占用（PSS）** | 12,124 B/doc (251.4 MB) | 4,791 B/doc (111.4 MB) | **3,731 B/doc (90.7 MB)** | **−69.2%** | 2,627 B/doc (103.7 MB) |
-
-最终答卷：Rudis 在 **全部 4 项检索查询上全面领先 Dragonfly v1.39**（BM25 **+41.5%**、Pure HNSW KNN-10 **+13.2%** 且 **Recall@10 99.2% vs 73.5%**、Text+KNN **+13.7%**、TAG+KNN **1.92×**），写入建索引较基线提速 **22.20×**（**23,577 docs/s**，`0.85 s`），总内存 PSS 压至 **90.7 MB**——比 Dragonfly 的 **103.7 MB** 还**少 13.0 MB**。
-
----
-
-## 安全加固彩蛋：堵死 Lua 沙箱逃逸口（`0f0d483`）
-
-做性能审计往往还能顺带抓出藏在同一个文件里的安全隐患。在复核 `src/scripting.rs` 的 Lua 性能时，我们注意到 `ScriptVm::new()` 初始化虚拟机用的是 `mlua::Lua::new()`——它会默认加载 `StdLib::ALL_SAFE`。
-
-这个名字极具迷惑性。在 Lua 语境里，“safe” 仅表示“不包含会直接破坏 C 内存的 `debug` 库”，**绝不等于“可以安全暴露给多租户数据库客户端”**。尽管 Rudis 事后从全局表里清掉了 `dofile`、`loadfile`、`print` 和大部分 `os`，但 `EVAL` 与 `FCALL` 中依然残留着三个危险入口：
-
-- **`io`（`io.open` / `io.popen`）**：可直接读写宿主机文件或拉起子进程执行 shell 命令。
-- **`package`（`package.loadlib` / `require`）**：可加载本地动态链接库。
-- **接受二进制字节码的 `load()`**：客户端可喂入手工构造的 Lua VM 字节码，绕过语法检查甚至触发 C 解释器崩溃。
-
-与其事后打地鼠式地删除全局变量，我们改写了 `new_sandboxed_lua()`，直接调用 `Lua::new_with(TABLE | STRING | UTF8 | MATH | COROUTINE | OS)`，从 C Lua 状态机层面**根本不加载** `IO`、`PACKAGE` 和 `DEBUG` 库，同时包装 `load` 强制仅允许纯文本 `"t"` 模式。新增的端到端测试 `test_lua_sandbox_blocks_unsafe_globals_and_bytecode_e2e` 覆盖了 `io`、`package`、`require`、`debug`、`os.execute`、二进制 `load` 与 `_G` 篡改等全部逃逸向量，30/30 `e2e_scripting` 测试全绿。
-
----
-
-## 给系统工程师的几点实践心得
-
-回望这五轮剖析，有四条规律几乎在每一个高性能系统项目里都会反复应验：
-
-1. **先采样，再推演。** 动手前没人能猜到 `flume` 回执通道吃掉了 Pub/Sub 22% 的 CPU，也没人会想到 `QueryAst::FieldScope` 光是重哈希第二份 `HashMap` 就烧掉 BM25 13.7% 的算力。`perf record -e task-clock:u -F 999` 只要十秒钟，而且从不撒谎。
-2. **先修算法与架构，再抠 SIMD。** 预计算 `inv_norm` 确实让 HNSW 内循环快了一大截，但真正带来 **13.97×** 写入飞跃、并顺带把所有查询再往上抬一截的，是拆掉那把被遗忘的全局 `RwLock`（第四轮）。
-3. **绝不要在稠密整型内循环里付加密哈希和堆分配的税。** 把 `HashSet<usize>` + `SipHash` 换成代际标记表 `VisitedTable`、稠密 `doc_lens` 数组和 `foldhash`，就能把内存受限的内循环变成可预测的 L1/L2 缓存命中。
-4. **省内存就是提性能。** 把 2 万文档的检索内存砍掉 **−66.7%**（`251.4 MB → 96.8 MB PSS`），不仅让总内存反超 Dragonfly，更把工作集压进了更快的缓存层级，直接把 `KNN-10` 推过 **21.6K QPS（p50 1.16 ms）**。
-
----
-
-# 第 10 篇：250ms 在线集群扩缩容、1,024 条带 VLL 事务锁，以及一次真实撕裂读 Bug 复盘
-
-
-绝大多数 Redis 兼容数据库的基准测试都停留在单节点稳态 `GET`/`SET`。但真实生产集群从不处于永恒稳态：业务高峰需要在线**扩容（Scale-Out `3M → 4M`）**，低谷需要在线**缩容（Scale-In `4M → 3M`）**压缩成本，而跨分片事务（`MULTI/EXEC`）与流水线 `MGET`/`MSET` 始终在后台并发奔跑。
-
-这一篇记录 Rudis `0.1.0` 在集群弹性、跨分片事务和正确性防线上的三个硬核工程里程碑：
-1. **250ms 级在线集群扩缩容（`3M → 4M → 3M` 及全主从 HA `3M+3R → 4M+4R`）**：Scale-Out 比 **Dragonfly 快 `3.66×`**（`0.237 s` vs `0.868 s`）、比 **Valkey 快 `106.5×`**；Scale-In 比 **Dragonfly 快 `1.36×`**（`0.225 s` vs `0.306 s`）、比 **Valkey 快 `359.5×`**——以及我们如何把两个藏在写暂停关键路径里的同步 `fsync()` 摘掉，将长尾延迟直接腰斩。
-2. **1,024 条带键级 VLL 锁 + 事务流水线折叠（`MULTI/EXEC`）**：跨分片事务跃升至 **`696.3K tx/s`（`P=4`，`3.22×` Dragonfly）** 与 **`1.19M tx/s`（`P=16`，`4.61×` Dragonfly）**。
-3. **回归门禁的价值**：发版前全量 E2E + 第二轮安全审计直接拦下一处 100% 可复现的跨分片流水线 `MSET` 撕裂读 Bug 与并行 `EXEC` ACL 绕过隐患。
-
----
-
-## 1. 在线集群扩缩容：Rudis ASM vs Dragonfly vs Valkey
-
-### 测试环境与方法
-
-三方引擎运行在完全一致的独占物理核（主节点 `[8-15]`，HA 模式副本 `[16-23]`，压测端 `[0-7]`），统一由 [`scripts/benchmark_autoscaling.py`](../../../scripts/benchmark_autoscaling.py) 驱动（接入公共挂死检测模块 [`scripts/bench_watchdog.py`](../../../scripts/bench_watchdog.py)）：
-
-- **数据集：** `100,000 × 1 KB`（~100 MB），均匀分布在 16,384 个槽。
-- **在线扩容（`3M → 4M`）：** 加入空节点 `M3`，在持续 50:50 `SET`/`GET` 流量下把 **4,096 个槽（占 25% 键空间 = 24,941 keys / 24.4 MB）** 并发从 `M0/M1/M2` 迁入 `M3`，校验 0 丢数。
-- **在线缩容（`4M → 3M`）：** 在持续 50:50 流量下把 `M3` 全部 **4,096 个槽（24.4 MB）** 排空回 `M0/M1/M2` 并下线 `M3`，校验 0 丢数。
-
-### 我们在 Rudis ASM 中定位并消灭的两个隐形瓶颈
-
-首轮实测 Rudis Scale-Out 就已比 Valkey 快 ~93×（`0.270 s` vs `25.25 s`），但对照 Dragonfly 暴露出两个精准短板：
-1. **快照步长偏粗（`1 ms / 1 MB`）**：`src/shard.rs` 的 `migration_image_step` 单步最多占用 `io_uring` 事件循环 `1 ms` / `1 MB`，把在线请求 `p99` 顶到 `8.87–12.56 ms`。
-2. **写暂停窗口里的同步 `fsync()`**：目标端 `ClusterHub::take_slots()` 与源端 `DONE` 在持 `pause_slots` 写暂停期间各自同步调用了 `save_config()`（每次两次磁盘 `sync_all()` = **40–50 ms** 的 `writes_paused`！），直接卡顿单线程事件循环。
-
-**修复方案（`src/shard.rs`、`src/asm.rs`、`src/cluster.rs`）：**
-- 新增 ASM 专用步长预算：`ASM_SAVE_STEP = 250 µs`、`ASM_IMAGE_PIECE_BYTES = 128 KiB`，目标端每应用 32 条导入命令主动 `yield_now()`，把单次事件循环占用压低 `4×`。
-- 新增合并式后台异步落盘 `ClusterHub::save_config_async()`：`take_slots()` 与 `DONE` 立刻恢复客户端写入，把 `nodes.conf` 落盘交给后台合并线程——`io_uring` 主线程零 `fsync()` 阻塞。
-- handoff 排空循环先自旋 `8 × yield_now()` 再 `sleep(100 µs)`，并开启 `M3 → M0/M1/M2` 三路并发 Scale-In 排空。
-
-### 前后 A/B 与三方实测对比
-
-| 阶段（4,096 槽 / 24.4 MB） | Rudis 优化前 | **Rudis 优化后** | Dragonfly (`DFLYCLUSTER`) | Valkey (`MIGRATE`) |
-| :--- | :---: | :---: | :---: | :---: |
-| **Scale-Out (`3M→4M`)** | 0.270 s (`90.2 MB/s`)<br>保持 76.2% / p99 8.87 ms / max 33.35 ms | **0.237 s (`102.9 MB/s`)**<br>保持 79.7% / p99 8.05 ms / **max 23.95 ms** | 0.868 s (`28.1 MB/s`)<br>保持 **86.8%** / p99 **3.99 ms** / max 53.21 ms | 25.247 s (`1.0 MB/s`)<br>保持 56.7% / p99 15.37 ms / max 31.01 ms |
-| **Scale-In (`4M→3M`)** | 0.508 s (`48.0 MB/s`)<br>保持 74.8% / p99 12.56 ms / max 38.90 ms | **0.225 s (`108.1 MB/s`)**<br>保持 **83.4%** / p99 8.18 ms / **max 18.52 ms** | 0.306 s (`79.5 MB/s`)<br>保持 83.3% / p99 **4.16 ms** / max 55.59 ms | 80.880 s (`0.3 MB/s`)<br>保持 62.0% / p99 13.80 ms / max 32.65 ms |
-| **4M 稳态 `memtier` (P16)** | 1,012,227 ops/s | **981,069 ops/s** | 388,221 ops/s | 965,386 ops/s |
-| **丢数 / 报错** | 0 / 0 | **0 / 0** | 0 / 0 | 0 / 0 |
-
-### 生产级 HA 全主从在线扩缩容（`3M+3R → 4M+4R → 3M+3R`）
-
-在 8 节点全主从复制（`M0..M3` + `R0..R3`）下同样完成实测验证：
-- **HA Scale-Out (`3M3R → 4M4R`)**：`M3 + R3` 加入并建链仅 `0.40 s`，4,096 槽在线迁移并实时同步到新副本 `R3` 耗时 **`0.353 s`（`69.1 MB/s`，吞吐保持 `82.0%`，`p99 6.41 ms`）**，**`M3` 丢数 `0`、`R3` 丢数 `0`**，4M+4R 稳态吞吐 **`1,100,140 ops/s`**。
-- **HA Scale-In (`4M4R → 3M3R`)**：排空 4,096 槽回 `M0/M1/M2` 及副本 `R0/R1/R2` 耗时 **`0.248 s`（`98.1 MB/s`，`max 26.00 ms`）**，**主节点丢数 `0`、副本节点丢数 `0`**。
-- **多核节点（`3M×4T → 4M×4T → 3M×4T`，12 → 16 核）**：每节点 4 分片并发 ASM 流式传输将 Scale-Out 进一步压低至 **`0.166 s`（`146.5 MB/s`，`150K keys/s`，`p99 7.51 ms`）**、Scale-In 压低至 **`0.159 s`（`152.7 MB/s`，`156K keys/s`，`p99 6.40 ms`）**，0 丢数，稳态集群吞吐 **`1.64M ops/s`**。
-
----
-
-## 2. 跨分片 `MULTI/EXEC` 突破 1.19M tx/s（反超 Dragonfly 3.22×–4.61×）
-
-在引入无锁 `ShardTxLock`、1,024 条带键级非阻塞 VLL 锁表（`KeyTxLocksGuard`）与每分片 cache-line 隔离的 Dekker 计数器（`KEY_TX_ACTIVE[64]` ↔ `SHARD_TX_ACTIVE`）消除 8 分片护航锁争用后，`perf` 在 `P=4 / P=16` 流水线事务压测下仍显示 **60% CPU 空等在 `IoUringDriver::inner_park`**：同一连接流水线中的多个 `[MULTI, SET, SET, EXEC]` 仍在逐个串行等待跨核 RTT。
-
-**重构方案（`src/connection/tx.rs` & `src/connection/client_loop.rs`）：**
-- 新增严格可串行化的 **`try_execute_tx_pipeline_squashed()`**：当流水线由 `>= 2` 个完整的 `[MULTI, <GET/SET/INCRBY>, EXEC]` 组成时，一次性按升序获取全部事务键的 `KeyTxLocksGuard` 与 `XShardKeyWriteGuard`，把 `K` 个事务的全部远程分片命令合并进 **单次跨核 RTT** 并行执行（分片内严格 FIFO，天然保障同 key 读己之写语义）。
-- 同步修正 `can_parallel` 与 `try_execute_tx_pipeline_squashed` 仅在 `router.over_maxmemory()` 超限时回退。
-
-**实测结果（8 物理核 `[8-15]`，2 不相交跨分片 key/tx，`unit/multi` TCL 与原子性 E2E 全绿）：**
-
-| 并发 / Pipeline | Dragonfly (8 核) | **Rudis 0.1.0 (8 核)** | Rudis vs Dragonfly |
-| :--- | ---: | ---: | :---: |
-| **`1c, P=1`** | 4.9K tx/s | **9.2K tx/s** | **`1.88×`** |
-| **`8c, P=1`** | 50.0K tx/s | **124.1K tx/s** | **`2.48×`** |
-| **`32c, P=4`** | 216.4K tx/s | **696.3K tx/s** | **`3.22×`** |
-| **`32c, P=16`** | 257.8K tx/s | **1,188.7K tx/s (1.19M tx/s)** | **`4.61×`** |
-
----
-
-## 3. 回归门禁抓出的真实 Bug：流水线 `MSET` 撕裂读与 ACL 绕过
-
-发版前跑全量 E2E 与第二轮安全审计直接拦截了两处高危问题：
-
-1. **100% 可复现的跨分片流水线 `MSET` 撕裂读（`test_cross_shard_mget_sees_mset_and_exec_whole_e2e`）：**
-   - **根因：** 单条 `MSET` 走 `router.mset_atomic()`（持有 `XShardKeyWriteGuard`），而测试辅助函数发送 `[MSET, PING]` 两命令流水线时，命中了 `src/connection/squash.rs` 的 `write_fast_path && Command::Mset` 分支——**漏拿了 `XShardKeyWriteGuard`**，导致并发 `MGET` 出现 40%–99% 撕裂读。
-   - **修复：** 在 1-RTT 折叠路径里用 `folded_mset_guards: SmallVec<[XShardKeyWriteGuard; 4]>` 持锁直至 `flush_remote_batches_for` 完成，增加与待校验 `MGET` 的条带重叠检测；同时将 `KEY_STRIPES` 扩容至 **65,536 条带**（512 KiB，仍用 `u16` 索引）消除生日悖论假冲突，并把 `XSHARD_LOCKFREE_WRITERS` 按核分桶。
-   - **结果：** 撕裂读从 `~6,000 / 13,000` 归零至 **`0 / 13,000`（`MSET` 与 `EXEC` 双双 100% 通过）**。
-2. **第二轮安全加固：**
-   - 在 `src/connection/tx.rs` 的 `can_parallel` 补上 `&& !crate::acl::HAS_CUSTOM_ACL.load(Ordering::Relaxed)`，封堵 `default` 用户配置自定义 ACL 时的并行 `EXEC` 绕过。
-   - 在 `src/json.rs` 增加 `MAX_JSON_PATH_SEGMENTS = 128` 深度上限及单测，防范恶意超深 JSONPath 攻击。
-
----
-
----
-
-# 第 11 篇：Search 向量检索引擎、Thread-per-Core Pub/Sub 与自动驾驶式 Auto-Tune
-
-
-前 10 篇拆解了 Rudis 的核心底座：`io_uring`、40 字节 `RudisFlatTable`、无 `fork()` 快照、集群热扩缩容、NVMe 分层与分段事务锁。而在真实生产环境里，还有三大高频子系统——它们在单线程 Redis/Valkey、Dragonfly 与 Thread-per-Core Rust 引擎之间的架构分叉同样巨大：
-
-1. **全文检索与混合向量搜索（`FT.*` / HNSW / 乘积量化 PQ / 语义缓存）**（`src/search.rs`、`src/vector.rs`）
-2. **Thread-per-Core Pub/Sub 与 Redis 7 分片消息（`PUBLISH` / `PSUBSCRIBE` / `SPUBLISH`）**（`src/pubsub.rs`、`src/router.rs`）
-3. **自动驾驶式运维底座（硬件感知 Auto-Configure、`AUTOTUNE`、`TS.*` 自监控时序库与零开销 `AUTOTUNE DIAGNOSE`）**（`src/autoconfig.rs`、`src/autotune.rs`、`src/timeseries.rs`）
-
-下面我们把每个子系统的内部实现、与 Redis/Valkey/Dragonfly 的设计差异，以及背后明确的性能与内存取舍全部摊开讲透。
-
----
-
-## 1. 全文检索与向量引擎（`src/search.rs`、`src/vector.rs`）
-
-### Rudis vs. RediSearch vs. Dragonfly Search 的设计差异
-
-| 设计维度 | RediSearch（C 模块） | Dragonfly Search | Rudis（`src/search.rs` + `src/vector.rs`） |
-|---|---|---|---|
-| **集成方式** | 外部 C 动态模块（`RM_*` API + 全局锁） | 原生 C++ 分片索引 | **原生 Rust** 直接编译进引擎，零 FFI / 模块边界开销 |
-| **索引分区** | 单一全局倒排 + HNSW 索引（需互斥锁保护） | Shard 本地倒排 + HNSW，查询扇出合并 | **Shard 本地** 倒排 + HNSW / Flat / PQ 索引，多核并行扇出 + Top-K 归并 |
-| **向量精度类型** | `FLOAT32`、`FLOAT64`、`FLOAT16`、`BFLOAT16` | `FLOAT32` | **`FLOAT32`、`FLOAT64`、`FLOAT16`、`BFLOAT16`、`INT8`、`UINT8`** |
-| **向量内存压缩** | 原始浮点向量（内存极贵） | 原始浮点向量 | 内置 **标量量化（`INT8`）+ 乘积量化（`PQVector`，内存省 8×–32×）** |
-| **大模型语义缓存** | 需业务层 / LangChain 外部拼接 | 外部实现 | **原生一等公民 `SEMANTIC.*` 命令族**（内置 TTL 与 Scope 隔离） |
-
-### 一次混合 `FT.SEARCH` 是如何并行执行的
-
-当写入匹配某个索引 `PREFIX` 的 key（`HSET` 或 `JSON.SET`）时，**归属该 key 的 shard 在本核原地更新**本地倒排索引（支持 BM25 词频打分的 `Text`、有序区间 `Numeric`、标签集合 `Tag`）和本地向量索引（`HnswIndex` / `FlatIndex` / `ProductQuantizer`），**零跨核加锁**：
-
-```text
-FT.SEARCH idx "(@region:{us-west} @price:[10 50])=>[KNN 10 @vec $BLOB]"
-   │
-   ├──► Shard 0：本核过滤 Tag/Numeric -> 本核 HNSW 找 Top-10
-   ├──► Shard 1：本核过滤 Tag/Numeric -> 本核 HNSW 找 Top-10
-   │      ...（全部 N 个物理核并行执行）
-   └──► Shard N-1：本核过滤 Tag/Numeric -> 本核 HNSW 找 Top-10
-           │
-           ▼
-   协调核归并 N × 10 候选集 -> 输出精确全局 Top-10
-```
-
-### 关键取舍（Trade-offs）
-
-- **为什么选「Shard 本地索引 + 扇出归并」，而不是维护一张全局 HNSW 图？**
-  - **收益**：索引写入吞吐随物理核数线性扩展（零全局写锁），而且每次 `FT.SEARCH` 天然利用全部物理核并行扫图，大数据集查询延迟大幅下降。
-  - **代价**：为保证全局 Top-K 精确召回，每个 shard 都要返回本地 Top-K（而不是 $K/N$），因此在极小数据集（`< 1,000` 文档）上会多付出约 15–30 µs 的跨核扇出开销。
-- **为什么内置乘积量化（`ProductQuantizer` + k-means 码本）？**
-  - 一条 1,536 维 `FLOAT32` 向量裸存要 **6,144 字节**，1,000 万条就是 **61.4 GiB**。切成子向量并量化到 8-bit 聚类中心（`PQVector`）后，向量内存直接压低 **8×–32×**，查询期用非对称距离查表（ADC）保持 >90% 召回率，让单机轻松扛下千万级向量检索。
-
----
-
-## 2. Thread-per-Core Pub/Sub（`src/pubsub.rs`、`src/router.rs`）
-
-### 核心难题
-
-在单线程 Redis/Valkey 里，`PUBLISH` 只需查一张全局哈希表 `pubsub_channels` 并把帧写进同线程的所有订阅者 socket。
-
-但在 **Shared-Nothing Thread-per-Core** 架构里，发布者可能落在 Shard 0，订阅者却挂在 Shard 3 和 Shard 7。两种直觉方案都会踩坑：
-1. **每次 `PUBLISH` 无脑广播全部 shard**：哪怕只有 1 个 shard 有订阅者也要唤醒全部 $N$ 个核，核数越多越慢；
-2. **用一把全局 `RwLock<HashMap>` 管订阅表**：每次订阅/取消/发布都在跨核抢缓存行，彻底破坏无锁架构。
-
-### Rudis 的解法：分段无锁存在位图（Striped Presence Bitmask）+ Shard 本地订阅表
-
-每个 shard 的订阅表（`PubSubHub.channels` / `.patterns` / `.shard_channels`）保持 **100% 线程本地 `RefCell`（零锁）**。同时维护一张极小的**分段原子存在位图**，让发布者用 1 次原子读精准跳过没有任何订阅者的 shard：
-
-```text
-PUBLISH "orders:us" payload   （到达 Shard 0）
-   │
-   ├── 1. 哈希频道名 -> stripe = hash("orders:us") & (STRIPES - 1)
-   ├── 2. 读 1 个原子 u64：mask = CHANNEL_PRESENCE[stripe] | PATTERN_PRESENCE
-   │      假设 mask = 0b0000_1000_0001（只有 Shard 0 和 Shard 7 有订阅者！）
-   ├── 3. 在 Shard 0 本地投递（Bytes 引用计数零拷贝）
-   └── 4. 仅向 Shard 7 发一条 SPSC mailbox 消息！
-          （Shard 1, 2, 3, 4, 5, 6 完全不被唤醒！）
-```
-
-而对于 **Redis 7 分片消息（`SPUBLISH` / `SSUBSCRIBE`）**：
-- 频道直接绑定到唯一哈希槽（`CRC16(channel) % 16384`）→ **点对点直达单个归属 shard**，连位图都不扫、零扇出、且与 `PSUBSCRIBE` 模式匹配完全隔离。
-
-### 关键取舍（Trade-offs）
-
-- **允许极少误报，绝不漏发、绝不加锁**：因为存在位图按哈希分段，两个无关频道偶发撞在同一分段时，最多多唤醒 1 个空跑的 shard 检查一下，**绝对不会丢消息**（0 漏报）。
-- **通配符订阅（`PSUBSCRIBE`）**：通配符无法按精确频道名哈希，因此用独立的单字 `PATTERN_PRESENCE` 按 shard 标记“该核是否存在模式订阅者”——只要某核没有 `PSUBSCRIBE` 客户端，依然 1 次原子读直接跳过。
-
----
-
-## 3. 自动驾驶式运维：Auto-Configure、`AUTOTUNE`、`TS.*` 与零开销 `AUTOTUNE DIAGNOSE`
-
-传统 Redis/Valkey 启动时默认 `maxmemory 0`、不做物理核/SMT/NUMA/网卡中断感知、也不带内置时序自监控；上线前运维必须手工算核、避开超线程、给网卡留中断核、调 `somaxconn`/`RLIMIT_NOFILE`，排障还得额外搭一套 Prometheus + Grafana。
-
-Rudis 直接把「自我配置 + 自我监控 + 自我调优 + 自我诊断」做进了引擎本身：
-
-| 能力 | 模块 | 自动完成的工作 |
-|---|---|---|
-| **硬件感知 Auto-Configure**（默认开启） | `src/autoconfig.rs` | 自动探测物理核 vs. SMT 超线程、NUMA 节点、`/proc/interrupts` 中断最忙的核、`sched_getaffinity` 与 cgroup v1/v2 CPU/内存上限。严格绑定独立物理核、优先单 NUMA 节点紧凑排布、自动把中断最忙的物理核让给 OS/网卡；每 shard 自动启用 Linux `MPOL_PREFERRED` 本地 NUMA 内存分配、监听 socket 自动设 `SO_INCOMING_CPU` + `somaxconn` backlog + 提升 `RLIMIT_NOFILE`；若用户传入明显不合理的 `--threads`/`--maxmemory`，打 `WARNING` 日志并自动覆写为安全最优值。 |
-| **内置 `TS.*` 自监控时序库** | `src/timeseries.rs` | 每秒自动把 10 项核心指标（`rudis:metrics:ops_per_sec`、`mem_pressure_pct`、`evicted_per_sec`、`hit_ratio_pct`、`connected_clients`、`slowlog_delta` 等）写入标准 RedisTimeSeries 序列，既可直接用 `TS.QUERYINDEX source=rudis` / `TS.MRANGE` 自查，也可直接对接 Grafana Redis 插件或 Prometheus `/metrics`。 |
-| **闭环 Auto-Tuning** | `src/autotune.rs` | 支持 `off \| observe \| suggest \| auto` 四档安全模式，内置防抖 + 30s 冷却 + 审计历史（`AUTOTUNE HISTORY`）。提供 6 类同步写 `WARNING` 日志的异常告警，以及 5 条闭环调优规则（`hot-key-cache`、`hot-slot-rebalance`、`cross-shard-spin`、80% 内存压力自动开启自适应 LZF `string-compression`、88% 内存压力温和下调 NVMe `tiered-offload-threshold`）。 |
-| **零热路径开销慢查询自诊断** | `src/slowlog.rs` + `src/autotune.rs` | 仅在耗时跨过 `slowlog-log-slower-than` 的极少数慢路径触发（**正常快路径 0 ns 额外开销**），自动归因 7 类根因（`O_N_FULL_SCAN`、`LARGE_BATCH_OR_PAYLOAD`、`LUA_SCRIPT_EXECUTION`、`MULTI_KEY_CROSS_SHARD`、`MEMORY_PRESSURE_EVICTION`、`HIGH_CONCURRENCY_CONTENTION`、`EVENT_LOOP_OR_OS_STALL`）并给出优化建议，通过 `AUTOTUNE DIAGNOSE` 和结构化 `AUTOTUNE REPORT` JSON 输出。 |
-
-`AUTOTUNE REPORT` 输出的结构化 JSON 同时囊括硬件拓扑、60 秒指标窗口、异常告警、调优审计与慢查询根因汇总——既能直接给运维/仪表盘消费，也为后续接入本地小模型（SLM）做一键智能诊断做好了标准接口。
-
-### Release 实测数据（自适应 LZF 压缩与 Valkey 在线迁移）
-
-- **自适应 LZF 大字符串压缩（`100,000 × ~1 KiB` 真实 JSON，4 线程，release 构建）：**
-
-| 模式 | `used_memory` | 进程 RSS | `SET 100K` | `GET 10K` |
-|---|---:|---:|---:|---:|
-| `string-compression no`（默认） | 105.97 MiB | 134.32 MiB | 0.721 s | 46.2 ms |
-| `string-compression yes`（或内存 `>=80%` 自动开启） | **20.34 MiB（−80.8%）** | **47.77 MiB（−64.4%）** | 0.810 s | **49.9 ms** |
-
-- **Valkey 在线零停机迁移（`201,208` keys / `132.58 MB`，8 线程，release 构建，流式增量 RDB，`scripts/test_valkey_migration.py`）：**
-  - **Valkey → Rudis**：全量同步 **`0.201 s`（658.9 MB/s，1.06× 反超 Dragonfly）**，切主 **`0.39 ms`**（比 Dragonfly `29.20 ms` 快 **75×**），并发在线写 **0 丢失**，反向复制回滚通过。
-  - **Valkey → Dragonfly**：全量同步 `0.214 s`（`620.7 MB/s`），切主 `29.20 ms`，并发在线写 0 丢失。
-  - 放大到 **501,344 keys / 332.91 MB**：Rudis **`0.536 s`（620.6 MB/s）**、切主 **`0.23 ms`** vs. Dragonfly `0.528 s`（`630.9 MB/s`）、切主 `20.53 ms`（切主快 **89×**）。
-
----
-
-# 第 12 篇：无全局锁 Lua 沙箱、Streams、原生 JSON / 概率数据结构与流式增量 RDB
-
-
-在[第 11 篇](11-search-vector-and-pubsub-internals.md)拆解完 Search/向量、Pub/Sub 与 Auto-Tune 后，本篇补齐另外四大核心子系统——看 Rudis 的 Shared-Nothing Rust 架构在 **Lua、Streams、JSON/概率结构、流式 RDB 与并行复制** 上与单线程 Redis/Valkey 及 C++ Dragonfly 的本质差异和取舍：
-
-1. **每核独立 Lua VM、无护航跨分片 VLL 与沙箱加固**（`src/scripting.rs`）
-2. **基于 `io_uring` 的 Streams（`XADD` / `XREADGROUP` / `XREAD BLOCK`）**（`src/table.rs`）
-3. **原生 Rust JSON（`JSON.*`）与概率数据结构（`BF.*` / `CF.*` / `CMS.*` / `TOPK.*`）**（`src/json.rs`、`src/probabilistic.rs`）
-4. **零落盘流式增量 RDB 与 Shard-to-Shard 直连 `DFLY FLOW`**（`src/redis_rdb.rs`、`src/replication.rs`）
-
----
-
-## 1. 每核独立 Lua VM 与跨分片原子执行（`src/scripting.rs`）
-
-### Rudis vs. Redis/Valkey vs. Dragonfly 的设计差异
-
-| 设计维度 | Redis / Valkey | Dragonfly | Rudis（`src/scripting.rs`） |
-|---|---|---|---|
-| **Lua VM 归属** | 单线程全局 1 个 Lua 5.1 VM | 每 shard 独立 VM；跨分片脚本触发全局协调屏障 | **每物理核私有 1 个 Lua VM**（零全局 VM 锁） |
-| **单分片 `EVAL`** | 与所有其他命令串行排队 | 归属 shard 本地执行 | **100% 本核原地执行**，随物理核数线性扩展 |
-| **多分片 `EVAL`** | 单线程天然原子 | 跨 shard 全局同步屏障 | **无护航 VLL 键级条纹锁**（`KeyTxLocksGuard`，8 核 **89K/s**，**7.00× 反超 Dragonfly**） |
-| **沙箱安全加固** | 移除基础 `os`/`io` | 基础沙箱 | 严格沙箱：剥离 `os`/`io`/`debug`/`dofile`/`loadfile`，强制指令数/内存上限与 panic 隔离 |
-
-### 关键取舍
-
-- **单分片快路径 vs. 跨分片串行化**：当 `KEYS[1..n]` 全落在同一 shard（业务用 `{hash_tag}` 时的 99% 场景），脚本直接操作 `LocalDb`，零跨核 IPC；跨分片脚本只锁被访问到的 key 条纹（按序加锁防死锁），既不触发全局 stop-the-world，又保持严格可串行化语义。
-- **确定性复制**：与 Redis 7+ 一致，Rudis 将脚本产生的**确定性写入结果**打包为单个 `MULTI ... EXEC` 块复制给从节点，而不是在从节点重跑可能含随机/时间依赖的脚本体。
-
----
-
-## 2. 基于 `io_uring` 的 Streams（`XADD` / `XREAD` / `XREADGROUP`）
-
-单线程 Redis 处理 `XREAD BLOCK` 时只需把客户端 fd 挂在全局哈希表的等待链表上；而在 Thread-per-Core 架构里，阻塞读客户端可能连在 Shard 2，而 `XADD` 落在 Shard 5。
-
-- **归属与路由**：每条 Stream 按 `target_shard(key)` 归属单核，非阻塞 `XADD` / `XRANGE` / `XACK` / `XCLAIM` 全部本核无锁执行。
-- **零线程阻塞 `XREAD BLOCK` / `XREADGROUP BLOCK`**：等待者向归属 shard 注册轻量异步唤醒通道，自身挂起为本核 Monoio `io_uring` 协程（**零 OS 线程/连接**）；`XADD` 写入瞬间精准唤醒等待该 key 的通道，微秒级返回。
-- **取舍**：跨多条不同 shard Stream 的 `XREAD BLOCK` 需在多个归属 shard 上登记句柄并在首个唤醒后取消其余句柄，略增一点协调开销，但换来独立 Stream 的全多核并行吞吐。
-
----
-
-## 3. 原生 Rust JSON 与概率数据结构（`src/json.rs`、`src/probabilistic.rs`）
-
-在 Redis 生态里，`JSON.*`、布隆过滤器（`BF.*`）、布谷鸟过滤器（`CF.*`）、Count-Min Sketch（`CMS.*`）与 Top-K（`TOPK.*`）都是**独立的外部 C 模块**（`RedisJSON`、`RedisBloom`），既带来模块 FFI 开销，又增加了运维部署和 RDB/AOF 适配复杂度。
-
-Rudis 直接把它们**原生编译进 Rust 核心引擎**：
-- **零模块边界**：直接存储在 shard 的 `ShardDb` 中，原生支持 RDB 快照、AOF 持久化、`PSYNC2` / `DFLY FLOW` 主从复制与 `ASM` 集群在线槽迁移。
-- **抗恶意输入加固**：`JSON.*` 强制 `MAX_JSON_PATH_SEGMENTS = 128` 与递归深度上限防止深层 JSONPath 栈溢出 DoS；概率结构提前校验容量/误判率边界，防止恶意参数触发数 GB OOM。
-- **取舍**：内置编译会让二进制体积略增 ~2 MB；需要严格标准 Redis 命令面时可通过 `--enable-experimental-commands no` 关闭。
-
----
-
-## 4. 零落盘流式增量 RDB 与 Shard-to-Shard 直连 `DFLY FLOW`（`src/redis_rdb.rs`、`src/replication.rs`）
-
-传统全量同步有两重叠加开销：① 先把完整 RDB 落盘等 EOF；② 收到 EOF 后 8 个 shard 各自把整份 RDB 重扫一遍跳过 7/8 的 key。Rudis 用两条互补路径彻底消除这两重开销：
-
-```text
-外部迁移（Valkey / Redis -> Rudis，走 PSYNC2）：
-  TCP 数据块 -> StreamingRdbDemuxer（增量 CRC64，Shard 0 零 LZF 解压！）
-                  ├──► Shard 0：并发 SIMD LZF 解压 + 写入 staging ShardDb
-                  ├──► Shard 1：并发 SIMD LZF 解压 + 写入
-                  └──► ... Shard N-1  ──► OP_EOF + CRC64 通过 ──► 原子切换！
-
-内部复制（Rudis <-> Rudis，开启 `CONFIG SET repl-parallel-flows yes` 走 DFLY FLOW）：
-  Master Shard 0 ──TCP 流 0──► Replica Shard 0（零拼接、零重哈希原地直载！）
-  Master Shard 1 ──TCP 流 1──► Replica Shard 1（零拼接、零重哈希原地直载！）
-  ...
-  Master Shard N-1 ─TCP 流 N-1─► Replica Shard N-1（全量与增量 100% N 路并行！）
-```
-
-- **向量化 LZF 解压**：把逐字节 `Vec::push` 替换为 100% safe Rust 的 `memset`（`back == 1`）+ 单次 `memcpy`（`back >= len`）+ 指数倍增拷贝后，RDB 加载 CPU 降幅超 **3×**，自适应 LZF `GET` 读延迟开销仅 +8%（同时 JSON 场景省 **−80.8% `used_memory` / −64.4% RSS**）。
-- **端到端实测**：
-  - **Valkey → Rudis 零停机迁移（201K keys / 132.6 MB，8 线程 release）**：从 **`0.331 s`（400.6 MB/s）** 提速至 **`0.201 s`（658.9 MB/s，1.06× 反超 Dragonfly）**，切主 **`0.39 ms`（快 75×）** 且通过反向复制回滚验证；
-  - **Rudis → Rudis 全量同步（200K × 512 B / 112.5 MiB，8T→8T release）**：流式增量 `PSYNC2` 从 `0.257 s`（436.5 MiB/s）跃升至 **`0.159 s`（707.3 MiB/s，+62%）**，Shard-to-Shard 原地直载 `DFLY FLOW` 从 `0.400 s`（280.7 MiB/s）提速至 **`0.301 s`（374.2 MiB/s，+33%）**。
+*上一篇：[第 12 篇：测试、混沌工程与工程纪律](12-testing-chaos-and-engineering-discipline.md) | [系列目录](README.md)*
