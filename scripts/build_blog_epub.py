@@ -27,9 +27,10 @@ body {
   line-height: 1.65;
   margin: 0;
   padding: 0 0.4em;
-  color: #111;
+  color: #000000;
+  background: #ffffff;
 }
-h1 { font-size: 1.45em; line-height: 1.3; margin: 1.2em 0 0.6em; border-bottom: 1px solid #ccc; padding-bottom: 0.25em; }
+h1 { font-size: 1.45em; line-height: 1.3; margin: 1.2em 0 0.6em; border-bottom: 1.5px solid #222; padding-bottom: 0.25em; }
 h2 { font-size: 1.2em; line-height: 1.35; margin: 1.1em 0 0.45em; }
 h3 { font-size: 1.05em; margin: 0.9em 0 0.35em; }
 p { margin: 0.55em 0; text-align: left; }
@@ -37,49 +38,56 @@ ul, ol { margin: 0.5em 0 0.5em 1.3em; padding: 0; }
 li { margin: 0.25em 0; }
 blockquote {
   margin: 0.7em 0;
-  padding: 0.4em 0.8em;
-  border-left: 3px solid #666;
-  background: #f5f5f5;
+  padding: 0.35em 0.75em;
+  border-left: 3px solid #222;
+  background: #ffffff;
+  color: #000000;
   font-size: 0.94em;
 }
 code {
   font-family: "RudisMono", "RudisCJK", monospace;
-  font-size: 0.86em;
-  background: #f0f0f0;
-  padding: 0.05em 0.22em;
+  font-size: 0.90em;
+  color: #000000;
+  background: transparent;
+  padding: 0 0.12em;
 }
 pre {
   font-family: "RudisMono", "RudisCJK", monospace;
-  font-size: 0.76em;
-  line-height: 1.42;
-  background: #f4f4f4;
-  border: 1px solid #ddd;
-  padding: 0.55em;
+  font-size: 0.86em;
+  line-height: 1.48;
+  color: #000000;
+  background: #ffffff;
+  border: none;
+  border-left: 2.5px solid #222;
+  padding: 0.45em 0.65em;
   white-space: pre-wrap;
   word-break: break-word;
   overflow-wrap: anywhere;
-  margin: 0.7em 0;
+  margin: 0.75em 0;
 }
-pre code { background: none; padding: 0; font-size: 1em; }
+pre code { background: transparent; color: #000000; padding: 0; font-size: 1em; }
 table {
   border-collapse: collapse;
   width: 100%;
   margin: 0.8em 0;
-  font-size: 0.82em;
-  line-height: 1.35;
+  font-size: 0.84em;
+  line-height: 1.38;
 }
 th, td {
-  border: 1px solid #bbb;
-  padding: 0.3em 0.4em;
+  border: 1px solid #444;
+  padding: 0.32em 0.42em;
   text-align: left;
   vertical-align: top;
   word-break: break-word;
+  color: #000000;
+  background: #ffffff;
 }
-th { background: #eaeaea; font-weight: bold; }
-hr { border: none; border-top: 1px solid #ccc; margin: 1.2em 0; }
+th { font-weight: bold; border-bottom: 2px solid #000; }
+hr { border: none; border-top: 1px solid #666; margin: 1.2em 0; }
 .diagram-box {
-  border: 1px solid #aaa;
-  background: #fafafa;
+  border: 1px solid #444;
+  background: #ffffff;
+  color: #000000;
   padding: 0.5em 0.7em;
   margin: 0.7em 0;
   font-size: 0.88em;
