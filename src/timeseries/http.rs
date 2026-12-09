@@ -96,9 +96,12 @@ pub fn snappy_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
                     return Err("truncated snappy copy4".to_string());
                 }
                 let len = ((tag >> 2) as usize) + 1;
-                let offset =
-                    u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]])
-                        as usize;
+                let offset = u32::from_le_bytes([
+                    input[pos],
+                    input[pos + 1],
+                    input[pos + 2],
+                    input[pos + 3],
+                ]) as usize;
                 pos += 4;
                 snappy_copy(&mut out, offset, len)?;
             }
@@ -666,7 +669,9 @@ fn group_and_aggregate(
                 gkey.insert(k.clone(), v.clone());
             }
         }
-        let entry = groups.entry(gkey).or_insert_with(|| (smp.ts_ms, Vec::new()));
+        let entry = groups
+            .entry(gkey)
+            .or_insert_with(|| (smp.ts_ms, Vec::new()));
         entry.0 = entry.0.max(smp.ts_ms);
         entry.1.push(smp.value);
     }
@@ -734,10 +739,8 @@ pub fn handle_prom_query_http(path_and_query: &str, is_range: bool) -> Result<St
             let smp_opt = if let Some((rfn, win_ms)) = parsed.range_fn {
                 if let Some(last) = samples.last() {
                     let cutoff = last.ts_ms.saturating_sub(win_ms);
-                    let win: Vec<super::Sample> = samples
-                        .into_iter()
-                        .filter(|s| s.ts_ms >= cutoff)
-                        .collect();
+                    let win: Vec<super::Sample> =
+                        samples.into_iter().filter(|s| s.ts_ms >= cutoff).collect();
                     eval_range_fn(&win, rfn)
                 } else {
                     None
@@ -793,7 +796,8 @@ pub fn handle_prom_query_http(path_and_query: &str, is_range: bool) -> Result<St
     };
 
     let results = query_matching_series(&parsed.filters, start_ms, end_ms, agg_opt);
-    let mut json = String::from("{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[");
+    let mut json =
+        String::from("{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[");
     for (idx, (_, labels, samples)) in results.into_iter().enumerate() {
         if idx > 0 {
             json.push(',');

@@ -25,7 +25,11 @@ fn main() {
                 SpanRecord {
                     trace_id: tid.clone(),
                     span_id: format!("sp-{}-{}", t, s),
-                    parent_span_id: if s == 0 { String::new() } else { format!("sp-{}-0", t) },
+                    parent_span_id: if s == 0 {
+                        String::new()
+                    } else {
+                        format!("sp-{}-0", t)
+                    },
                     service: format!("svc-{}", s),
                     operation: "GET /api/item".to_string(),
                     start_ns: 1_700_000_000_000_000_000 + (t as u64) * 1_000_000,

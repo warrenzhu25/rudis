@@ -178,7 +178,11 @@ impl Series {
     /// Appends a sample (preserving timestamp order), seals a Gorilla chunk when `active`
     /// hits `CHUNK_SAMPLES`, applies retention trimming, and returns any newly sealed chunk
     /// plus any compaction rule rollups to propagate.
-    pub fn push(&mut self, ts_ms: u64, value: f64) -> (Option<SealedTsChunk>, Vec<(String, u64, f64)>) {
+    pub fn push(
+        &mut self,
+        ts_ms: u64,
+        value: f64,
+    ) -> (Option<SealedTsChunk>, Vec<(String, u64, f64)>) {
         // Insert into active buffer (or update if duplicate timestamp).
         if let Some(last) = self.active.last_mut() {
             if ts_ms == last.ts_ms {
@@ -245,7 +249,9 @@ impl Series {
             if !self.active.is_empty() && self.active[0].ts_ms < cutoff {
                 let before = self.active.len();
                 self.active.retain(|s| s.ts_ms >= cutoff);
-                self.total_samples = self.total_samples.saturating_sub(before - self.active.len());
+                self.total_samples = self
+                    .total_samples
+                    .saturating_sub(before - self.active.len());
             }
         }
         while self.sealed_chunks.len() > MAX_CHUNKS_PER_SERIES {
@@ -1329,7 +1335,9 @@ fn exec_createrule(args: &[Bytes], out: &mut Vec<u8>) {
     }
     let agg_str = String::from_utf8_lossy(&args[3]);
     let Some(agg) = Aggregation::parse(&agg_str) else {
-        out.extend_from_slice(format!("-ERR TSDB: unknown aggregation '{}'\r\n", agg_str).as_bytes());
+        out.extend_from_slice(
+            format!("-ERR TSDB: unknown aggregation '{}'\r\n", agg_str).as_bytes(),
+        );
         return;
     };
     let Some(bucket_ms) = std::str::from_utf8(&args[4])
@@ -1737,17 +1745,9 @@ mod tests {
     #[test]
     fn test_compaction_rule_and_madd() {
         let mut out = Vec::new();
-        run(
-            "TS.CREATE",
-            &[Bytes::from_static(b"ts_rule_src")],
-            &mut out,
-        );
+        run("TS.CREATE", &[Bytes::from_static(b"ts_rule_src")], &mut out);
         out.clear();
-        run(
-            "TS.CREATE",
-            &[Bytes::from_static(b"ts_rule_dst")],
-            &mut out,
-        );
+        run("TS.CREATE", &[Bytes::from_static(b"ts_rule_dst")], &mut out);
         out.clear();
         run(
             "TS.CREATERULE",
@@ -1782,7 +1782,11 @@ mod tests {
             ],
             &mut out,
         );
-        assert!(String::from_utf8(out.clone()).unwrap().starts_with("*4\r\n"));
+        assert!(
+            String::from_utf8(out.clone())
+                .unwrap()
+                .starts_with("*4\r\n")
+        );
 
         out.clear();
         run("TS.GET", &[Bytes::from_static(b"ts_rule_dst")], &mut out);
@@ -1835,7 +1839,9 @@ mod tests {
         let n = http::ingest_prometheus_remote_write(&compressed, true, 0).unwrap();
         assert_eq!(n, 1);
 
-        let json = http::handle_prom_query_http("/api/v1/query?query=prom_cpu_test{host=\"web1\"}", false).unwrap();
+        let json =
+            http::handle_prom_query_http("/api/v1/query?query=prom_cpu_test{host=\"web1\"}", false)
+                .unwrap();
         assert!(json.contains("\"72.5\""));
 
         // InfluxDB Line Protocol test

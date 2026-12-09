@@ -71,7 +71,11 @@ fn test_unified_observability_otlp_loki_tempo_promql_and_correlate() {
       }]
     }"#;
     let r1 = http_call(http_port, "POST", "/v1/metrics", Some(otlp_metrics));
-    assert!(r1.starts_with("HTTP/1.1 200"), "OTLP metrics failed: {}", r1);
+    assert!(
+        r1.starts_with("HTTP/1.1 200"),
+        "OTLP metrics failed: {}",
+        r1
+    );
 
     // 2. Ingest OTLP Traces (2 spans in `trace-checkout-999`, 760ms total latency)
     let otlp_traces = r#"{
@@ -136,7 +140,12 @@ fn test_unified_observability_otlp_loki_tempo_promql_and_correlate() {
     assert!(lbls.contains("\"service\""), "labels: {}", lbls);
     let vals = http_call(http_port, "GET", "/api/v1/label/service/values", None);
     assert!(vals.contains("\"checkout\""), "label values: {}", vals);
-    let ser = http_call(http_port, "GET", "/api/v1/series?match[]=obs_http_reqs", None);
+    let ser = http_call(
+        http_port,
+        "GET",
+        "/api/v1/series?match[]=obs_http_reqs",
+        None,
+    );
     assert!(ser.contains("\"checkout\""), "series: {}", ser);
 
     // 6. PromQL `rate()` + `=~` regex + `sum by (service)`
@@ -146,7 +155,11 @@ fn test_unified_observability_otlp_loki_tempo_promql_and_correlate() {
         "/api/v1/query?query=rate(obs_http_reqs%7Bservice%3D~%22check.*%22%7D%5B1m%5D)",
         None,
     );
-    assert!(rate_q.contains("\"50\""), "expected rate=50/s, got: {}", rate_q);
+    assert!(
+        rate_q.contains("\"50\""),
+        "expected rate=50/s, got: {}",
+        rate_q
+    );
 
     let sum_by = http_call(
         http_port,
@@ -154,13 +167,30 @@ fn test_unified_observability_otlp_loki_tempo_promql_and_correlate() {
         "/api/v1/query?query=sum%20by%20(service)(obs_http_reqs)",
         None,
     );
-    assert!(sum_by.contains("\"1500\""), "expected sum=1500, got: {}", sum_by);
+    assert!(
+        sum_by.contains("\"1500\""),
+        "expected sum=1500, got: {}",
+        sum_by
+    );
 
     // 7. Grafana Tempo trace lookup + search
     let trace_resp = http_call(http_port, "GET", "/api/traces/trace-checkout-999", None);
-    assert!(trace_resp.contains("SELECT payment_db"), "tempo trace: {}", trace_resp);
-    let search_resp = http_call(http_port, "GET", "/api/search?service=checkout&minDurationMs=500", None);
-    assert!(search_resp.contains("trace-checkout-999"), "tempo search: {}", search_resp);
+    assert!(
+        trace_resp.contains("SELECT payment_db"),
+        "tempo trace: {}",
+        trace_resp
+    );
+    let search_resp = http_call(
+        http_port,
+        "GET",
+        "/api/search?service=checkout&minDurationMs=500",
+        None,
+    );
+    assert!(
+        search_resp.contains("trace-checkout-999"),
+        "tempo search: {}",
+        search_resp
+    );
 
     // 8. Grafana Loki query_range
     let loki_q = http_call(
@@ -169,15 +199,40 @@ fn test_unified_observability_otlp_loki_tempo_promql_and_correlate() {
         "/loki/api/v1/query_range?query=%7Bservice%3D%22checkout%22%7D%20%7C%3D%20%22exhausted%22",
         None,
     );
-    assert!(loki_q.contains("connection pool exhausted"), "loki query: {}", loki_q);
+    assert!(
+        loki_q.contains("connection pool exhausted"),
+        "loki query: {}",
+        loki_q
+    );
 
     // 9. Rudis Native 3-in-1 Correlation (`GET /api/v1/correlate?trace_id=...`)
-    let corr = http_call(http_port, "GET", "/api/v1/correlate?trace_id=trace-checkout-999", None);
+    let corr = http_call(
+        http_port,
+        "GET",
+        "/api/v1/correlate?trace_id=trace-checkout-999",
+        None,
+    );
     assert!(corr.contains("HTTP/1.1 200"), "correlate status: {}", corr);
-    assert!(corr.contains("SELECT payment_db"), "missing span in correlate: {}", corr);
-    assert!(corr.contains("connection pool exhausted"), "missing OTLP log in correlate: {}", corr);
-    assert!(corr.contains("retrying checkout after timeout"), "missing Loki log in correlate: {}", corr);
-    assert!(corr.contains("obs_http_reqs"), "missing TSDB metric in correlate: {}", corr);
+    assert!(
+        corr.contains("SELECT payment_db"),
+        "missing span in correlate: {}",
+        corr
+    );
+    assert!(
+        corr.contains("connection pool exhausted"),
+        "missing OTLP log in correlate: {}",
+        corr
+    );
+    assert!(
+        corr.contains("retrying checkout after timeout"),
+        "missing Loki log in correlate: {}",
+        corr
+    );
+    assert!(
+        corr.contains("obs_http_reqs"),
+        "missing TSDB metric in correlate: {}",
+        corr
+    );
 
     // 10. Production /metrics endpoint exposes upstream-standard Kafka + Prometheus TSDB + OTel metrics
     let prom_metrics = http_call(http_port, "GET", "/metrics", None);
@@ -306,18 +361,245 @@ fn test_otlp_protobuf_ingestion_and_obs_wal_crash_recovery() {
         None,
     );
     assert!(corr.contains("pb-rpc-call"), "missing pb span: {}", corr);
-    assert!(corr.contains("pb-log-persisted-msg"), "missing pb log: {}", corr);
+    assert!(
+        corr.contains("pb-log-persisted-msg"),
+        "missing pb log: {}",
+        corr
+    );
 
     // 4. Flush buffered OBS WAL & verify it recovers cleanly on a fresh port!
     rudis::observability::flush_obs_wal(port);
     let wal_path = tmp_dir.join(format!("rudis_obs_wal_{}.log", port));
     assert!(wal_path.exists(), "OBS WAL file was not created");
     let rec_port = 16943;
-    std::fs::copy(&wal_path, tmp_dir.join(format!("rudis_obs_wal_{}.log", rec_port))).unwrap();
+    std::fs::copy(
+        &wal_path,
+        tmp_dir.join(format!("rudis_obs_wal_{}.log", rec_port)),
+    )
+    .unwrap();
     rudis::observability::enable_obs_wal(rec_port, tmp_dir.clone());
     let (rec_spans, rec_logs) = rudis::observability::recover_obs_wal(rec_port);
     assert_eq!(rec_spans, 1);
     assert_eq!(rec_logs, 1);
 
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_observability_ttl_eviction_and_s3_cold_archive_read() {
+    use std::collections::HashMap;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    // 1. Minimal in-memory mock S3 HTTP server (supports PUT & GET).
+    let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let s3_addr = listener.local_addr().unwrap();
+    let store_bg = store.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut s = stream;
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                match s.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(v) = line
+                                    .strip_prefix("Content-Length:")
+                                    .or_else(|| line.strip_prefix("content-length:"))
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(hend) = header_end
+                            && buf.len() >= hend + content_len
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(hend) = header_end else {
+                continue;
+            };
+            let req_line = String::from_utf8_lossy(&buf[..hend])
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let parts: Vec<&str> = req_line.split_whitespace().collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let method = parts[0];
+            let path = parts[1].to_string();
+            let body = buf[hend..buf.len().min(hend + content_len)].to_vec();
+            if method == "PUT" {
+                store_bg.lock().unwrap().insert(path, body);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            } else if method == "GET" {
+                if let Some(val) = store_bg.lock().unwrap().get(&path).cloned() {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        val.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&val);
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        }
+    });
+
+    let port = 16944;
+    let http_port = 19944;
+    let tmp_dir = std::env::temp_dir().join(format!("rudis_obs_s3_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    rudis::config::set_data_dir(port, tmp_dir.clone());
+    rudis::s3::set_s3_config(
+        port,
+        Some(rudis::s3::S3Config {
+            endpoint: format!("http://{}", s3_addr),
+            bucket: "obs-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            access_key: "test".to_string(),
+            secret_key: "test".to_string(),
+            prefix: "prod".to_string(),
+        }),
+    );
+    rudis::telemetry::bind_metrics_listener(
+        port,
+        format!("127.0.0.1:{}", http_port).parse().unwrap(),
+    )
+    .expect("bind metrics listener");
+    start_test_server(port, 2);
+
+    for _ in 0..40 {
+        if TcpStream::connect(format!("127.0.0.1:{}", http_port)).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // 2. Ingest an old trace (span + log) and a fresh trace.
+    let old_tid = "deadbeef000000000000000000000099";
+    let fresh_tid = "cafe0000000000000000000000000099";
+    let old_ns: u64 = 1_600_000_000_000_000_000;
+    let now_ns: u64 = 1_800_000_000_000_000_000;
+
+    rudis::observability::ingest_span_for_port(
+        port,
+        rudis::observability::SpanRecord {
+            trace_id: old_tid.to_string(),
+            span_id: "old-root".to_string(),
+            parent_span_id: String::new(),
+            service: "billing".to_string(),
+            operation: "POST /charge".to_string(),
+            start_ns: old_ns,
+            end_ns: old_ns + 42_000_000,
+            status: "OK".to_string(),
+            attrs: std::collections::BTreeMap::new(),
+        },
+    );
+    rudis::observability::ingest_log_for_port(
+        port,
+        rudis::observability::LogRecord {
+            ts_ns: old_ns + 10_000_000,
+            service: "billing".to_string(),
+            severity: "WARN".to_string(),
+            trace_id: old_tid.to_string(),
+            span_id: "old-root".to_string(),
+            body: "cold-archived-billing-log".to_string(),
+            attrs: std::collections::BTreeMap::new(),
+        },
+    );
+    rudis::observability::ingest_span_for_port(
+        port,
+        rudis::observability::SpanRecord {
+            trace_id: fresh_tid.to_string(),
+            span_id: "fresh-root".to_string(),
+            parent_span_id: String::new(),
+            service: "billing".to_string(),
+            operation: "GET /health".to_string(),
+            start_ns: now_ns - 1_000_000,
+            end_ns: now_ns,
+            status: "OK".to_string(),
+            attrs: std::collections::BTreeMap::new(),
+        },
+    );
+
+    // 3. Run TTL eviction -> old trace evicted from hot RAM & archived to S3; fresh trace stays hot.
+    let (ev_traces, _ev_logs) = rudis::observability::evict_expired_for_port(port, now_ns);
+    assert!(ev_traces >= 1, "expected at least 1 expired trace evicted");
+    assert!(
+        rudis::observability::get_trace_spans(old_tid).is_empty(),
+        "old trace should be evicted from hot RAM"
+    );
+    assert_eq!(rudis::observability::get_trace_spans(fresh_tid).len(), 1);
+
+    // Wait for background S3 uploader to store the archived bundle.
+    for _ in 0..40 {
+        if !store.lock().unwrap().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !store.lock().unwrap().is_empty(),
+        "expected evicted trace bundle to be archived to mock S3"
+    );
+
+    // 4. Transparent S3 cold read via Tempo GET /api/traces/{tid} & 3-in-1 /api/v1/correlate!
+    let cold_reads_before =
+        rudis::observability::OBS_S3_COLD_READS_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+    let tempo = http_call(http_port, "GET", &format!("/api/traces/{}", old_tid), None);
+    assert!(
+        tempo.contains("POST /charge"),
+        "Tempo S3 cold read failed: {}",
+        tempo
+    );
+    let corr = http_call(
+        http_port,
+        "GET",
+        &format!("/api/v1/correlate?trace_id={}", old_tid),
+        None,
+    );
+    assert!(
+        corr.contains("POST /charge"),
+        "Correlate S3 cold span missing: {}",
+        corr
+    );
+    assert!(
+        corr.contains("cold-archived-billing-log"),
+        "Correlate S3 cold log missing: {}",
+        corr
+    );
+    let cold_reads_after =
+        rudis::observability::OBS_S3_COLD_READS_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        cold_reads_after >= cold_reads_before + 2,
+        "expected S3 cold read counter to increment"
+    );
+
+    rudis::s3::set_s3_config(port, None);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

@@ -20,14 +20,74 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const OBS_SHARDS: usize = 32;
-const MAX_LOGS_PER_SHARD: usize = 32_768;
-const MAX_TRACES_PER_SHARD: usize = 8_192;
+const DEFAULT_MAX_LOGS_PER_SHARD: usize = 32_768;
+const DEFAULT_MAX_TRACES_PER_SHARD: usize = 8_192;
+const MAX_COLD_TRACE_INDEX_PER_SHARD: usize = 131_072;
+const DEFAULT_OBS_RETENTION_SECS: u64 = 86_400; // 24 hours
 const OBS_WAL_SPAN_MAGIC: &[u8; 4] = b"OBSS";
 const OBS_WAL_LOG_MAGIC: &[u8; 4] = b"OBSL";
+const OBS_BUNDLE_MAGIC: &[u8; 4] = b"OBSB";
 
 pub static OBS_SPANS_INGESTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static OBS_LOGS_INGESTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static OBS_CORRELATE_QUERIES_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static OBS_EVICTED_TRACES_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static OBS_EVICTED_LOGS_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static OBS_S3_ARCHIVED_TRACES_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static OBS_S3_COLD_READS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+static OBS_RETENTION_SECS: AtomicU64 = AtomicU64::new(0);
+static OBS_MAX_TRACES_PER_SHARD: AtomicU64 = AtomicU64::new(0);
+static OBS_MAX_LOGS_PER_SHARD: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the active retention window in seconds (env `RUDIS_OBS_RETENTION_SECS`, default 24h).
+pub fn obs_retention_secs() -> u64 {
+    let v = OBS_RETENTION_SECS.load(Ordering::Relaxed);
+    if v > 0 {
+        return v;
+    }
+    std::env::var("RUDIS_OBS_RETENTION_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_OBS_RETENTION_SECS)
+}
+
+pub fn set_obs_retention_secs(secs: u64) {
+    OBS_RETENTION_SECS.store(secs, Ordering::Relaxed);
+}
+
+fn max_traces_per_shard() -> usize {
+    let v = OBS_MAX_TRACES_PER_SHARD.load(Ordering::Relaxed) as usize;
+    if v > 0 {
+        return v;
+    }
+    std::env::var("RUDIS_OBS_MAX_TRACES_PER_SHARD")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_TRACES_PER_SHARD)
+}
+
+pub fn set_obs_max_traces_per_shard(n: usize) {
+    OBS_MAX_TRACES_PER_SHARD.store(n as u64, Ordering::Relaxed);
+}
+
+fn max_logs_per_shard() -> usize {
+    let v = OBS_MAX_LOGS_PER_SHARD.load(Ordering::Relaxed) as usize;
+    if v > 0 {
+        return v;
+    }
+    std::env::var("RUDIS_OBS_MAX_LOGS_PER_SHARD")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_LOGS_PER_SHARD)
+}
+
+pub fn set_obs_max_logs_per_shard(n: usize) {
+    OBS_MAX_LOGS_PER_SHARD.store(n as u64, Ordering::Relaxed);
+}
 
 #[derive(Debug, Clone)]
 pub struct SpanRecord {
@@ -68,6 +128,9 @@ struct ObsShard {
     trace_logs: HashMap<String, Vec<LogRecord>>,
     /// Bounded recent log ring for Loki / keyword queries.
     recent_logs: VecDeque<LogRecord>,
+    /// Cold-archived traces stored in S3: `trace_id -> full S3 object key`.
+    cold_trace_index: HashMap<String, String>,
+    cold_trace_order: VecDeque<String>,
 }
 
 impl ObsShard {
@@ -77,17 +140,48 @@ impl ObsShard {
             trace_order: VecDeque::new(),
             trace_logs: HashMap::new(),
             recent_logs: VecDeque::new(),
+            cold_trace_index: HashMap::new(),
+            cold_trace_order: VecDeque::new(),
         }
     }
 
-    fn insert_span(&mut self, span: SpanRecord) {
+    fn record_cold_trace(&mut self, tid: String, s3_key: String) {
+        if !self.cold_trace_index.contains_key(&tid) {
+            self.cold_trace_order.push_back(tid.clone());
+            while self.cold_trace_order.len() > MAX_COLD_TRACE_INDEX_PER_SHARD {
+                if let Some(oldest) = self.cold_trace_order.pop_front() {
+                    self.cold_trace_index.remove(&oldest);
+                }
+            }
+        }
+        self.cold_trace_index.insert(tid, s3_key);
+    }
+
+    fn evict_trace_and_archive(&mut self, base_port: u16, old_tid: String) {
+        let spans = self.traces.remove(&old_tid).unwrap_or_default();
+        let logs = self.trace_logs.remove(&old_tid).unwrap_or_default();
+        if spans.is_empty() && logs.is_empty() {
+            return;
+        }
+        OBS_EVICTED_TRACES_TOTAL.fetch_add(1, Ordering::Relaxed);
+        if base_port > 0 && crate::s3::get_s3_config(base_port).is_some() {
+            let payload = encode_trace_bundle(&spans, &logs);
+            let rel_key = format!("obs/traces/{}.bin", old_tid);
+            if let Some(full_key) = crate::s3::enqueue_obs_upload(base_port, &rel_key, payload) {
+                OBS_S3_ARCHIVED_TRACES_TOTAL.fetch_add(1, Ordering::Relaxed);
+                self.record_cold_trace(old_tid, full_key);
+            }
+        }
+    }
+
+    fn insert_span(&mut self, base_port: u16, span: SpanRecord) {
         let tid = span.trace_id.clone();
+        let max_traces = max_traces_per_shard();
         if !self.traces.contains_key(&tid) {
             self.trace_order.push_back(tid.clone());
-            while self.trace_order.len() > MAX_TRACES_PER_SHARD {
+            while self.trace_order.len() > max_traces {
                 if let Some(old_tid) = self.trace_order.pop_front() {
-                    self.traces.remove(&old_tid);
-                    self.trace_logs.remove(&old_tid);
+                    self.evict_trace_and_archive(base_port, old_tid);
                 }
             }
         }
@@ -101,10 +195,44 @@ impl ObsShard {
                 .or_default()
                 .push(log.clone());
         }
+        let max_logs = max_logs_per_shard();
         self.recent_logs.push_back(log);
-        while self.recent_logs.len() > MAX_LOGS_PER_SHARD {
+        while self.recent_logs.len() > max_logs {
             self.recent_logs.pop_front();
+            OBS_EVICTED_LOGS_TOTAL.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn evict_expired(&mut self, base_port: u16, cutoff_ns: u64) -> (usize, usize) {
+        let mut expired_tids = Vec::new();
+        for (tid, spans) in &self.traces {
+            let latest = spans
+                .iter()
+                .map(|s| s.end_ns.max(s.start_ns))
+                .max()
+                .unwrap_or(0);
+            if latest > 0 && latest < cutoff_ns {
+                expired_tids.push(tid.clone());
+            }
+        }
+        let evicted_traces = expired_tids.len();
+        if !expired_tids.is_empty() {
+            let expired_set: BTreeSet<&str> = expired_tids.iter().map(String::as_str).collect();
+            self.trace_order
+                .retain(|t| !expired_set.contains(t.as_str()));
+            for tid in expired_tids {
+                self.evict_trace_and_archive(base_port, tid);
+            }
+        }
+
+        let before_logs = self.recent_logs.len();
+        self.recent_logs
+            .retain(|l| l.ts_ns == 0 || l.ts_ns >= cutoff_ns);
+        let evicted_logs = before_logs.saturating_sub(self.recent_logs.len());
+        if evicted_logs > 0 {
+            OBS_EVICTED_LOGS_TOTAL.fetch_add(evicted_logs as u64, Ordering::Relaxed);
+        }
+        (evicted_traces, evicted_logs)
     }
 }
 
@@ -144,13 +272,9 @@ fn obs_wals() -> &'static parking_lot::Mutex<HashMap<u16, ObsWalHandle>> {
 
 pub fn enable_obs_wal(base_port: u16, dir: PathBuf) {
     let path = dir.join(format!("rudis_obs_wal_{}.log", base_port));
-    obs_wals().lock().insert(
-        base_port,
-        ObsWalHandle {
-            path,
-            writer: None,
-        },
-    );
+    obs_wals()
+        .lock()
+        .insert(base_port, ObsWalHandle { path, writer: None });
 }
 
 fn append_obs_wal_record(base_port: u16, rec: &[u8]) {
@@ -217,24 +341,130 @@ fn read_u32(data: &[u8], pos: &mut usize) -> Option<u32> {
     Some(v)
 }
 
+fn encode_span_fields(buf: &mut Vec<u8>, s: &SpanRecord) {
+    write_str(buf, &s.trace_id);
+    write_str(buf, &s.span_id);
+    write_str(buf, &s.parent_span_id);
+    write_str(buf, &s.service);
+    write_str(buf, &s.operation);
+    buf.extend_from_slice(&s.start_ns.to_le_bytes());
+    buf.extend_from_slice(&s.end_ns.to_le_bytes());
+    write_str(buf, &s.status);
+    buf.extend_from_slice(&(s.attrs.len() as u32).to_le_bytes());
+    for (k, v) in &s.attrs {
+        write_str(buf, k);
+        write_str(buf, v);
+    }
+}
+
+fn decode_span_fields(data: &[u8], p: &mut usize) -> Option<SpanRecord> {
+    let trace_id = read_str(data, p)?;
+    let span_id = read_str(data, p)?;
+    let parent_span_id = read_str(data, p)?;
+    let service = read_str(data, p)?;
+    let operation = read_str(data, p)?;
+    let start_ns = read_u64(data, p)?;
+    let end_ns = read_u64(data, p)?;
+    let status = read_str(data, p)?;
+    let acnt = read_u32(data, p)?;
+    let mut attrs = BTreeMap::new();
+    for _ in 0..acnt {
+        let k = read_str(data, p)?;
+        let v = read_str(data, p)?;
+        attrs.insert(k, v);
+    }
+    Some(SpanRecord {
+        trace_id,
+        span_id,
+        parent_span_id,
+        service,
+        operation,
+        start_ns,
+        end_ns,
+        status,
+        attrs,
+    })
+}
+
+fn encode_log_fields(buf: &mut Vec<u8>, l: &LogRecord) {
+    buf.extend_from_slice(&l.ts_ns.to_le_bytes());
+    write_str(buf, &l.service);
+    write_str(buf, &l.severity);
+    write_str(buf, &l.trace_id);
+    write_str(buf, &l.span_id);
+    write_str(buf, &l.body);
+    buf.extend_from_slice(&(l.attrs.len() as u32).to_le_bytes());
+    for (k, v) in &l.attrs {
+        write_str(buf, k);
+        write_str(buf, v);
+    }
+}
+
+fn decode_log_fields(data: &[u8], p: &mut usize) -> Option<LogRecord> {
+    let ts_ns = read_u64(data, p)?;
+    let service = read_str(data, p)?;
+    let severity = read_str(data, p)?;
+    let trace_id = read_str(data, p)?;
+    let span_id = read_str(data, p)?;
+    let body = read_str(data, p)?;
+    let acnt = read_u32(data, p)?;
+    let mut attrs = BTreeMap::new();
+    for _ in 0..acnt {
+        let k = read_str(data, p)?;
+        let v = read_str(data, p)?;
+        attrs.insert(k, v);
+    }
+    Some(LogRecord {
+        ts_ns,
+        service,
+        severity,
+        trace_id,
+        span_id,
+        body,
+        attrs,
+    })
+}
+
+/// Encodes a trace's spans + colocated logs into a compact binary bundle for S3 cold archival.
+pub fn encode_trace_bundle(spans: &[SpanRecord], logs: &[LogRecord]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(256 + spans.len() * 128 + logs.len() * 128);
+    buf.extend_from_slice(OBS_BUNDLE_MAGIC);
+    buf.extend_from_slice(&(spans.len() as u32).to_le_bytes());
+    for s in spans {
+        encode_span_fields(&mut buf, s);
+    }
+    buf.extend_from_slice(&(logs.len() as u32).to_le_bytes());
+    for l in logs {
+        encode_log_fields(&mut buf, l);
+    }
+    buf
+}
+
+/// Decodes a cold-archived S3 trace bundle back into `(spans, logs)`.
+pub fn decode_trace_bundle(data: &[u8]) -> Option<(Vec<SpanRecord>, Vec<LogRecord>)> {
+    if data.len() < 8 || &data[0..4] != OBS_BUNDLE_MAGIC {
+        return None;
+    }
+    let mut p = 4usize;
+    let scnt = read_u32(data, &mut p)? as usize;
+    let mut spans = Vec::with_capacity(scnt.min(1024));
+    for _ in 0..scnt {
+        spans.push(decode_span_fields(data, &mut p)?);
+    }
+    let lcnt = read_u32(data, &mut p)? as usize;
+    let mut logs = Vec::with_capacity(lcnt.min(1024));
+    for _ in 0..lcnt {
+        logs.push(decode_log_fields(data, &mut p)?);
+    }
+    Some((spans, logs))
+}
+
 fn persist_span_wal(base_port: u16, s: &SpanRecord) {
     if base_port == 0 {
         return;
     }
     let mut payload = Vec::with_capacity(128);
-    write_str(&mut payload, &s.trace_id);
-    write_str(&mut payload, &s.span_id);
-    write_str(&mut payload, &s.parent_span_id);
-    write_str(&mut payload, &s.service);
-    write_str(&mut payload, &s.operation);
-    payload.extend_from_slice(&s.start_ns.to_le_bytes());
-    payload.extend_from_slice(&s.end_ns.to_le_bytes());
-    write_str(&mut payload, &s.status);
-    payload.extend_from_slice(&(s.attrs.len() as u32).to_le_bytes());
-    for (k, v) in &s.attrs {
-        write_str(&mut payload, k);
-        write_str(&mut payload, v);
-    }
+    encode_span_fields(&mut payload, s);
     let mut rec = Vec::with_capacity(8 + payload.len());
     rec.extend_from_slice(OBS_WAL_SPAN_MAGIC);
     rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -247,17 +477,7 @@ fn persist_log_wal(base_port: u16, l: &LogRecord) {
         return;
     }
     let mut payload = Vec::with_capacity(128 + l.body.len());
-    payload.extend_from_slice(&l.ts_ns.to_le_bytes());
-    write_str(&mut payload, &l.service);
-    write_str(&mut payload, &l.severity);
-    write_str(&mut payload, &l.trace_id);
-    write_str(&mut payload, &l.span_id);
-    write_str(&mut payload, &l.body);
-    payload.extend_from_slice(&(l.attrs.len() as u32).to_le_bytes());
-    for (k, v) in &l.attrs {
-        write_str(&mut payload, k);
-        write_str(&mut payload, v);
-    }
+    encode_log_fields(&mut payload, l);
     let mut rec = Vec::with_capacity(8 + payload.len());
     rec.extend_from_slice(OBS_WAL_LOG_MAGIC);
     rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -404,7 +624,9 @@ fn ingest_span_inner(base_port: u16, span: SpanRecord) {
     }
     OBS_SPANS_INGESTED_TOTAL.fetch_add(1, Ordering::Relaxed);
     let idx = ObsEngine::shard_idx(&span.trace_id);
-    obs_engine().shards[idx].write().insert_span(span);
+    obs_engine().shards[idx]
+        .write()
+        .insert_span(base_port, span);
 }
 
 /// Ingests one Log record: colocated on `hash(trace_id)` when `trace_id` is present,
@@ -433,24 +655,95 @@ fn ingest_log_inner(base_port: u16, log: LogRecord) {
     obs_engine().shards[idx].write().insert_log(log);
 }
 
-/// Single-shard zero-hop lookup of all Spans for a `trace_id`.
+/// Evicts traces and logs older than `obs_retention_secs()` across all 32 shards.
+/// When S3 is configured for `base_port`, evicted trace bundles (`spans + logs`)
+/// are archived asynchronously to S3 before being dropped from hot RAM.
+pub fn evict_expired_for_port(base_port: u16, now_ns: u64) -> (usize, usize) {
+    let retention_ns = obs_retention_secs().saturating_mul(1_000_000_000);
+    let cutoff_ns = now_ns.saturating_sub(retention_ns);
+    if cutoff_ns == 0 {
+        return (0, 0);
+    }
+    let (mut total_traces, mut total_logs) = (0usize, 0usize);
+    let eng = obs_engine();
+    for shard in &eng.shards {
+        let (t, l) = shard.write().evict_expired(base_port, cutoff_ns);
+        total_traces += t;
+        total_logs += l;
+    }
+    (total_traces, total_logs)
+}
+
+fn fetch_cold_trace_from_s3(
+    base_port: u16,
+    trace_id: &str,
+    indexed_key: Option<String>,
+) -> Option<(Vec<SpanRecord>, Vec<LogRecord>)> {
+    if base_port == 0 {
+        return None;
+    }
+    let s3_key = match indexed_key {
+        Some(k) => k,
+        None => {
+            let cfg = crate::s3::get_s3_config(base_port)?;
+            cfg.full_key(&format!("obs/traces/{}.bin", trace_id))
+        }
+    };
+    if let Ok(Some(bytes)) = crate::s3::get_chunk_from_s3(base_port, &s3_key)
+        && let Some(bundle) = decode_trace_bundle(&bytes)
+    {
+        OBS_S3_COLD_READS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        return Some(bundle);
+    }
+    None
+}
+
+/// Single-shard zero-hop lookup of all Spans for a `trace_id` (hot RAM only).
 pub fn get_trace_spans(trace_id: &str) -> Vec<SpanRecord> {
+    get_trace_spans_for_port(0, trace_id)
+}
+
+/// Single-shard lookup of all Spans for a `trace_id`, transparently falling back to S3 cold storage.
+pub fn get_trace_spans_for_port(base_port: u16, trace_id: &str) -> Vec<SpanRecord> {
     let idx = ObsEngine::shard_idx(trace_id);
-    obs_engine().shards[idx]
-        .read()
-        .traces
-        .get(trace_id)
-        .cloned()
+    let (spans, cold_key) = {
+        let sh = obs_engine().shards[idx].read();
+        (
+            sh.traces.get(trace_id).cloned().unwrap_or_default(),
+            sh.cold_trace_index.get(trace_id).cloned(),
+        )
+    };
+    if !spans.is_empty() {
+        return spans;
+    }
+    fetch_cold_trace_from_s3(base_port, trace_id, cold_key)
+        .map(|(s, _)| s)
         .unwrap_or_default()
 }
 
-/// Single-shard zero-hop lookup of BOTH Spans AND correlated Logs for a `trace_id`.
+/// Single-shard zero-hop lookup of BOTH Spans AND correlated Logs for a `trace_id` (hot RAM only).
 pub fn get_trace_and_logs(trace_id: &str) -> (Vec<SpanRecord>, Vec<LogRecord>) {
+    get_trace_and_logs_for_port(0, trace_id)
+}
+
+/// Single-shard lookup of BOTH Spans AND correlated Logs, transparently falling back to S3 cold storage.
+pub fn get_trace_and_logs_for_port(
+    base_port: u16,
+    trace_id: &str,
+) -> (Vec<SpanRecord>, Vec<LogRecord>) {
     let idx = ObsEngine::shard_idx(trace_id);
-    let sh = obs_engine().shards[idx].read();
-    let spans = sh.traces.get(trace_id).cloned().unwrap_or_default();
-    let logs = sh.trace_logs.get(trace_id).cloned().unwrap_or_default();
-    (spans, logs)
+    let (spans, logs, cold_key) = {
+        let sh = obs_engine().shards[idx].read();
+        (
+            sh.traces.get(trace_id).cloned().unwrap_or_default(),
+            sh.trace_logs.get(trace_id).cloned().unwrap_or_default(),
+            sh.cold_trace_index.get(trace_id).cloned(),
+        )
+    };
+    if !spans.is_empty() || !logs.is_empty() {
+        return (spans, logs);
+    }
+    fetch_cold_trace_from_s3(base_port, trace_id, cold_key).unwrap_or_default()
 }
 
 /// Searches traces across shards by optional `service`, `min_duration_ns`, and `limit`.
@@ -500,7 +793,10 @@ pub fn query_logs(
     let eng = obs_engine();
 
     // Fast path: if filtering by exact `trace_id`, hit ONLY its single owning shard!
-    if let Some((_, tid, _)) = filters.iter().find(|(k, _, is_neq)| k == "trace_id" && !*is_neq) {
+    if let Some((_, tid, _)) = filters
+        .iter()
+        .find(|(k, _, is_neq)| k == "trace_id" && !*is_neq)
+    {
         let idx = ObsEngine::shard_idx(tid);
         let sh = eng.shards[idx].read();
         if let Some(logs) = sh.trace_logs.get(tid) {
@@ -574,12 +870,24 @@ pub struct CorrelatedTrace {
     pub duration_ms: f64,
     pub spans: Vec<SpanRecord>,
     pub logs: Vec<LogRecord>,
-    pub metrics: Vec<(String, BTreeMap<String, String>, Vec<crate::timeseries::Sample>)>,
+    pub metrics: Vec<(
+        String,
+        BTreeMap<String, String>,
+        Vec<crate::timeseries::Sample>,
+    )>,
 }
 
 pub fn correlate_by_trace_id(trace_id: &str, metric_window_pad_ms: u64) -> CorrelatedTrace {
+    correlate_by_trace_id_for_port(0, trace_id, metric_window_pad_ms)
+}
+
+pub fn correlate_by_trace_id_for_port(
+    base_port: u16,
+    trace_id: &str,
+    metric_window_pad_ms: u64,
+) -> CorrelatedTrace {
     OBS_CORRELATE_QUERIES_TOTAL.fetch_add(1, Ordering::Relaxed);
-    let (spans, logs) = get_trace_and_logs(trace_id);
+    let (spans, logs) = get_trace_and_logs_for_port(base_port, trace_id);
     let mut services_set = BTreeSet::new();
     let mut min_ns = u64::MAX;
     let mut max_ns = 0u64;

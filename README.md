@@ -55,11 +55,18 @@ table on the request path, and no `fork()` for snapshots.
   (protect-master), per-core hypervisor CPU steal (`sched_setaffinity` avoidance), and slow disk/AOF
   `fsync` jitter.
 - **Unified Kafka gateway + Chunked NVMe/S3 Tiering.** Native Kafka wire-protocol gateway
-  (`--kafka-port 9092`, RecordBatch v2 + CRC32C + LZ4, Consumer Groups, zero-spin `BlockHub`
-  long-poll, live Redis Stream & Durable Pub/Sub interop) with immutable chunked `O_DIRECT` NVMe
-  tiering (**1.33M msgs/s Produce** / **1.55M msgs/s Fetch** on 4 cores — **1.14× / 1.63×**
-  vs. official Apache Iggy `v0.10.0` at **5.1×–8.4× less RSS**; **1.63×–2.83×** vs. Dragonfly
+  (`--kafka-port 9092`, `--kafka-per-shard-ports`, RecordBatch v2 + CRC32C + LZ4, Idempotent
+  Producer dedup, Multi-Replica `acks=-1`, Consumer Groups, zero-spin `BlockHub` long-poll,
+  live Redis Stream & Durable Pub/Sub interop) with immutable chunked `O_DIRECT` NVMe tiering
+  (**4.35M msgs/s Produce** / **5.74M msgs/s Fetch** on 4 cores — **3.08× / 5.74×** vs. official
+  Apache Iggy `v0.10.0`; **10.90M msgs/s Fetch** on 8 cores; **1.63×–2.83×** vs. Dragonfly
   `v2.1` on NVMe tiered KV) and zero-dependency AWS SigV4 S3 backup/archival (`--s3-snapshot-uri`).
+- **Built-in TSDB v2 & 3-in-1 Observability (Metrics + Logs + Traces).** 32-shard Gorilla-compressed
+  TSDB (11.8× compression) + `hash(trace_id)` colocated Spans & Logs speaking native **OTLP**
+  (JSON + Protobuf + gzip/chunked, verified with official OpenTelemetry Go SDK), **Prometheus
+  Remote Write / PromQL**, **Grafana Loki**, **Grafana Tempo**, and single-call `/api/v1/correlate`,
+  backed by a **2.25M events/s** binary WAL, TTL GC + S3 cold trace archival, and a one-command
+  Grafana 3-in-1 demo stack (`deploy/observability/`).
 - **One-command DX & K8s Operator.** Built-in `rudis doctor` / `rudis support-bundle`, one-command
   `docker compose -f docker-compose.dev.yml up` (Rudis + Kafka + MinIO S3 + Prometheus + Grafana),
   Homebrew formula (`deploy/homebrew/rudis.rb`), and a minimalist single-CRD Kubernetes Operator
@@ -72,7 +79,7 @@ table on the request path, and no `fork()` for snapshots.
 ### Docker (multi-arch `amd64` / `arm64`)
 
 ```bash
-docker run --rm -p 127.0.0.1:6379:6379 -p 127.0.0.1:9121:9121 ghcr.io/warrenzhu25/rudis:v0.1.0
+docker run --rm -p 127.0.0.1:6379:6379 -p 127.0.0.1:9121:9121 ghcr.io/warrenzhu25/rudis:v0.2.0
 redis-cli -p 6379 SET hello world
 redis-cli -p 6379 GET hello
 ```
@@ -86,7 +93,7 @@ raise the locked-memory limit:
 curl -LO https://raw.githubusercontent.com/warrenzhu25/rudis/main/deploy/seccomp/rudis-io-uring.json
 docker run --rm -p 127.0.0.1:6379:6379 \
   --security-opt seccomp=rudis-io-uring.json --ulimit memlock=-1 \
-  ghcr.io/warrenzhu25/rudis:v0.1.0
+  ghcr.io/warrenzhu25/rudis:v0.2.0
 redis-cli -p 6379 INFO server | grep multiplexing_api   # io_uring or epoll
 ```
 
@@ -99,7 +106,7 @@ the native binary rather than a container; see
 Download from [GitHub Releases](https://github.com/warrenzhu25/rudis/releases/latest):
 
 ```bash
-tar xzf rudis-v0.1.0-x86_64-linux-gnu.tar.gz && cd rudis-v0.1.0-x86_64-linux-gnu
+tar xzf rudis-v0.2.0-x86_64-linux-gnu.tar.gz && cd rudis-v0.2.0-x86_64-linux-gnu
 ./rudis --port 6379
 ```
 
@@ -183,7 +190,8 @@ without a global lock.
 
 | Guide | Description |
 | :--- | :--- |
-| **[14-Part Engineering Blog (EN \| 中文)](docs/blog/README.md)** | Single-topic deep dives + embedded-font Kindle EPUBs (`rudis-blog-*.epub`) |
+| **[15-Part Engineering Blog (EN \| 中文)](docs/blog/README.md)** | Single-topic deep dives (incl. Kafka, TSDB & 3-in-1 Observability) + Kindle EPUBs (`rudis-blog-*.epub`) |
+| **[Grafana 3-in-1 Observability Demo](deploy/observability/README.md)** | One-command `docker compose up` with pre-configured Prometheus, Loki, Tempo & correlated dashboard |
 | **[10-Part Source Code Reading & Audit Guide (中文)](docs/source-guide/README.md)** | Line-by-line Rust walkthroughs, syntax lessons, risk audits & Kindle EPUB |
 | **[Zero-Downtime Migration from Redis / Valkey](docs/migration-from-redis.md)** | Step-by-step live replication cutover and verification |
 | **[Configuration, Deployment & Feature Matrix](docs/reference.md)** | Full CLI flags, `rudis.conf`, systemd/Docker/K8s/Helm, design decisions, and TCL compatibility |

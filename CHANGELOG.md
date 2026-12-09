@@ -7,6 +7,21 @@ or the persistence format; such changes are called out under **Breaking**.
 
 ## [Unreleased]
 
+### Added
+- **Kafka High-Throughput & HA Upgrades (`src/kafka/`)**:
+  - **Per-Shard Virtual Brokers (`--kafka-per-shard-ports`)** with deterministic `(hash(topic) + partition) % num_shards` partition placement and **Single-Port Sticky Connection Migration** (`AdoptKafkaConnection`): **4.35M msgs/s Produce (3.08× Apache Iggy)** and **5.74M msgs/s Fetch (5.74× Iggy)** on 4 cores; **10.90M msgs/s Fetch (+59%)** on 8 cores over a single port.
+  - **Idempotent Producer Deduplication** (WAL-recovered `producer_states`), **O(log N) Timestamp `ListOffsets`**, **Multi-Replica HA (`acks=-1`)** via `PSYNC2` `KAFKA.REPLICATE` + `ERR_REQUEST_TIMED_OUT (7)`, and **S3 Cold WAL LRU Cache** with local disk reclamation (`--kafka-local-wal-segments`).
+  - Verified with both `twmb/franz-go v1.22.4` (single-port + per-shard) and `segmentio/kafka-go v0.4.51`.
+- **TSDB v2 Engine (`src/timeseries/`)**:
+  - 32-shard storage with pure-Rust **Gorilla compression** (11.8× smaller chunks), **Inverted Label Index**, `TS.MADD`/`TS.ALTER`/`TS.CREATERULE`, binary WAL + S3 cold-read fallback, and native HTTP **Prometheus Remote Write (Snappy Protobuf)**, **InfluxDB Line Protocol**, and **PromQL** (`rate()`, `by(label)`, `=~`, `/api/v1/query`, `/api/v1/query_range`, `/api/v1/labels`, `/api/v1/series`).
+- **Direction-1 Unified 3-in-1 Observability Engine (`src/observability/`)**:
+  - Metrics + Logs + Traces colocated in one binary (`hash(trace_id) % 32` single-shard zero-hop trace+log lookup) with native **OTLP HTTP** (`application/json` & `application/x-protobuf`, raw or `Content-Encoding: gzip`, `Transfer-Encoding: chunked`), **Grafana Loki** (`/loki/api/v1/push`, `/loki/api/v1/query_range`), **Grafana Tempo** (`/api/traces/{id}`, `/api/search`), and single-call **`GET /api/v1/correlate?trace_id=...`**.
+  - Persistent 64 KiB `BufWriter` binary WAL (**2.25M events/s**, 99.8× faster than per-record open/close), **TTL retention GC + S3 cold trace archival & transparent cold-read fallback**, upstream-aligned Prometheus `/metrics` (`kafka_server_*`, `prometheus_tsdb_*`, `otelcol_*`), and one-command **Grafana + Rudis 3-in-1 Docker Compose stack** (`deploy/observability/`).
+  - Verified end-to-end with the official **OpenTelemetry Go SDK `v1.48.0`** (`otlptracehttp`, `otlpmetrichttp`, `otlploghttp`, both raw and gzip-compressed).
+
+### Changed
+- Extracted the 2,086-line cross-shard mailbox dispatch loop out of `src/server.rs` into `src/server_mailbox.rs` (`src/server.rs` reduced from 4,246 to 2,163 lines, −49%).
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

@@ -3,7 +3,9 @@
 //! 2. Multi-threaded ingestion throughput (samples/sec) across 32-shard striped storage
 //! 3. Inverted Label Index query latency across 10,000 labeled series
 
-use rudis::timeseries::{LabelFilter, Sample, gorilla, ingest_labeled_sample, query_matching_series};
+use rudis::timeseries::{
+    LabelFilter, Sample, gorilla, ingest_labeled_sample, query_matching_series,
+};
 use std::collections::BTreeMap;
 use std::thread;
 use std::time::Instant;
@@ -48,7 +50,10 @@ fn main() {
     for i in 0..10_000usize {
         let mut labels = BTreeMap::new();
         labels.insert("__name__".to_string(), "http_requests_total".to_string());
-        labels.insert("env".to_string(), if i % 10 == 0 { "prod" } else { "staging" }.to_string());
+        labels.insert(
+            "env".to_string(),
+            if i % 10 == 0 { "prod" } else { "staging" }.to_string(),
+        );
         labels.insert("service".to_string(), format!("svc-{}", i % 100));
         labels.insert("instance".to_string(), format!("pod-{}", i));
         let key = format!("bench:ts:{}", i);

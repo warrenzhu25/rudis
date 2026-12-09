@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use super::{
-    LogRecord, SpanRecord, correlate_by_trace_id, get_trace_spans, ingest_log_for_port,
-    ingest_span_for_port, query_logs, search_traces,
+    LogRecord, SpanRecord, correlate_by_trace_id_for_port, get_trace_spans_for_port,
+    ingest_log_for_port, ingest_span_for_port, query_logs, search_traces,
 };
 
 // ---------------------------------------------------------------------------
@@ -283,8 +283,12 @@ pub fn ingest_otlp_traces_pb(body: &[u8], base_port: u16) -> Result<usize, Strin
                     let t = ss.varint()?;
                     if (t >> 3, t & 7) == (2, 2) {
                         let mut sp = OtlpPb::new(ss.bytes()?);
-                        let (mut trace_id, mut span_id, mut parent_span_id, mut operation) =
-                            (String::new(), String::new(), String::new(), String::from("op"));
+                        let (mut trace_id, mut span_id, mut parent_span_id, mut operation) = (
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::from("op"),
+                        );
                         let (mut start_ns, mut end_ns) = (0u64, 0u64);
                         let mut status = String::from("OK");
                         let mut attrs = res_attrs.clone();
@@ -294,7 +298,9 @@ pub fn ingest_otlp_traces_pb(body: &[u8], base_port: u16) -> Result<usize, Strin
                                 (1, 2) => trace_id = hex_encode(sp.bytes()?),
                                 (2, 2) => span_id = hex_encode(sp.bytes()?),
                                 (4, 2) => parent_span_id = hex_encode(sp.bytes()?),
-                                (5, 2) => operation = String::from_utf8_lossy(sp.bytes()?).to_string(),
+                                (5, 2) => {
+                                    operation = String::from_utf8_lossy(sp.bytes()?).to_string()
+                                }
                                 (7, 1) => start_ns = sp.fixed64()?,
                                 (8, 1) => end_ns = sp.fixed64()?,
                                 (9, 2) => {
@@ -382,7 +388,9 @@ pub fn ingest_otlp_logs_pb(body: &[u8], base_port: u16) -> Result<usize, String>
                             let lt = lr.varint()?;
                             match (lt >> 3, lt & 7) {
                                 (1, 1) => ts_ns = lr.fixed64()?,
-                                (3, 2) => severity = String::from_utf8_lossy(lr.bytes()?).to_string(),
+                                (3, 2) => {
+                                    severity = String::from_utf8_lossy(lr.bytes()?).to_string()
+                                }
                                 (5, 2) => {
                                     if let Some(s) = pb_parse_any_value(lr.bytes()?)? {
                                         body_str = s;
@@ -491,12 +499,24 @@ fn parse_otlp_attrs(arr: Option<&Value>) -> BTreeMap<String, String> {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .or_else(|| {
-                    val_obj
-                        .get("intValue")
-                        .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_i64().map(|n| n.to_string())))
+                    val_obj.get("intValue").and_then(|v| {
+                        v.as_str()
+                            .map(|s| s.to_string())
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
                 })
-                .or_else(|| val_obj.get("doubleValue").and_then(|v| v.as_f64()).map(|n| n.to_string()))
-                .or_else(|| val_obj.get("boolValue").and_then(|v| v.as_bool()).map(|b| b.to_string()));
+                .or_else(|| {
+                    val_obj
+                        .get("doubleValue")
+                        .and_then(|v| v.as_f64())
+                        .map(|n| n.to_string())
+                })
+                .or_else(|| {
+                    val_obj
+                        .get("boolValue")
+                        .and_then(|v| v.as_bool())
+                        .map(|b| b.to_string())
+                });
             if let Some(vs) = val_str {
                 map.insert(k.to_string(), vs);
             }
@@ -523,7 +543,8 @@ fn parse_f64_field(v: Option<&Value>) -> Option<f64> {
 
 /// `POST /v1/metrics` — OpenTelemetry OTLP/HTTP JSON Metrics (`resourceMetrics`).
 pub fn ingest_otlp_metrics_json(body: &[u8], base_port: u16) -> Result<usize, String> {
-    let root: Value = serde_json::from_slice(body).map_err(|e| format!("invalid OTLP metrics JSON: {}", e))?;
+    let root: Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid OTLP metrics JSON: {}", e))?;
     let mut ingested = 0usize;
     let Some(res_metrics) = root.get("resourceMetrics").and_then(|v| v.as_array()) else {
         return Ok(0);
@@ -542,7 +563,10 @@ pub fn ingest_otlp_metrics_json(body: &[u8], base_port: u16) -> Result<usize, St
                 continue;
             };
             for m in metrics {
-                let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("otlp_metric");
+                let name = m
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("otlp_metric");
                 let dps = m
                     .get("gauge")
                     .or_else(|| m.get("sum"))
@@ -565,9 +589,21 @@ pub fn ingest_otlp_metrics_json(body: &[u8], base_port: u16) -> Result<usize, St
                     };
                     let mut labels = parse_otlp_attrs(dp.get("attributes"));
                     labels.insert("__name__".to_string(), name.to_string());
-                    labels.entry("service".to_string()).or_insert_with(|| service.clone());
-                    let key = format!("{}|{}", name, labels.iter().map(|(k, v)| format!("{}={}", k, v)).collect::<Vec<_>>().join(","));
-                    crate::timeseries::ingest_labeled_sample(base_port, &key, ts_ms, val, 0, &labels);
+                    labels
+                        .entry("service".to_string())
+                        .or_insert_with(|| service.clone());
+                    let key = format!(
+                        "{}|{}",
+                        name,
+                        labels
+                            .iter()
+                            .map(|(k, v)| format!("{}={}", k, v))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    );
+                    crate::timeseries::ingest_labeled_sample(
+                        base_port, &key, ts_ms, val, 0, &labels,
+                    );
                     ingested += 1;
                 }
             }
@@ -578,7 +614,8 @@ pub fn ingest_otlp_metrics_json(body: &[u8], base_port: u16) -> Result<usize, St
 
 /// `POST /v1/traces` — OpenTelemetry OTLP/HTTP JSON Traces (`resourceSpans`).
 pub fn ingest_otlp_traces_json(body: &[u8], base_port: u16) -> Result<usize, String> {
-    let root: Value = serde_json::from_slice(body).map_err(|e| format!("invalid OTLP traces JSON: {}", e))?;
+    let root: Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid OTLP traces JSON: {}", e))?;
     let mut ingested = 0usize;
     let Some(res_spans) = root.get("resourceSpans").and_then(|v| v.as_array()) else {
         return Ok(0);
@@ -597,8 +634,16 @@ pub fn ingest_otlp_traces_json(body: &[u8], base_port: u16) -> Result<usize, Str
                 continue;
             };
             for sp in spans {
-                let trace_id = sp.get("traceId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let span_id = sp.get("spanId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let trace_id = sp
+                    .get("traceId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let span_id = sp
+                    .get("spanId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 if trace_id.is_empty() {
                     continue;
                 }
@@ -617,7 +662,17 @@ pub fn ingest_otlp_traces_json(body: &[u8], base_port: u16) -> Result<usize, Str
                 let status = sp
                     .get("status")
                     .and_then(|st| st.get("code"))
-                    .and_then(|c| c.as_str().map(|s| s.to_string()).or_else(|| c.as_i64().map(|n| if n == 2 { "ERROR".to_string() } else { "OK".to_string() })))
+                    .and_then(|c| {
+                        c.as_str().map(|s| s.to_string()).or_else(|| {
+                            c.as_i64().map(|n| {
+                                if n == 2 {
+                                    "ERROR".to_string()
+                                } else {
+                                    "OK".to_string()
+                                }
+                            })
+                        })
+                    })
                     .unwrap_or_else(|| "OK".to_string());
                 let mut attrs = res_attrs.clone();
                 attrs.extend(parse_otlp_attrs(sp.get("attributes")));
@@ -644,7 +699,8 @@ pub fn ingest_otlp_traces_json(body: &[u8], base_port: u16) -> Result<usize, Str
 
 /// `POST /v1/logs` — OpenTelemetry OTLP/HTTP JSON Logs (`resourceLogs`).
 pub fn ingest_otlp_logs_json(body: &[u8], base_port: u16) -> Result<usize, String> {
-    let root: Value = serde_json::from_slice(body).map_err(|e| format!("invalid OTLP logs JSON: {}", e))?;
+    let root: Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid OTLP logs JSON: {}", e))?;
     let mut ingested = 0usize;
     let Some(res_logs) = root.get("resourceLogs").and_then(|v| v.as_array()) else {
         return Ok(0);
@@ -686,7 +742,11 @@ pub fn ingest_otlp_logs_json(body: &[u8], base_port: u16) -> Result<usize, Strin
                     .to_string();
                 let body_str = lr
                     .get("body")
-                    .and_then(|b| b.get("stringValue").and_then(|v| v.as_str()).or_else(|| b.as_str()))
+                    .and_then(|b| {
+                        b.get("stringValue")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| b.as_str())
+                    })
                     .unwrap_or("")
                     .to_string();
                 let mut attrs = res_attrs.clone();
@@ -712,7 +772,8 @@ pub fn ingest_otlp_logs_json(body: &[u8], base_port: u16) -> Result<usize, Strin
 
 /// `POST /loki/api/v1/push` — Grafana Loki JSON Push API.
 pub fn ingest_loki_push_json(body: &[u8], base_port: u16) -> Result<usize, String> {
-    let root: Value = serde_json::from_slice(body).map_err(|e| format!("invalid Loki JSON: {}", e))?;
+    let root: Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid Loki JSON: {}", e))?;
     let mut ingested = 0usize;
     let Some(streams) = root.get("streams").and_then(|v| v.as_array()) else {
         return Ok(0);
@@ -824,7 +885,8 @@ fn handle_loki_query_range(path_and_query: &str) -> Result<String, String> {
     }
 
     let logs = query_logs(&filters, contains.as_deref(), start_ns, end_ns, limit);
-    let mut json = String::from("{\"status\":\"success\",\"data\":{\"resultType\":\"streams\",\"result\":[");
+    let mut json =
+        String::from("{\"status\":\"success\",\"data\":{\"resultType\":\"streams\",\"result\":[");
     for (i, l) in logs.iter().enumerate() {
         if i > 0 {
             json.push(',');
@@ -886,7 +948,7 @@ fn format_logs_json(logs: &[LogRecord]) -> String {
 }
 
 /// `GET /api/v1/correlate?trace_id=...` — Unified 3-in-1 Trace + Logs + Metrics correlation!
-fn handle_correlate(path_and_query: &str) -> Result<String, String> {
+fn handle_correlate(path_and_query: &str, base_port: u16) -> Result<String, String> {
     let qs = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
     let params = parse_query_params(qs);
     let trace_id = params
@@ -896,7 +958,7 @@ fn handle_correlate(path_and_query: &str) -> Result<String, String> {
         .get("window_pad_ms")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(30_000);
-    let corr = correlate_by_trace_id(trace_id, pad_ms);
+    let corr = correlate_by_trace_id_for_port(base_port, trace_id, pad_ms);
 
     let mut metrics_json = String::from("[");
     for (i, (key, labels, samples)) in corr.metrics.iter().enumerate() {
@@ -914,7 +976,11 @@ fn handle_correlate(path_and_query: &str) -> Result<String, String> {
             if si > 0 {
                 metrics_json.push(',');
             }
-            metrics_json.push_str(&format!("[{},{}]", smp.ts_ms, crate::timeseries::format_f64(smp.value)));
+            metrics_json.push_str(&format!(
+                "[{},{}]",
+                smp.ts_ms,
+                crate::timeseries::format_f64(smp.value)
+            ));
         }
         metrics_json.push_str("]}");
     }
@@ -942,7 +1008,7 @@ fn handle_correlate(path_and_query: &str) -> Result<String, String> {
     ))
 }
 
-/// Dispatches OTLP (JSON + Protobuf) / Loki / Tempo / Unified Correlation HTTP routes.
+/// Dispatches OTLP (JSON + Protobuf, raw or `Content-Encoding: gzip`) / Loki / Tempo / Unified Correlation HTTP routes.
 pub fn try_handle_obs_http(
     method: &str,
     path_and_query: &str,
@@ -951,15 +1017,46 @@ pub fn try_handle_obs_http(
     base_port: u16,
 ) -> Option<Vec<u8>> {
     let path = path_and_query.split('?').next().unwrap_or(path_and_query);
-    let is_pb = headers
-        .to_ascii_lowercase()
-        .contains("application/x-protobuf");
-    if method == "GET" && let Some(tid) = path.strip_prefix("/api/traces/") {
-        let spans = get_trace_spans(tid);
-        if spans.is_empty() {
-            return Some(http_resp(404, "Not Found", "application/json", "{\"error\":\"trace not found\"}"));
+    let headers_lower = headers.to_ascii_lowercase();
+    let is_pb = headers_lower.contains("application/x-protobuf");
+    let is_gzip = headers_lower
+        .lines()
+        .any(|l| l.starts_with("content-encoding:") && l.contains("gzip"));
+    let decompressed;
+    let body: &[u8] = if is_gzip && !body.is_empty() {
+        use std::io::Read;
+        let mut decoder = flate2::read::GzDecoder::new(body);
+        let mut buf = Vec::with_capacity(body.len().saturating_mul(4));
+        if decoder.read_to_end(&mut buf).is_err() {
+            return Some(http_resp(
+                400,
+                "Bad Request",
+                "text/plain",
+                "invalid gzip body",
+            ));
         }
-        let json = format!("{{\"traceId\":{},\"spans\":{}}}", json_escape(tid), format_spans_json(&spans));
+        decompressed = buf;
+        &decompressed
+    } else {
+        body
+    };
+    if method == "GET"
+        && let Some(tid) = path.strip_prefix("/api/traces/")
+    {
+        let spans = get_trace_spans_for_port(base_port, tid);
+        if spans.is_empty() {
+            return Some(http_resp(
+                404,
+                "Not Found",
+                "application/json",
+                "{\"error\":\"trace not found\"}",
+            ));
+        }
+        let json = format!(
+            "{{\"traceId\":{},\"spans\":{}}}",
+            json_escape(tid),
+            format_spans_json(&spans)
+        );
         return Some(http_resp(200, "OK", "application/json", &json));
     }
 
@@ -1015,7 +1112,10 @@ pub fn try_handle_obs_http(
                 .and_then(|s| s.trim_end_matches("ms").parse::<u64>().ok())
                 .map(|ms| ms.saturating_mul(1_000_000))
                 .unwrap_or(0);
-            let limit = params.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(20);
+            let limit = params
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(20);
             let traces = search_traces(svc, min_dur_ns, limit);
             let mut out = String::from("{\"traces\":[");
             for (i, (tid, spans)) in traces.iter().enumerate() {
@@ -1038,7 +1138,7 @@ pub fn try_handle_obs_http(
             out.push_str("]}");
             Some(http_resp(200, "OK", "application/json", &out))
         }
-        ("GET", "/api/v1/correlate") => match handle_correlate(path_and_query) {
+        ("GET", "/api/v1/correlate") => match handle_correlate(path_and_query, base_port) {
             Ok(json) => Some(http_resp(200, "OK", "application/json", &json)),
             Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
         },

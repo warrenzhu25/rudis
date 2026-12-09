@@ -40,39 +40,39 @@ pub(super) fn spawn_mailbox_worker(
     let cross_shard_port = router.port;
     let cross_shard_tx_lock = router.tx_lock.clone();
     let cross_shard_tx_waiters = router.tx_waiters.clone();
-        monoio::spawn(async move {
-            while let Ok(mut msg) = rx.recv_async().await {
-                let mut burst = 0;
-                // Replication bytes are held for the burst and streamed
-                // once (see `replication::begin_stream_batch`).
-                crate::replication::begin_stream_batch(port, shard_id);
-                loop {
-                    // Messages that touch the data wait while a script on
-                    // this shard is suspended past its time limit: it must
-                    // look atomic. The rest (a connection handed to this
-                    // shard, pub/sub, stats, slot updates) go on, or new
-                    // connections would hang until the script ended.
-                    if crate::scripting::script_suspended() && !runs_while_script_suspended(&msg) {
-                        crate::scripting::wait_script_done().await;
-                    }
-                    // Per message: AOF can be turned on or off meanwhile.
-                    let cross_shard_aof = cross_shard_aof_slot.get();
-                    // Held bytes go out before any message but the plain
-                    // data ones, so what such a message does (a flush, a
-                    // full-sync cut, a cross-shard step) follows them.
-                    if !matches!(
-                        msg,
-                        ShardMessage::FastGet { .. }
-                            | ShardMessage::FastSet { .. }
-                            | ShardMessage::Batch { .. }
-                            | ShardMessage::Mget { .. }
-                            | ShardMessage::Mset { .. }
-                            | ShardMessage::ScatterMget { .. }
-                            | ShardMessage::ScatterMset { .. }
-                    ) {
-                        crate::replication::flush_stream_batch();
-                    }
-                    match msg {
+    monoio::spawn(async move {
+        while let Ok(mut msg) = rx.recv_async().await {
+            let mut burst = 0;
+            // Replication bytes are held for the burst and streamed
+            // once (see `replication::begin_stream_batch`).
+            crate::replication::begin_stream_batch(port, shard_id);
+            loop {
+                // Messages that touch the data wait while a script on
+                // this shard is suspended past its time limit: it must
+                // look atomic. The rest (a connection handed to this
+                // shard, pub/sub, stats, slot updates) go on, or new
+                // connections would hang until the script ended.
+                if crate::scripting::script_suspended() && !runs_while_script_suspended(&msg) {
+                    crate::scripting::wait_script_done().await;
+                }
+                // Per message: AOF can be turned on or off meanwhile.
+                let cross_shard_aof = cross_shard_aof_slot.get();
+                // Held bytes go out before any message but the plain
+                // data ones, so what such a message does (a flush, a
+                // full-sync cut, a cross-shard step) follows them.
+                if !matches!(
+                    msg,
+                    ShardMessage::FastGet { .. }
+                        | ShardMessage::FastSet { .. }
+                        | ShardMessage::Batch { .. }
+                        | ShardMessage::Mget { .. }
+                        | ShardMessage::Mset { .. }
+                        | ShardMessage::ScatterMget { .. }
+                        | ShardMessage::ScatterMset { .. }
+                ) {
+                    crate::replication::flush_stream_batch();
+                }
+                match msg {
                     ShardMessage::AdoptConnection { fd, peer } => {
                         // Take ownership of a connection handed over by an
                         // overloaded shard. Safe: the sending shard released the
@@ -174,7 +174,8 @@ pub(super) fn spawn_mailbox_worker(
                     }
                     ShardMessage::FastGet { descriptor } => {
                         crate::connection::CURRENT_DB.set(descriptor.db);
-                        let prev_no_touch = crate::connection::CLIENT_NO_TOUCH.replace(descriptor.no_touch);
+                        let prev_no_touch =
+                            crate::connection::CLIENT_NO_TOUCH.replace(descriptor.no_touch);
                         let mut db = cross_shard_db.borrow_mut();
                         db.select_db(descriptor.db);
                         let val = db.get_checked(&descriptor.key);
@@ -201,22 +202,42 @@ pub(super) fn spawn_mailbox_worker(
                         crate::connection::CURRENT_DB.set(descriptor.db);
                         cross_shard_db.borrow_mut().select_db(descriptor.db);
                         crate::shard::before_write(&cross_shard_db.borrow(), &descriptor.key);
-                        crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(), || crate::resp::Command::Set {
-                                    key: descriptor.key.clone(),
-                                    value: descriptor.value.clone(),
-                                    expire_in: descriptor.expire_in,
-                                    condition: crate::resp::SetCondition::None,
-                                    get: false,
-                                    keepttl: false,
-                                    past_expired: false,
-                                });
-                        cross_shard_db
-                            .borrow_mut()
-                            .set(descriptor.key.clone(), descriptor.value.clone(), descriptor.expire_in);
-                        crate::connection::notify_keyspace_event_sync(&cross_shard_router, crate::connection::NOTIFY_STRING, "set", &descriptor.key);
-                        crate::connection::notify_stream_or_defer(&mut cross_shard_db.borrow_mut(), &descriptor.key);
+                        crate::replication::log_shard_mutation(
+                            port,
+                            shard_id,
+                            cross_shard_aof.as_deref(),
+                            || crate::resp::Command::Set {
+                                key: descriptor.key.clone(),
+                                value: descriptor.value.clone(),
+                                expire_in: descriptor.expire_in,
+                                condition: crate::resp::SetCondition::None,
+                                get: false,
+                                keepttl: false,
+                                past_expired: false,
+                            },
+                        );
+                        cross_shard_db.borrow_mut().set(
+                            descriptor.key.clone(),
+                            descriptor.value.clone(),
+                            descriptor.expire_in,
+                        );
+                        crate::connection::notify_keyspace_event_sync(
+                            &cross_shard_router,
+                            crate::connection::NOTIFY_STRING,
+                            "set",
+                            &descriptor.key,
+                        );
+                        crate::connection::notify_stream_or_defer(
+                            &mut cross_shard_db.borrow_mut(),
+                            &descriptor.key,
+                        );
                         if descriptor.expire_in.is_some() {
-                            crate::connection::notify_keyspace_event_sync(&cross_shard_router, crate::connection::NOTIFY_GENERIC, "expire", &descriptor.key);
+                            crate::connection::notify_keyspace_event_sync(
+                                &cross_shard_router,
+                                crate::connection::NOTIFY_GENERIC,
+                                "expire",
+                                &descriptor.key,
+                            );
                         }
                         cross_shard_router.check_auto_tier_after_write();
                         descriptor.finish();
@@ -229,18 +250,32 @@ pub(super) fn spawn_mailbox_worker(
                         let deleted = sdb.del(&key);
                         if deleted {
                             sdb.delete_document_local(&String::from_utf8_lossy(&key));
-                            crate::connection::notify_keyspace_event_sync(&cross_shard_router, crate::connection::NOTIFY_GENERIC, "del", &key);
+                            crate::connection::notify_keyspace_event_sync(
+                                &cross_shard_router,
+                                crate::connection::NOTIFY_GENERIC,
+                                "del",
+                                &key,
+                            );
                             crate::connection::notify_stream_or_defer(&mut sdb, &key);
-                            crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(), || crate::resp::Command::Del(smallvec![
-                                        key,
-                                    ]));
+                            crate::replication::log_shard_mutation(
+                                port,
+                                shard_id,
+                                cross_shard_aof.as_deref(),
+                                || crate::resp::Command::Del(smallvec![key,]),
+                            );
                         }
                         let _ = responder.send(deleted);
                     }
-                    ShardMessage::DelIfUnchanged { db, key, payload, responder } => {
+                    ShardMessage::DelIfUnchanged {
+                        db,
+                        key,
+                        payload,
+                        responder,
+                    } => {
                         crate::connection::CURRENT_DB.set(db);
                         cross_shard_db.borrow_mut().select_db(db);
-                        let _ = responder.send(cross_shard_router.del_if_unchanged_local(key, &payload));
+                        let _ = responder
+                            .send(cross_shard_router.del_if_unchanged_local(key, &payload));
                     }
                     ShardMessage::KafkaProduce {
                         key,
@@ -282,7 +317,8 @@ pub(super) fn spawn_mailbox_worker(
                         crate::connection::CURRENT_DB.set(0);
                         let mut sdb = cross_shard_db.borrow_mut();
                         sdb.select_db(0);
-                        let res = crate::kafka::fetch_on_shard(&mut sdb, &key, fetch_offset, max_bytes);
+                        let res =
+                            crate::kafka::fetch_on_shard(&mut sdb, &key, fetch_offset, max_bytes);
                         let _ = responder.send(res);
                     }
                     ShardMessage::KafkaFetchRaw {
@@ -349,7 +385,11 @@ pub(super) fn spawn_mailbox_worker(
                         );
                         let _ = responder.send(());
                     }
-                    ShardMessage::DelKeys { db, keys, responder } => {
+                    ShardMessage::DelKeys {
+                        db,
+                        keys,
+                        responder,
+                    } => {
                         crate::connection::CURRENT_DB.set(db);
                         let mut count = 0usize;
                         let mut deleted_keys = Vec::with_capacity(keys.len());
@@ -361,14 +401,24 @@ pub(super) fn spawn_mailbox_worker(
                                 if sdb.del(&k) {
                                     count += 1;
                                     sdb.delete_document_local(&String::from_utf8_lossy(&k));
-                                    crate::connection::notify_keyspace_event_sync(&cross_shard_router, crate::connection::NOTIFY_GENERIC, "del", &k);
+                                    crate::connection::notify_keyspace_event_sync(
+                                        &cross_shard_router,
+                                        crate::connection::NOTIFY_GENERIC,
+                                        "del",
+                                        &k,
+                                    );
                                     deleted_keys.push(k);
                                 }
                             }
                         }
                         if count > 0 {
-crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(), || crate::resp::Command::Del(SmallVec::from_vec(deleted_keys)));
-}
+                            crate::replication::log_shard_mutation(
+                                port,
+                                shard_id,
+                                cross_shard_aof.as_deref(),
+                                || crate::resp::Command::Del(SmallVec::from_vec(deleted_keys)),
+                            );
+                        }
                         let _ = responder.send(count);
                     }
                     ShardMessage::ActiveDefrag { responder } => {
@@ -419,16 +469,28 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         drop(sdb);
                         if res {
                             if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
+                                crate::connection::touch_watched_key(
+                                    cross_shard_router.port,
+                                    key.as_ref(),
+                                );
                             }
                             if crate::connection::HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
-                                crate::connection::notify_key_invalidation(cross_shard_router.port, key.as_ref(), 0);
+                                crate::connection::notify_key_invalidation(
+                                    cross_shard_router.port,
+                                    key.as_ref(),
+                                    0,
+                                );
                             }
-                            crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(), || crate::resp::Command::Expire {
-                                        key,
-                                        duration,
-                                        opts,
-                                    });
+                            crate::replication::log_shard_mutation(
+                                port,
+                                shard_id,
+                                cross_shard_aof.as_deref(),
+                                || crate::resp::Command::Expire {
+                                    key,
+                                    duration,
+                                    opts,
+                                },
+                            );
                         }
                         let _ = responder.send(res);
                     }
@@ -441,12 +503,24 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         drop(sdb);
                         if res {
                             if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
+                                crate::connection::touch_watched_key(
+                                    cross_shard_router.port,
+                                    key.as_ref(),
+                                );
                             }
                             if crate::connection::HAS_TRACKING_CLIENTS.load(Ordering::Relaxed) {
-                                crate::connection::notify_key_invalidation(cross_shard_router.port, key.as_ref(), 0);
+                                crate::connection::notify_key_invalidation(
+                                    cross_shard_router.port,
+                                    key.as_ref(),
+                                    0,
+                                );
                             }
-                            crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(), || crate::resp::Command::Persist(key));
+                            crate::replication::log_shard_mutation(
+                                port,
+                                shard_id,
+                                cross_shard_aof.as_deref(),
+                                || crate::resp::Command::Persist(key),
+                            );
                         }
                         let _ = responder.send(res);
                     }
@@ -474,7 +548,10 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         let keys = cross_shard_db.borrow_mut().get_keys_in_slot(slot, count);
                         let _ = responder.send(keys);
                     }
-                    ShardMessage::ClientList { filter_ids, responder } => {
+                    ShardMessage::ClientList {
+                        filter_ids,
+                        responder,
+                    } => {
                         let mut out = String::new();
                         let reg = cross_shard_clients.borrow();
                         let now = std::time::Instant::now();
@@ -528,10 +605,12 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                 .map(|_| crate::replication::SuppressPropagation::new());
                             crate::connection::CURRENT_CLIENT_RESP3.set(is_resp3);
                             crate::connection::CURRENT_DB.set(batch_db);
-                            let prev_no_touch = crate::connection::CLIENT_NO_TOUCH.replace(no_touch);
-                            let prev_defer = crate::connection::DEFER_BCAST_FLUSH.replace(defer_bcast);
-                            let has_tracking = crate::connection::HAS_TRACKING_CLIENTS
-                                .load(Ordering::Relaxed);
+                            let prev_no_touch =
+                                crate::connection::CLIENT_NO_TOUCH.replace(no_touch);
+                            let prev_defer =
+                                crate::connection::DEFER_BCAST_FLUSH.replace(defer_bcast);
+                            let has_tracking =
+                                crate::connection::HAS_TRACKING_CLIENTS.load(Ordering::Relaxed);
                             // Run as the requesting client (tracked reads, NOLOOP,
                             // script stats).
                             let prev_cid = crate::connection::CURRENT_CLIENT_ID.replace(client_id);
@@ -586,7 +665,8 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                         break 'item;
                                     }
                                     if !has_tracking && let Command::Get(ref key) = *cmd {
-                                        match db.table.get_compact_with_hash(key.as_ref(), key_hash) {
+                                        match db.table.get_compact_with_hash(key.as_ref(), key_hash)
+                                        {
                                             Ok(Some(resp)) => {
                                                 writer.write_slot(idx, resp);
                                                 break 'item;
@@ -605,13 +685,20 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                                 break 'item;
                                             }
                                             Err(err) => {
-                                                crate::connection::write_resp_err(&mut temp_buf, err);
+                                                crate::connection::write_resp_err(
+                                                    &mut temp_buf,
+                                                    err,
+                                                );
                                             }
                                         }
                                     } else if !has_tracking
                                         && aof_ref.is_none()
-                                        && !crate::replication::has_connected_replicas(cross_shard_router.port)
-                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
+                                        && !crate::replication::has_connected_replicas(
+                                            cross_shard_router.port,
+                                        )
+                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS
+                                            .load(Ordering::Relaxed)
+                                            == 0
                                         && let Command::Set {
                                             ref key,
                                             ref value,
@@ -623,65 +710,121 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                         } = *cmd
                                     {
                                         has_writes = true;
-                                        if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                            crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
+                                        if crate::connection::HAS_WATCHED_KEYS
+                                            .load(Ordering::Relaxed)
+                                        {
+                                            crate::connection::touch_watched_key(
+                                                cross_shard_router.port,
+                                                key.as_ref(),
+                                            );
                                         }
                                         // Borrowed, not moved: the command stays whole for
                                         // the slowlog check after the item, and small values
                                         // (< 32 KB) never touch the client's Bytes refcount.
-                                        db.table.set_ref_with_hash(key.as_ref(), key_hash, value, expire_in);
+                                        db.table.set_ref_with_hash(
+                                            key.as_ref(),
+                                            key_hash,
+                                            value,
+                                            expire_in,
+                                        );
                                         writer.write_slot(idx, crate::shard::CompactResp::OK);
                                         break 'item;
                                     } else if !has_tracking
                                         && aof_ref.is_none()
-                                        && !crate::replication::has_connected_replicas(cross_shard_router.port)
-                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
+                                        && !crate::replication::has_connected_replicas(
+                                            cross_shard_router.port,
+                                        )
+                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS
+                                            .load(Ordering::Relaxed)
+                                            == 0
                                         && let Command::IncrBy(ref key, delta, _) = *cmd
                                     {
                                         has_writes = true;
-                                        match db.table.incr_by_slice_with_hash(key, key_hash, delta) {
+                                        match db.table.incr_by_slice_with_hash(key, key_hash, delta)
+                                        {
                                             Ok(val) => {
-                                                if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                                    crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
+                                                if crate::connection::HAS_WATCHED_KEYS
+                                                    .load(Ordering::Relaxed)
+                                                {
+                                                    crate::connection::touch_watched_key(
+                                                        cross_shard_router.port,
+                                                        key.as_ref(),
+                                                    );
                                                 }
                                                 if val == 1 {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::INT_1);
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::INT_1,
+                                                    );
                                                 } else if val == 0 {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::INT_0);
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::INT_0,
+                                                    );
                                                 } else {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::from_integer(val));
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::from_integer(
+                                                            val,
+                                                        ),
+                                                    );
                                                 }
                                                 break 'item;
                                             }
                                             Err(err) => {
-                                                crate::connection::write_resp_err(&mut temp_buf, err);
+                                                crate::connection::write_resp_err(
+                                                    &mut temp_buf,
+                                                    err,
+                                                );
                                             }
                                         }
                                     } else if !has_tracking
                                         && let Command::Exists(ref keys) = *cmd
                                         && keys.len() == 1
                                     {
-                                        let exists = db.table.exists_with_hash(keys[0].as_ref(), key_hash);
+                                        let exists =
+                                            db.table.exists_with_hash(keys[0].as_ref(), key_hash);
                                         crate::server_stats::note_key_lookup(exists);
-                                        writer.write_slot(idx, if exists { crate::shard::CompactResp::INT_1 } else { crate::shard::CompactResp::INT_0 });
+                                        writer.write_slot(
+                                            idx,
+                                            if exists {
+                                                crate::shard::CompactResp::INT_1
+                                            } else {
+                                                crate::shard::CompactResp::INT_0
+                                            },
+                                        );
                                         break 'item;
                                     } else if !has_tracking
                                         && let Command::Touch(ref keys) = *cmd
                                         && keys.len() == 1
                                     {
-                                        let touched = db.table.touch_with_hash(keys[0].as_ref(), key_hash);
-                                        writer.write_slot(idx, if touched { crate::shard::CompactResp::INT_1 } else { crate::shard::CompactResp::INT_0 });
+                                        let touched =
+                                            db.table.touch_with_hash(keys[0].as_ref(), key_hash);
+                                        writer.write_slot(
+                                            idx,
+                                            if touched {
+                                                crate::shard::CompactResp::INT_1
+                                            } else {
+                                                crate::shard::CompactResp::INT_0
+                                            },
+                                        );
                                         break 'item;
                                     } else if !has_tracking
                                         && aof_ref.is_none()
-                                        && !crate::replication::has_connected_replicas(cross_shard_router.port)
-                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
+                                        && !crate::replication::has_connected_replicas(
+                                            cross_shard_router.port,
+                                        )
+                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS
+                                            .load(Ordering::Relaxed)
+                                            == 0
                                         && !crate::search::has_active_search_indices()
-                                        && let Command::Del(ref keys) | Command::Unlink(ref keys) = *cmd
+                                        && let Command::Del(ref keys) | Command::Unlink(ref keys) =
+                                            *cmd
                                         && keys.len() == 1
                                     {
                                         let is_unlink = matches!(cmd, Command::Unlink(_));
-                                        let lazy = is_unlink && db.table.is_lazyfree_worthy(keys[0].as_ref());
+                                        let lazy = is_unlink
+                                            && db.table.is_lazyfree_worthy(keys[0].as_ref());
                                         let deleted = db.del_with_hash(keys[0].as_ref(), key_hash);
                                         if deleted {
                                             if lazy {
@@ -689,392 +832,790 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                                 crate::allocator::flush_thread_cache();
                                             }
                                             has_writes = true;
-                                            if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                                crate::connection::touch_watched_key(cross_shard_router.port, keys[0].as_ref());
+                                            if crate::connection::HAS_WATCHED_KEYS
+                                                .load(Ordering::Relaxed)
+                                            {
+                                                crate::connection::touch_watched_key(
+                                                    cross_shard_router.port,
+                                                    keys[0].as_ref(),
+                                                );
                                             }
-                                            writer.write_slot(idx, crate::shard::CompactResp::INT_1);
+                                            writer
+                                                .write_slot(idx, crate::shard::CompactResp::INT_1);
                                         } else {
-                                            writer.write_slot(idx, crate::shard::CompactResp::INT_0);
+                                            writer
+                                                .write_slot(idx, crate::shard::CompactResp::INT_0);
                                         }
                                         break 'item;
                                     } else if !has_tracking
                                         && let Command::Hget { ref key, ref field } = *cmd
                                     {
-                                        match db.table.hget_compact_with_hash(key.as_ref(), key_hash, field.as_ref()) {
+                                        match db.table.hget_compact_with_hash(
+                                            key.as_ref(),
+                                            key_hash,
+                                            field.as_ref(),
+                                        ) {
                                             Ok(resp) => {
                                                 writer.write_slot(idx, resp.for_proto(is_resp3));
                                                 break 'item;
                                             }
                                             Err(err) => {
-                                                crate::connection::write_resp_err(&mut temp_buf, err);
+                                                crate::connection::write_resp_err(
+                                                    &mut temp_buf,
+                                                    err,
+                                                );
                                             }
                                         }
                                     } else if !has_tracking
-                                        && let Command::Hmget { ref key, ref fields } = *cmd
+                                        && let Command::Hmget {
+                                            ref key,
+                                            ref fields,
+                                        } = *cmd
                                     {
-                                        match db.table.hmget_compact_with_hash(key.as_ref(), key_hash, fields, &mut temp_buf) {
+                                        match db.table.hmget_compact_with_hash(
+                                            key.as_ref(),
+                                            key_hash,
+                                            fields,
+                                            &mut temp_buf,
+                                        ) {
                                             Ok(resp) => {
                                                 writer.write_slot(idx, resp.for_proto(is_resp3));
                                                 break 'item;
                                             }
                                             Err(err) => {
-                                                crate::connection::write_resp_err(&mut temp_buf, err);
+                                                crate::connection::write_resp_err(
+                                                    &mut temp_buf,
+                                                    err,
+                                                );
                                             }
                                         }
                                     } else if !has_tracking
                                         && aof_ref.is_none()
-                                        && !crate::replication::has_connected_replicas(cross_shard_router.port)
-                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
+                                        && !crate::replication::has_connected_replicas(
+                                            cross_shard_router.port,
+                                        )
+                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS
+                                            .load(Ordering::Relaxed)
+                                            == 0
                                         && !crate::search::has_active_search_indices()
-                                        && let Command::Hset { ref key, ref fields } = *cmd
+                                        && let Command::Hset {
+                                            ref key,
+                                            ref fields,
+                                        } = *cmd
                                     {
                                         has_writes = true;
                                         let res = if fields.len() == 1 {
                                             let (ref f, ref v) = fields[0];
-                                            db.table.hset_single_field_with_hash(key, key_hash, f, v)
+                                            db.table
+                                                .hset_single_field_with_hash(key, key_hash, f, v)
                                         } else {
                                             db.table.hset_slice_with_hash(key, key_hash, fields)
                                         };
                                         match res {
                                             Ok(count) => {
-                                                if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                                    crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
+                                                if crate::connection::HAS_WATCHED_KEYS
+                                                    .load(Ordering::Relaxed)
+                                                {
+                                                    crate::connection::touch_watched_key(
+                                                        cross_shard_router.port,
+                                                        key.as_ref(),
+                                                    );
                                                 }
                                                 if count == 1 {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::INT_1);
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::INT_1,
+                                                    );
                                                 } else if count == 0 {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::INT_0);
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::INT_0,
+                                                    );
                                                 } else {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::from_integer(count as i64));
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::from_integer(
+                                                            count as i64,
+                                                        ),
+                                                    );
                                                 }
                                                 break 'item;
                                             }
                                             Err(err) => {
-                                                crate::connection::write_resp_err(&mut temp_buf, err);
+                                                crate::connection::write_resp_err(
+                                                    &mut temp_buf,
+                                                    err,
+                                                );
                                             }
                                         }
                                     } else if !has_tracking
-                                        && let Command::Sismember { ref key, ref member } = *cmd
+                                        && let Command::Sismember {
+                                            ref key,
+                                            ref member,
+                                        } = *cmd
                                     {
-                                        match db.table.sismember_compact_with_hash(key.as_ref(), key_hash, member.as_ref()) {
+                                        match db.table.sismember_compact_with_hash(
+                                            key.as_ref(),
+                                            key_hash,
+                                            member.as_ref(),
+                                        ) {
                                             Ok(resp) => {
                                                 writer.write_slot(idx, resp.for_proto(is_resp3));
                                                 break 'item;
                                             }
-                                            Err(err) => crate::connection::write_resp_err(&mut temp_buf, err),
+                                            Err(err) => crate::connection::write_resp_err(
+                                                &mut temp_buf,
+                                                err,
+                                            ),
                                         }
                                     } else if !has_tracking
-                                        && let Command::Smismember { ref key, ref members } = *cmd
+                                        && let Command::Smismember {
+                                            ref key,
+                                            ref members,
+                                        } = *cmd
                                     {
-                                        match db.table.smismember_compact_with_hash(key.as_ref(), key_hash, members, &mut temp_buf) {
+                                        match db.table.smismember_compact_with_hash(
+                                            key.as_ref(),
+                                            key_hash,
+                                            members,
+                                            &mut temp_buf,
+                                        ) {
                                             Ok(resp) => {
                                                 writer.write_slot(idx, resp.for_proto(is_resp3));
                                                 break 'item;
                                             }
-                                            Err(err) => crate::connection::write_resp_err(&mut temp_buf, err),
+                                            Err(err) => crate::connection::write_resp_err(
+                                                &mut temp_buf,
+                                                err,
+                                            ),
                                         }
                                     } else if !has_tracking
-                                        && let Command::Zmscore { ref key, ref members } = *cmd
+                                        && let Command::Zmscore {
+                                            ref key,
+                                            ref members,
+                                        } = *cmd
                                     {
-                                        match db.table.zmscore_compact_with_hash(key.as_ref(), key_hash, members, &mut temp_buf) {
+                                        match db.table.zmscore_compact_with_hash(
+                                            key.as_ref(),
+                                            key_hash,
+                                            members,
+                                            &mut temp_buf,
+                                        ) {
                                             Ok(resp) => {
                                                 writer.write_slot(idx, resp.for_proto(is_resp3));
                                                 break 'item;
                                             }
-                                            Err(err) => crate::connection::write_resp_err(&mut temp_buf, err),
+                                            Err(err) => crate::connection::write_resp_err(
+                                                &mut temp_buf,
+                                                err,
+                                            ),
                                         }
                                     } else if !has_tracking
                                         && aof_ref.is_none()
-                                        && !crate::replication::has_connected_replicas(cross_shard_router.port)
-                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
-                                        && let Command::Sadd { ref key, ref members } = *cmd
+                                        && !crate::replication::has_connected_replicas(
+                                            cross_shard_router.port,
+                                        )
+                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS
+                                            .load(Ordering::Relaxed)
+                                            == 0
+                                        && let Command::Sadd {
+                                            ref key,
+                                            ref members,
+                                        } = *cmd
                                     {
                                         has_writes = true;
                                         let res = if members.len() == 1 {
-                                            db.table.sadd_single_member_with_hash(key, key_hash, &members[0])
+                                            db.table.sadd_single_member_with_hash(
+                                                key,
+                                                key_hash,
+                                                &members[0],
+                                            )
                                         } else {
                                             db.table.sadd_slice_with_hash(key, key_hash, members)
                                         };
                                         match res {
                                             Ok(count) => {
-                                                if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                                    crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
+                                                if crate::connection::HAS_WATCHED_KEYS
+                                                    .load(Ordering::Relaxed)
+                                                {
+                                                    crate::connection::touch_watched_key(
+                                                        cross_shard_router.port,
+                                                        key.as_ref(),
+                                                    );
                                                 }
                                                 if count == 1 {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::INT_1);
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::INT_1,
+                                                    );
                                                 } else if count == 0 {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::INT_0);
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::INT_0,
+                                                    );
                                                 } else {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::from_integer(count as i64));
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::from_integer(
+                                                            count as i64,
+                                                        ),
+                                                    );
                                                 }
                                                 break 'item;
                                             }
                                             Err(err) => {
-                                                crate::connection::write_resp_err(&mut temp_buf, err);
+                                                crate::connection::write_resp_err(
+                                                    &mut temp_buf,
+                                                    err,
+                                                );
                                             }
                                         }
                                     } else if !has_tracking
                                         && aof_ref.is_none()
-                                        && !crate::replication::has_connected_replicas(cross_shard_router.port)
-                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
-                                        && !crate::block::has_blocked_waiters(cross_shard_router.port)
-                                        && let Command::Lpush { ref key, ref values } = *cmd
+                                        && !crate::replication::has_connected_replicas(
+                                            cross_shard_router.port,
+                                        )
+                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS
+                                            .load(Ordering::Relaxed)
+                                            == 0
+                                        && !crate::block::has_blocked_waiters(
+                                            cross_shard_router.port,
+                                        )
+                                        && let Command::Lpush {
+                                            ref key,
+                                            ref values,
+                                        } = *cmd
                                     {
                                         has_writes = true;
-                                        match db.table.lpush_slice_with_hash(key, key_hash, values) {
+                                        match db.table.lpush_slice_with_hash(key, key_hash, values)
+                                        {
                                             Ok(len) => {
-                                                if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                                    crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
+                                                if crate::connection::HAS_WATCHED_KEYS
+                                                    .load(Ordering::Relaxed)
+                                                {
+                                                    crate::connection::touch_watched_key(
+                                                        cross_shard_router.port,
+                                                        key.as_ref(),
+                                                    );
                                                 }
                                                 if len == 1 {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::INT_1);
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::INT_1,
+                                                    );
                                                 } else if len == 0 {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::INT_0);
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::INT_0,
+                                                    );
                                                 } else {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::from_integer(len as i64));
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::from_integer(
+                                                            len as i64,
+                                                        ),
+                                                    );
                                                 }
                                                 break 'item;
                                             }
                                             Err(err) => {
-                                                crate::connection::write_resp_err(&mut temp_buf, err);
+                                                crate::connection::write_resp_err(
+                                                    &mut temp_buf,
+                                                    err,
+                                                );
                                             }
                                         }
                                     } else if !has_tracking
                                         && aof_ref.is_none()
-                                        && !crate::replication::has_connected_replicas(cross_shard_router.port)
-                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
+                                        && !crate::replication::has_connected_replicas(
+                                            cross_shard_router.port,
+                                        )
+                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS
+                                            .load(Ordering::Relaxed)
+                                            == 0
                                         && let Some((key, items, kind)) = match cmd {
-                                            Command::Hdel { key, fields } if !crate::search::has_active_search_indices() => {
-                                                Some((key, fields, crate::connection::RemKind::Hash))
+                                            Command::Hdel { key, fields }
+                                                if !crate::search::has_active_search_indices() =>
+                                            {
+                                                Some((
+                                                    key,
+                                                    fields,
+                                                    crate::connection::RemKind::Hash,
+                                                ))
                                             }
-                                            Command::Srem { key, members } => Some((key, members, crate::connection::RemKind::Set)),
-                                            Command::Zrem { key, members } => Some((key, members, crate::connection::RemKind::ZSet)),
+                                            Command::Srem { key, members } => Some((
+                                                key,
+                                                members,
+                                                crate::connection::RemKind::Set,
+                                            )),
+                                            Command::Zrem { key, members } => Some((
+                                                key,
+                                                members,
+                                                crate::connection::RemKind::ZSet,
+                                            )),
                                             _ => None,
                                         }
                                     {
                                         let res = match kind {
-                                            crate::connection::RemKind::Hash => db.table.hdel_with_hash(key, key_hash, items),
-                                            crate::connection::RemKind::Set => db.table.srem_with_hash(key, key_hash, items),
-                                            crate::connection::RemKind::ZSet => db.table.zrem_with_hash(key, key_hash, items),
+                                            crate::connection::RemKind::Hash => {
+                                                db.table.hdel_with_hash(key, key_hash, items)
+                                            }
+                                            crate::connection::RemKind::Set => {
+                                                db.table.srem_with_hash(key, key_hash, items)
+                                            }
+                                            crate::connection::RemKind::ZSet => {
+                                                db.table.zrem_with_hash(key, key_hash, items)
+                                            }
                                         };
                                         match res {
                                             Ok(count) => {
                                                 if count > 0 {
                                                     has_writes = true;
-                                                    if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                                        crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
+                                                    if crate::connection::HAS_WATCHED_KEYS
+                                                        .load(Ordering::Relaxed)
+                                                    {
+                                                        crate::connection::touch_watched_key(
+                                                            cross_shard_router.port,
+                                                            key.as_ref(),
+                                                        );
                                                     }
                                                 }
-                                                writer.write_slot(idx, crate::shard::CompactResp::from_integer(count as i64));
+                                                writer.write_slot(
+                                                    idx,
+                                                    crate::shard::CompactResp::from_integer(
+                                                        count as i64,
+                                                    ),
+                                                );
                                                 break 'item;
                                             }
                                             Err(err) => {
-                                                crate::connection::write_resp_err(&mut temp_buf, err);
+                                                crate::connection::write_resp_err(
+                                                    &mut temp_buf,
+                                                    err,
+                                                );
                                             }
                                         }
                                     } else if !has_tracking
                                         && aof_ref.is_none()
-                                        && !crate::replication::has_connected_replicas(cross_shard_router.port)
-                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
-                                        && !crate::block::has_blocked_waiters(cross_shard_router.port)
-                                        && let Command::Rpush { ref key, ref values } = *cmd
+                                        && !crate::replication::has_connected_replicas(
+                                            cross_shard_router.port,
+                                        )
+                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS
+                                            .load(Ordering::Relaxed)
+                                            == 0
+                                        && !crate::block::has_blocked_waiters(
+                                            cross_shard_router.port,
+                                        )
+                                        && let Command::Rpush {
+                                            ref key,
+                                            ref values,
+                                        } = *cmd
                                     {
                                         has_writes = true;
-                                        match db.table.rpush_slice_with_hash(key, key_hash, values) {
+                                        match db.table.rpush_slice_with_hash(key, key_hash, values)
+                                        {
                                             Ok(len) => {
-                                                if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                                    crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
+                                                if crate::connection::HAS_WATCHED_KEYS
+                                                    .load(Ordering::Relaxed)
+                                                {
+                                                    crate::connection::touch_watched_key(
+                                                        cross_shard_router.port,
+                                                        key.as_ref(),
+                                                    );
                                                 }
-                                                writer.write_slot(idx, crate::shard::CompactResp::from_integer(len as i64));
+                                                writer.write_slot(
+                                                    idx,
+                                                    crate::shard::CompactResp::from_integer(
+                                                        len as i64,
+                                                    ),
+                                                );
                                                 break 'item;
                                             }
                                             Err(err) => {
-                                                crate::connection::write_resp_err(&mut temp_buf, err);
+                                                crate::connection::write_resp_err(
+                                                    &mut temp_buf,
+                                                    err,
+                                                );
                                             }
                                         }
                                     } else if !has_tracking
                                         && aof_ref.is_none()
-                                        && !crate::replication::has_connected_replicas(cross_shard_router.port)
-                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
-                                        && let Command::Spop { ref key, count: None } = *cmd
+                                        && !crate::replication::has_connected_replicas(
+                                            cross_shard_router.port,
+                                        )
+                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS
+                                            .load(Ordering::Relaxed)
+                                            == 0
+                                        && let Command::Spop {
+                                            ref key,
+                                            count: None,
+                                        } = *cmd
                                     {
                                         match db.table.spop_one_with_hash(key.as_ref(), key_hash) {
                                             Ok(Some(v)) => {
                                                 has_writes = true;
-                                                if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                                    crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
+                                                if crate::connection::HAS_WATCHED_KEYS
+                                                    .load(Ordering::Relaxed)
+                                                {
+                                                    crate::connection::touch_watched_key(
+                                                        cross_shard_router.port,
+                                                        key.as_ref(),
+                                                    );
                                                 }
-                                                writer.write_slot(idx, crate::shard::CompactResp::from_owned_bulk(v));
+                                                writer.write_slot(
+                                                    idx,
+                                                    crate::shard::CompactResp::from_owned_bulk(v),
+                                                );
                                                 break 'item;
                                             }
                                             Ok(None) => {
-                                                writer.write_slot(idx, crate::shard::CompactResp::null(is_resp3));
+                                                writer.write_slot(
+                                                    idx,
+                                                    crate::shard::CompactResp::null(is_resp3),
+                                                );
                                                 break 'item;
                                             }
                                             Err(err) => {
-                                                crate::connection::write_resp_err(&mut temp_buf, err);
+                                                crate::connection::write_resp_err(
+                                                    &mut temp_buf,
+                                                    err,
+                                                );
                                             }
                                         }
                                     } else if !has_tracking
                                         && aof_ref.is_none()
-                                        && !crate::replication::has_connected_replicas(cross_shard_router.port)
-                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
-                                        && let Command::Zpopmin { ref key, count: None } = *cmd
+                                        && !crate::replication::has_connected_replicas(
+                                            cross_shard_router.port,
+                                        )
+                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS
+                                            .load(Ordering::Relaxed)
+                                            == 0
+                                        && let Command::Zpopmin {
+                                            ref key,
+                                            count: None,
+                                        } = *cmd
                                     {
-                                        match db.table.zpopmin_with_hash(key.as_ref(), key_hash, 1) {
+                                        match db.table.zpopmin_with_hash(key.as_ref(), key_hash, 1)
+                                        {
                                             Ok(popped) => {
                                                 if let Some((m, s)) = popped.into_iter().next() {
                                                     has_writes = true;
-                                                    if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                                        crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
+                                                    if crate::connection::HAS_WATCHED_KEYS
+                                                        .load(Ordering::Relaxed)
+                                                    {
+                                                        crate::connection::touch_watched_key(
+                                                            cross_shard_router.port,
+                                                            key.as_ref(),
+                                                        );
                                                     }
                                                     temp_buf.extend_from_slice(b"*2\r\n");
-                                                    crate::connection::write_resp_bulk(&mut temp_buf, &m);
-                                                    crate::connection::write_resp_score(&mut temp_buf, s);
-                                                    writer.write_slot(idx, crate::shard::CompactResp::from_slice(&temp_buf));
+                                                    crate::connection::write_resp_bulk(
+                                                        &mut temp_buf,
+                                                        &m,
+                                                    );
+                                                    crate::connection::write_resp_score(
+                                                        &mut temp_buf,
+                                                        s,
+                                                    );
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::from_slice(
+                                                            &temp_buf,
+                                                        ),
+                                                    );
                                                 } else {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::EMPTY_ARRAY);
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::EMPTY_ARRAY,
+                                                    );
                                                 }
                                                 break 'item;
                                             }
                                             Err(err) => {
-                                                crate::connection::write_resp_err(&mut temp_buf, err);
+                                                crate::connection::write_resp_err(
+                                                    &mut temp_buf,
+                                                    err,
+                                                );
                                             }
                                         }
                                     } else if !has_tracking
                                         && aof_ref.is_none()
-                                        && !crate::replication::has_connected_replicas(cross_shard_router.port)
-                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
+                                        && !crate::replication::has_connected_replicas(
+                                            cross_shard_router.port,
+                                        )
+                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS
+                                            .load(Ordering::Relaxed)
+                                            == 0
                                         && let Command::Lpop { ref key, count } = *cmd
                                     {
                                         if count.is_none() {
-                                            match db.table.lpop_one_with_hash(key.as_ref(), key_hash) {
+                                            match db
+                                                .table
+                                                .lpop_one_with_hash(key.as_ref(), key_hash)
+                                            {
                                                 Ok(Some(v)) => {
                                                     has_writes = true;
-                                                    if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                                        crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
+                                                    if crate::connection::HAS_WATCHED_KEYS
+                                                        .load(Ordering::Relaxed)
+                                                    {
+                                                        crate::connection::touch_watched_key(
+                                                            cross_shard_router.port,
+                                                            key.as_ref(),
+                                                        );
                                                     }
-                                                    writer.write_slot(idx, crate::shard::CompactResp::from_owned_bulk(v));
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::from_owned_bulk(
+                                                            v,
+                                                        ),
+                                                    );
                                                     break 'item;
                                                 }
                                                 Ok(None) => {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::null(is_resp3));
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::null(is_resp3),
+                                                    );
                                                     break 'item;
                                                 }
                                                 Err(err) => {
-                                                    crate::connection::write_resp_err(&mut temp_buf, err);
+                                                    crate::connection::write_resp_err(
+                                                        &mut temp_buf,
+                                                        err,
+                                                    );
                                                 }
                                             }
                                         } else {
-                                            match db.table.write_lpop_resp_with_hash(key.as_ref(), key_hash, count, &mut temp_buf) {
+                                            match db.table.write_lpop_resp_with_hash(
+                                                key.as_ref(),
+                                                key_hash,
+                                                count,
+                                                &mut temp_buf,
+                                            ) {
                                                 Ok(has_pop) => {
                                                     if has_pop {
                                                         has_writes = true;
-                                                        if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                                            crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
+                                                        if crate::connection::HAS_WATCHED_KEYS
+                                                            .load(Ordering::Relaxed)
+                                                        {
+                                                            crate::connection::touch_watched_key(
+                                                                cross_shard_router.port,
+                                                                key.as_ref(),
+                                                            );
                                                         }
                                                     }
                                                 }
                                                 Err(err) => {
-                                                    crate::connection::write_resp_err(&mut temp_buf, err);
+                                                    crate::connection::write_resp_err(
+                                                        &mut temp_buf,
+                                                        err,
+                                                    );
                                                 }
                                             }
                                         }
                                     } else if !has_tracking
                                         && aof_ref.is_none()
-                                        && !crate::replication::has_connected_replicas(cross_shard_router.port)
-                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
+                                        && !crate::replication::has_connected_replicas(
+                                            cross_shard_router.port,
+                                        )
+                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS
+                                            .load(Ordering::Relaxed)
+                                            == 0
                                         && let Command::Rpop { ref key, count } = *cmd
                                     {
                                         if count.is_none() {
-                                            match db.table.rpop_one_with_hash(key.as_ref(), key_hash) {
+                                            match db
+                                                .table
+                                                .rpop_one_with_hash(key.as_ref(), key_hash)
+                                            {
                                                 Ok(Some(v)) => {
                                                     has_writes = true;
-                                                    if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                                        crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
+                                                    if crate::connection::HAS_WATCHED_KEYS
+                                                        .load(Ordering::Relaxed)
+                                                    {
+                                                        crate::connection::touch_watched_key(
+                                                            cross_shard_router.port,
+                                                            key.as_ref(),
+                                                        );
                                                     }
-                                                    writer.write_slot(idx, crate::shard::CompactResp::from_owned_bulk(v));
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::from_owned_bulk(
+                                                            v,
+                                                        ),
+                                                    );
                                                     break 'item;
                                                 }
                                                 Ok(None) => {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::null(is_resp3));
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::null(is_resp3),
+                                                    );
                                                     break 'item;
                                                 }
                                                 Err(err) => {
-                                                    crate::connection::write_resp_err(&mut temp_buf, err);
+                                                    crate::connection::write_resp_err(
+                                                        &mut temp_buf,
+                                                        err,
+                                                    );
                                                 }
                                             }
                                         } else {
-                                            match db.table.write_rpop_resp_with_hash(key.as_ref(), key_hash, count, &mut temp_buf) {
+                                            match db.table.write_rpop_resp_with_hash(
+                                                key.as_ref(),
+                                                key_hash,
+                                                count,
+                                                &mut temp_buf,
+                                            ) {
                                                 Ok(has_pop) => {
                                                     if has_pop {
                                                         has_writes = true;
-                                                        if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                                            crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
+                                                        if crate::connection::HAS_WATCHED_KEYS
+                                                            .load(Ordering::Relaxed)
+                                                        {
+                                                            crate::connection::touch_watched_key(
+                                                                cross_shard_router.port,
+                                                                key.as_ref(),
+                                                            );
                                                         }
                                                     }
                                                 }
                                                 Err(err) => {
-                                                    crate::connection::write_resp_err(&mut temp_buf, err);
+                                                    crate::connection::write_resp_err(
+                                                        &mut temp_buf,
+                                                        err,
+                                                    );
                                                 }
                                             }
                                         }
                                     } else if !has_tracking
-                                        && let Command::Lrange { ref key, start, stop } = *cmd
+                                        && let Command::Lrange {
+                                            ref key,
+                                            start,
+                                            stop,
+                                        } = *cmd
                                     {
-                                        match db.table.lrange_compact_with_hash(key.as_ref(), key_hash, start, stop, &mut temp_buf) {
+                                        match db.table.lrange_compact_with_hash(
+                                            key.as_ref(),
+                                            key_hash,
+                                            start,
+                                            stop,
+                                            &mut temp_buf,
+                                        ) {
                                             Ok(resp) => {
                                                 writer.write_slot(idx, resp.for_proto(is_resp3));
                                                 break 'item;
                                             }
-                                            Err(err) => crate::connection::write_resp_err(&mut temp_buf, err),
+                                            Err(err) => crate::connection::write_resp_err(
+                                                &mut temp_buf,
+                                                err,
+                                            ),
                                         }
                                     } else if !has_tracking
                                         && let Command::Zrange { ref key, ref opts } = *cmd
                                     {
-                                        match db.table.zrange_compact_with_hash(key.as_ref(), key_hash, opts, is_resp3, &mut temp_buf) {
+                                        match db.table.zrange_compact_with_hash(
+                                            key.as_ref(),
+                                            key_hash,
+                                            opts,
+                                            is_resp3,
+                                            &mut temp_buf,
+                                        ) {
                                             Ok(resp) => {
                                                 writer.write_slot(idx, resp.for_proto(is_resp3));
                                                 break 'item;
                                             }
-                                            Err(err) => crate::connection::write_resp_err(&mut temp_buf, err),
+                                            Err(err) => crate::connection::write_resp_err(
+                                                &mut temp_buf,
+                                                err,
+                                            ),
                                         }
                                     } else if !has_tracking
                                         && aof_ref.is_none()
-                                        && !crate::replication::has_connected_replicas(cross_shard_router.port)
-                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS.load(Ordering::Relaxed) == 0
-                                        && !crate::block::has_blocked_waiters(cross_shard_router.port)
-                                        && let Command::Zadd { ref key, ref elements, flags } = *cmd
+                                        && !crate::replication::has_connected_replicas(
+                                            cross_shard_router.port,
+                                        )
+                                        && crate::connection::NOTIFY_KEYSPACE_FLAGS
+                                            .load(Ordering::Relaxed)
+                                            == 0
+                                        && !crate::block::has_blocked_waiters(
+                                            cross_shard_router.port,
+                                        )
+                                        && let Command::Zadd {
+                                            ref key,
+                                            ref elements,
+                                            flags,
+                                        } = *cmd
                                     {
                                         has_writes = true;
-                                        match db.table.zadd_slice_with_hash(key, key_hash, elements, flags) {
+                                        match db
+                                            .table
+                                            .zadd_slice_with_hash(key, key_hash, elements, flags)
+                                        {
                                             Ok((count, incr_score)) => {
-                                                if crate::connection::HAS_WATCHED_KEYS.load(Ordering::Relaxed) {
-                                                    crate::connection::touch_watched_key(cross_shard_router.port, key.as_ref());
+                                                if crate::connection::HAS_WATCHED_KEYS
+                                                    .load(Ordering::Relaxed)
+                                                {
+                                                    crate::connection::touch_watched_key(
+                                                        cross_shard_router.port,
+                                                        key.as_ref(),
+                                                    );
                                                 }
                                                 if flags.incr {
                                                     temp_buf.clear();
                                                     if let Some(score) = incr_score {
-                                                        crate::connection::write_resp_score(&mut temp_buf, score);
+                                                        crate::connection::write_resp_score(
+                                                            &mut temp_buf,
+                                                            score,
+                                                        );
                                                     } else {
-                                                        crate::connection::write_resp_null(&mut temp_buf);
+                                                        crate::connection::write_resp_null(
+                                                            &mut temp_buf,
+                                                        );
                                                     }
-                                                    writer.write_slot(idx, crate::shard::CompactResp::from_slice(&temp_buf));
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::from_slice(
+                                                            &temp_buf,
+                                                        ),
+                                                    );
                                                 } else if count == 1 {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::INT_1);
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::INT_1,
+                                                    );
                                                 } else if count == 0 {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::INT_0);
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::INT_0,
+                                                    );
                                                 } else {
-                                                    writer.write_slot(idx, crate::shard::CompactResp::from_integer(count as i64));
+                                                    writer.write_slot(
+                                                        idx,
+                                                        crate::shard::CompactResp::from_integer(
+                                                            count as i64,
+                                                        ),
+                                                    );
                                                 }
                                                 break 'item;
                                             }
                                             Err(err) => {
-                                                crate::connection::write_resp_err(&mut temp_buf, err);
+                                                crate::connection::write_resp_err(
+                                                    &mut temp_buf,
+                                                    err,
+                                                );
                                             }
                                         }
-                                    } else if let Command::Eval { script, keys, args, read_only, auth_user } = cmd {
-                                        crate::connection::CURRENT_AUTH_USER.with(|u| *u.borrow_mut() = auth_user.clone());
+                                    } else if let Command::Eval {
+                                        script,
+                                        keys,
+                                        args,
+                                        read_only,
+                                        auth_user,
+                                    } = cmd
+                                    {
+                                        crate::connection::CURRENT_AUTH_USER
+                                            .with(|u| *u.borrow_mut() = auth_user.clone());
                                         let saved_db = crate::connection::CURRENT_DB.get();
                                         drop(db);
                                         let script_str = String::from_utf8_lossy(script);
@@ -1095,12 +1636,21 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                         crate::connection::CURRENT_DB.set(saved_db);
                                         db = cross_shard_db.borrow_mut();
                                         db.select_db(saved_db);
-                                    } else if let Command::Evalsha { sha, keys, args, read_only, auth_user } = cmd {
-                                        crate::connection::CURRENT_AUTH_USER.with(|u| *u.borrow_mut() = auth_user.clone());
+                                    } else if let Command::Evalsha {
+                                        sha,
+                                        keys,
+                                        args,
+                                        read_only,
+                                        auth_user,
+                                    } = cmd
+                                    {
+                                        crate::connection::CURRENT_AUTH_USER
+                                            .with(|u| *u.borrow_mut() = auth_user.clone());
                                         let saved_db = crate::connection::CURRENT_DB.get();
                                         drop(db);
                                         let sha_str = String::from_utf8_lossy(sha);
-                                        if let Some(script) = crate::scripting::get_script(&sha_str) {
+                                        if let Some(script) = crate::scripting::get_script(&sha_str)
+                                        {
                                             match crate::scripting::eval_script(
                                                 &script,
                                                 keys,
@@ -1111,7 +1661,10 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                             ) {
                                                 Ok(resp) => temp_buf.extend_from_slice(&resp),
                                                 Err(e) => {
-                                                    crate::connection::write_resp_err(&mut temp_buf, e);
+                                                    crate::connection::write_resp_err(
+                                                        &mut temp_buf,
+                                                        e,
+                                                    );
                                                 }
                                             }
                                         } else {
@@ -1120,8 +1673,16 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                         crate::connection::CURRENT_DB.set(saved_db);
                                         db = cross_shard_db.borrow_mut();
                                         db.select_db(saved_db);
-                                    } else if let Command::Fcall { function, keys, args, read_only, auth_user } = cmd {
-                                        crate::connection::CURRENT_AUTH_USER.with(|u| *u.borrow_mut() = auth_user.clone());
+                                    } else if let Command::Fcall {
+                                        function,
+                                        keys,
+                                        args,
+                                        read_only,
+                                        auth_user,
+                                    } = cmd
+                                    {
+                                        crate::connection::CURRENT_AUTH_USER
+                                            .with(|u| *u.borrow_mut() = auth_user.clone());
                                         let saved_db = crate::connection::CURRENT_DB.get();
                                         drop(db);
                                         match crate::scripting::call_function(
@@ -1133,7 +1694,10 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                             *read_only,
                                         ) {
                                             Ok(res) => temp_buf.extend_from_slice(&res),
-                                            Err(err) => crate::connection::write_resp_err(&mut temp_buf, err),
+                                            Err(err) => crate::connection::write_resp_err(
+                                                &mut temp_buf,
+                                                err,
+                                            ),
                                         }
                                         crate::connection::CURRENT_DB.set(saved_db);
                                         db = cross_shard_db.borrow_mut();
@@ -1142,9 +1706,17 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                         if cmd.is_write_command() {
                                             has_writes = true;
                                         }
-                                        let _ = execute_local_command(cmd, &mut db, &mut temp_buf, aof_ref);
+                                        let _ = execute_local_command(
+                                            cmd,
+                                            &mut db,
+                                            &mut temp_buf,
+                                            aof_ref,
+                                        );
                                     }
-                                    writer.write_slot(idx, crate::shard::CompactResp::from_slice(&temp_buf));
+                                    writer.write_slot(
+                                        idx,
+                                        crate::shard::CompactResp::from_slice(&temp_buf),
+                                    );
                                 }
                                 // Timed like the owner's local commands; it logs the report with
                                 // its client's address and name.
@@ -1183,8 +1755,10 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                                 crate::shard::CompactResp::Bulk(v),
                                             );
                                         } else {
-                                            responder
-                                                .write_slot(idx, crate::shard::CompactResp::null(is_resp3));
+                                            responder.write_slot(
+                                                idx,
+                                                crate::shard::CompactResp::null(is_resp3),
+                                            );
                                         }
                                     }
                                     responder.finish(items);
@@ -1192,7 +1766,11 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                             }
                         }
                     }
-                    ShardMessage::Mget { db: mget_db, mut keys, responder } => {
+                    ShardMessage::Mget {
+                        db: mget_db,
+                        mut keys,
+                        responder,
+                    } => {
                         crate::connection::CURRENT_DB.set(mget_db);
                         let mut db = cross_shard_db.borrow_mut();
                         db.select_db(mget_db);
@@ -1225,7 +1803,13 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                     let val = r.local_db.borrow_mut().get(&key);
                                     if let Some(v) = val {
                                         results.push((idx, Some(v)));
-                                    } else if r.local_db.borrow_mut().table.is_tiered(&key).is_some() {
+                                    } else if r
+                                        .local_db
+                                        .borrow_mut()
+                                        .table
+                                        .is_tiered(&key)
+                                        .is_some()
+                                    {
                                         let val = r.read_cold_key_local(&key).await;
                                         results.push((idx, val));
                                     } else {
@@ -1238,7 +1822,11 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                             let _ = responder.send(keys);
                         }
                     }
-                    ShardMessage::Mset { db: mset_db, mut pairs, responder } => {
+                    ShardMessage::Mset {
+                        db: mset_db,
+                        mut pairs,
+                        responder,
+                    } => {
                         crate::connection::CURRENT_DB.set(mset_db);
                         {
                             let mut db = cross_shard_db.borrow_mut();
@@ -1256,7 +1844,12 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                 }
                             }
                         }
-                        crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(), || crate::resp::Command::Mset(pairs.clone()));
+                        crate::replication::log_shard_mutation(
+                            port,
+                            shard_id,
+                            cross_shard_aof.as_deref(),
+                            || crate::resp::Command::Mset(pairs.clone()),
+                        );
                         cross_shard_router.check_auto_tier_after_write();
                         pairs.clear();
                         let _ = responder.send(pairs);
@@ -1286,8 +1879,11 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         } else {
                             for (idx, key) in &keys {
                                 let val = db.get(key);
-                                if val.is_none() && has_tiering && db.table.is_tiered(key).is_some() {
-                                    cold_keys.get_or_insert_with(Vec::new).push((*idx, key.clone()));
+                                if val.is_none() && has_tiering && db.table.is_tiered(key).is_some()
+                                {
+                                    cold_keys
+                                        .get_or_insert_with(Vec::new)
+                                        .push((*idx, key.clone()));
                                 } else {
                                     descriptor.write_result(*idx, val);
                                 }
@@ -1303,7 +1899,9 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                                     for (idx, key) in cold_keys {
                                         let val = r.stream_cold_read_local(&key).await;
                                         if val.is_some() {
-                                            r.tier_stats.streaming_reads.fetch_add(1, Ordering::Relaxed);
+                                            r.tier_stats
+                                                .streaming_reads
+                                                .fetch_add(1, Ordering::Relaxed);
                                             r.tier_stats.ram_misses.fetch_add(1, Ordering::Relaxed);
                                         }
                                         descriptor.write_result(idx, val);
@@ -1335,7 +1933,12 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         let req_db = descriptor.db.load(Ordering::Relaxed);
                         crate::connection::CURRENT_DB.set(req_db);
                         cross_shard_db.borrow_mut().select_db(req_db);
-                        crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(), || crate::resp::Command::Mset(pairs.clone()));
+                        crate::replication::log_shard_mutation(
+                            port,
+                            shard_id,
+                            cross_shard_aof.as_deref(),
+                            || crate::resp::Command::Mset(pairs.clone()),
+                        );
                         {
                             let mut db = cross_shard_db.borrow_mut();
                             for (k, _) in &pairs {
@@ -1350,7 +1953,11 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         descriptor.finish_shard();
                         drop(descriptor);
                     }
-                    ShardMessage::JsonMget { keys, path, responder } => {
+                    ShardMessage::JsonMget {
+                        keys,
+                        path,
+                        responder,
+                    } => {
                         let db = cross_shard_db.borrow();
                         let path_ref = path.as_str();
                         let mut results = Vec::with_capacity(keys.len());
@@ -1385,7 +1992,8 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                     ShardMessage::SetAppendonly { on, dir, responder } => {
                         let slot = cross_shard_aof_slot.clone();
                         monoio::spawn(async move {
-                            let res = set_shard_appendonly(&slot, &dir, shard_id, base_port, on).await;
+                            let res =
+                                set_shard_appendonly(&slot, &dir, shard_id, base_port, on).await;
                             let _ = responder.send(res);
                         });
                     }
@@ -1432,7 +2040,10 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                             let _ = responder.send(());
                         });
                     }
-                    ShardMessage::SaveRdbChunk { responder, arm_replica } => {
+                    ShardMessage::SaveRdbChunk {
+                        responder,
+                        arm_replica,
+                    } => {
                         // Full syncs and shard flows arm their stream right
                         // around this, so the shard must not change between.
                         let mut buf = Vec::new();
@@ -1440,12 +2051,17 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         if let Some(id) = arm_replica
                             && res.is_ok()
                         {
-                            crate::replication::get_replication_hub(port).arm_full_sync(id, shard_id);
+                            crate::replication::get_replication_hub(port)
+                                .arm_full_sync(id, shard_id);
                         }
                         let _ = responder.send(res.map(|()| buf));
                     }
                     ShardMessage::StartSyncImage { replica, responder } => {
-                        let res = crate::shard::start_sync_image(&cross_shard_db.borrow(), shard_id, replica);
+                        let res = crate::shard::start_sync_image(
+                            &cross_shard_db.borrow(),
+                            shard_id,
+                            replica,
+                        );
                         let _ = responder.send(res);
                     }
                     ShardMessage::SyncImageStep {
@@ -1453,7 +2069,11 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         recycle,
                         responder,
                     } => {
-                        let res = crate::shard::sync_image_step_published(&cross_shard_router, replica, recycle);
+                        let res = crate::shard::sync_image_step_published(
+                            &cross_shard_router,
+                            replica,
+                            recycle,
+                        );
                         let _ = responder.send(res);
                     }
                     ShardMessage::DropSyncImage { replica } => {
@@ -1461,7 +2081,8 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         crate::shard::publish_after_image_change(&cross_shard_router);
                     }
                     ShardMessage::StartSaveImage { responder } => {
-                        let _ = responder.send(crate::shard::start_save_image(&cross_shard_db.borrow()));
+                        let _ = responder
+                            .send(crate::shard::start_save_image(&cross_shard_db.borrow()));
                     }
                     ShardMessage::SaveImageStep { responder } => {
                         let _ = responder.send(crate::shard::save_image_step(&cross_shard_router));
@@ -1513,8 +2134,9 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         let _ = responder.send(channels);
                     }
                     ShardMessage::PubsubShardchannels { pattern, responder } => {
-                        let channels =
-                            cross_shard_pubsub.borrow().shard_channels(pattern.as_deref());
+                        let channels = cross_shard_pubsub
+                            .borrow()
+                            .shard_channels(pattern.as_deref());
                         let _ = responder.send(channels);
                     }
                     ShardMessage::PubsubNumsub {
@@ -1546,13 +2168,24 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         let _ = responder.send(counts);
                     }
                     ShardMessage::PubsubNumpat { responder } => {
-                        let pats = cross_shard_pubsub.borrow().patterns.keys().cloned().collect();
+                        let pats = cross_shard_pubsub
+                            .borrow()
+                            .patterns
+                            .keys()
+                            .cloned()
+                            .collect();
                         let _ = responder.send(pats);
                     }
                     ShardMessage::PubsubClientIds { responder } => {
                         let _ = responder.send(cross_shard_pubsub.borrow().subscribed_client_ids());
                     }
-                    ShardMessage::RunScript { db, cmd, is_resp3, client_id, responder } => {
+                    ShardMessage::RunScript {
+                        db,
+                        cmd,
+                        is_resp3,
+                        client_id,
+                        responder,
+                    } => {
                         let r = cross_shard_router.clone();
                         monoio::spawn(async move {
                             crate::connection::CURRENT_ROUTER
@@ -1574,12 +2207,11 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                     } => {
                         let saved_db = crate::connection::CURRENT_DB.get();
                         let saved_resp3 = crate::connection::CURRENT_CLIENT_RESP3.get();
-                        let saved_user = crate::connection::CURRENT_AUTH_USER
-                            .with(|u| u.borrow().clone());
+                        let saved_user =
+                            crate::connection::CURRENT_AUTH_USER.with(|u| u.borrow().clone());
                         crate::connection::CURRENT_DB.set(db);
                         crate::connection::CURRENT_CLIENT_RESP3.set(is_resp3);
-                        crate::connection::CURRENT_AUTH_USER
-                            .with(|u| *u.borrow_mut() = auth_user);
+                        crate::connection::CURRENT_AUTH_USER.with(|u| *u.borrow_mut() = auth_user);
                         let mut out = Vec::new();
                         {
                             let mut db_mut = cross_shard_db.borrow_mut();
@@ -1594,8 +2226,7 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         crate::connection::CURRENT_DB.set(saved_db);
                         cross_shard_db.borrow_mut().select_db(saved_db);
                         crate::connection::CURRENT_CLIENT_RESP3.set(saved_resp3);
-                        crate::connection::CURRENT_AUTH_USER
-                            .with(|u| *u.borrow_mut() = saved_user);
+                        crate::connection::CURRENT_AUTH_USER.with(|u| *u.borrow_mut() = saved_user);
                         let _ = reply_tx.send(out);
                     }
                     ShardMessage::DrainSlotKeys { slot, responder } => {
@@ -1682,7 +2313,8 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         drop(db_ref);
                         crate::allocator::flush_thread_cache();
                         if let Some(aof) = cross_shard_aof.as_deref()
-                            && let Some(bytes) = crate::aof::command_to_resp(&crate::resp::Command::Flushdb)
+                            && let Some(bytes) =
+                                crate::aof::command_to_resp(&crate::resp::Command::Flushdb)
                         {
                             aof.borrow_mut().append(&bytes);
                         }
@@ -1698,20 +2330,26 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         drop(db_ref);
                         crate::allocator::flush_thread_cache();
                         if let Some(aof) = cross_shard_aof.as_deref()
-                            && let Some(bytes) = crate::aof::command_to_resp(&crate::resp::Command::Flushall)
+                            && let Some(bytes) =
+                                crate::aof::command_to_resp(&crate::resp::Command::Flushall)
                         {
                             aof.borrow_mut().append(&bytes);
                         }
                         cross_shard_router.publish_memory_state();
                         let _ = responder.send(());
                     }
-                    ShardMessage::SwapDb { db1, db2, responder } => {
+                    ShardMessage::SwapDb {
+                        db1,
+                        db2,
+                        responder,
+                    } => {
                         cross_shard_db.borrow_mut().swap_dbs(db1, db2);
                         if let Some(aof) = cross_shard_aof.as_deref()
-                            && let Some(bytes) = crate::aof::command_to_resp(&crate::resp::Command::Swapdb {
-                                db1: db1 as i64,
-                                db2: db2 as i64,
-                            })
+                            && let Some(bytes) =
+                                crate::aof::command_to_resp(&crate::resp::Command::Swapdb {
+                                    db1: db1 as i64,
+                                    db2: db2 as i64,
+                                })
                         {
                             aof.borrow_mut().append(&bytes);
                         }
@@ -1721,14 +2359,22 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         let stats = cross_shard_db.borrow().keyspace_stats_by_db();
                         let _ = responder.send(stats);
                     }
-                    ShardMessage::Keys { db, pattern, responder } => {
+                    ShardMessage::Keys {
+                        db,
+                        pattern,
+                        responder,
+                    } => {
                         crate::connection::CURRENT_DB.set(db);
                         let mut sdb = cross_shard_db.borrow_mut();
                         sdb.select_db(db);
                         let keys = sdb.keys(&pattern);
                         let _ = responder.send(keys);
                     }
-                    ShardMessage::Scan { db, params, responder } => {
+                    ShardMessage::Scan {
+                        db,
+                        params,
+                        responder,
+                    } => {
                         crate::connection::CURRENT_DB.set(db);
                         let mut sdb = cross_shard_db.borrow_mut();
                         sdb.select_db(db);
@@ -1788,7 +2434,9 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                             *lock = Some(tx_id);
                             let _ = responder.send(());
                         } else {
-                            cross_shard_tx_waiters.borrow_mut().push_back((tx_id, responder));
+                            cross_shard_tx_waiters
+                                .borrow_mut()
+                                .push_back((tx_id, responder));
                         }
                     }
                     ShardMessage::RememberReplicaKeys { db, keys } => {
@@ -1838,8 +2486,11 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         one_key,
                         responder,
                     } => {
-                        let step =
-                            crate::shard::migration_image_step(&cross_shard_db.borrow(), task, one_key);
+                        let step = crate::shard::migration_image_step(
+                            &cross_shard_db.borrow(),
+                            task,
+                            one_key,
+                        );
                         let _ = responder.send(step);
                     }
                     ShardMessage::AsmDumpAbort { task } => {
@@ -1907,10 +2558,19 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         sdb.select_db(db);
                         let mut dummy_out = Vec::new();
                         let aof_ref = cross_shard_aof.as_deref();
-                        crate::connection::apply_replicated_command(&cmd, &mut sdb, &mut dummy_out, aof_ref);
+                        crate::connection::apply_replicated_command(
+                            &cmd,
+                            &mut sdb,
+                            &mut dummy_out,
+                            aof_ref,
+                        );
                         let _ = responder.send(());
                     }
-                    ShardMessage::ExecuteReplicaCmds { db, cmds, responder } => {
+                    ShardMessage::ExecuteReplicaCmds {
+                        db,
+                        cmds,
+                        responder,
+                    } => {
                         crate::connection::CURRENT_DB.set(db);
                         let mut sdb = cross_shard_db.borrow_mut();
                         sdb.select_db(db);
@@ -1943,12 +2603,18 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         crate::connection::kill_revoked_subscribers(
                             cross_shard_port,
                             &mut cross_shard_pubsub.borrow_mut(),
-                            Some((cross_shard_router.shard_id, &cross_shard_router.presence_table)),
+                            Some((
+                                cross_shard_router.shard_id,
+                                &cross_shard_router.presence_table,
+                            )),
                             0,
                         );
                         let _ = responder.send(());
                     }
-                    ShardMessage::NotifyList { db: target_db, keys } => {
+                    ShardMessage::NotifyList {
+                        db: target_db,
+                        keys,
+                    } => {
                         crate::connection::CURRENT_DB.set(target_db);
                         let mut db = cross_shard_db.borrow_mut();
                         db.select_db(target_db);
@@ -2074,7 +2740,12 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         let sticky = cross_shard_db.borrow().is_sticky(&key);
                         let _ = responder.send(sticky);
                     }
-                    ShardMessage::Delex { db, key, condition, responder } => {
+                    ShardMessage::Delex {
+                        db,
+                        key,
+                        condition,
+                        responder,
+                    } => {
                         crate::connection::CURRENT_DB.set(db);
                         let mut sdb = cross_shard_db.borrow_mut();
                         sdb.select_db(db);

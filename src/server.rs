@@ -807,6 +807,18 @@ pub fn run_shard_worker(
                 if shard_id == 0 {
                     crate::router::hot_slot_rebalance_tick(&mem_router);
                     crate::autotune::tick_1s(base_port, num_shards);
+                    static OBS_GC_TICK: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    if OBS_GC_TICK
+                        .fetch_add(1, Ordering::Relaxed)
+                        .is_multiple_of(600)
+                    {
+                        let now_ns = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0);
+                        crate::observability::evict_expired_for_port(base_port, now_ns);
+                    }
                 }
             }
         });

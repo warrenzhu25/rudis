@@ -33,9 +33,8 @@ use protocol::{
     API_PRODUCE, API_SYNC_GROUP, ERR_CORRUPT_MESSAGE, ERR_ILLEGAL_GENERATION,
     ERR_INVALID_PARTITIONS, ERR_INVALID_REQUEST, ERR_NONE, ERR_REQUEST_TIMED_OUT,
     ERR_TOPIC_ALREADY_EXISTS, ERR_UNKNOWN_MEMBER_ID, ERR_UNKNOWN_TOPIC_OR_PARTITION,
-    ERR_UNSUPPORTED_VERSION, KafkaReader,
-    KafkaRecord, KafkaWriter, RequestHeader, SUPPORTED_APIS, decode_record_batches_zero_copy,
-    encode_record_batch, is_flexible, write_response_header,
+    ERR_UNSUPPORTED_VERSION, KafkaReader, KafkaRecord, KafkaWriter, RequestHeader, SUPPORTED_APIS,
+    decode_record_batches_zero_copy, encode_record_batch, is_flexible, write_response_header,
 };
 
 const MAX_KAFKA_FRAME_SIZE: usize = 64 * 1024 * 1024;
@@ -1079,15 +1078,15 @@ pub async fn handle_kafka_connection(
         }
 
         LAST_KAFKA_FRAME_SHARD.with(|c| c.set(None));
-        let dispatch_res = if flen >= 2
-            && i16::from_be_bytes([read_buf[0], read_buf[1]]) == API_PRODUCE
-        {
-            let frame_bytes = Bytes::from(std::mem::replace(&mut read_buf, Vec::with_capacity(4096)));
-            dispatch_produce_frame(frame_bytes, &router).await
-        } else {
-            dispatch_non_produce_frame(&read_buf[..flen], &router, &advertise_host, kafka_port)
-                .await
-        };
+        let dispatch_res =
+            if flen >= 2 && i16::from_be_bytes([read_buf[0], read_buf[1]]) == API_PRODUCE {
+                let frame_bytes =
+                    Bytes::from(std::mem::replace(&mut read_buf, Vec::with_capacity(4096)));
+                dispatch_produce_frame(frame_bytes, &router).await
+            } else {
+                dispatch_non_produce_frame(&read_buf[..flen], &router, &advertise_host, kafka_port)
+                    .await
+            };
         let target_hint = LAST_KAFKA_FRAME_SHARD.with(|c| c.get());
 
         // Prevent a single oversized frame from pinning a large buffer forever.

@@ -508,7 +508,9 @@ fn main() {
     // see `ensure_port_free` for why the shards' own bind can't tell.
     if cluster_enabled
         && (port.checked_add(10_000).is_none()
-            || port.checked_add((num_shards.saturating_sub(1)) as u16).is_none())
+            || port
+                .checked_add((num_shards.saturating_sub(1)) as u16)
+                .is_none())
     {
         log_fatal!(
             "FATAL CONFIG: --port {} with --cluster-enabled yes ({} shards) overflows u16 port range (cluster bus requires port + 10000 <= 65535)",

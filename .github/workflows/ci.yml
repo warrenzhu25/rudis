@@ -75,12 +75,13 @@ jobs:
       - name: Run Rudis Kubernetes Operator Go Tests
         run: cd deploy/k8s/operator && go build ./... && go test -v ./...
 
-      # TLS clients, adversarial parser input, cross-shard overload, and
-      # RDB/DUMP compatibility with Valkey (skipped where it is not installed).
+      # TLS clients, adversarial parser input, cross-shard overload,
+      # Kafka / Observability / TimeSeries engines, and RDB/DUMP compatibility.
       - name: Run the other integration tests
         run: >-
           cargo test --test test_tls_e2e --test test_fuzz_parsers
           --test test_resilience_chaos --test test_redis_rdb_compat
+          --test e2e_kafka --test e2e_observability --test e2e_timeseries
           -- --test-threads=1
 
       - name: Build Optimized Release Binary

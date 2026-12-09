@@ -1296,7 +1296,11 @@ fn test_kafka_per_shard_virtual_brokers_zero_hop_routing() {
             assert_eq!(r.read_i16().unwrap(), ERR_NONE);
             let p = r.read_i32().unwrap();
             let leader = r.read_i32().unwrap();
-            assert!((0..4).contains(&leader), "leader_id {} out of range", leader);
+            assert!(
+                (0..4).contains(&leader),
+                "leader_id {} out of range",
+                leader
+            );
             let _epoch = r.read_i32().unwrap();
             let replicas_n = r.read_array_len(true).unwrap().unwrap();
             assert_eq!(replicas_n, 1);
@@ -1323,7 +1327,8 @@ fn test_kafka_per_shard_virtual_brokers_zero_hop_routing() {
 
     // 3. Produce & Fetch each partition directly on its advertised leader virtual broker port!
     for (p, &leader) in leaders.iter().enumerate() {
-        let mut ls = TcpStream::connect(format!("127.0.0.1:{}", kafka_port + leader as u16)).unwrap();
+        let mut ls =
+            TcpStream::connect(format!("127.0.0.1:{}", kafka_port + leader as u16)).unwrap();
         ls.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let payload = format!("zero-hop-p{}-shard{}", p, leader);
         let prod_req = build_produce_v9(
@@ -1386,28 +1391,29 @@ fn test_kafka_idempotent_dedup_timestamp_index_and_sticky_migration() {
     ks.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 
     // Helper: encode RecordBatch v2 with explicit producer_id, epoch, base_seq, and recomputed CRC32C.
-    let make_idempotent_batch = |pid: i64, epoch: i16, base_seq: i32, ts_ms: i64, tag: &str| -> Vec<u8> {
-        let mut batch = encode_record_batch(&[
-            KafkaRecord {
-                offset: 0,
-                timestamp_ms: ts_ms,
-                key: Some(Bytes::from(format!("{}-0", tag))),
-                value: Some(Bytes::from(format!("val-{}-0", tag))),
-            },
-            KafkaRecord {
-                offset: 1,
-                timestamp_ms: ts_ms,
-                key: Some(Bytes::from(format!("{}-1", tag))),
-                value: Some(Bytes::from(format!("val-{}-1", tag))),
-            },
-        ]);
-        batch[43..51].copy_from_slice(&pid.to_be_bytes());
-        batch[51..53].copy_from_slice(&epoch.to_be_bytes());
-        batch[53..57].copy_from_slice(&base_seq.to_be_bytes());
-        let new_crc = crc32c(&batch[21..]);
-        batch[17..21].copy_from_slice(&new_crc.to_be_bytes());
-        batch
-    };
+    let make_idempotent_batch =
+        |pid: i64, epoch: i16, base_seq: i32, ts_ms: i64, tag: &str| -> Vec<u8> {
+            let mut batch = encode_record_batch(&[
+                KafkaRecord {
+                    offset: 0,
+                    timestamp_ms: ts_ms,
+                    key: Some(Bytes::from(format!("{}-0", tag))),
+                    value: Some(Bytes::from(format!("val-{}-0", tag))),
+                },
+                KafkaRecord {
+                    offset: 1,
+                    timestamp_ms: ts_ms,
+                    key: Some(Bytes::from(format!("{}-1", tag))),
+                    value: Some(Bytes::from(format!("val-{}-1", tag))),
+                },
+            ]);
+            batch[43..51].copy_from_slice(&pid.to_be_bytes());
+            batch[51..53].copy_from_slice(&epoch.to_be_bytes());
+            batch[53..57].copy_from_slice(&base_seq.to_be_bytes());
+            let new_crc = crc32c(&batch[21..]);
+            batch[17..21].copy_from_slice(&new_crc.to_be_bytes());
+            batch
+        };
 
     let send_produce = |s: &mut TcpStream, corr: i32, batch: &[u8]| -> (i16, i64) {
         let mut w = KafkaWriter::with_capacity(64 + batch.len());
@@ -1498,7 +1504,10 @@ fn test_kafka_idempotent_dedup_timestamp_index_and_sticky_migration() {
         assert_eq!(r.read_i32().unwrap(), 0);
         assert_eq!(r.read_i16().unwrap(), ERR_NONE);
         let hwm = r.read_i64().unwrap();
-        assert_eq!(hwm, 4, "must have exactly 4 records (no duplicate from retry!)");
+        assert_eq!(
+            hwm, 4,
+            "must have exactly 4 records (no duplicate from retry!)"
+        );
     }
 }
 
@@ -1526,9 +1535,14 @@ fn test_kafka_p1_multireplica_acks_all_via_psync2() {
 
     // Attach replica to master via standard Redis PSYNC2.
     let mut rconn = TcpStream::connect(format!("127.0.0.1:{}", replica_redis)).unwrap();
-    rconn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    rconn
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     assert_eq!(
-        send_and_read(&mut rconn, format!("REPLICAOF 127.0.0.1 {}\r\n", master_redis).as_bytes()),
+        send_and_read(
+            &mut rconn,
+            format!("REPLICAOF 127.0.0.1 {}\r\n", master_redis).as_bytes()
+        ),
         "+OK\r\n"
     );
 
@@ -1542,7 +1556,10 @@ fn test_kafka_p1_multireplica_acks_all_via_psync2() {
         }
         thread::sleep(Duration::from_millis(25));
     }
-    assert!(linked, "replica failed to complete PSYNC2 handshake with master");
+    assert!(
+        linked,
+        "replica failed to complete PSYNC2 handshake with master"
+    );
 
     // Produce a batch with `acks = -1` (Kafka `acks=all`) on the MASTER.
     let mut mk = TcpStream::connect(format!("127.0.0.1:{}", master_kafka)).unwrap();
@@ -1595,12 +1612,21 @@ fn test_kafka_p1_multireplica_acks_all_via_psync2() {
             let records_bytes = r.read_nullable_bytes(true).unwrap().unwrap();
             let recs = decode_record_batches(records_bytes).unwrap();
             assert_eq!(recs.len(), 2);
-            assert_eq!(recs[0].value.as_ref().unwrap().as_ref(), b"replicated-ha-payload-0");
-            assert_eq!(recs[1].value.as_ref().unwrap().as_ref(), b"replicated-ha-payload-1");
+            assert_eq!(
+                recs[0].value.as_ref().unwrap().as_ref(),
+                b"replicated-ha-payload-0"
+            );
+            assert_eq!(
+                recs[1].value.as_ref().unwrap().as_ref(),
+                b"replicated-ha-payload-1"
+            );
             replicated_ok = true;
             break;
         }
         thread::sleep(Duration::from_millis(25));
     }
-    assert!(replicated_ok, "Kafka acks=-1 batch was not replicated to replica via PSYNC2");
+    assert!(
+        replicated_ok,
+        "Kafka acks=-1 batch was not replicated to replica via PSYNC2"
+    );
 }

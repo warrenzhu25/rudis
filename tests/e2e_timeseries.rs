@@ -135,7 +135,11 @@ fn test_tsdb_gorilla_wal_recovery_rules_and_http_protocols() {
         }
         cmd.push_str("\r\n");
         let resp = send_and_read(&mut conn, cmd.as_bytes());
-        assert!(resp.starts_with("*10\r\n"), "unexpected MADD resp: {}", resp);
+        assert!(
+            resp.starts_with("*10\r\n"),
+            "unexpected MADD resp: {}",
+            resp
+        );
     }
 
     // 3. Verify TS.INFO reports 600 samples, 3 chunks, and compact Gorilla memory (< 3.5 B/sample!).
@@ -152,7 +156,8 @@ fn test_tsdb_gorilla_wal_recovery_rules_and_http_protocols() {
     );
 
     // 5. Verify HTTP POST /api/v1/write (Prometheus Remote Write, Snappy + Protobuf).
-    let prom_body = encode_prom_write_request_snappy("e2e_http_prom", "srv-a", 1_700_000_010_000, 88.25);
+    let prom_body =
+        encode_prom_write_request_snappy("e2e_http_prom", "srv-a", 1_700_000_010_000, 88.25);
     let mut prom_req = format!(
         "POST /api/v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: snappy\r\nContent-Length: {}\r\n\r\n",
         prom_body.len()
@@ -160,7 +165,11 @@ fn test_tsdb_gorilla_wal_recovery_rules_and_http_protocols() {
     .into_bytes();
     prom_req.extend_from_slice(&prom_body);
     let prom_resp = http_roundtrip(metrics_port, &prom_req);
-    assert!(prom_resp.starts_with("HTTP/1.1 204"), "prom write failed: {}", prom_resp);
+    assert!(
+        prom_resp.starts_with("HTTP/1.1 204"),
+        "prom write failed: {}",
+        prom_resp
+    );
 
     // 6. Verify HTTP POST /api/v2/write (InfluxDB Line Protocol).
     let influx_body = "e2e_temp,dc=us-west celsius=23.5,humidity=60i 1700000020000\n";
@@ -177,14 +186,23 @@ fn test_tsdb_gorilla_wal_recovery_rules_and_http_protocols() {
     );
 
     // 7. Verify HTTP GET /api/v1/query (Prometheus / Grafana JSON Query API).
-    let q_req = "GET /api/v1/query?query=e2e_http_prom{host=\"srv-a\"} HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let q_req =
+        "GET /api/v1/query?query=e2e_http_prom{host=\"srv-a\"} HTTP/1.1\r\nHost: localhost\r\n\r\n";
     let q_resp = http_roundtrip(metrics_port, q_req.as_bytes());
     assert!(q_resp.contains("HTTP/1.1 200"), "query failed: {}", q_resp);
-    assert!(q_resp.contains("\"88.25\""), "missing value in query resp: {}", q_resp);
+    assert!(
+        q_resp.contains("\"88.25\""),
+        "missing value in query resp: {}",
+        q_resp
+    );
 
     let q_influx = "GET /api/v1/query?query=e2e_temp_celsius{dc=\"us-west\"} HTTP/1.1\r\nHost: localhost\r\n\r\n";
     let q_influx_resp = http_roundtrip(metrics_port, q_influx.as_bytes());
-    assert!(q_influx_resp.contains("\"23.5\""), "missing influx value: {}", q_influx_resp);
+    assert!(
+        q_influx_resp.contains("\"23.5\""),
+        "missing influx value: {}",
+        q_influx_resp
+    );
 
     // 8. Verify WAL file exists on disk with sealed Gorilla chunks and recovers cleanly!
     let wal_file = tmp_dir.join(format!("rudis_ts_wal_{}.log", port));
@@ -197,7 +215,11 @@ fn test_tsdb_gorilla_wal_recovery_rules_and_http_protocols() {
     std::fs::copy(&wal_file, &rec_wal).unwrap();
     rudis::timeseries::enable_ts_wal(rec_port, tmp_dir.clone());
     let recovered = rudis::timeseries::recover_ts_wal(rec_port);
-    assert!(recovered >= 2, "expected >= 2 recovered Gorilla chunks, got {}", recovered);
+    assert!(
+        recovered >= 2,
+        "expected >= 2 recovered Gorilla chunks, got {}",
+        recovered
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

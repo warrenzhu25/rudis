@@ -1129,7 +1129,14 @@ pub fn produce_raw_on_shard(
             let pid = i64::from_be_bytes(raw_batch[43..51].try_into().unwrap());
             let epoch = i16::from_be_bytes(raw_batch[51..53].try_into().unwrap());
             let base_seq = i32::from_be_bytes(raw_batch[53..57].try_into().unwrap());
-            (max_ts, if pid >= 0 && base_seq >= 0 { Some((pid, epoch, base_seq)) } else { None })
+            (
+                max_ts,
+                if pid >= 0 && base_seq >= 0 {
+                    Some((pid, epoch, base_seq))
+                } else {
+                    None
+                },
+            )
         } else {
             (-1, None)
         };

@@ -46,6 +46,7 @@ xxhash-rust = { version = "0.8.18", features = ["xxh3"] }
 memchr = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+flate2 = "1.0"
 
 [profile.release]
 debug = 1

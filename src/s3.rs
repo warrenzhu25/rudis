@@ -184,6 +184,22 @@ pub fn enqueue_chunk_delete(base_port: u16, s3_key: String) {
     }
 }
 
+/// Non-blocking enqueue of an evicted Observability trace bundle (`spans + logs`)
+/// for background S3 cold archival under `{prefix}/{rel_key}`.
+pub fn enqueue_obs_upload(base_port: u16, rel_key: &str, payload: Vec<u8>) -> Option<String> {
+    let state = registry().read().get(&base_port).cloned()?;
+    let full = state.config.full_key(rel_key);
+    if state
+        .uploader
+        .try_send(S3BackgroundOp::Put(full.clone(), payload))
+        .is_ok()
+    {
+        Some(full)
+    } else {
+        None
+    }
+}
+
 /// Downloads a cold chunk from S3 (fallback when local NVMe cache is absent).
 pub fn get_chunk_from_s3(base_port: u16, s3_key: &str) -> Result<Option<Vec<u8>>, String> {
     let Some(cfg) = get_s3_config(base_port) else {

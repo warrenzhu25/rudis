@@ -167,7 +167,19 @@ fn format_server_stats() -> String {
          otelcol_receiver_accepted_log_records_total {}\n\
          # HELP rudis_observability_correlate_queries_total Unified 3-in-1 correlate queries served\n\
          # TYPE rudis_observability_correlate_queries_total counter\n\
-         rudis_observability_correlate_queries_total {}\n",
+         rudis_observability_correlate_queries_total {}\n\
+         # HELP otelcol_processor_evicted_traces_total Observability traces evicted from hot RAM by TTL or capacity\n\
+         # TYPE otelcol_processor_evicted_traces_total counter\n\
+         otelcol_processor_evicted_traces_total {}\n\
+         # HELP otelcol_processor_evicted_log_records_total Observability log records evicted from hot RAM by TTL or capacity\n\
+         # TYPE otelcol_processor_evicted_log_records_total counter\n\
+         otelcol_processor_evicted_log_records_total {}\n\
+         # HELP otelcol_exporter_s3_archived_traces_total Evicted observability trace bundles archived to S3\n\
+         # TYPE otelcol_exporter_s3_archived_traces_total counter\n\
+         otelcol_exporter_s3_archived_traces_total {}\n\
+         # HELP otelcol_exporter_s3_cold_reads_total Cold observability trace bundles fetched from S3\n\
+         # TYPE otelcol_exporter_s3_cold_reads_total counter\n\
+         otelcol_exporter_s3_cold_reads_total {}\n",
         crate::scripting::cached_scripts_count(),
         crate::kafka::log::KAFKA_PRODUCE_BATCHES_TOTAL.load(Ordering::Relaxed),
         crate::kafka::log::KAFKA_FETCH_REQUESTS_TOTAL.load(Ordering::Relaxed),
@@ -179,6 +191,10 @@ fn format_server_stats() -> String {
         crate::observability::OBS_SPANS_INGESTED_TOTAL.load(Ordering::Relaxed),
         crate::observability::OBS_LOGS_INGESTED_TOTAL.load(Ordering::Relaxed),
         crate::observability::OBS_CORRELATE_QUERIES_TOTAL.load(Ordering::Relaxed),
+        crate::observability::OBS_EVICTED_TRACES_TOTAL.load(Ordering::Relaxed),
+        crate::observability::OBS_EVICTED_LOGS_TOTAL.load(Ordering::Relaxed),
+        crate::observability::OBS_S3_ARCHIVED_TRACES_TOTAL.load(Ordering::Relaxed),
+        crate::observability::OBS_S3_COLD_READS_TOTAL.load(Ordering::Relaxed),
     );
     out
 }
@@ -617,33 +633,98 @@ async fn serve_metrics_conn(router: &crate::router::Router, mut stream: monoio::
     ) || (method == "GET"
         && (path_only.starts_with("/api/traces/") || path_only.starts_with("/api/v1/label/")));
     if is_obs_or_ts_route {
-        let content_len: usize = headers_str
-            .lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                if k.trim().eq_ignore_ascii_case("content-length") {
-                    v.trim().parse::<usize>().ok()
-                } else {
-                    None
-                }
+        const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
+        let is_chunked = headers_str.lines().any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
             })
-            .unwrap_or(0);
-        if content_len > 16 * 1024 * 1024 {
-            let _ = stream
-                .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec())
-                .await;
-            return;
-        }
-        let mut body = request[hdr_end..].to_vec();
-        while body.len() < content_len {
-            let (res, b) = stream.read(buf).await;
-            buf = b;
-            match res {
-                Ok(0) | Err(_) => return,
-                Ok(n) => body.extend_from_slice(&buf[..n]),
+        });
+        let body = if is_chunked {
+            let mut raw = request[hdr_end..].to_vec();
+            let mut decoded = Vec::new();
+            let mut cursor = 0usize;
+            loop {
+                // Ensure we have the chunk-size line ending in `\r\n`.
+                let line_end = loop {
+                    if let Some(pos) = raw[cursor..].windows(2).position(|w| w == b"\r\n") {
+                        break cursor + pos;
+                    }
+                    let (res, b) = stream.read(buf).await;
+                    buf = b;
+                    match res {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                    if raw.len() > MAX_HTTP_BODY + 65_536 {
+                        return;
+                    }
+                };
+                let size_str = std::str::from_utf8(&raw[cursor..line_end])
+                    .unwrap_or("")
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let Ok(chunk_len) = usize::from_str_radix(size_str, 16) else {
+                    return;
+                };
+                cursor = line_end + 2;
+                if chunk_len == 0 {
+                    break;
+                }
+                if decoded.len().saturating_add(chunk_len) > MAX_HTTP_BODY {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_vec(),
+                        )
+                        .await;
+                    return;
+                }
+                let needed = cursor + chunk_len + 2;
+                while raw.len() < needed {
+                    let (res, b) = stream.read(buf).await;
+                    buf = b;
+                    match res {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+                decoded.extend_from_slice(&raw[cursor..cursor + chunk_len]);
+                cursor += chunk_len + 2;
             }
-        }
-        body.truncate(content_len);
+            decoded
+        } else {
+            let content_len: usize = headers_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            if content_len > MAX_HTTP_BODY {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec())
+                    .await;
+                return;
+            }
+            let mut body = request[hdr_end..].to_vec();
+            while body.len() < content_len {
+                let (res, b) = stream.read(buf).await;
+                buf = b;
+                match res {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => body.extend_from_slice(&buf[..n]),
+                }
+            }
+            body.truncate(content_len);
+            body
+        };
         if let Some(resp) = crate::timeseries::http::try_handle_ts_http(
             method,
             path_and_query,
