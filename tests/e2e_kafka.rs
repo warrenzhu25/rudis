@@ -2035,3 +2035,409 @@ fn test_kafka_kip848_two_phase_incremental_sticky_rebalance() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_kafka_eos_transactions_commit_abort_and_read_committed() {
+    use rudis::kafka::protocol::{
+        API_ADD_OFFSETS_TO_TXN, API_ADD_PARTITIONS_TO_TXN, API_END_TXN, API_INIT_PRODUCER_ID,
+        API_TXN_OFFSET_COMMIT, ERR_INVALID_PRODUCER_EPOCH, encode_record_batch_with_options,
+    };
+
+    let redis_port = 16934;
+    let kafka_port = 19934;
+    let tmp_dir = std::env::temp_dir().join(format!("rudis_eos_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    rudis::config::set_data_dir(redis_port, tmp_dir.clone());
+    rudis::kafka::set_kafka_port(redis_port, Some(kafka_port));
+    rudis::kafka::create_topic(redis_port, "eos-orders", 2).unwrap();
+    start_test_server(redis_port, 2);
+
+    let mut ks = loop {
+        if let Ok(s) = TcpStream::connect(format!("127.0.0.1:{}", kafka_port)) {
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            break s;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    // Helper: InitProducerId v4 (flexible)
+    let send_init_producer_id = |s: &mut TcpStream, corr: i32, tid: &str| -> (i16, i64, i16) {
+        let mut w = KafkaWriter::new_framed(64);
+        write_req_header(&mut w, API_INIT_PRODUCER_ID, 4, corr, true);
+        w.write_nullable_string(Some(tid), true);
+        w.write_i32(60_000); // transaction_timeout_ms
+        w.write_i64(-1); // producer_id
+        w.write_i16(-1); // producer_epoch
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(s, w.finish_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), corr);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        let err = r.read_i16().unwrap();
+        let pid = r.read_i64().unwrap();
+        let epoch = r.read_i16().unwrap();
+        (err, pid, epoch)
+    };
+
+    // Helper: AddPartitionsToTxn v3 (flexible)
+    let send_add_partitions = |s: &mut TcpStream,
+                               corr: i32,
+                               tid: &str,
+                               pid: i64,
+                               epoch: i16,
+                               topic: &str,
+                               partition: i32|
+     -> i16 {
+        let mut w = KafkaWriter::new_framed(128);
+        write_req_header(&mut w, API_ADD_PARTITIONS_TO_TXN, 3, corr, true);
+        w.write_string(tid, true);
+        w.write_i64(pid);
+        w.write_i16(epoch);
+        w.write_array_len(1, true);
+        w.write_string(topic, true);
+        w.write_array_len(1, true);
+        w.write_i32(partition);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(s, w.finish_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), corr);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), topic);
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), partition);
+        r.read_i16().unwrap()
+    };
+
+    // Helper: AddOffsetsToTxn v3 (flexible)
+    let send_add_offsets =
+        |s: &mut TcpStream, corr: i32, tid: &str, pid: i64, epoch: i16, group_id: &str| -> i16 {
+            let mut w = KafkaWriter::new_framed(128);
+            write_req_header(&mut w, API_ADD_OFFSETS_TO_TXN, 3, corr, true);
+            w.write_string(tid, true);
+            w.write_i64(pid);
+            w.write_i16(epoch);
+            w.write_string(group_id, true);
+            w.write_empty_tagged_fields(true);
+            let resp = kafka_roundtrip(s, w.finish_framed());
+            let mut r = KafkaReader::new(&resp);
+            assert_eq!(r.read_i32().unwrap(), corr);
+            r.skip_tagged_fields().unwrap();
+            let _throttle = r.read_i32().unwrap();
+            r.read_i16().unwrap()
+        };
+
+    // Helper: TxnOffsetCommit v3 (flexible)
+    let send_txn_offset_commit = |s: &mut TcpStream,
+                                  corr: i32,
+                                  tid: &str,
+                                  group_id: &str,
+                                  pid: i64,
+                                  epoch: i16,
+                                  topic: &str,
+                                  partition: i32,
+                                  offset: i64|
+     -> i16 {
+        let mut w = KafkaWriter::new_framed(128);
+        write_req_header(&mut w, API_TXN_OFFSET_COMMIT, 3, corr, true);
+        w.write_string(tid, true);
+        w.write_string(group_id, true);
+        w.write_i64(pid);
+        w.write_i16(epoch);
+        w.write_i32(-1); // generation_id
+        w.write_string("", true); // member_id
+        w.write_nullable_string(None, true); // group_instance_id
+        w.write_array_len(1, true);
+        w.write_string(topic, true);
+        w.write_array_len(1, true);
+        w.write_i32(partition);
+        w.write_i64(offset);
+        w.write_i32(-1); // committed_leader_epoch
+        w.write_nullable_string(None, true); // committed_metadata
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(s, w.finish_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), corr);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), topic);
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), partition);
+        r.read_i16().unwrap()
+    };
+
+    // Helper: EndTxn v3 (flexible)
+    let send_end_txn =
+        |s: &mut TcpStream, corr: i32, tid: &str, pid: i64, epoch: i16, committed: bool| -> i16 {
+            let mut w = KafkaWriter::new_framed(64);
+            write_req_header(&mut w, API_END_TXN, 3, corr, true);
+            w.write_string(tid, true);
+            w.write_i64(pid);
+            w.write_i16(epoch);
+            w.write_bool(committed);
+            w.write_empty_tagged_fields(true);
+            let resp = kafka_roundtrip(s, w.finish_framed());
+            let mut r = KafkaReader::new(&resp);
+            assert_eq!(r.read_i32().unwrap(), corr);
+            r.skip_tagged_fields().unwrap();
+            let _throttle = r.read_i32().unwrap();
+            r.read_i16().unwrap()
+        };
+
+    // Helper: Produce v9 with transactional RecordBatch v2 (attributes |= 0x0010)
+    let produce_txn_record = |s: &mut TcpStream,
+                              corr: i32,
+                              tid: &str,
+                              pid: i64,
+                              epoch: i16,
+                              seq: i32,
+                              topic: &str,
+                              partition: i32,
+                              val: &'static [u8]| {
+        let recs = vec![KafkaRecord {
+            offset: 0,
+            timestamp_ms: 1_700_000_000_000,
+            key: None,
+            value: Some(Bytes::from_static(val)),
+        }];
+        let batch = encode_record_batch_with_options(&recs, 0x0010, pid, epoch, seq);
+        let mut w = KafkaWriter::with_capacity(256);
+        write_req_header(&mut w, API_PRODUCE, 9, corr, true);
+        w.write_nullable_string(Some(tid), true);
+        w.write_i16(1); // acks
+        w.write_i32(5000); // timeout_ms
+        w.write_array_len(1, true);
+        w.write_string(topic, true);
+        w.write_array_len(1, true);
+        w.write_i32(partition);
+        w.write_nullable_bytes(Some(&batch), true);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(s, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), corr);
+        r.skip_tagged_fields().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), topic);
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), partition);
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+    };
+
+    // Helper: Fetch v12 with explicit isolation_level (0 = READ_UNCOMMITTED, 1 = READ_COMMITTED)
+    let fetch_with_isolation = |s: &mut TcpStream,
+                                corr: i32,
+                                topic: &str,
+                                partition: i32,
+                                offset: i64,
+                                isolation_level: i8|
+     -> Vec<KafkaRecord> {
+        let mut w = KafkaWriter::with_capacity(256);
+        write_req_header(&mut w, API_FETCH, 12, corr, true);
+        w.write_i32(-1); // replica_id
+        w.write_i32(0); // max_wait_ms
+        w.write_i32(1); // min_bytes
+        w.write_i32(1024 * 1024); // max_bytes
+        w.write_i8(isolation_level);
+        w.write_i32(0); // session_id
+        w.write_i32(-1); // session_epoch
+        w.write_array_len(1, true);
+        w.write_string(topic, true);
+        w.write_array_len(1, true);
+        w.write_i32(partition);
+        w.write_i32(-1);
+        w.write_i64(offset);
+        w.write_i32(-1);
+        w.write_i64(-1);
+        w.write_i32(1024 * 1024);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        w.write_array_len(0, true);
+        w.write_string("", true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(s, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), corr);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let _session_id = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), topic);
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), partition);
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let _hwm = r.read_i64().unwrap();
+        let _lso = r.read_i64().unwrap();
+        let _log_start = r.read_i64().unwrap();
+        let _aborted = r.read_array_len(true).unwrap().unwrap();
+        let _pref_replica = r.read_i32().unwrap();
+        let raw_batch = r.read_nullable_bytes(true).unwrap().unwrap_or(&[]);
+        if raw_batch.is_empty() {
+            Vec::new()
+        } else {
+            decode_record_batches(raw_batch).unwrap()
+        }
+    };
+
+    // Helper: OffsetFetch v7 (flexible)
+    let fetch_committed_offset =
+        |s: &mut TcpStream, corr: i32, group_id: &str, topic: &str, partition: i32| -> i64 {
+            let mut w = KafkaWriter::new_framed(128);
+            write_req_header(&mut w, API_OFFSET_FETCH, 7, corr, true);
+            w.write_string(group_id, true);
+            w.write_array_len(1, true);
+            w.write_string(topic, true);
+            w.write_array_len(1, true);
+            w.write_i32(partition);
+            w.write_empty_tagged_fields(true);
+            w.write_bool(false); // require_stable
+            w.write_empty_tagged_fields(true);
+            let resp = kafka_roundtrip(s, w.finish_framed());
+            let mut r = KafkaReader::new(&resp);
+            assert_eq!(r.read_i32().unwrap(), corr);
+            r.skip_tagged_fields().unwrap();
+            let _throttle = r.read_i32().unwrap();
+            assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+            assert_eq!(r.read_string(true).unwrap(), topic);
+            assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+            assert_eq!(r.read_i32().unwrap(), partition);
+            r.read_i64().unwrap()
+        };
+
+    // 0. InitProducerId("tx-orders-1") -> gets (pid, epoch = 0)
+    let (err, pid, epoch0) = send_init_producer_id(&mut ks, 1, "tx-orders-1");
+    assert_eq!(err, ERR_NONE);
+    assert!(pid > 0);
+    assert_eq!(epoch0, 0);
+
+    // 1. Transaction 1 (COMMIT):
+    assert_eq!(
+        send_add_partitions(&mut ks, 2, "tx-orders-1", pid, epoch0, "eos-orders", 0),
+        ERR_NONE
+    );
+    produce_txn_record(
+        &mut ks,
+        3,
+        "tx-orders-1",
+        pid,
+        epoch0,
+        0,
+        "eos-orders",
+        0,
+        b"order-committed",
+    );
+    assert_eq!(
+        send_add_offsets(&mut ks, 4, "tx-orders-1", pid, epoch0, "cg-eos"),
+        ERR_NONE
+    );
+    assert_eq!(
+        send_txn_offset_commit(
+            &mut ks,
+            5,
+            "tx-orders-1",
+            "cg-eos",
+            pid,
+            epoch0,
+            "eos-orders",
+            0,
+            10,
+        ),
+        ERR_NONE
+    );
+
+    // BEFORE EndTxn: READ_COMMITTED returns 0 records, and OffsetFetch does NOT show 10 yet!
+    let pre_commit_recs = fetch_with_isolation(&mut ks, 6, "eos-orders", 0, 0, 1);
+    assert!(
+        pre_commit_recs.is_empty(),
+        "READ_COMMITTED must hide uncommitted transactional batch, got {:?}",
+        pre_commit_recs
+    );
+    let pre_commit_off = fetch_committed_offset(&mut ks, 7, "cg-eos", "eos-orders", 0);
+    assert_eq!(
+        pre_commit_off, -1,
+        "staged TxnOffsetCommit must not be visible before EndTxn"
+    );
+
+    // Commit Transaction 1
+    assert_eq!(
+        send_end_txn(&mut ks, 8, "tx-orders-1", pid, epoch0, true),
+        ERR_NONE
+    );
+
+    // AFTER EndTxn(committed=true): READ_COMMITTED returns "order-committed" and OffsetFetch == 10!
+    let post_commit_recs = fetch_with_isolation(&mut ks, 9, "eos-orders", 0, 0, 1);
+    assert_eq!(post_commit_recs.len(), 1);
+    assert_eq!(
+        post_commit_recs[0].value.as_deref(),
+        Some(b"order-committed".as_slice())
+    );
+    let post_commit_off = fetch_committed_offset(&mut ks, 10, "cg-eos", "eos-orders", 0);
+    assert_eq!(post_commit_off, 10);
+
+    // 2. Transaction 2 (ABORT):
+    assert_eq!(
+        send_add_partitions(&mut ks, 11, "tx-orders-1", pid, epoch0, "eos-orders", 0),
+        ERR_NONE
+    );
+    produce_txn_record(
+        &mut ks,
+        12,
+        "tx-orders-1",
+        pid,
+        epoch0,
+        1,
+        "eos-orders",
+        0,
+        b"order-aborted",
+    );
+    assert_eq!(
+        send_txn_offset_commit(
+            &mut ks,
+            13,
+            "tx-orders-1",
+            "cg-eos",
+            pid,
+            epoch0,
+            "eos-orders",
+            0,
+            20,
+        ),
+        ERR_NONE
+    );
+    assert_eq!(
+        send_end_txn(&mut ks, 14, "tx-orders-1", pid, epoch0, false),
+        ERR_NONE
+    );
+
+    // READ_COMMITTED must NEVER return "order-aborted", and OffsetFetch must stay at 10!
+    let after_abort_recs = fetch_with_isolation(&mut ks, 15, "eos-orders", 0, 0, 1);
+    assert_eq!(after_abort_recs.len(), 1);
+    assert_eq!(
+        after_abort_recs[0].value.as_deref(),
+        Some(b"order-committed".as_slice())
+    );
+    let after_abort_off = fetch_committed_offset(&mut ks, 16, "cg-eos", "eos-orders", 0);
+    assert_eq!(after_abort_off, 10);
+
+    // 3. Zombie Fencing: second InitProducerId("tx-orders-1") bumps epoch -> 1;
+    //    stale EndTxn with epoch = 0 returns ERR_INVALID_PRODUCER_EPOCH (47).
+    let (err2, pid2, epoch1) = send_init_producer_id(&mut ks, 17, "tx-orders-1");
+    assert_eq!(err2, ERR_NONE);
+    assert_eq!(pid2, pid);
+    assert_eq!(epoch1, 1);
+
+    let fenced_err = send_end_txn(&mut ks, 18, "tx-orders-1", pid, epoch0, true);
+    assert_eq!(fenced_err, ERR_INVALID_PRODUCER_EPOCH);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

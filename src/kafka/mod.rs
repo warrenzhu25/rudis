@@ -12,7 +12,7 @@ pub mod protocol;
 pub use log::{is_topic_compacted, set_topic_compacted};
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,15 +29,16 @@ use crate::table::{
     SealedStreamChunk, StreamId, TIER_TYPE_STREAM_CHUNK, decode_stream_chunk, encode_stream_chunk,
 };
 use protocol::{
-    API_API_VERSIONS, API_CONSUMER_GROUP_HEARTBEAT, API_CREATE_TOPICS, API_DELETE_TOPICS,
-    API_FETCH, API_FIND_COORDINATOR, API_HEARTBEAT, API_INIT_PRODUCER_ID, API_JOIN_GROUP,
-    API_LEAVE_GROUP, API_LIST_OFFSETS, API_METADATA, API_OFFSET_COMMIT, API_OFFSET_FETCH,
-    API_PRODUCE, API_SYNC_GROUP, ERR_CORRUPT_MESSAGE, ERR_FENCED_MEMBER_EPOCH,
-    ERR_ILLEGAL_GENERATION, ERR_INVALID_PARTITIONS, ERR_INVALID_REQUEST, ERR_NONE,
-    ERR_REQUEST_TIMED_OUT, ERR_TOPIC_ALREADY_EXISTS, ERR_UNKNOWN_MEMBER_ID,
-    ERR_UNKNOWN_TOPIC_OR_PARTITION, ERR_UNSUPPORTED_VERSION, KafkaReader, KafkaRecord, KafkaWriter,
-    RequestHeader, SUPPORTED_APIS, decode_record_batches_zero_copy, encode_record_batch,
-    is_flexible, write_response_header,
+    API_ADD_OFFSETS_TO_TXN, API_ADD_PARTITIONS_TO_TXN, API_API_VERSIONS,
+    API_CONSUMER_GROUP_HEARTBEAT, API_CREATE_TOPICS, API_DELETE_TOPICS, API_END_TXN, API_FETCH,
+    API_FIND_COORDINATOR, API_HEARTBEAT, API_INIT_PRODUCER_ID, API_JOIN_GROUP, API_LEAVE_GROUP,
+    API_LIST_OFFSETS, API_METADATA, API_OFFSET_COMMIT, API_OFFSET_FETCH, API_PRODUCE,
+    API_SYNC_GROUP, API_TXN_OFFSET_COMMIT, ERR_CORRUPT_MESSAGE, ERR_FENCED_MEMBER_EPOCH,
+    ERR_ILLEGAL_GENERATION, ERR_INVALID_PARTITIONS, ERR_INVALID_PRODUCER_EPOCH,
+    ERR_INVALID_REQUEST, ERR_INVALID_TXN_STATE, ERR_NONE, ERR_REQUEST_TIMED_OUT,
+    ERR_TOPIC_ALREADY_EXISTS, ERR_UNKNOWN_MEMBER_ID, ERR_UNKNOWN_TOPIC_OR_PARTITION,
+    ERR_UNSUPPORTED_VERSION, KafkaReader, KafkaRecord, KafkaWriter, RequestHeader, SUPPORTED_APIS,
+    decode_record_batches_zero_copy, encode_record_batch, is_flexible, write_response_header,
 };
 
 const MAX_KAFKA_FRAME_SIZE: usize = 64 * 1024 * 1024;
@@ -1193,7 +1194,27 @@ async fn dispatch_non_produce_frame(
             router.base_port(),
         )?)),
         API_DELETE_TOPICS => Ok(Some(handle_delete_topics(&hdr, &mut r, router).await?)),
-        API_INIT_PRODUCER_ID => Ok(Some(handle_init_producer_id(&hdr))),
+        API_INIT_PRODUCER_ID => Ok(Some(handle_init_producer_id(
+            &hdr,
+            &mut r,
+            router.base_port(),
+        )?)),
+        API_ADD_PARTITIONS_TO_TXN => Ok(Some(handle_add_partitions_to_txn(
+            &hdr,
+            &mut r,
+            router.base_port(),
+        )?)),
+        API_ADD_OFFSETS_TO_TXN => Ok(Some(handle_add_offsets_to_txn(
+            &hdr,
+            &mut r,
+            router.base_port(),
+        )?)),
+        API_END_TXN => Ok(Some(handle_end_txn(&hdr, &mut r, router).await?)),
+        API_TXN_OFFSET_COMMIT => Ok(Some(handle_txn_offset_commit(
+            &hdr,
+            &mut r,
+            router.base_port(),
+        )?)),
         API_CONSUMER_GROUP_HEARTBEAT => Ok(Some(handle_consumer_group_heartbeat(
             &hdr,
             &mut r,
@@ -1237,13 +1258,345 @@ fn finish_kafka_response(mut w: KafkaWriter, flex: bool) -> Vec<u8> {
     w.finish_framed()
 }
 
-fn handle_init_producer_id(hdr: &RequestHeader) -> Vec<u8> {
-    let pid = NEXT_PRODUCER_ID.fetch_add(1, Ordering::Relaxed);
+// ---------------------------------------------------------------------------
+// Transaction Coordinator State (Kafka Exactly-Once Semantics / EOS)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxnStatus {
+    Empty,
+    Ongoing,
+    Committed,
+    Aborted,
+}
+
+#[derive(Debug, Clone)]
+struct TxnState {
+    producer_id: i64,
+    producer_epoch: i16,
+    state: TxnStatus,
+    partitions: BTreeSet<(String, i32)>,
+    /// Staged `(group_id, topic, partition, offset)` commits from `TxnOffsetCommit`,
+    /// written atomically to Rudis KV on `EndTxn(committed=true)` or discarded on abort.
+    pending_offsets: Vec<(String, String, i32, i64)>,
+}
+
+static TXN_COORDINATOR: std::sync::OnceLock<RwLock<HashMap<(u16, String), TxnState>>> =
+    std::sync::OnceLock::new();
+
+fn txn_coordinator() -> &'static RwLock<HashMap<(u16, String), TxnState>> {
+    TXN_COORDINATOR.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn handle_init_producer_id(
+    hdr: &RequestHeader,
+    r: &mut KafkaReader<'_>,
+    base_port: u16,
+) -> Result<Vec<u8>, String> {
+    let v = hdr.api_version;
+    let flex = is_flexible(API_INIT_PRODUCER_ID, v);
+
+    let transactional_id = if r.remaining() > 0 {
+        r.read_nullable_string(flex)?
+    } else {
+        None
+    };
+    if r.remaining() >= 4 {
+        let _transaction_timeout_ms = r.read_i32()?;
+    }
+    if v >= 3 && r.remaining() >= 10 {
+        let _req_pid = r.read_i64()?;
+        let _req_epoch = r.read_i16()?;
+    }
+    if flex && r.remaining() > 0 {
+        r.skip_tagged_fields()?;
+    }
+
+    let (pid, epoch, stale_abort) = match transactional_id {
+        Some(tid) => {
+            let mut map = txn_coordinator().write();
+            if let Some(entry) = map.get_mut(&(base_port, tid.clone())) {
+                let old_pid = entry.producer_id;
+                let old_epoch = entry.producer_epoch;
+                let had_ongoing = entry.state == TxnStatus::Ongoing;
+                entry.producer_epoch = entry.producer_epoch.wrapping_add(1);
+                entry.partitions.clear();
+                entry.pending_offsets.clear();
+                entry.state = TxnStatus::Empty;
+                (
+                    entry.producer_id,
+                    entry.producer_epoch,
+                    if had_ongoing {
+                        Some((old_pid, old_epoch))
+                    } else {
+                        None
+                    },
+                )
+            } else {
+                let new_pid = NEXT_PRODUCER_ID.fetch_add(1, Ordering::Relaxed);
+                map.insert(
+                    (base_port, tid),
+                    TxnState {
+                        producer_id: new_pid,
+                        producer_epoch: 0,
+                        state: TxnStatus::Empty,
+                        partitions: BTreeSet::new(),
+                        pending_offsets: Vec::new(),
+                    },
+                );
+                (new_pid, 0, None)
+            }
+        }
+        None => (NEXT_PRODUCER_ID.fetch_add(1, Ordering::Relaxed), 0, None),
+    };
+
+    if let Some((old_pid, old_epoch)) = stale_abort {
+        log::finalize_txn_batches(base_port, old_pid, old_epoch, false);
+    }
+
     let (mut w, flex) = begin_kafka_response(API_INIT_PRODUCER_ID, hdr, 32, 0);
     w.write_i16(ERR_NONE); // error_code
     w.write_i64(pid); // producer_id
-    w.write_i16(0); // producer_epoch
-    finish_kafka_response(w, flex)
+    w.write_i16(epoch); // producer_epoch
+    Ok(finish_kafka_response(w, flex))
+}
+
+fn handle_add_partitions_to_txn(
+    hdr: &RequestHeader,
+    r: &mut KafkaReader<'_>,
+    base_port: u16,
+) -> Result<Vec<u8>, String> {
+    let v = hdr.api_version;
+    let flex = is_flexible(API_ADD_PARTITIONS_TO_TXN, v);
+
+    let transactional_id = r.read_string(flex)?;
+    let producer_id = r.read_i64()?;
+    let producer_epoch = r.read_i16()?;
+    let topic_count = r.read_array_len(flex)?.unwrap_or(0);
+    let mut topics = Vec::with_capacity(topic_count);
+    for _ in 0..topic_count {
+        let topic = r.read_string(flex)?;
+        let part_count = r.read_array_len(flex)?.unwrap_or(0);
+        let mut parts = Vec::with_capacity(part_count);
+        for _ in 0..part_count {
+            parts.push(r.read_i32()?);
+        }
+        if flex {
+            r.skip_tagged_fields()?;
+        }
+        topics.push((topic, parts));
+    }
+    if flex && r.remaining() > 0 {
+        r.skip_tagged_fields()?;
+    }
+
+    let err_code = {
+        let mut map = txn_coordinator().write();
+        match map.get_mut(&(base_port, transactional_id)) {
+            Some(entry)
+                if entry.producer_id == producer_id && entry.producer_epoch == producer_epoch =>
+            {
+                entry.state = TxnStatus::Ongoing;
+                for (topic, parts) in &topics {
+                    for &p in parts {
+                        entry.partitions.insert((topic.clone(), p));
+                    }
+                }
+                ERR_NONE
+            }
+            _ => ERR_INVALID_PRODUCER_EPOCH,
+        }
+    };
+
+    let (mut w, flex) = begin_kafka_response(API_ADD_PARTITIONS_TO_TXN, hdr, 128, 0);
+    w.write_array_len(topics.len(), flex);
+    for (topic, parts) in topics {
+        w.write_string(&topic, flex);
+        w.write_array_len(parts.len(), flex);
+        for p in parts {
+            w.write_i32(p);
+            w.write_i16(err_code);
+            w.write_empty_tagged_fields(flex);
+        }
+        w.write_empty_tagged_fields(flex);
+    }
+    Ok(finish_kafka_response(w, flex))
+}
+
+fn handle_add_offsets_to_txn(
+    hdr: &RequestHeader,
+    r: &mut KafkaReader<'_>,
+    base_port: u16,
+) -> Result<Vec<u8>, String> {
+    let v = hdr.api_version;
+    let flex = is_flexible(API_ADD_OFFSETS_TO_TXN, v);
+
+    let transactional_id = r.read_string(flex)?;
+    let producer_id = r.read_i64()?;
+    let producer_epoch = r.read_i16()?;
+    let _group_id = r.read_string(flex)?;
+    if flex && r.remaining() > 0 {
+        r.skip_tagged_fields()?;
+    }
+
+    let err_code = {
+        let mut map = txn_coordinator().write();
+        match map.get_mut(&(base_port, transactional_id)) {
+            Some(entry)
+                if entry.producer_id == producer_id && entry.producer_epoch == producer_epoch =>
+            {
+                entry.state = TxnStatus::Ongoing;
+                ERR_NONE
+            }
+            _ => ERR_INVALID_PRODUCER_EPOCH,
+        }
+    };
+
+    let (mut w, flex) = begin_kafka_response(API_ADD_OFFSETS_TO_TXN, hdr, 32, 0);
+    w.write_i16(err_code);
+    Ok(finish_kafka_response(w, flex))
+}
+
+fn handle_txn_offset_commit(
+    hdr: &RequestHeader,
+    r: &mut KafkaReader<'_>,
+    base_port: u16,
+) -> Result<Vec<u8>, String> {
+    let v = hdr.api_version;
+    let flex = is_flexible(API_TXN_OFFSET_COMMIT, v);
+
+    let transactional_id = r.read_string(flex)?;
+    let group_id = r.read_string(flex)?;
+    let producer_id = r.read_i64()?;
+    let producer_epoch = r.read_i16()?;
+    if v >= 3 {
+        let _generation_id = r.read_i32()?;
+        let _member_id = r.read_string(flex)?;
+        let _group_instance_id = r.read_nullable_string(flex)?;
+    }
+
+    let topic_count = r.read_array_len(flex)?.unwrap_or(0);
+    let mut topics = Vec::with_capacity(topic_count);
+    for _ in 0..topic_count {
+        let topic = r.read_string(flex)?;
+        let part_count = r.read_array_len(flex)?.unwrap_or(0);
+        let mut parts = Vec::with_capacity(part_count);
+        for _ in 0..part_count {
+            let partition = r.read_i32()?;
+            let committed_offset = r.read_i64()?;
+            if v >= 2 {
+                let _committed_leader_epoch = r.read_i32()?;
+            }
+            let _committed_metadata = r.read_nullable_string(flex)?;
+            if flex {
+                r.skip_tagged_fields()?;
+            }
+            parts.push((partition, committed_offset));
+        }
+        if flex {
+            r.skip_tagged_fields()?;
+        }
+        topics.push((topic, parts));
+    }
+    if flex && r.remaining() > 0 {
+        r.skip_tagged_fields()?;
+    }
+
+    let err_code = {
+        let mut map = txn_coordinator().write();
+        match map.get_mut(&(base_port, transactional_id)) {
+            Some(entry)
+                if entry.producer_id == producer_id && entry.producer_epoch == producer_epoch =>
+            {
+                entry.state = TxnStatus::Ongoing;
+                for (topic, parts) in &topics {
+                    for &(partition, offset) in parts {
+                        entry.pending_offsets.push((
+                            group_id.clone(),
+                            topic.clone(),
+                            partition,
+                            offset,
+                        ));
+                    }
+                }
+                ERR_NONE
+            }
+            _ => ERR_INVALID_PRODUCER_EPOCH,
+        }
+    };
+
+    let (mut w, flex) = begin_kafka_response(API_TXN_OFFSET_COMMIT, hdr, 128, 0);
+    w.write_array_len(topics.len(), flex);
+    for (topic, parts) in topics {
+        w.write_string(&topic, flex);
+        w.write_array_len(parts.len(), flex);
+        for (partition, _) in parts {
+            w.write_i32(partition);
+            w.write_i16(err_code);
+            w.write_empty_tagged_fields(flex);
+        }
+        w.write_empty_tagged_fields(flex);
+    }
+    Ok(finish_kafka_response(w, flex))
+}
+
+async fn handle_end_txn(
+    hdr: &RequestHeader,
+    r: &mut KafkaReader<'_>,
+    router: &Router,
+) -> Result<Vec<u8>, String> {
+    let base_port = router.base_port();
+    let v = hdr.api_version;
+    let flex = is_flexible(API_END_TXN, v);
+
+    let transactional_id = r.read_string(flex)?;
+    let producer_id = r.read_i64()?;
+    let producer_epoch = r.read_i16()?;
+    let committed = r.read_bool()?;
+    if flex && r.remaining() > 0 {
+        r.skip_tagged_fields()?;
+    }
+
+    let outcome: Result<Vec<(String, String, i32, i64)>, i16> = {
+        let mut map = txn_coordinator().write();
+        match map.get_mut(&(base_port, transactional_id)) {
+            Some(entry)
+                if entry.producer_id == producer_id && entry.producer_epoch == producer_epoch =>
+            {
+                if entry.state != TxnStatus::Ongoing && entry.state != TxnStatus::Empty {
+                    Err(ERR_INVALID_TXN_STATE)
+                } else {
+                    entry.partitions.clear();
+                    let pending = std::mem::take(&mut entry.pending_offsets);
+                    entry.state = if committed {
+                        TxnStatus::Committed
+                    } else {
+                        TxnStatus::Aborted
+                    };
+                    Ok(pending)
+                }
+            }
+            _ => Err(ERR_INVALID_PRODUCER_EPOCH),
+        }
+    };
+
+    let err_code = match outcome {
+        Ok(pending_offsets) => {
+            log::finalize_txn_batches(base_port, producer_id, producer_epoch, committed);
+            if committed {
+                for (group_id, topic, partition, offset) in pending_offsets {
+                    let key = kafka_offset_key(&group_id, &topic, partition);
+                    router.set(key, Bytes::from(offset.to_string()), None).await;
+                }
+            }
+            ERR_NONE
+        }
+        Err(code) => code,
+    };
+
+    let (mut w, flex) = begin_kafka_response(API_END_TXN, hdr, 32, 0);
+    w.write_i16(err_code);
+    Ok(finish_kafka_response(w, flex))
 }
 
 fn handle_api_versions(hdr: &RequestHeader) -> Vec<u8> {
@@ -1670,9 +2023,7 @@ async fn handle_fetch(
     } else {
         1024 * 1024
     };
-    if v >= 4 {
-        let _isolation_level = r.read_i8()?;
-    }
+    let isolation_level = if v >= 4 { r.read_i8()? } else { 0 };
     if v >= 7 {
         let _session_id = r.read_i32()?;
         let _session_epoch = r.read_i32()?;
@@ -1737,7 +2088,8 @@ async fn handle_fetch(
     }
 
     // First attempt to fetch immediately.
-    let (mut results, mut total_bytes) = execute_fetch_pass(router, &topic_reqs, max_bytes).await;
+    let (mut results, mut total_bytes) =
+        execute_fetch_pass(router, &topic_reqs, max_bytes, isolation_level).await;
 
     // Long-poll via Rudis BlockHub if no records yet and max_wait_ms > 0.
     if total_bytes < min_bytes.max(1) && max_wait_ms > 0 && !topic_reqs.is_empty() {
@@ -1764,13 +2116,14 @@ async fn handle_fetch(
         }
 
         // Re-check once after registering to close the race between pass 1 and registration.
-        let (r2, b2) = execute_fetch_pass(router, &topic_reqs, max_bytes).await;
+        let (r2, b2) = execute_fetch_pass(router, &topic_reqs, max_bytes, isolation_level).await;
         if b2 > 0 {
             results = r2;
         } else {
             let _ =
                 monoio::time::timeout(Duration::from_millis(max_wait_ms), rx.recv_async()).await;
-            let (r3, b3) = execute_fetch_pass(router, &topic_reqs, max_bytes).await;
+            let (r3, b3) =
+                execute_fetch_pass(router, &topic_reqs, max_bytes, isolation_level).await;
             results = r3;
             total_bytes = b3;
             let _ = total_bytes;
@@ -1838,6 +2191,7 @@ async fn execute_fetch_pass(
     router: &Router,
     topic_reqs: &[FetchTopicReq],
     max_bytes: usize,
+    isolation_level: i8,
 ) -> (Vec<(String, Vec<FetchPartResult>)>, usize) {
     let total_parts: usize = topic_reqs.iter().map(|t| t.partitions.len()).sum();
     let mut out = Vec::with_capacity(topic_reqs.len());
@@ -1862,11 +2216,19 @@ async fn execute_fetch_pass(
                     (pr.partition_max_bytes.max(1024) as usize).min(remaining_budget.max(1024));
                 let key = kafka_stream_key(&tr.topic, pr.partition);
                 match router
-                    .kafka_fetch_raw(key, pr.fetch_offset as u64, part_budget)
+                    .kafka_fetch_raw(key.clone(), pr.fetch_offset as u64, part_budget)
                     .await
                 {
                     Ok(outcome) => {
-                        let batch = outcome.raw_batches;
+                        let batch = if isolation_level == 1 {
+                            log::filter_read_committed_batches(
+                                router.base_port(),
+                                &key,
+                                outcome.raw_batches,
+                            )
+                        } else {
+                            outcome.raw_batches
+                        };
                         total_bytes += batch.len();
                         remaining_budget = remaining_budget.saturating_sub(batch.len());
                         part_out.push((
@@ -1892,7 +2254,11 @@ async fn execute_fetch_pass(
     enum PendingFetch {
         Ready(FetchPartResult),
         Local(i32, Bytes, u64, usize),
-        Remote(i32, flume::Receiver<Result<KafkaRawFetchOutcome, String>>),
+        Remote(
+            i32,
+            Bytes,
+            flume::Receiver<Result<KafkaRawFetchOutcome, String>>,
+        ),
     }
     let per_part_cap = (max_bytes / total_parts.max(1)).max(4096);
     let mut dispatched = Vec::with_capacity(topic_reqs.len());
@@ -1916,7 +2282,7 @@ async fn execute_fetch_pass(
                 pr.fetch_offset as u64,
                 part_budget,
             ) {
-                Ok(Some(rx)) => p_items.push(PendingFetch::Remote(pr.partition, rx)),
+                Ok(Some(rx)) => p_items.push(PendingFetch::Remote(pr.partition, key, rx)),
                 Ok(None) => p_items.push(PendingFetch::Local(
                     pr.partition,
                     key,
@@ -1941,30 +2307,42 @@ async fn execute_fetch_pass(
             match item {
                 PendingFetch::Ready(r) => part_out.push(r),
                 PendingFetch::Local(p, key, off, budget) => {
-                    match router.kafka_fetch_raw(key, off, budget).await {
+                    match router.kafka_fetch_raw(key.clone(), off, budget).await {
                         Ok(o) => {
-                            total_bytes += o.raw_batches.len();
+                            let batch = if isolation_level == 1 {
+                                log::filter_read_committed_batches(
+                                    router.base_port(),
+                                    &key,
+                                    o.raw_batches,
+                                )
+                            } else {
+                                o.raw_batches
+                            };
+                            total_bytes += batch.len();
                             part_out.push((
                                 p,
                                 ERR_NONE,
                                 o.high_watermark,
                                 o.log_start_offset,
-                                o.raw_batches,
+                                batch,
                             ));
                         }
                         Err(_) => part_out.push((p, ERR_CORRUPT_MESSAGE, 0, 0, Vec::new())),
                     }
                 }
-                PendingFetch::Remote(p, rx) => match rx.recv_async().await {
+                PendingFetch::Remote(p, key, rx) => match rx.recv_async().await {
                     Ok(Ok(o)) => {
-                        total_bytes += o.raw_batches.len();
-                        part_out.push((
-                            p,
-                            ERR_NONE,
-                            o.high_watermark,
-                            o.log_start_offset,
-                            o.raw_batches,
-                        ));
+                        let batch = if isolation_level == 1 {
+                            log::filter_read_committed_batches(
+                                router.base_port(),
+                                &key,
+                                o.raw_batches,
+                            )
+                        } else {
+                            o.raw_batches
+                        };
+                        total_bytes += batch.len();
+                        part_out.push((p, ERR_NONE, o.high_watermark, o.log_start_offset, batch));
                     }
                     _ => part_out.push((p, ERR_CORRUPT_MESSAGE, 0, 0, Vec::new())),
                 },

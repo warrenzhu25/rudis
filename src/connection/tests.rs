@@ -1,3 +1,119 @@
+fn test_router_with_shards(
+    num_shards: usize,
+    port: u16,
+) -> (Router, Vec<crate::mailbox::ShardReceiver>) {
+    let (mut senders_mesh, receivers) = crate::mailbox::create_shard_mesh(num_shards);
+    let router = Router::new(
+        0,
+        num_shards,
+        port,
+        Rc::new(RefCell::new(ShardDb::new(port))),
+        senders_mesh.remove(0),
+        None,
+        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
+        std::env::temp_dir(),
+    );
+    (router, receivers)
+}
+
+fn test_router(port: u16) -> Router {
+    test_router_with_shards(1, port).0
+}
+
+fn test_router_two_shards(port: u16) -> (Router, crate::mailbox::ShardReceiver) {
+    let (router, mut receivers) = test_router_with_shards(2, port);
+    (router, receivers.remove(1))
+}
+
+fn block_on_test<F: std::future::Future>(f: F) -> F::Output {
+    monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(f)
+}
+
+fn plain_set(key: impl Into<Bytes>, value: impl Into<Bytes>) -> Command {
+    Command::Set {
+        key: key.into(),
+        value: value.into(),
+        expire_in: None,
+        condition: crate::resp::SetCondition::None,
+        get: false,
+        keepttl: false,
+        past_expired: false,
+    }
+}
+
+struct TestClient {
+    router: Router,
+    client_registry: RefCell<hashbrown::HashMap<u64, ClientInfo>>,
+    asking: bool,
+    authenticated: bool,
+    auth_user: String,
+}
+
+impl TestClient {
+    fn new(port: u16) -> Self {
+        Self {
+            router: test_router(port),
+            client_registry: RefCell::new(hashbrown::HashMap::new()),
+            asking: false,
+            authenticated: true,
+            auth_user: String::from("default"),
+        }
+    }
+
+    async fn exec(&mut self, cmd: Command) -> (bool, Vec<u8>) {
+        let mut out = Vec::new();
+        let quit = execute_command(
+            cmd,
+            &self.router,
+            1,
+            &self.client_registry,
+            &mut out,
+            &mut self.asking,
+            &mut self.authenticated,
+            &mut self.auth_user,
+        )
+        .await;
+        (quit, out)
+    }
+
+    async fn exec_squashed(&mut self, cmds: &mut Vec<Command>) -> (bool, Vec<u8>, u64) {
+        let responders = vec![std::sync::Arc::new(crate::mailbox::BatchResponder::new())];
+        let mut remote_batches = vec![Vec::new()];
+        let mut items_pool = vec![Vec::new()];
+        let mut responses = Vec::new();
+        let mut out = Vec::new();
+        let mut fallbacks = 0u64;
+        let quit = execute_commands_squashed(
+            cmds,
+            false,
+            SquashCtx {
+                router: &self.router,
+                responders: &responders,
+                remote_batches: &mut remote_batches,
+                items_pool: &mut items_pool,
+                responses: &mut responses,
+                client_id: 1,
+                client_registry: &self.client_registry,
+                out: &mut out,
+                asking: &mut self.asking,
+                authenticated: &mut self.authenticated,
+                auth_user: &mut self.auth_user,
+                fallbacks: &mut fallbacks,
+            },
+        )
+        .await;
+        (quit, out, fallbacks)
+    }
+}
+
+fn run_squashed_pipeline(port: u16, mut cmds: Vec<Command>) -> (bool, Vec<u8>, u64) {
+    block_on_test(async { TestClient::new(port).exec_squashed(&mut cmds).await })
+}
+
 #[test]
 fn test_client_list_type_filter() {
     let list = "id=1 flags=N resp=2\nid=2 flags=S resp=2\nid=3 flags=P resp=2\n\
@@ -37,22 +153,7 @@ fn test_port_in_span_covers_every_shard_port() {
 /// replication offset is final (FAILOVER, shutdown).
 #[test]
 fn test_move_element_from_source_waits_for_the_destination_push() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-    let (mut senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
-    let senders = senders_mesh.remove(0);
-    drop(senders_mesh);
-    let rx1 = receivers.remove(1);
-    let router = crate::router::Router::new(
-        0,
-        2,
-        9977,
-        Rc::new(RefCell::new(crate::shard::ShardDb::new(9977))),
-        senders,
-        None,
-        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-        std::env::temp_dir(),
-    );
+    let (router, rx1) = test_router_two_shards(9977);
     let mut out = Vec::new();
     execute_local_command(
         &Command::Rpush {
@@ -138,22 +239,7 @@ fn test_move_element_from_source_waits_for_the_destination_push() {
 /// duplicated.
 #[test]
 fn test_move_element_from_source_undoes_the_pop_when_the_push_is_not_taken() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-    let (mut senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
-    let senders = senders_mesh.remove(0);
-    drop(senders_mesh);
-    let rx1 = receivers.remove(1);
-    let router = crate::router::Router::new(
-        0,
-        2,
-        9976,
-        Rc::new(RefCell::new(crate::shard::ShardDb::new(9976))),
-        senders,
-        None,
-        Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-        std::env::temp_dir(),
-    );
+    let (router, rx1) = test_router_two_shards(9976);
     let mut out = Vec::new();
     execute_local_command(
         &Command::Rpush {
@@ -942,68 +1028,16 @@ fn test_fragmented_frame_parsing_and_buffer_growth() {
 
 #[test]
 fn test_pipeline1_execute_command_lockless_bypass() {
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async {
-        let (senders_mesh, _receivers) = crate::mailbox::create_shard_mesh(1);
-        let db = Rc::new(RefCell::new(ShardDb::new(9993)));
-        let router = Router::new(
-            0,
-            1,
-            9993,
-            db,
-            senders_mesh[0].clone(),
-            None,
-            Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-            std::env::temp_dir(),
-        );
-        let client_registry = RefCell::new(hashbrown::HashMap::new());
-        let mut out = Vec::new();
-        let mut asking = false;
-        let mut authenticated = true;
-        let mut auth_user = String::from("default");
+    block_on_test(async {
+        let mut client = TestClient::new(9993);
 
         // Execute SET
-        let set_cmd = Command::Set {
-            key: Bytes::from("pipe1_k"),
-            value: Bytes::from("pipe1_v"),
-            expire_in: None,
-            condition: crate::resp::SetCondition::None,
-            get: false,
-            keepttl: false,
-            past_expired: false,
-        };
-        let quit = execute_command(
-            set_cmd,
-            &router,
-            1,
-            &client_registry,
-            &mut out,
-            &mut asking,
-            &mut authenticated,
-            &mut auth_user,
-        )
-        .await;
+        let (quit, out) = client.exec(plain_set("pipe1_k", "pipe1_v")).await;
         assert!(!quit);
         assert_eq!(out, b"+OK\r\n");
 
         // Execute GET
-        out.clear();
-        let get_cmd = Command::Get(Bytes::from("pipe1_k"));
-        let quit = execute_command(
-            get_cmd,
-            &router,
-            1,
-            &client_registry,
-            &mut out,
-            &mut asking,
-            &mut authenticated,
-            &mut auth_user,
-        )
-        .await;
+        let (quit, out) = client.exec(Command::Get(Bytes::from("pipe1_k"))).await;
         assert!(!quit);
         assert_eq!(out, b"$7\r\npipe1_v\r\n");
     });
@@ -1011,96 +1045,28 @@ fn test_pipeline1_execute_command_lockless_bypass() {
 
 #[test]
 fn test_execute_command_local_sync_fast_path_and_mget_colocated() {
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async {
-        let (senders_mesh, _receivers) = crate::mailbox::create_shard_mesh(1);
-        let db = Rc::new(RefCell::new(ShardDb::new(9994)));
-        let router = Router::new(
-            0,
-            1,
-            9994,
-            db,
-            senders_mesh[0].clone(),
-            None,
-            Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-            std::env::temp_dir(),
-        );
-        let client_registry = RefCell::new(hashbrown::HashMap::new());
-        let mut asking = false;
-        let mut authenticated = true;
-        let mut auth_user = String::from("default");
-        let mut out = Vec::new();
+    block_on_test(async {
+        let mut client = TestClient::new(9994);
 
         // Set a key
-        let set_cmd = Command::Set {
-            key: Bytes::from("local_k1"),
-            value: Bytes::from("local_v1"),
-            expire_in: None,
-            condition: crate::resp::SetCondition::None,
-            get: false,
-            keepttl: false,
-            past_expired: false,
-        };
-        execute_command(
-            set_cmd,
-            &router,
-            1,
-            &client_registry,
-            &mut out,
-            &mut asking,
-            &mut authenticated,
-            &mut auth_user,
-        )
-        .await;
+        let (_, out) = client.exec(plain_set("local_k1", "local_v1")).await;
         assert_eq!(out, b"+OK\r\n");
 
         // Local GET hit
-        out.clear();
-        execute_command(
-            Command::Get(Bytes::from("local_k1")),
-            &router,
-            1,
-            &client_registry,
-            &mut out,
-            &mut asking,
-            &mut authenticated,
-            &mut auth_user,
-        )
-        .await;
+        let (_, out) = client.exec(Command::Get(Bytes::from("local_k1"))).await;
         assert_eq!(out, b"$8\r\nlocal_v1\r\n");
 
         // Local GET miss
-        out.clear();
-        execute_command(
-            Command::Get(Bytes::from("missing_k")),
-            &router,
-            1,
-            &client_registry,
-            &mut out,
-            &mut asking,
-            &mut authenticated,
-            &mut auth_user,
-        )
-        .await;
+        let (_, out) = client.exec(Command::Get(Bytes::from("missing_k"))).await;
         assert_eq!(out, b"$-1\r\n");
 
         // Local co-located MGET
-        out.clear();
-        execute_command(
-            Command::Mget(vec![Bytes::from("local_k1"), Bytes::from("missing_k")]),
-            &router,
-            1,
-            &client_registry,
-            &mut out,
-            &mut asking,
-            &mut authenticated,
-            &mut auth_user,
-        )
-        .await;
+        let (_, out) = client
+            .exec(Command::Mget(vec![
+                Bytes::from("local_k1"),
+                Bytes::from("missing_k"),
+            ]))
+            .await;
         assert_eq!(out, b"*2\r\n$8\r\nlocal_v1\r\n$-1\r\n");
     });
 }
@@ -1455,36 +1421,17 @@ fn assert_commands_publish(cases: &'static [(&'static [&'static str], &'static [
     // execute_command's future is too deep for the default test stack in debug builds.
     std::thread::Builder::new()
         .stack_size(256 << 20)
-        .spawn(move || {
-            monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(commands_publish(cases))
-        })
+        .spawn(move || block_on_test(commands_publish(cases)))
         .unwrap()
         .join()
         .unwrap();
 }
 
 async fn commands_publish(cases: &[(&[&str], &[&str])]) {
-    let dir = std::env::temp_dir().join(format!("rudis-notify-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let (senders_mesh, _receivers) = crate::mailbox::create_shard_mesh(1);
-    let pubsub = std::rc::Rc::new(std::cell::RefCell::new(crate::pubsub::PubSubHub::new()));
-    let router = std::rc::Rc::new(Router::new(
-        0,
-        1,
-        6397,
-        std::rc::Rc::new(std::cell::RefCell::new(crate::shard::ShardDb::new(6397))),
-        senders_mesh[0].clone(),
-        None,
-        pubsub.clone(),
-        dir,
-    ));
+    let router = Rc::new(test_router(6397));
     set_current_router(router.clone());
     let (tx, rx) = flume::unbounded();
-    pubsub.borrow_mut().psubscribe(
+    router.pubsub.borrow_mut().psubscribe(
         1,
         Bytes::from_static(b"__keyevent@0__:*"),
         crate::pubsub::SubscriberTx::new(tx, 0, 0),
@@ -1643,28 +1590,8 @@ fn test_string_writes_publish_keyspace_events() {
 /// limit set.
 #[monoio::test]
 async fn test_oom_refuses_memory_using_writes_over_the_limit() {
-    let dir = std::env::temp_dir().join(format!("rudis-oom-refuses-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let (senders_mesh, _receivers) = crate::mailbox::create_shard_mesh(1);
-    let router = Router::new(
-        0,
-        1,
-        6391,
-        std::rc::Rc::new(std::cell::RefCell::new(crate::shard::ShardDb::new(6391))),
-        senders_mesh[0].clone(),
-        None,
-        std::rc::Rc::new(std::cell::RefCell::new(crate::pubsub::PubSubHub::new())),
-        dir,
-    );
-    let set = Command::Set {
-        key: Bytes::from_static(b"k"),
-        value: Bytes::from_static(b"v"),
-        expire_in: None,
-        condition: crate::resp::SetCondition::None,
-        get: false,
-        keepttl: false,
-        past_expired: false,
-    };
+    let router = test_router(6391);
+    let set = plain_set(Bytes::from_static(b"k"), Bytes::from_static(b"v"));
     let get = Command::Get(Bytes::from_static(b"k"));
     let mut out = Vec::new();
     assert!(!oom_refuses(&router, &set, 1, &mut out).await, "no limit");
@@ -1676,21 +1603,8 @@ async fn test_oom_refuses_memory_using_writes_over_the_limit() {
 
 #[monoio::test]
 async fn test_flush_remote_batches_waits_for_owner_replies() {
-    let dir = std::env::temp_dir().join(format!("rudis-flush-batches-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let (senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
-    let router = Router::new(
-        0,
-        2,
-        6398,
-        std::rc::Rc::new(std::cell::RefCell::new(crate::shard::ShardDb::new(6398))),
-        senders_mesh[0].clone(),
-        None,
-        std::rc::Rc::new(std::cell::RefCell::new(crate::pubsub::PubSubHub::new())),
-        dir,
-    );
+    let (router, rx1) = test_router_two_shards(6398);
     // Fake owner of shard 1: answers one Batch with an integer per item.
-    let rx1 = receivers.remove(1);
     let owner = std::thread::spawn(move || {
         loop {
             if let Ok(ShardMessage::Batch {
@@ -1745,25 +1659,12 @@ async fn test_flush_remote_batches_waits_for_owner_replies() {
 
 #[monoio::test(timer_enabled = true)]
 async fn test_memory_usage_sizes_non_strings_on_their_owner_shard() {
-    let dir = std::env::temp_dir().join(format!("rudis-memusage-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let (senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
-    let router = Router::new(
-        0,
-        2,
-        6397,
-        std::rc::Rc::new(std::cell::RefCell::new(crate::shard::ShardDb::new(6397))),
-        senders_mesh[0].clone(),
-        None,
-        std::rc::Rc::new(std::cell::RefCell::new(crate::pubsub::PubSubHub::new())),
-        dir,
-    );
+    let (router, rx1) = test_router_two_shards(6397);
     let key = (0..)
         .map(|i| Bytes::from(format!("h{i}")))
         .find(|k| router.target_shard(k) == 1)
         .unwrap();
     // Owner of shard 1 holds `key` as a hash and runs one Batch.
-    let rx1 = receivers.remove(1);
     let owner_key = key.clone();
     let owner = std::thread::spawn(move || {
         let mut db = crate::shard::ShardDb::new(6397);
@@ -1831,22 +1732,9 @@ async fn test_flush_remote_batches_drops_returned_commands_on_owner() {
             self.0.lock().unwrap().push(std::thread::current().id());
         }
     }
-    let dir = std::env::temp_dir().join(format!("rudis-flush-owner-drop-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let (senders_mesh, mut receivers) = crate::mailbox::create_shard_mesh(2);
-    let router = Router::new(
-        0,
-        2,
-        6398,
-        std::rc::Rc::new(std::cell::RefCell::new(crate::shard::ShardDb::new(6398))),
-        senders_mesh[0].clone(),
-        None,
-        std::rc::Rc::new(std::cell::RefCell::new(crate::pubsub::PubSubHub::new())),
-        dir,
-    );
+    let (router, rx1) = test_router_two_shards(6398);
     // Fake shard 1 that, like the real one, hands the batch back with its
     // commands still in it.
-    let rx1 = receivers.remove(1);
     let remote = std::thread::spawn(move || {
         loop {
             if let Ok(ShardMessage::Batch {
@@ -1897,20 +1785,7 @@ async fn test_flush_remote_batches_drops_returned_commands_on_owner() {
 
 #[monoio::test]
 async fn test_consolidated_batch_borrowing() {
-    let dir = std::env::temp_dir().join(format!("rudis-batch-borrow-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let (senders_mesh, _) = crate::mailbox::create_shard_mesh(1);
-    let local_db = std::rc::Rc::new(std::cell::RefCell::new(crate::shard::ShardDb::new(6399)));
-    let router = Router::new(
-        0,
-        1,
-        6399,
-        local_db.clone(),
-        senders_mesh[0].clone(),
-        None,
-        std::rc::Rc::new(std::cell::RefCell::new(crate::pubsub::PubSubHub::new())),
-        dir,
-    );
+    let router = test_router(6399);
 
     let mut scratch = take_conn_scratch(1);
     let client_registry = std::cell::RefCell::new(hashbrown::HashMap::new());
@@ -1920,15 +1795,7 @@ async fn test_consolidated_batch_borrowing() {
     let mut auth_user = String::from("default");
 
     // Execute batch of mixed mutation and read commands on local shard
-    scratch.commands.push(Command::Set {
-        key: Bytes::from("k1"),
-        value: Bytes::from("v1"),
-        expire_in: None,
-        condition: crate::resp::SetCondition::None,
-        get: false,
-        keepttl: false,
-        past_expired: false,
-    });
+    scratch.commands.push(plain_set("k1", "v1"));
     scratch.commands.push(Command::Get(Bytes::from("k1")));
     scratch
         .commands
@@ -2565,31 +2432,14 @@ fn test_hostile_sizes_execute_with_bounded_replies() {
     // execute_command's future is too deep for the default test stack in debug builds.
     std::thread::Builder::new()
         .stack_size(256 << 20)
-        .spawn(|| {
-            monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(hostile_sizes())
-        })
+        .spawn(|| block_on_test(hostile_sizes()))
         .unwrap()
         .join()
         .unwrap();
 }
 
 async fn hostile_sizes() {
-    const PORT: u16 = 6393;
-    let (senders_mesh, _receivers) = crate::mailbox::create_shard_mesh(1);
-    let router = std::rc::Rc::new(Router::new(
-        0,
-        1,
-        PORT,
-        std::rc::Rc::new(std::cell::RefCell::new(crate::shard::ShardDb::new(PORT))),
-        senders_mesh[0].clone(),
-        None,
-        std::rc::Rc::new(std::cell::RefCell::new(crate::pubsub::PubSubHub::new())),
-        std::env::temp_dir(),
-    ));
+    let router = Rc::new(test_router(6393));
     set_current_router(router.clone());
     let registry = std::cell::RefCell::new(hashbrown::HashMap::new());
     let blob = |a: f32, b: f32| [a.to_le_bytes(), b.to_le_bytes()].concat();
@@ -2796,53 +2646,11 @@ fn test_remaining_wait_ms_rounds_up_until_deadline() {
 
 #[test]
 fn test_squashed_pipeline_folds_multikey_del_and_exists() {
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async {
-        let (senders_mesh, _receivers) = crate::mailbox::create_shard_mesh(1);
-        let db = Rc::new(RefCell::new(ShardDb::new(9995)));
-        let router = Router::new(
-            0,
-            1,
-            9995,
-            db,
-            senders_mesh[0].clone(),
-            None,
-            Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-            std::env::temp_dir(),
-        );
-        let client_registry = RefCell::new(hashbrown::HashMap::new());
-        let mut asking = false;
-        let mut authenticated = true;
-        let mut auth_user = String::from("default");
-        let mut out = Vec::new();
-        let responders = vec![std::sync::Arc::new(crate::mailbox::BatchResponder::new())];
-        let mut remote_batches = vec![Vec::new()];
-        let mut items_pool = vec![Vec::new()];
-        let mut squashed_responses = Vec::new();
-
-        let mut cmds = vec![
-            Command::Set {
-                key: Bytes::from("mk_a"),
-                value: Bytes::from("va"),
-                expire_in: None,
-                condition: crate::resp::SetCondition::None,
-                get: false,
-                keepttl: false,
-                past_expired: false,
-            },
-            Command::Set {
-                key: Bytes::from("mk_b"),
-                value: Bytes::from("vb"),
-                expire_in: None,
-                condition: crate::resp::SetCondition::None,
-                get: false,
-                keepttl: false,
-                past_expired: false,
-            },
+    let (quit, out, fallbacks) = run_squashed_pipeline(
+        9995,
+        vec![
+            plain_set("mk_a", "va"),
+            plain_set("mk_b", "vb"),
             Command::Exists(smallvec::smallvec![
                 Bytes::from("mk_a"),
                 Bytes::from("mk_a"),
@@ -2859,68 +2667,21 @@ fn test_squashed_pipeline_folds_multikey_del_and_exists() {
                 Bytes::from("mk_a"),
                 Bytes::from("mk_b"),
             ]),
-        ];
-
-        let mut fallbacks = 0u64;
-        let quit = execute_commands_squashed(
-            &mut cmds,
-            false,
-            SquashCtx {
-                router: &router,
-                responders: &responders,
-                remote_batches: &mut remote_batches,
-                items_pool: &mut items_pool,
-                responses: &mut squashed_responses,
-                client_id: 1,
-                client_registry: &client_registry,
-                out: &mut out,
-                asking: &mut asking,
-                authenticated: &mut authenticated,
-                auth_user: &mut auth_user,
-                fallbacks: &mut fallbacks,
-            },
-        )
-        .await;
-        assert!(!quit);
-        assert_eq!(out, b"+OK\r\n+OK\r\n:3\r\n:2\r\n:0\r\n");
-        // Commands handed to `execute_command` are counted there; whether
-        // any are depends on process-wide state other tests change, so
-        // only the bound is checked here (the e2e test checks the count).
-        assert!(fallbacks <= 5, "{fallbacks}");
-    });
+        ],
+    );
+    assert!(!quit);
+    assert_eq!(out, b"+OK\r\n+OK\r\n:3\r\n:2\r\n:0\r\n");
+    // Commands handed to `execute_command` are counted there; whether
+    // any are depends on process-wide state other tests change, so
+    // only the bound is checked here (the e2e test checks the count).
+    assert!(fallbacks <= 5, "{fallbacks}");
 }
 
 #[test]
 fn test_squashed_pipeline_folds_mset() {
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async {
-        let (senders_mesh, _receivers) = crate::mailbox::create_shard_mesh(1);
-        let db = Rc::new(RefCell::new(ShardDb::new(9996)));
-        let router = Router::new(
-            0,
-            1,
-            9996,
-            db,
-            senders_mesh[0].clone(),
-            None,
-            Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-            std::env::temp_dir(),
-        );
-        let client_registry = RefCell::new(hashbrown::HashMap::new());
-        let mut asking = false;
-        let mut authenticated = true;
-        let mut auth_user = String::from("default");
-        let mut out = Vec::new();
-        let responders = vec![std::sync::Arc::new(crate::mailbox::BatchResponder::new())];
-        let mut remote_batches = vec![Vec::new()];
-        let mut items_pool = vec![Vec::new()];
-        let mut squashed_responses = Vec::new();
-
-        let mut cmds = vec![
+    let (quit, out, _) = run_squashed_pipeline(
+        9996,
+        vec![
             Command::Mset(vec![
                 (Bytes::from("ms_a"), Bytes::from("v1")),
                 (Bytes::from("ms_b"), Bytes::from("v2")),
@@ -2935,186 +2696,91 @@ fn test_squashed_pipeline_folds_mset() {
                 Bytes::from("ms_b"),
                 Bytes::from("ms_c"),
             ]),
-        ];
-
-        let quit = execute_commands_squashed(
-            &mut cmds,
-            false,
-            SquashCtx {
-                router: &router,
-                responders: &responders,
-                remote_batches: &mut remote_batches,
-                items_pool: &mut items_pool,
-                responses: &mut squashed_responses,
-                client_id: 1,
-                client_registry: &client_registry,
-                out: &mut out,
-                asking: &mut asking,
-                authenticated: &mut authenticated,
-                auth_user: &mut auth_user,
-                fallbacks: &mut 0,
-            },
-        )
-        .await;
-        assert!(!quit);
-        assert_eq!(
-            out,
-            b"+OK\r\n+OK\r\n*3\r\n$7\r\nv1_last\r\n$7\r\nv2_next\r\n$2\r\nv3\r\n"
-        );
-    });
+        ],
+    );
+    assert!(!quit);
+    assert_eq!(
+        out,
+        b"+OK\r\n+OK\r\n*3\r\n$7\r\nv1_last\r\n$7\r\nv2_next\r\n$2\r\nv3\r\n"
+    );
 }
 
 #[test]
 fn test_squashed_pipeline_unlink_touch_and_container_multi_reads() {
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async {
-            let (senders_mesh, _receivers) = crate::mailbox::create_shard_mesh(1);
-            let db = Rc::new(RefCell::new(ShardDb::new(9995)));
-            let router = Router::new(
-                0,
-                1,
-                9995,
-                db,
-                senders_mesh[0].clone(),
-                None,
-                Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-                std::env::temp_dir(),
-            );
-            let client_registry = RefCell::new(hashbrown::HashMap::new());
-            let mut asking = false;
-            let mut authenticated = true;
-            let mut auth_user = String::from("default");
-            let mut out = Vec::new();
-            let responders = vec![std::sync::Arc::new(crate::mailbox::BatchResponder::new())];
-            let mut remote_batches = vec![Vec::new()];
-            let mut items_pool = vec![Vec::new()];
-            let mut squashed_responses = Vec::new();
-
-            let mut cmds = vec![
-                Command::Hset {
-                    key: Bytes::from("h1"),
-                    fields: smallvec::smallvec![
-                        (Bytes::from("f1"), Bytes::from("v1")),
-                        (Bytes::from("f2"), Bytes::from("v2")),
-                    ],
-                },
-                Command::Hmget {
-                    key: Bytes::from("h1"),
-                    fields: vec![Bytes::from("f1"), Bytes::from("missing"), Bytes::from("f2")],
-                },
-                Command::Sadd {
-                    key: Bytes::from("s1"),
-                    members: smallvec::smallvec![Bytes::from("m1"), Bytes::from("m2")],
-                },
-                Command::Smismember {
-                    key: Bytes::from("s1"),
-                    members: vec![Bytes::from("m1"), Bytes::from("m_none"), Bytes::from("m2")],
-                },
-                Command::Zadd {
-                    key: Bytes::from("z1"),
-                    elements: smallvec::smallvec![
-                        (1.5, Bytes::from("zm1")),
-                        (2.5, Bytes::from("zm2")),
-                    ],
-                    flags: crate::table::ZAddFlags::default(),
-                },
-                Command::Zmscore {
-                    key: Bytes::from("z1"),
-                    members: vec![
-                        Bytes::from("zm1"),
-                        Bytes::from("zm_none"),
-                        Bytes::from("zm2"),
-                    ],
-                },
-                Command::Touch(smallvec::smallvec![
-                    Bytes::from("h1"),
-                    Bytes::from("s1"),
-                    Bytes::from("z1"),
-                    Bytes::from("no_such_key"),
-                ]),
-                Command::Unlink(smallvec::smallvec![
-                    Bytes::from("h1"),
-                    Bytes::from("s1"),
-                    Bytes::from("no_such_key"),
-                ]),
-                Command::Touch(smallvec::smallvec![
-                    Bytes::from("h1"),
-                    Bytes::from("s1"),
-                    Bytes::from("z1"),
-                ]),
-            ];
-
-            let quit = execute_commands_squashed(
-                &mut cmds,
-                false,
-                SquashCtx {
-                    router: &router,
-                    responders: &responders,
-                    remote_batches: &mut remote_batches,
-                    items_pool: &mut items_pool,
-                    responses: &mut squashed_responses,
-                    client_id: 1,
-                    client_registry: &client_registry,
-                    out: &mut out,
-                    asking: &mut asking,
-                    authenticated: &mut authenticated,
-                    auth_user: &mut auth_user,
-                    fallbacks: &mut 0,
-                },
-            )
-            .await;
-            assert!(!quit);
-            let expected = concat!(
-                ":2\r\n",
-                "*3\r\n$2\r\nv1\r\n$-1\r\n$2\r\nv2\r\n",
-                ":2\r\n",
-                "*3\r\n:1\r\n:0\r\n:1\r\n",
-                ":2\r\n",
-                "*3\r\n$3\r\n1.5\r\n$-1\r\n$3\r\n2.5\r\n",
-                ":3\r\n",
-                ":2\r\n",
-                ":1\r\n",
-            );
-            assert_eq!(out, expected.as_bytes());
-        });
+    let (quit, out, _) = run_squashed_pipeline(
+        9995,
+        vec![
+            Command::Hset {
+                key: Bytes::from("h1"),
+                fields: smallvec::smallvec![
+                    (Bytes::from("f1"), Bytes::from("v1")),
+                    (Bytes::from("f2"), Bytes::from("v2")),
+                ],
+            },
+            Command::Hmget {
+                key: Bytes::from("h1"),
+                fields: vec![Bytes::from("f1"), Bytes::from("missing"), Bytes::from("f2")],
+            },
+            Command::Sadd {
+                key: Bytes::from("s1"),
+                members: smallvec::smallvec![Bytes::from("m1"), Bytes::from("m2")],
+            },
+            Command::Smismember {
+                key: Bytes::from("s1"),
+                members: vec![Bytes::from("m1"), Bytes::from("m_none"), Bytes::from("m2")],
+            },
+            Command::Zadd {
+                key: Bytes::from("z1"),
+                elements: smallvec::smallvec![(1.5, Bytes::from("zm1")), (2.5, Bytes::from("zm2")),],
+                flags: crate::table::ZAddFlags::default(),
+            },
+            Command::Zmscore {
+                key: Bytes::from("z1"),
+                members: vec![
+                    Bytes::from("zm1"),
+                    Bytes::from("zm_none"),
+                    Bytes::from("zm2"),
+                ],
+            },
+            Command::Touch(smallvec::smallvec![
+                Bytes::from("h1"),
+                Bytes::from("s1"),
+                Bytes::from("z1"),
+                Bytes::from("no_such_key"),
+            ]),
+            Command::Unlink(smallvec::smallvec![
+                Bytes::from("h1"),
+                Bytes::from("s1"),
+                Bytes::from("no_such_key"),
+            ]),
+            Command::Touch(smallvec::smallvec![
+                Bytes::from("h1"),
+                Bytes::from("s1"),
+                Bytes::from("z1"),
+            ]),
+        ],
+    );
+    assert!(!quit);
+    let expected = concat!(
+        ":2\r\n",
+        "*3\r\n$2\r\nv1\r\n$-1\r\n$2\r\nv2\r\n",
+        ":2\r\n",
+        "*3\r\n:1\r\n:0\r\n:1\r\n",
+        ":2\r\n",
+        "*3\r\n$3\r\n1.5\r\n$-1\r\n$3\r\n2.5\r\n",
+        ":3\r\n",
+        ":2\r\n",
+        ":1\r\n",
+    );
+    assert_eq!(out, expected.as_bytes());
 }
 
 #[test]
 fn test_squashed_pipeline_hdel_srem_zrem_fast_paths() {
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async {
-        let (senders_mesh, _receivers) = crate::mailbox::create_shard_mesh(1);
-        let db = Rc::new(RefCell::new(ShardDb::new(9993)));
-        let router = Router::new(
-            0,
-            1,
-            9993,
-            db,
-            senders_mesh[0].clone(),
-            None,
-            Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-            std::env::temp_dir(),
-        );
-        let client_registry = RefCell::new(hashbrown::HashMap::new());
-        let mut asking = false;
-        let mut authenticated = true;
-        let mut auth_user = String::from("default");
-        let mut out = Vec::new();
-        let responders = vec![std::sync::Arc::new(crate::mailbox::BatchResponder::new())];
-        let mut remote_batches = vec![Vec::new()];
-        let mut items_pool = vec![Vec::new()];
-        let mut squashed_responses = Vec::new();
-        let b = |s: &'static str| Bytes::from_static(s.as_bytes());
-
-        let mut cmds = vec![
+    let b = |s: &'static str| Bytes::from_static(s.as_bytes());
+    let (quit, out, _) = run_squashed_pipeline(
+        9993,
+        vec![
             Command::Hset {
                 key: b("h"),
                 fields: smallvec::smallvec![(b("a"), b("1")), (b("b"), b("2")), (b("c"), b("3"))],
@@ -3154,15 +2820,7 @@ fn test_squashed_pipeline_hdel_srem_zrem_fast_paths() {
             },
             // Removing the last item deletes the key.
             Command::Exists(smallvec::smallvec![b("h"), b("s"), b("z")]),
-            Command::Set {
-                key: b("str"),
-                value: b("v"),
-                expire_in: None,
-                condition: crate::resp::SetCondition::None,
-                get: false,
-                keepttl: false,
-                past_expired: false,
-            },
+            plain_set(b("str"), b("v")),
             Command::Hdel {
                 key: b("str"),
                 fields: smallvec::smallvec![b("a")],
@@ -3175,67 +2833,20 @@ fn test_squashed_pipeline_hdel_srem_zrem_fast_paths() {
                 key: b("str"),
                 members: smallvec::smallvec![b("a")],
             },
-        ];
-
-        let quit = execute_commands_squashed(
-            &mut cmds,
-            false,
-            SquashCtx {
-                router: &router,
-                responders: &responders,
-                remote_batches: &mut remote_batches,
-                items_pool: &mut items_pool,
-                responses: &mut squashed_responses,
-                client_id: 1,
-                client_registry: &client_registry,
-                out: &mut out,
-                asking: &mut asking,
-                authenticated: &mut authenticated,
-                auth_user: &mut auth_user,
-                fallbacks: &mut 0,
-            },
-        )
-        .await;
-        assert!(!quit);
-        let wt = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
-        let expected = format!(
-            ":3\r\n:1\r\n:2\r\n:0\r\n:2\r\n:1\r\n:1\r\n:2\r\n:2\r\n:0\r\n+OK\r\n{wt}{wt}{wt}"
-        );
-        assert_eq!(String::from_utf8_lossy(&out), expected);
-    });
+        ],
+    );
+    assert!(!quit);
+    let wt = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    let expected =
+        format!(":3\r\n:1\r\n:2\r\n:0\r\n:2\r\n:1\r\n:1\r\n:2\r\n:2\r\n:0\r\n+OK\r\n{wt}{wt}{wt}");
+    assert_eq!(String::from_utf8_lossy(&out), expected);
 }
 
 #[test]
 fn test_squashed_pipeline_rpush_spop_zpopmin_fast_paths() {
-    let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async {
-        let (senders_mesh, _receivers) = crate::mailbox::create_shard_mesh(1);
-        let db = Rc::new(RefCell::new(ShardDb::new(9994)));
-        let router = Router::new(
-            0,
-            1,
-            9994,
-            db,
-            senders_mesh[0].clone(),
-            None,
-            Rc::new(RefCell::new(crate::pubsub::PubSubHub::new())),
-            std::env::temp_dir(),
-        );
-        let client_registry = RefCell::new(hashbrown::HashMap::new());
-        let mut asking = false;
-        let mut authenticated = true;
-        let mut auth_user = String::from("default");
-        let mut out = Vec::new();
-        let responders = vec![std::sync::Arc::new(crate::mailbox::BatchResponder::new())];
-        let mut remote_batches = vec![Vec::new()];
-        let mut items_pool = vec![Vec::new()];
-        let mut squashed_responses = Vec::new();
-
-        let mut cmds = vec![
+    let (quit, out, _) = run_squashed_pipeline(
+        9994,
+        vec![
             Command::Rpush {
                 key: Bytes::from("l"),
                 values: smallvec::smallvec![Bytes::from("a"), Bytes::from("b")],
@@ -3288,45 +2899,25 @@ fn test_squashed_pipeline_rpush_spop_zpopmin_fast_paths() {
                 key: Bytes::from("l"),
                 count: None,
             },
-        ];
-
-        let quit = execute_commands_squashed(
-            &mut cmds,
-            false,
-            SquashCtx {
-                router: &router,
-                responders: &responders,
-                remote_batches: &mut remote_batches,
-                items_pool: &mut items_pool,
-                responses: &mut squashed_responses,
-                client_id: 1,
-                client_registry: &client_registry,
-                out: &mut out,
-                asking: &mut asking,
-                authenticated: &mut authenticated,
-                auth_user: &mut auth_user,
-                fallbacks: &mut 0,
-            },
-        )
-        .await;
-        assert!(!quit);
-        let expected = concat!(
-            ":2\r\n",
-            ":3\r\n",
-            "*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n",
-            ":1\r\n",
-            "$2\r\nm1\r\n",
-            "$-1\r\n",
-            ":2\r\n",
-            "*2\r\n$2\r\nza\r\n$3\r\n1.5\r\n",
-            "*2\r\n$2\r\nzb\r\n$3\r\n2.5\r\n",
-            "*0\r\n",
-            ":0\r\n",
-            "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
-            "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
-        );
-        assert_eq!(String::from_utf8_lossy(&out), expected);
-    });
+        ],
+    );
+    assert!(!quit);
+    let expected = concat!(
+        ":2\r\n",
+        ":3\r\n",
+        "*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n",
+        ":1\r\n",
+        "$2\r\nm1\r\n",
+        "$-1\r\n",
+        ":2\r\n",
+        "*2\r\n$2\r\nza\r\n$3\r\n1.5\r\n",
+        "*2\r\n$2\r\nzb\r\n$3\r\n2.5\r\n",
+        "*0\r\n",
+        ":0\r\n",
+        "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+        "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+    );
+    assert_eq!(String::from_utf8_lossy(&out), expected);
 }
 
 /// Every command name `build_command` matches on (cmd_samples' starting point).
@@ -3508,6 +3099,7 @@ const PARSED_NAMES: &[&str] = &[
     "JSON.STRLEN",
     "JSON.TOGGLE",
     "JSON.TYPE",
+    "KAFKA.REPLICATE",
     "KEYS",
     "LASTSAVE",
     "LATENCY",
@@ -3893,796 +3485,411 @@ fn test_one_shard_commands_have_keys() {
 /// Every `Command` variant's name. Exhaustive on purpose: a new variant
 /// fails to compile here until it is added, and then
 /// test_cmd_samples_cover_every_variant until cmd_samples can build it.
-fn variant_name(cmd: &Command) -> &'static str {
-    match cmd {
-        Command::Object(..) => "Object",
-        Command::Xinfo(..) => "Xinfo",
-        Command::Latency(..) => "Latency",
-        Command::PubsubHelp => "PubsubHelp",
-        Command::FunctionStats => "FunctionStats",
-        Command::FunctionKill => "FunctionKill",
-        Command::CommandCount => "CommandCount",
-        Command::CommandList => "CommandList",
-        Command::CommandListFiltered { .. } => "CommandListFiltered",
-        Command::CommandGetkeys(..) => "CommandGetkeys",
-        Command::CommandGetkeysAndFlags(..) => "CommandGetkeysAndFlags",
-        Command::CommandInfo(..) => "CommandInfo",
-        Command::Hexpire { .. } => "Hexpire",
-        Command::Httl { .. } => "Httl",
-        Command::Hpersist { .. } => "Hpersist",
-        Command::Hgetex { .. } => "Hgetex",
-        Command::Hsetex { .. } => "Hsetex",
-        Command::Xclaim { .. } => "Xclaim",
-        Command::Xautoclaim { .. } => "Xautoclaim",
-        Command::Auth { .. } => "Auth",
-        Command::Acl(..) => "Acl",
-        Command::Get(..) => "Get",
-        Command::Getex { .. } => "Getex",
-        Command::Set { .. } => "Set",
-        Command::Mget(..) => "Mget",
-        Command::Mset(..) => "Mset",
-        Command::Msetex { .. } => "Msetex",
-        Command::Lcs { .. } => "Lcs",
-        Command::Digest(..) => "Digest",
-        Command::Del(..) => "Del",
-        Command::Unlink(..) => "Unlink",
-        Command::Exists(..) => "Exists",
-        Command::IncrBy(..) => "IncrBy",
-        Command::Expire { .. } => "Expire",
-        Command::Copy { .. } => "Copy",
-        Command::Persist(..) => "Persist",
-        Command::Ttl(..) => "Ttl",
-        Command::Cluster(..) => "Cluster",
-        Command::Client(..) => "Client",
-        Command::Asking => "Asking",
-        Command::Readonly => "Readonly",
-        Command::Readwrite => "Readwrite",
-        Command::Wait { .. } => "Wait",
-        Command::WaitAof { .. } => "WaitAof",
-        Command::Migrate { .. } => "Migrate",
-        Command::Hset { .. } => "Hset",
-        Command::Hsetnx { .. } => "Hsetnx",
-        Command::Himport(..) => "Himport",
-        Command::HimportSet { .. } => "HimportSet",
-        Command::Hmset { .. } => "Hmset",
-        Command::Hget { .. } => "Hget",
-        Command::Hmget { .. } => "Hmget",
-        Command::Hdel { .. } => "Hdel",
-        Command::Hexists { .. } => "Hexists",
-        Command::Hlen(..) => "Hlen",
-        Command::Hgetall(..) => "Hgetall",
-        Command::Hkeys(..) => "Hkeys",
-        Command::Hvals(..) => "Hvals",
-        Command::Hstrlen { .. } => "Hstrlen",
-        Command::Hgetdel { .. } => "Hgetdel",
-        Command::Lpush { .. } => "Lpush",
-        Command::Rpush { .. } => "Rpush",
-        Command::Lpushx { .. } => "Lpushx",
-        Command::Rpushx { .. } => "Rpushx",
-        Command::Lpop { .. } => "Lpop",
-        Command::Rpop { .. } => "Rpop",
-        Command::Lrange { .. } => "Lrange",
-        Command::Llen(..) => "Llen",
-        Command::Lindex { .. } => "Lindex",
-        Command::Blpop { .. } => "Blpop",
-        Command::Brpop { .. } => "Brpop",
-        Command::Sadd { .. } => "Sadd",
-        Command::Srem { .. } => "Srem",
-        Command::Smembers(..) => "Smembers",
-        Command::Sismember { .. } => "Sismember",
-        Command::Scard(..) => "Scard",
-        Command::Spop { .. } => "Spop",
-        Command::Sinter(..) => "Sinter",
-        Command::Sunion(..) => "Sunion",
-        Command::Sdiff(..) => "Sdiff",
-        Command::Sinterstore { .. } => "Sinterstore",
-        Command::Sunionstore { .. } => "Sunionstore",
-        Command::Sdiffstore { .. } => "Sdiffstore",
-        Command::Sintercard { .. } => "Sintercard",
-        Command::Sunioncard { .. } => "Sunioncard",
-        Command::Sdiffcard { .. } => "Sdiffcard",
-        Command::Zadd { .. } => "Zadd",
-        Command::Zrem { .. } => "Zrem",
-        Command::Zscore { .. } => "Zscore",
-        Command::Zcard(..) => "Zcard",
-        Command::Zrank { .. } => "Zrank",
-        Command::Zrevrank { .. } => "Zrevrank",
-        Command::Zcount { .. } => "Zcount",
-        Command::Zincrby { .. } => "Zincrby",
-        Command::Zrange { .. } => "Zrange",
-        Command::Zrangestore { .. } => "Zrangestore",
-        Command::Zpopmin { .. } => "Zpopmin",
-        Command::Zpopmax { .. } => "Zpopmax",
-        Command::Bzpopmin { .. } => "Bzpopmin",
-        Command::Bzpopmax { .. } => "Bzpopmax",
-        Command::Zmpop { .. } => "Zmpop",
-        Command::Bzmpop { .. } => "Bzmpop",
-        Command::Zunionstore { .. } => "Zunionstore",
-        Command::Zinterstore { .. } => "Zinterstore",
-        Command::Zdiffstore { .. } => "Zdiffstore",
-        Command::Zdiff { .. } => "Zdiff",
-        Command::Zinter { .. } => "Zinter",
-        Command::Zunion { .. } => "Zunion",
-        Command::Zintercard { .. } => "Zintercard",
-        Command::Type(..) => "Type",
-        Command::Dbsize => "Dbsize",
-        Command::KeyspaceStats => "KeyspaceStats",
-        Command::Select(..) => "Select",
-        Command::Slowlog(..) => "Slowlog",
-        Command::Commandlog(..) => "Commandlog",
-        Command::Lolwut(..) => "Lolwut",
-        Command::Sentinel(..) => "Sentinel",
-        Command::Debug(..) => "Debug",
-        Command::Flushdb => "Flushdb",
-        Command::Flushall => "Flushall",
-        Command::Touch(..) => "Touch",
-        Command::Rename { .. } => "Rename",
-        Command::Move { .. } => "Move",
-        Command::Swapdb { .. } => "Swapdb",
-        Command::Setnx { .. } => "Setnx",
-        Command::Getset { .. } => "Getset",
-        Command::Getdel(..) => "Getdel",
-        Command::Append { .. } => "Append",
-        Command::Strlen(..) => "Strlen",
-        Command::Msetnx(..) => "Msetnx",
-        Command::Save => "Save",
-        Command::Bgsave { .. } => "Bgsave",
-        Command::Bgrewriteaof => "Bgrewriteaof",
-        Command::Lastsave => "Lastsave",
-        Command::Ping(..) => "Ping",
-        Command::Monitor => "Monitor",
-        Command::CommandDocs(..) => "CommandDocs",
-        Command::Info(..) => "Info",
-        Command::Replicaof { .. } => "Replicaof",
-        Command::Psync { .. } => "Psync",
-        Command::Sync => "Sync",
-        Command::Trimslots(..) => "Trimslots",
-        Command::SyncSlots(..) => "SyncSlots",
-        Command::Hotkeys(..) => "Hotkeys",
-        Command::Autotune(..) => "Autotune",
-        Command::TimeSeries { .. } => "TimeSeries",
-        Command::KafkaReplicate { .. } => "KafkaReplicate",
-        Command::Failover { .. } => "Failover",
-        Command::Replconf(..) => "Replconf",
-        Command::Role => "Role",
-        Command::Eval { .. } => "Eval",
-        Command::Evalsha { .. } => "Evalsha",
-        Command::ScriptLoad(..) => "ScriptLoad",
-        Command::ScriptExists(..) => "ScriptExists",
-        Command::ScriptFlush => "ScriptFlush",
-        Command::ScriptKill => "ScriptKill",
-        Command::Tier(..) => "Tier",
-        Command::ConfigGet(..) => "ConfigGet",
-        Command::ConfigSet(..) => "ConfigSet",
-        Command::Shutdown { .. } => "Shutdown",
-        Command::Quit => "Quit",
-        Command::Subscribe(..) => "Subscribe",
-        Command::Unsubscribe(..) => "Unsubscribe",
-        Command::Psubscribe(..) => "Psubscribe",
-        Command::Punsubscribe(..) => "Punsubscribe",
-        Command::Publish { .. } => "Publish",
-        Command::Spublish { .. } => "Spublish",
-        Command::Ssubscribe(..) => "Ssubscribe",
-        Command::Sunsubscribe(..) => "Sunsubscribe",
-        Command::PubsubChannels(..) => "PubsubChannels",
-        Command::PubsubNumsub(..) => "PubsubNumsub",
-        Command::PubsubNumpat => "PubsubNumpat",
-        Command::PubsubShardchannels(..) => "PubsubShardchannels",
-        Command::PubsubShardnumsub(..) => "PubsubShardnumsub",
-        Command::Keys(..) => "Keys",
-        Command::Scan { .. } => "Scan",
-        Command::Randomkey => "Randomkey",
-        Command::Expiretime(..) => "Expiretime",
-        Command::Multi => "Multi",
-        Command::Exec => "Exec",
-        Command::Discard => "Discard",
-        Command::Watch(..) => "Watch",
-        Command::Unwatch => "Unwatch",
-        Command::Setbit { .. } => "Setbit",
-        Command::Getbit { .. } => "Getbit",
-        Command::Bitcount { .. } => "Bitcount",
-        Command::Bitpos { .. } => "Bitpos",
-        Command::Bitfield { .. } => "Bitfield",
-        Command::Bitop { .. } => "Bitop",
-        Command::Sort { .. } => "Sort",
-        Command::Pfadd { .. } => "Pfadd",
-        Command::Pfcount { .. } => "Pfcount",
-        Command::Pfmerge { .. } => "Pfmerge",
-        Command::PfdebugGetreg(..) => "PfdebugGetreg",
-        Command::PfdebugEncoding(..) => "PfdebugEncoding",
-        Command::PfdebugTodense(..) => "PfdebugTodense",
-        Command::PfdebugSimd(..) => "PfdebugSimd",
-        Command::Pfselftest => "Pfselftest",
-        Command::Dump(..) => "Dump",
-        Command::Restore { .. } => "Restore",
-        Command::Xadd { .. } => "Xadd",
-        Command::Xlen(..) => "Xlen",
-        Command::Xrange { .. } => "Xrange",
-        Command::Xrevrange { .. } => "Xrevrange",
-        Command::Xread { .. } => "Xread",
-        Command::Xdel { .. } => "Xdel",
-        Command::Xtrim { .. } => "Xtrim",
-        Command::Xcfgset { .. } => "Xcfgset",
-        Command::Xsetid { .. } => "Xsetid",
-        Command::Xdelex { .. } => "Xdelex",
-        Command::Xackdel { .. } => "Xackdel",
-        Command::Xidmprecord { .. } => "Xidmprecord",
-        Command::XgroupCreate { .. } => "XgroupCreate",
-        Command::XgroupDestroy { .. } => "XgroupDestroy",
-        Command::XgroupCreateConsumer { .. } => "XgroupCreateConsumer",
-        Command::XgroupDelConsumer { .. } => "XgroupDelConsumer",
-        Command::XgroupSetId { .. } => "XgroupSetId",
-        Command::XgroupHelp => "XgroupHelp",
-        Command::Xreadgroup { .. } => "Xreadgroup",
-        Command::Xack { .. } => "Xack",
-        Command::Xnack { .. } => "Xnack",
-        Command::Xpending { .. } => "Xpending",
-        Command::Hello { .. } => "Hello",
-        Command::Reset => "Reset",
-        Command::Time => "Time",
-        Command::Echo(..) => "Echo",
-        Command::Hincrby { .. } => "Hincrby",
-        Command::Hincrbyfloat { .. } => "Hincrbyfloat",
-        Command::Hrandfield { .. } => "Hrandfield",
-        Command::Hscan { .. } => "Hscan",
-        Command::Smismember { .. } => "Smismember",
-        Command::Srandmember { .. } => "Srandmember",
-        Command::Smove { .. } => "Smove",
-        Command::Sscan { .. } => "Sscan",
-        Command::Zmscore { .. } => "Zmscore",
-        Command::Zrandmember { .. } => "Zrandmember",
-        Command::Zremrangebyrank { .. } => "Zremrangebyrank",
-        Command::Zremrangebyscore { .. } => "Zremrangebyscore",
-        Command::Zremrangebylex { .. } => "Zremrangebylex",
-        Command::Zlexcount { .. } => "Zlexcount",
-        Command::Zscan { .. } => "Zscan",
-        Command::Ltrim { .. } => "Ltrim",
-        Command::Lset { .. } => "Lset",
-        Command::Lrem { .. } => "Lrem",
-        Command::Lpos { .. } => "Lpos",
-        Command::Linsert { .. } => "Linsert",
-        Command::Lmove { .. } => "Lmove",
-        Command::Blmove { .. } => "Blmove",
-        Command::Lmovem { .. } => "Lmovem",
-        Command::Blmovem { .. } => "Blmovem",
-        Command::Lmpop { .. } => "Lmpop",
-        Command::Blmpop { .. } => "Blmpop",
-        Command::Incrbyfloat { .. } => "Incrbyfloat",
-        Command::Increx { .. } => "Increx",
-        Command::Setrange { .. } => "Setrange",
-        Command::Getrange { .. } => "Getrange",
-        Command::Vadd { .. } => "Vadd",
-        Command::Vquery { .. } => "Vquery",
-        Command::Vsim { .. } => "Vsim",
-        Command::Vdist { .. } => "Vdist",
-        Command::Vdel { .. } => "Vdel",
-        Command::Vinfo(..) => "Vinfo",
-        Command::Vcard(..) => "Vcard",
-        Command::Vdim(..) => "Vdim",
-        Command::Vemb { .. } => "Vemb",
-        Command::Vlinks { .. } => "Vlinks",
-        Command::Vrandmember { .. } => "Vrandmember",
-        Command::Vsetattr { .. } => "Vsetattr",
-        Command::Vgetattr { .. } => "Vgetattr",
-        Command::Vismember { .. } => "Vismember",
-        Command::SemanticSet { .. } => "SemanticSet",
-        Command::SemanticGet { .. } => "SemanticGet",
-        Command::SemanticDel { .. } => "SemanticDel",
-        Command::SemanticFlush(..) => "SemanticFlush",
-        Command::SemanticInfo(..) => "SemanticInfo",
-        Command::AgentMemAdd { .. } => "AgentMemAdd",
-        Command::AgentMemContext { .. } => "AgentMemContext",
-        Command::AgentMemCompact { .. } => "AgentMemCompact",
-        Command::AgentMemInfo(..) => "AgentMemInfo",
-        Command::AgentMemClear(..) => "AgentMemClear",
-        Command::LlmQuotaReserve { .. } => "LlmQuotaReserve",
-        Command::LlmQuotaSettle { .. } => "LlmQuotaSettle",
-        Command::LlmQuotaInfo(..) => "LlmQuotaInfo",
-        Command::AgentCheckpointPut { .. } => "AgentCheckpointPut",
-        Command::AgentCheckpointGet { .. } => "AgentCheckpointGet",
-        Command::AgentCheckpointHistory { .. } => "AgentCheckpointHistory",
-        Command::AgentToolClaim { .. } => "AgentToolClaim",
-        Command::AgentToolComplete { .. } => "AgentToolComplete",
-        Command::McpTools => "McpTools",
-        Command::McpCall { .. } => "McpCall",
-        Command::McpRpc(..) => "McpRpc",
-        Command::CrdtSet { .. } => "CrdtSet",
-        Command::CrdtGet(..) => "CrdtGet",
-        Command::CrdtDel(..) => "CrdtDel",
-        Command::CrdtIncrby { .. } => "CrdtIncrby",
-        Command::CrdtSadd { .. } => "CrdtSadd",
-        Command::CrdtSmembers(..) => "CrdtSmembers",
-        Command::CrdtSrem { .. } => "CrdtSrem",
-        Command::CrdtDump => "CrdtDump",
-        Command::CrdtMerge(..) => "CrdtMerge",
-        Command::CrdtGc(..) => "CrdtGc",
-        Command::FunctionLoad { .. } => "FunctionLoad",
-        Command::Fcall { .. } => "Fcall",
-        Command::FunctionList { .. } => "FunctionList",
-        Command::FunctionDelete(..) => "FunctionDelete",
-        Command::FunctionFlush => "FunctionFlush",
-        Command::FunctionDump => "FunctionDump",
-        Command::FunctionRestore { .. } => "FunctionRestore",
-        Command::JsonSet { .. } => "JsonSet",
-        Command::JsonGet { .. } => "JsonGet",
-        Command::JsonDel { .. } => "JsonDel",
-        Command::JsonType { .. } => "JsonType",
-        Command::JsonNumIncrBy { .. } => "JsonNumIncrBy",
-        Command::JsonNumMultBy { .. } => "JsonNumMultBy",
-        Command::JsonStrAppend { .. } => "JsonStrAppend",
-        Command::JsonStrLen { .. } => "JsonStrLen",
-        Command::JsonArrAppend { .. } => "JsonArrAppend",
-        Command::JsonArrLen { .. } => "JsonArrLen",
-        Command::JsonArrPop { .. } => "JsonArrPop",
-        Command::JsonObjKeys { .. } => "JsonObjKeys",
-        Command::JsonObjLen { .. } => "JsonObjLen",
-        Command::JsonToggle { .. } => "JsonToggle",
-        Command::JsonClear { .. } => "JsonClear",
-        Command::JsonMget { .. } => "JsonMget",
-        Command::Geoadd { .. } => "Geoadd",
-        Command::Geodist { .. } => "Geodist",
-        Command::Geopos { .. } => "Geopos",
-        Command::Geohash { .. } => "Geohash",
-        Command::Georadius { .. } => "Georadius",
-        Command::Georadiusbymember { .. } => "Georadiusbymember",
-        Command::Geosearch { .. } => "Geosearch",
-        Command::Geosearchstore { .. } => "Geosearchstore",
-        Command::BfReserve { .. } => "BfReserve",
-        Command::BfAdd { .. } => "BfAdd",
-        Command::BfMadd { .. } => "BfMadd",
-        Command::BfExists { .. } => "BfExists",
-        Command::BfMexists { .. } => "BfMexists",
-        Command::BfInfo(..) => "BfInfo",
-        Command::CfReserve { .. } => "CfReserve",
-        Command::CfAdd { .. } => "CfAdd",
-        Command::CfAddnx { .. } => "CfAddnx",
-        Command::CfExists { .. } => "CfExists",
-        Command::CfDel { .. } => "CfDel",
-        Command::CfInfo(..) => "CfInfo",
-        Command::CmsInitbydim { .. } => "CmsInitbydim",
-        Command::CmsInitbyprob { .. } => "CmsInitbyprob",
-        Command::CmsIncrby { .. } => "CmsIncrby",
-        Command::CmsQuery { .. } => "CmsQuery",
-        Command::CmsInfo(..) => "CmsInfo",
-        Command::TopkReserve { .. } => "TopkReserve",
-        Command::TopkAdd { .. } => "TopkAdd",
-        Command::TopkQuery { .. } => "TopkQuery",
-        Command::TopkList(..) => "TopkList",
-        Command::TopkInfo(..) => "TopkInfo",
-        Command::ProbRestore { .. } => "ProbRestore",
-        Command::FtCreate { .. } => "FtCreate",
-        Command::FtSearch { .. } => "FtSearch",
-        Command::FtAggregate { .. } => "FtAggregate",
-        Command::FtInfo(..) => "FtInfo",
-        Command::FtDropIndex { .. } => "FtDropIndex",
-        Command::FtExplain { .. } => "FtExplain",
-        Command::FtAdd { .. } => "FtAdd",
-        Command::FtList => "FtList",
-        Command::FtAlter { .. } => "FtAlter",
-        Command::FtProfile { .. } => "FtProfile",
-        Command::XdpInfo => "XdpInfo",
-        Command::XdpRuleAdd { .. } => "XdpRuleAdd",
-        Command::XdpRuleDel(..) => "XdpRuleDel",
-        Command::XdpRuleList => "XdpRuleList",
-        Command::XdpStats => "XdpStats",
-        Command::XdpPacket(..) => "XdpPacket",
-        Command::XdpSocket(..) => "XdpSocket",
-        Command::XdpInject { .. } => "XdpInject",
-        Command::DflyCluster(..) => "DflyCluster",
-        Command::DflyMigrate(..) => "DflyMigrate",
-        Command::DflyFlow { .. } => "DflyFlow",
-        Command::Stick(..) => "Stick",
-        Command::Unstick(..) => "Unstick",
-        Command::Sticky(..) => "Sticky",
-        Command::Delex { .. } => "Delex",
-        Command::MemcachedSet { .. } => "MemcachedSet",
-        Command::MemcachedAdd { .. } => "MemcachedAdd",
-        Command::MemcachedReplace { .. } => "MemcachedReplace",
-        Command::MemcachedGet { .. } => "MemcachedGet",
-        Command::MemcachedDelete { .. } => "MemcachedDelete",
-        Command::MemcachedIncr { .. } => "MemcachedIncr",
-        Command::MemcachedDecr { .. } => "MemcachedDecr",
-        Command::MemcachedStats => "MemcachedStats",
-        Command::MemcachedVersion => "MemcachedVersion",
-        Command::MemcachedQuit => "MemcachedQuit",
-        Command::Memory(..) => "Memory",
-        Command::Unknown(..) => "Unknown",
-    }
+macro_rules! command_variants {
+    ($( $name:ident $( ($($t:tt)*) )? $( { $($s:tt)* } )? ),* $(,)?) => {
+        fn variant_name(cmd: &Command) -> &'static str {
+            match cmd {
+                $( Command::$name $( ($($t)*) )? $( { $($s)* } )? => stringify!($name), )*
+            }
+        }
+        const ALL_VARIANTS: &[&str] = &[$(stringify!($name),)*];
+    };
 }
 
-const ALL_VARIANTS: &[&str] = &[
-    "Object",
-    "Xinfo",
-    "Latency",
-    "PubsubHelp",
-    "FunctionStats",
-    "FunctionKill",
-    "CommandCount",
-    "CommandList",
-    "CommandListFiltered",
-    "CommandGetkeys",
-    "CommandGetkeysAndFlags",
-    "CommandInfo",
-    "Hexpire",
-    "Httl",
-    "Hpersist",
-    "Hgetex",
-    "Hsetex",
-    "Xclaim",
-    "Xautoclaim",
-    "Auth",
-    "Acl",
-    "Get",
-    "Getex",
-    "Set",
-    "Mget",
-    "Mset",
-    "Msetex",
-    "Lcs",
-    "Digest",
-    "Del",
-    "Unlink",
-    "Exists",
-    "IncrBy",
-    "Expire",
-    "Copy",
-    "Persist",
-    "Ttl",
-    "Cluster",
-    "Client",
-    "Asking",
-    "Readonly",
-    "Readwrite",
-    "Wait",
-    "WaitAof",
-    "Migrate",
-    "Hset",
-    "Hsetnx",
-    "Himport",
-    "HimportSet",
-    "Hmset",
-    "Hget",
-    "Hmget",
-    "Hdel",
-    "Hexists",
-    "Hlen",
-    "Hgetall",
-    "Hkeys",
-    "Hvals",
-    "Hstrlen",
-    "Hgetdel",
-    "Lpush",
-    "Rpush",
-    "Lpushx",
-    "Rpushx",
-    "Lpop",
-    "Rpop",
-    "Lrange",
-    "Llen",
-    "Lindex",
-    "Blpop",
-    "Brpop",
-    "Sadd",
-    "Srem",
-    "Smembers",
-    "Sismember",
-    "Scard",
-    "Spop",
-    "Sinter",
-    "Sunion",
-    "Sdiff",
-    "Sinterstore",
-    "Sunionstore",
-    "Sdiffstore",
-    "Sintercard",
-    "Sunioncard",
-    "Sdiffcard",
-    "Zadd",
-    "Zrem",
-    "Zscore",
-    "Zcard",
-    "Zrank",
-    "Zrevrank",
-    "Zcount",
-    "Zincrby",
-    "Zrange",
-    "Zrangestore",
-    "Zpopmin",
-    "Zpopmax",
-    "Bzpopmin",
-    "Bzpopmax",
-    "Zmpop",
-    "Bzmpop",
-    "Zunionstore",
-    "Zinterstore",
-    "Zdiffstore",
-    "Zdiff",
-    "Zinter",
-    "Zunion",
-    "Zintercard",
-    "Type",
-    "Dbsize",
-    "KeyspaceStats",
-    "Select",
-    "Slowlog",
-    "Commandlog",
-    "Lolwut",
-    "Sentinel",
-    "Debug",
-    "Flushdb",
-    "Flushall",
-    "Touch",
-    "Rename",
-    "Move",
-    "Swapdb",
-    "Setnx",
-    "Getset",
-    "Getdel",
-    "Append",
-    "Strlen",
-    "Msetnx",
-    "Save",
-    "Bgsave",
-    "Bgrewriteaof",
-    "Lastsave",
-    "Ping",
-    "Monitor",
-    "CommandDocs",
-    "Info",
-    "Replicaof",
-    "Psync",
-    "Sync",
-    "Trimslots",
-    "SyncSlots",
-    "Hotkeys",
-    "Autotune",
-    "TimeSeries",
-    "Failover",
-    "Replconf",
-    "Role",
-    "Eval",
-    "Evalsha",
-    "ScriptLoad",
-    "ScriptExists",
-    "ScriptFlush",
-    "ScriptKill",
-    "Tier",
-    "ConfigGet",
-    "ConfigSet",
-    "Shutdown",
-    "Quit",
-    "Subscribe",
-    "Unsubscribe",
-    "Psubscribe",
-    "Punsubscribe",
-    "Publish",
-    "Spublish",
-    "Ssubscribe",
-    "Sunsubscribe",
-    "PubsubChannels",
-    "PubsubNumsub",
-    "PubsubNumpat",
-    "PubsubShardchannels",
-    "PubsubShardnumsub",
-    "Keys",
-    "Scan",
-    "Randomkey",
-    "Expiretime",
-    "Multi",
-    "Exec",
-    "Discard",
-    "Watch",
-    "Unwatch",
-    "Setbit",
-    "Getbit",
-    "Bitcount",
-    "Bitpos",
-    "Bitfield",
-    "Bitop",
-    "Sort",
-    "Pfadd",
-    "Pfcount",
-    "Pfmerge",
-    "PfdebugGetreg",
-    "PfdebugEncoding",
-    "PfdebugTodense",
-    "PfdebugSimd",
-    "Pfselftest",
-    "Dump",
-    "Restore",
-    "Xadd",
-    "Xlen",
-    "Xrange",
-    "Xrevrange",
-    "Xread",
-    "Xdel",
-    "Xtrim",
-    "Xcfgset",
-    "Xsetid",
-    "Xdelex",
-    "Xackdel",
-    "Xidmprecord",
-    "XgroupCreate",
-    "XgroupDestroy",
-    "XgroupCreateConsumer",
-    "XgroupDelConsumer",
-    "XgroupSetId",
-    "XgroupHelp",
-    "Xreadgroup",
-    "Xack",
-    "Xnack",
-    "Xpending",
-    "Hello",
-    "Reset",
-    "Time",
-    "Echo",
-    "Hincrby",
-    "Hincrbyfloat",
-    "Hrandfield",
-    "Hscan",
-    "Smismember",
-    "Srandmember",
-    "Smove",
-    "Sscan",
-    "Zmscore",
-    "Zrandmember",
-    "Zremrangebyrank",
-    "Zremrangebyscore",
-    "Zremrangebylex",
-    "Zlexcount",
-    "Zscan",
-    "Ltrim",
-    "Lset",
-    "Lrem",
-    "Lpos",
-    "Linsert",
-    "Lmove",
-    "Blmove",
-    "Lmovem",
-    "Blmovem",
-    "Lmpop",
-    "Blmpop",
-    "Incrbyfloat",
-    "Increx",
-    "Setrange",
-    "Getrange",
-    "Vadd",
-    "Vquery",
-    "Vsim",
-    "Vdist",
-    "Vdel",
-    "Vinfo",
-    "Vcard",
-    "Vdim",
-    "Vemb",
-    "Vlinks",
-    "Vrandmember",
-    "Vsetattr",
-    "Vgetattr",
-    "Vismember",
-    "SemanticSet",
-    "SemanticGet",
-    "SemanticDel",
-    "SemanticFlush",
-    "SemanticInfo",
-    "AgentMemAdd",
-    "AgentMemContext",
-    "AgentMemCompact",
-    "AgentMemInfo",
-    "AgentMemClear",
-    "LlmQuotaReserve",
-    "LlmQuotaSettle",
-    "LlmQuotaInfo",
-    "AgentCheckpointPut",
-    "AgentCheckpointGet",
-    "AgentCheckpointHistory",
-    "AgentToolClaim",
-    "AgentToolComplete",
-    "McpTools",
-    "McpCall",
-    "McpRpc",
-    "CrdtSet",
-    "CrdtGet",
-    "CrdtDel",
-    "CrdtIncrby",
-    "CrdtSadd",
-    "CrdtSmembers",
-    "CrdtSrem",
-    "CrdtDump",
-    "CrdtMerge",
-    "CrdtGc",
-    "FunctionLoad",
-    "Fcall",
-    "FunctionList",
-    "FunctionDelete",
-    "FunctionFlush",
-    "FunctionDump",
-    "FunctionRestore",
-    "JsonSet",
-    "JsonGet",
-    "JsonDel",
-    "JsonType",
-    "JsonNumIncrBy",
-    "JsonNumMultBy",
-    "JsonStrAppend",
-    "JsonStrLen",
-    "JsonArrAppend",
-    "JsonArrLen",
-    "JsonArrPop",
-    "JsonObjKeys",
-    "JsonObjLen",
-    "JsonToggle",
-    "JsonClear",
-    "JsonMget",
-    "Geoadd",
-    "Geodist",
-    "Geopos",
-    "Geohash",
-    "Georadius",
-    "Georadiusbymember",
-    "Geosearch",
-    "Geosearchstore",
-    "BfReserve",
-    "BfAdd",
-    "BfMadd",
-    "BfExists",
-    "BfMexists",
-    "BfInfo",
-    "CfReserve",
-    "CfAdd",
-    "CfAddnx",
-    "CfExists",
-    "CfDel",
-    "CfInfo",
-    "CmsInitbydim",
-    "CmsInitbyprob",
-    "CmsIncrby",
-    "CmsQuery",
-    "CmsInfo",
-    "TopkReserve",
-    "TopkAdd",
-    "TopkQuery",
-    "TopkList",
-    "TopkInfo",
-    "ProbRestore",
-    "FtCreate",
-    "FtSearch",
-    "FtAggregate",
-    "FtInfo",
-    "FtDropIndex",
-    "FtExplain",
-    "FtAdd",
-    "FtList",
-    "FtAlter",
-    "FtProfile",
-    "XdpInfo",
-    "XdpRuleAdd",
-    "XdpRuleDel",
-    "XdpRuleList",
-    "XdpStats",
-    "XdpPacket",
-    "XdpSocket",
-    "XdpInject",
-    "DflyCluster",
-    "DflyMigrate",
-    "DflyFlow",
-    "Stick",
-    "Unstick",
-    "Sticky",
-    "Delex",
-    "MemcachedSet",
-    "MemcachedAdd",
-    "MemcachedReplace",
-    "MemcachedGet",
-    "MemcachedDelete",
-    "MemcachedIncr",
-    "MemcachedDecr",
-    "MemcachedStats",
-    "MemcachedVersion",
-    "MemcachedQuit",
-    "Memory",
-    "Unknown",
-];
+command_variants!(
+    Object(..),
+    Xinfo(..),
+    Latency(..),
+    PubsubHelp,
+    FunctionStats,
+    FunctionKill,
+    CommandCount,
+    CommandList,
+    CommandListFiltered { .. },
+    CommandGetkeys(..),
+    CommandGetkeysAndFlags(..),
+    CommandInfo(..),
+    Hexpire { .. },
+    Httl { .. },
+    Hpersist { .. },
+    Hgetex { .. },
+    Hsetex { .. },
+    Xclaim { .. },
+    Xautoclaim { .. },
+    Auth { .. },
+    Acl(..),
+    Get(..),
+    Getex { .. },
+    Set { .. },
+    Mget(..),
+    Mset(..),
+    Msetex { .. },
+    Lcs { .. },
+    Digest(..),
+    Del(..),
+    Unlink(..),
+    Exists(..),
+    IncrBy(..),
+    Expire { .. },
+    Copy { .. },
+    Persist(..),
+    Ttl(..),
+    Cluster(..),
+    Client(..),
+    Asking,
+    Readonly,
+    Readwrite,
+    Wait { .. },
+    WaitAof { .. },
+    Migrate { .. },
+    Hset { .. },
+    Hsetnx { .. },
+    Himport(..),
+    HimportSet { .. },
+    Hmset { .. },
+    Hget { .. },
+    Hmget { .. },
+    Hdel { .. },
+    Hexists { .. },
+    Hlen(..),
+    Hgetall(..),
+    Hkeys(..),
+    Hvals(..),
+    Hstrlen { .. },
+    Hgetdel { .. },
+    Lpush { .. },
+    Rpush { .. },
+    Lpushx { .. },
+    Rpushx { .. },
+    Lpop { .. },
+    Rpop { .. },
+    Lrange { .. },
+    Llen(..),
+    Lindex { .. },
+    Blpop { .. },
+    Brpop { .. },
+    Sadd { .. },
+    Srem { .. },
+    Smembers(..),
+    Sismember { .. },
+    Scard(..),
+    Spop { .. },
+    Sinter(..),
+    Sunion(..),
+    Sdiff(..),
+    Sinterstore { .. },
+    Sunionstore { .. },
+    Sdiffstore { .. },
+    Sintercard { .. },
+    Sunioncard { .. },
+    Sdiffcard { .. },
+    Zadd { .. },
+    Zrem { .. },
+    Zscore { .. },
+    Zcard(..),
+    Zrank { .. },
+    Zrevrank { .. },
+    Zcount { .. },
+    Zincrby { .. },
+    Zrange { .. },
+    Zrangestore { .. },
+    Zpopmin { .. },
+    Zpopmax { .. },
+    Bzpopmin { .. },
+    Bzpopmax { .. },
+    Zmpop { .. },
+    Bzmpop { .. },
+    Zunionstore { .. },
+    Zinterstore { .. },
+    Zdiffstore { .. },
+    Zdiff { .. },
+    Zinter { .. },
+    Zunion { .. },
+    Zintercard { .. },
+    Type(..),
+    Dbsize,
+    KeyspaceStats,
+    Select(..),
+    Slowlog(..),
+    Commandlog(..),
+    Lolwut(..),
+    Sentinel(..),
+    Debug(..),
+    Flushdb,
+    Flushall,
+    Touch(..),
+    Rename { .. },
+    Move { .. },
+    Swapdb { .. },
+    Setnx { .. },
+    Getset { .. },
+    Getdel(..),
+    Append { .. },
+    Strlen(..),
+    Msetnx(..),
+    Save,
+    Bgsave { .. },
+    Bgrewriteaof,
+    Lastsave,
+    Ping(..),
+    Monitor,
+    CommandDocs(..),
+    Info(..),
+    Replicaof { .. },
+    Psync { .. },
+    Sync,
+    Trimslots(..),
+    SyncSlots(..),
+    Hotkeys(..),
+    Autotune(..),
+    TimeSeries { .. },
+    KafkaReplicate { .. },
+    Failover { .. },
+    Replconf(..),
+    Role,
+    Eval { .. },
+    Evalsha { .. },
+    ScriptLoad(..),
+    ScriptExists(..),
+    ScriptFlush,
+    ScriptKill,
+    Tier(..),
+    ConfigGet(..),
+    ConfigSet(..),
+    Shutdown { .. },
+    Quit,
+    Subscribe(..),
+    Unsubscribe(..),
+    Psubscribe(..),
+    Punsubscribe(..),
+    Publish { .. },
+    Spublish { .. },
+    Ssubscribe(..),
+    Sunsubscribe(..),
+    PubsubChannels(..),
+    PubsubNumsub(..),
+    PubsubNumpat,
+    PubsubShardchannels(..),
+    PubsubShardnumsub(..),
+    Keys(..),
+    Scan { .. },
+    Randomkey,
+    Expiretime(..),
+    Multi,
+    Exec,
+    Discard,
+    Watch(..),
+    Unwatch,
+    Setbit { .. },
+    Getbit { .. },
+    Bitcount { .. },
+    Bitpos { .. },
+    Bitfield { .. },
+    Bitop { .. },
+    Sort { .. },
+    Pfadd { .. },
+    Pfcount { .. },
+    Pfmerge { .. },
+    PfdebugGetreg(..),
+    PfdebugEncoding(..),
+    PfdebugTodense(..),
+    PfdebugSimd(..),
+    Pfselftest,
+    Dump(..),
+    Restore { .. },
+    Xadd { .. },
+    Xlen(..),
+    Xrange { .. },
+    Xrevrange { .. },
+    Xread { .. },
+    Xdel { .. },
+    Xtrim { .. },
+    Xcfgset { .. },
+    Xsetid { .. },
+    Xdelex { .. },
+    Xackdel { .. },
+    Xidmprecord { .. },
+    XgroupCreate { .. },
+    XgroupDestroy { .. },
+    XgroupCreateConsumer { .. },
+    XgroupDelConsumer { .. },
+    XgroupSetId { .. },
+    XgroupHelp,
+    Xreadgroup { .. },
+    Xack { .. },
+    Xnack { .. },
+    Xpending { .. },
+    Hello { .. },
+    Reset,
+    Time,
+    Echo(..),
+    Hincrby { .. },
+    Hincrbyfloat { .. },
+    Hrandfield { .. },
+    Hscan { .. },
+    Smismember { .. },
+    Srandmember { .. },
+    Smove { .. },
+    Sscan { .. },
+    Zmscore { .. },
+    Zrandmember { .. },
+    Zremrangebyrank { .. },
+    Zremrangebyscore { .. },
+    Zremrangebylex { .. },
+    Zlexcount { .. },
+    Zscan { .. },
+    Ltrim { .. },
+    Lset { .. },
+    Lrem { .. },
+    Lpos { .. },
+    Linsert { .. },
+    Lmove { .. },
+    Blmove { .. },
+    Lmovem { .. },
+    Blmovem { .. },
+    Lmpop { .. },
+    Blmpop { .. },
+    Incrbyfloat { .. },
+    Increx { .. },
+    Setrange { .. },
+    Getrange { .. },
+    Vadd { .. },
+    Vquery { .. },
+    Vsim { .. },
+    Vdist { .. },
+    Vdel { .. },
+    Vinfo(..),
+    Vcard(..),
+    Vdim(..),
+    Vemb { .. },
+    Vlinks { .. },
+    Vrandmember { .. },
+    Vsetattr { .. },
+    Vgetattr { .. },
+    Vismember { .. },
+    SemanticSet { .. },
+    SemanticGet { .. },
+    SemanticDel { .. },
+    SemanticFlush(..),
+    SemanticInfo(..),
+    AgentMemAdd { .. },
+    AgentMemContext { .. },
+    AgentMemCompact { .. },
+    AgentMemInfo(..),
+    AgentMemClear(..),
+    LlmQuotaReserve { .. },
+    LlmQuotaSettle { .. },
+    LlmQuotaInfo(..),
+    AgentCheckpointPut { .. },
+    AgentCheckpointGet { .. },
+    AgentCheckpointHistory { .. },
+    AgentToolClaim { .. },
+    AgentToolComplete { .. },
+    McpTools,
+    McpCall { .. },
+    McpRpc(..),
+    CrdtSet { .. },
+    CrdtGet(..),
+    CrdtDel(..),
+    CrdtIncrby { .. },
+    CrdtSadd { .. },
+    CrdtSmembers(..),
+    CrdtSrem { .. },
+    CrdtDump,
+    CrdtMerge(..),
+    CrdtGc(..),
+    FunctionLoad { .. },
+    Fcall { .. },
+    FunctionList { .. },
+    FunctionDelete(..),
+    FunctionFlush,
+    FunctionDump,
+    FunctionRestore { .. },
+    JsonSet { .. },
+    JsonGet { .. },
+    JsonDel { .. },
+    JsonType { .. },
+    JsonNumIncrBy { .. },
+    JsonNumMultBy { .. },
+    JsonStrAppend { .. },
+    JsonStrLen { .. },
+    JsonArrAppend { .. },
+    JsonArrLen { .. },
+    JsonArrPop { .. },
+    JsonObjKeys { .. },
+    JsonObjLen { .. },
+    JsonToggle { .. },
+    JsonClear { .. },
+    JsonMget { .. },
+    Geoadd { .. },
+    Geodist { .. },
+    Geopos { .. },
+    Geohash { .. },
+    Georadius { .. },
+    Georadiusbymember { .. },
+    Geosearch { .. },
+    Geosearchstore { .. },
+    BfReserve { .. },
+    BfAdd { .. },
+    BfMadd { .. },
+    BfExists { .. },
+    BfMexists { .. },
+    BfInfo(..),
+    CfReserve { .. },
+    CfAdd { .. },
+    CfAddnx { .. },
+    CfExists { .. },
+    CfDel { .. },
+    CfInfo(..),
+    CmsInitbydim { .. },
+    CmsInitbyprob { .. },
+    CmsIncrby { .. },
+    CmsQuery { .. },
+    CmsInfo(..),
+    TopkReserve { .. },
+    TopkAdd { .. },
+    TopkQuery { .. },
+    TopkList(..),
+    TopkInfo(..),
+    ProbRestore { .. },
+    FtCreate { .. },
+    FtSearch { .. },
+    FtAggregate { .. },
+    FtInfo(..),
+    FtDropIndex { .. },
+    FtExplain { .. },
+    FtAdd { .. },
+    FtList,
+    FtAlter { .. },
+    FtProfile { .. },
+    XdpInfo,
+    XdpRuleAdd { .. },
+    XdpRuleDel(..),
+    XdpRuleList,
+    XdpStats,
+    XdpPacket(..),
+    XdpSocket(..),
+    XdpInject { .. },
+    DflyCluster(..),
+    DflyMigrate(..),
+    DflyFlow { .. },
+    Stick(..),
+    Unstick(..),
+    Sticky(..),
+    Delex { .. },
+    MemcachedSet { .. },
+    MemcachedAdd { .. },
+    MemcachedReplace { .. },
+    MemcachedGet { .. },
+    MemcachedDelete { .. },
+    MemcachedIncr { .. },
+    MemcachedDecr { .. },
+    MemcachedStats,
+    MemcachedVersion,
+    MemcachedQuit,
+    Memory(..),
+    Unknown(..),
+);
 
 /// A command's WRITE flag (`Command::spec`) is the Valkey command table's
 /// @write category for its ACL name, so a new command can't be left out of

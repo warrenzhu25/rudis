@@ -31,6 +31,10 @@ pub const API_API_VERSIONS: i16 = 18;
 pub const API_CREATE_TOPICS: i16 = 19;
 pub const API_DELETE_TOPICS: i16 = 20;
 pub const API_INIT_PRODUCER_ID: i16 = 22;
+pub const API_ADD_PARTITIONS_TO_TXN: i16 = 24;
+pub const API_ADD_OFFSETS_TO_TXN: i16 = 25;
+pub const API_END_TXN: i16 = 26;
+pub const API_TXN_OFFSET_COMMIT: i16 = 28;
 pub const API_CONSUMER_GROUP_HEARTBEAT: i16 = 68;
 
 pub const ERR_NONE: i16 = 0;
@@ -46,6 +50,8 @@ pub const ERR_TOPIC_ALREADY_EXISTS: i16 = 36;
 pub const ERR_INVALID_PARTITIONS: i16 = 37;
 pub const ERR_OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45;
 pub const ERR_INVALID_PRODUCER_EPOCH: i16 = 47;
+pub const ERR_INVALID_TXN_STATE: i16 = 48;
+pub const ERR_CONCURRENT_TRANSACTIONS: i16 = 51;
 pub const ERR_UNSUPPORTED_COMPRESSION_TYPE: i16 = 76;
 pub const ERR_FENCED_MEMBER_EPOCH: i16 = 110;
 
@@ -65,6 +71,10 @@ pub const SUPPORTED_APIS: &[(i16, i16, i16)] = &[
     (API_CREATE_TOPICS, 0, 5),
     (API_DELETE_TOPICS, 0, 4),
     (API_INIT_PRODUCER_ID, 0, 4),
+    (API_ADD_PARTITIONS_TO_TXN, 0, 3),
+    (API_ADD_OFFSETS_TO_TXN, 0, 3),
+    (API_END_TXN, 0, 3),
+    (API_TXN_OFFSET_COMMIT, 0, 3),
     (API_CONSUMER_GROUP_HEARTBEAT, 0, 1),
 ];
 
@@ -87,6 +97,10 @@ pub fn is_flexible(api_key: i16, api_version: i16) -> bool {
         API_CREATE_TOPICS => api_version >= 5,
         API_DELETE_TOPICS => api_version >= 4,
         API_INIT_PRODUCER_ID => api_version >= 2,
+        API_ADD_PARTITIONS_TO_TXN => api_version >= 3,
+        API_ADD_OFFSETS_TO_TXN => api_version >= 3,
+        API_END_TXN => api_version >= 3,
+        API_TXN_OFFSET_COMMIT => api_version >= 3,
         API_CONSUMER_GROUP_HEARTBEAT => true,
         _ => false,
     }
@@ -641,6 +655,19 @@ pub fn decode_record_batches(raw: &[u8]) -> Result<Vec<KafkaRecord>, i16> {
 
 /// Encodes a non-empty slice of records into a valid Kafka RecordBatch v2 blob.
 pub fn encode_record_batch(records: &[KafkaRecord]) -> Vec<u8> {
+    encode_record_batch_with_options(records, 0, -1, -1, -1)
+}
+
+/// Encodes a non-empty slice of records into a valid Kafka RecordBatch v2 blob
+/// with explicit `attributes` (e.g. `0x0010` for transactional batches),
+/// `producer_id`, `producer_epoch`, and `base_sequence`.
+pub fn encode_record_batch_with_options(
+    records: &[KafkaRecord],
+    attributes: i16,
+    producer_id: i64,
+    producer_epoch: i16,
+    base_sequence: i32,
+) -> Vec<u8> {
     if records.is_empty() {
         return Vec::new();
     }
@@ -655,13 +682,13 @@ pub fn encode_record_batch(records: &[KafkaRecord]) -> Vec<u8> {
 
     // Encode CRC-covered body first (from attributes to end).
     let mut body = KafkaWriter::with_capacity(64 + records.len() * 32);
-    body.write_i16(0); // attributes: uncompressed, CreateTime
+    body.write_i16(attributes);
     body.write_i32(last_offset_delta);
     body.write_i64(base_timestamp);
     body.write_i64(max_timestamp);
-    body.write_i64(-1); // producer_id
-    body.write_i16(-1); // producer_epoch
-    body.write_i32(-1); // base_sequence
+    body.write_i64(producer_id);
+    body.write_i16(producer_epoch);
+    body.write_i32(base_sequence);
     body.write_i32(records.len() as i32);
 
     let mut rec_buf = KafkaWriter::with_capacity(64);

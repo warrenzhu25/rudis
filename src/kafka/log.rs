@@ -51,6 +51,139 @@ pub static KAFKA_IDEMPOTENT_DEDUPS_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static KAFKA_REPLICATION_TIMEOUTS_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static KAFKA_COMPACTIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
+/// Transaction batch visibility status for Kafka EOS (`READ_COMMITTED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxnBatchStatus {
+    Pending,
+    Committed,
+    Aborted,
+}
+
+/// Ledger entry tracking one transactional RecordBatch v2 produced to a partition.
+#[derive(Debug, Clone, Copy)]
+pub struct TxnBatchEntry {
+    pub base_offset: u64,
+    pub producer_id: i64,
+    pub producer_epoch: i16,
+    pub status: TxnBatchStatus,
+}
+
+static HAS_TXN_BATCHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TXN_LEDGER: std::sync::OnceLock<RwLock<HashMap<(u16, Bytes), Vec<TxnBatchEntry>>>> =
+    std::sync::OnceLock::new();
+
+/// Records a newly produced transactional batch (`attributes & 0x0010 != 0`) as `Pending`.
+pub fn record_txn_batch(
+    base_port: u16,
+    stream_key: &Bytes,
+    base_offset: u64,
+    producer_id: i64,
+    producer_epoch: i16,
+) {
+    let map = TXN_LEDGER.get_or_init(|| RwLock::new(HashMap::new()));
+    map.write()
+        .entry((base_port, stream_key.clone()))
+        .or_default()
+        .push(TxnBatchEntry {
+            base_offset,
+            producer_id,
+            producer_epoch,
+            status: TxnBatchStatus::Pending,
+        });
+    HAS_TXN_BATCHES.store(true, Ordering::Release);
+}
+
+/// Transitions all `Pending` transactional batches for `(base_port, producer_id, producer_epoch)`
+/// to `Committed` (`committed == true`) or `Aborted` (`committed == false`).
+pub fn finalize_txn_batches(
+    base_port: u16,
+    producer_id: i64,
+    producer_epoch: i16,
+    committed: bool,
+) {
+    if !HAS_TXN_BATCHES.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(map_lock) = TXN_LEDGER.get() else {
+        return;
+    };
+    let target = if committed {
+        TxnBatchStatus::Committed
+    } else {
+        TxnBatchStatus::Aborted
+    };
+    let mut map = map_lock.write();
+    for ((port, _), entries) in map.iter_mut() {
+        if *port != base_port {
+            continue;
+        }
+        for entry in entries.iter_mut() {
+            if entry.producer_id == producer_id
+                && entry.producer_epoch == producer_epoch
+                && entry.status == TxnBatchStatus::Pending
+            {
+                entry.status = target;
+            }
+        }
+    }
+}
+
+/// Filters concatenated RecordBatch v2 frames for `isolation_level == 1` (`READ_COMMITTED`):
+/// drops any transactional batch (`attributes & 0x0010 != 0`) that is `Pending` or `Aborted`,
+/// preserving all `Committed` transactional batches and all non-transactional batches.
+pub fn filter_read_committed_batches(
+    base_port: u16,
+    stream_key: &Bytes,
+    raw_batches: Vec<u8>,
+) -> Vec<u8> {
+    if raw_batches.is_empty() || !HAS_TXN_BATCHES.load(Ordering::Acquire) {
+        return raw_batches;
+    }
+    let Some(map_lock) = TXN_LEDGER.get() else {
+        return raw_batches;
+    };
+    let map = map_lock.read();
+    let entries = map.get(&(base_port, stream_key.clone()));
+
+    let mut out = Vec::with_capacity(raw_batches.len());
+    let mut pos = 0usize;
+    while pos + 61 <= raw_batches.len() {
+        let blen_i32 = i32::from_be_bytes(raw_batches[pos + 8..pos + 12].try_into().unwrap());
+        if blen_i32 < 49 {
+            break;
+        }
+        let blen = blen_i32 as usize;
+        let Some(frame_end) = pos.checked_add(12).and_then(|v| v.checked_add(blen)) else {
+            break;
+        };
+        if frame_end > raw_batches.len() {
+            break;
+        }
+        let attrs = i16::from_be_bytes(raw_batches[pos + 21..pos + 23].try_into().unwrap());
+        let include = if (attrs & 0x0010) == 0 {
+            true
+        } else {
+            let base_off = i64::from_be_bytes(raw_batches[pos..pos + 8].try_into().unwrap()) as u64;
+            entries.is_some_and(|list| {
+                list.iter()
+                    .any(|e| e.base_offset == base_off && e.status == TxnBatchStatus::Committed)
+            })
+        };
+        if include {
+            out.extend_from_slice(&raw_batches[pos..frame_end]);
+        }
+        pos = frame_end;
+    }
+    out
+}
+
+fn clear_txn_ledger_for_key(base_port: u16, key: &[u8]) {
+    if let Some(map) = TXN_LEDGER.get() {
+        map.write()
+            .remove(&(base_port, Bytes::copy_from_slice(key)));
+    }
+}
+
 /// Default dirty-batch threshold before automatic log compaction runs on a compacted partition.
 pub const DEFAULT_COMPACTION_BATCH_THRESHOLD: usize = 64;
 
@@ -1277,6 +1410,30 @@ pub fn produce_raw_on_shard(
             Err(e) => return (Err(e), false),
         };
 
+        // Record any transactional batches (`attributes & 0x0010 != 0`) as Pending in the EOS ledger.
+        if patched.len() >= 61 {
+            let mut pos = 0usize;
+            while pos + 61 <= patched.len() {
+                let blen_i32 = i32::from_be_bytes(patched[pos + 8..pos + 12].try_into().unwrap());
+                if blen_i32 < 49 {
+                    break;
+                }
+                let frame_end = pos + 12 + blen_i32 as usize;
+                if frame_end > patched.len() {
+                    break;
+                }
+                let attrs = i16::from_be_bytes(patched[pos + 21..pos + 23].try_into().unwrap());
+                if (attrs & 0x0010) != 0 {
+                    let frame_base_off =
+                        i64::from_be_bytes(patched[pos..pos + 8].try_into().unwrap()) as u64;
+                    let pid = i64::from_be_bytes(patched[pos + 43..pos + 51].try_into().unwrap());
+                    let epoch = i16::from_be_bytes(patched[pos + 51..pos + 53].try_into().unwrap());
+                    record_txn_batch(base_port, key, frame_base_off, pid, epoch);
+                }
+                pos = frame_end;
+            }
+        }
+
         let wal_loc = if wal_mode != KafkaWalSync::None {
             match append_shard_wal(base_port, shard_id, key, base_offset, &patched, wal_mode) {
                 Ok(loc) => loc,
@@ -1962,6 +2119,7 @@ pub fn delete_raw_log_on_shard(
         let Some(log) = logs.remove(&(base_port, Bytes::copy_from_slice(key))) else {
             return false;
         };
+        clear_txn_ledger_for_key(base_port, key);
         for seg in log.sealed_segments {
             if let Some(tm) = tm {
                 tm.on_key_deleted(seg.ptr);
