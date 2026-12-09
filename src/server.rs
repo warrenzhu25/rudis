@@ -2088,7 +2088,9 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                         db.select_db(mget_db);
                         let mut cold_idx = None;
                         for (i, item) in keys.iter_mut().enumerate() {
-                            let key = item.1.as_ref().unwrap();
+                            let Some(key) = item.1.as_ref() else {
+                                continue;
+                            };
                             let val = db.get(key);
                             if val.is_none() && db.table.is_tiered(key).is_some() {
                                 cold_idx = Some(i);
@@ -2106,7 +2108,10 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
                             let r = cross_shard_router.clone();
                             monoio::spawn(async move {
                                 for (idx, key_opt) in keys.into_iter() {
-                                    let key = key_opt.unwrap();
+                                    let Some(key) = key_opt else {
+                                        results.push((idx, None));
+                                        continue;
+                                    };
                                     let val = r.local_db.borrow_mut().get(&key);
                                     if let Some(v) = val {
                                         results.push((idx, Some(v)));
@@ -3243,6 +3248,7 @@ crate::replication::log_shard_mutation(port, shard_id, cross_shard_aof.as_deref(
             let n = ready.entry(base_port).or_insert(0);
             *n += 1;
             if *n == num_shards {
+                ready.remove(&base_port);
                 router.calibrate_real_memory();
                 crate::log_notice!("Ready to accept connections tcp");
                 let _ = crate::shutdown::sd_notify("READY=1\n");
@@ -3674,16 +3680,9 @@ async fn accept_loop(
                 let _ = stream.set_nodelay(true);
                 crate::connection::apply_tcp_keepalive(raw_fd);
                 // SAFETY: `yes` is a live c_int and optlen is its size; `raw_fd` belongs to
-                // `stream`, which is alive here.
+                // `stream`, which is alive here (`TCP_NODELAY` was already set via `set_nodelay`).
                 unsafe {
                     let yes: libc::c_int = 1;
-                    libc::setsockopt(
-                        raw_fd,
-                        libc::IPPROTO_TCP,
-                        libc::TCP_NODELAY,
-                        &yes as *const _ as *const libc::c_void,
-                        std::mem::size_of_val(&yes) as libc::socklen_t,
-                    );
                     libc::setsockopt(
                         raw_fd,
                         libc::IPPROTO_TCP,
@@ -3892,7 +3891,8 @@ async fn unix_accept_loop(
 ) {
     use std::os::unix::io::{AsRawFd, IntoRawFd};
     let _listening = crate::shutdown::ListeningSocket::register(listener.as_raw_fd());
-    let mut next_client_id: u64 = 10_000_000;
+    // Disjoint ID namespace (`1 << 45`) so Unix socket clients never collide with Shard 0 TCP IDs.
+    let mut next_client_id: u64 = (1u64 << 45) | 1;
     let mut rr_shard: usize = 0;
     loop {
         if crate::shutdown::is_shutting_down() {
@@ -3932,12 +3932,13 @@ async fn unix_accept_loop(
         let r = router.clone();
         let reg = client_registry.clone();
         crate::conn_balance::register_conn(router.shard_id);
+        let owner_shard = r.shard_id;
         monoio::spawn(async move {
             let res = catch_unwind_async(async move {
                 crate::connection::handle_unix_connection(stream, client_id, reg, r).await;
             })
             .await;
-            crate::conn_balance::unregister_conn(0);
+            crate::conn_balance::unregister_conn(owner_shard);
             if let Err(e) = res {
                 crate::connection::inc_isolated_panics();
                 crate::log_warning!(

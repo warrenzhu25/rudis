@@ -353,9 +353,9 @@ async fn accept_polling(
 |---|---|---|
 | **已修复** | `src/main.rs:L147-L175` | `RUDIS_FLAGS` 曾漏登记 `--kafka-wal-sync`、`--cross-shard-strict` 等 4 个参数，导致命令行传参被误剥离；已补齐并加单测锁死 |
 | **已修复** | `src/server.rs:L3075-L3097` | Kafka 监听循环曾缺少停机退出判断与 `catch_unwind_async` 隔离；已与 TCP/TLS 对齐 |
-| **待清理** | `src/main.rs:L482` / `src/server.rs:L564` | Cluster 端口 `port + 10000` 与 `port + shard_id` 缺少 `checked_add` 上限校验 |
-| **待清理** | `src/server.rs:L2026, L2044` | `ShardMessage::Mget` 复用 `Option<Bytes>` 存在两处 `.unwrap()`，建议拆分为独立请求/响应类型 |
-| **待清理** | `src/server.rs:L3598-L3614` | `TCP_NODELAY` 已由 `stream.set_nodelay(true)` 设置，下方 `unsafe` `setsockopt` 重复，可精简 |
+| **已修复** | `src/main.rs:L509` | Cluster 端口 `port + 10000` 与 `port + num_shards - 1` 已加上 `checked_add` 上限校验 |
+| **已修复** | `src/server.rs:L2090-L2110` | `ShardMessage::Mget` 两处 `.unwrap()` 已改为安全 `let Some(key) = ...` 防御处理 |
+| **已修复** | `src/server.rs:L3245, L3678, L3895` | 已清理 `READY` 静态表项、移除重复 `unsafe TCP_NODELAY`、修正 Unix Socket 客户端 ID 位段与核号 |
 | **架构债** | `src/server.rs:L507-L3337` | `run_shard_worker` 单函数过长（约 2,830 行），建议将邮箱分发与批量快路径拆分为独立子模块 |
 
 ### 2. 验证命令
