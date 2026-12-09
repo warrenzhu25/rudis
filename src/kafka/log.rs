@@ -18,12 +18,12 @@
 //!    on demand with zero cost on the Kafka hot path.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{IoSlice, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -38,6 +38,23 @@ use crate::tiering::ShardTierManager;
 
 /// Per-shard raw segment byte cache budget (16 MiB).
 const RAW_CACHE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+/// Default rolling WAL segment size (64 MiB) before sealing & rotating to a new segment.
+pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+static WAL_SEGMENT_BYTES: std::sync::OnceLock<RwLock<HashMap<u16, u64>>> =
+    std::sync::OnceLock::new();
+
+pub fn set_wal_segment_bytes(base_port: u16, bytes: u64) {
+    let map = WAL_SEGMENT_BYTES.get_or_init(|| RwLock::new(HashMap::new()));
+    map.write().insert(base_port, bytes.max(4096));
+}
+
+pub fn get_wal_segment_bytes(base_port: u16) -> u64 {
+    WAL_SEGMENT_BYTES
+        .get()
+        .and_then(|m| m.read().get(&base_port).copied())
+        .unwrap_or(DEFAULT_WAL_SEGMENT_BYTES)
+}
 
 /// WAL durability mode for Kafka `Produce` (`--kafka-wal-sync`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -95,54 +112,64 @@ pub fn get_kafka_wal_sync(base_port: u16) -> KafkaWalSync {
 }
 
 // ---------------------------------------------------------------------------
-// Per-shard WAL writer (thread-local, zero locks!)
+// Per-shard Rolling WAL writer (thread-local, zero locks, S3 cold-manifest!)
 // ---------------------------------------------------------------------------
 
+fn wal_segment_path(dir: &Path, port: u16, shard_id: usize, seg_id: u64) -> PathBuf {
+    dir.join(format!(
+        "rudis_kafka_wal_{}_s{}_seg{:08}.log",
+        port, shard_id, seg_id
+    ))
+}
+
+fn parse_wal_segment_id(file_name: &str, port: u16, shard_id: usize) -> Option<u64> {
+    let prefix = format!("rudis_kafka_wal_{}_s{}_seg", port, shard_id);
+    let rest = file_name.strip_prefix(&prefix)?;
+    let num = rest.strip_suffix(".log")?;
+    num.parse::<u64>().ok()
+}
+
 struct ShardWal {
+    dir: PathBuf,
+    port: u16,
+    shard_id: usize,
+    active_seg_id: u64,
     file: File,
     write_pos: u64,
+    /// Open read-only handles for rolled immutable segments (`seg_id < active_seg_id`).
+    sealed_files: HashMap<u64, File>,
+    /// Optional S3 object keys for immutable rolled segments archived to object storage.
+    sealed_s3_keys: HashMap<u64, String>,
 }
 
 impl ShardWal {
     fn open(dir: &Path, port: u16, shard_id: usize) -> std::io::Result<Self> {
         let _ = std::fs::create_dir_all(dir);
-        let path = dir.join(format!("rudis_kafka_wal_{}_s{}.log", port, shard_id));
+        let path = wal_segment_path(dir, port, shard_id, 0);
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .read(true)
             .open(path)?;
         let write_pos = file.metadata()?.len();
-        Ok(Self { file, write_pos })
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            port,
+            shard_id,
+            active_seg_id: 0,
+            file,
+            write_pos,
+            sealed_files: HashMap::new(),
+            sealed_s3_keys: HashMap::new(),
+        })
     }
 
-    /// Appends one `KWAL` frame using a single `writev()` syscall and returns
-    /// the exact byte offset of `raw_batch` inside the WAL file (enabling
-    /// zero-double-write WAL-as-Segment reads via `pread`).
-    fn append(
-        &mut self,
-        key: &[u8],
-        base_offset: u64,
-        raw_batch: &[u8],
-        fsync: bool,
-    ) -> std::io::Result<u64> {
-        let mut hdr = [0u8; 20];
-        hdr[0..4].copy_from_slice(b"KWAL");
-        hdr[4..8].copy_from_slice(&(key.len() as u32).to_le_bytes());
-        hdr[8..12].copy_from_slice(&(raw_batch.len() as u32).to_le_bytes());
-        hdr[12..20].copy_from_slice(&base_offset.to_le_bytes());
-        let batch_file_offset = self.write_pos + 20 + key.len() as u64;
-        // Single writev() syscall instead of 3 separate write() syscalls.
-        let mut slices = [
-            IoSlice::new(&hdr),
-            IoSlice::new(key),
-            IoSlice::new(raw_batch),
-        ];
-        let frame_len = hdr.len() + key.len() + raw_batch.len();
-        let mut total_left = frame_len;
+    fn write_all_vectored(file: &mut File, slices: &mut [IoSlice<'_>]) -> std::io::Result<usize> {
+        let total: usize = slices.iter().map(|s| s.len()).sum();
+        let mut total_left = total;
         let mut idx = 0usize;
         while total_left > 0 {
-            let n = self.file.write_vectored(&slices[idx..])?;
+            let n = file.write_vectored(&slices[idx..])?;
             if n == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
@@ -162,22 +189,185 @@ impl ShardWal {
                 }
             }
         }
+        Ok(total)
+    }
+
+    /// Seals the active WAL segment, archives it asynchronously to S3 if configured,
+    /// and opens the next sequential segment file.
+    fn roll_segment(&mut self) -> std::io::Result<()> {
+        let old_id = self.active_seg_id;
+        let new_id = old_id + 1;
+        let new_path = wal_segment_path(&self.dir, self.port, self.shard_id, new_id);
+        let new_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(new_path)?;
+        let old_file = std::mem::replace(&mut self.file, new_file);
+        self.sealed_files.insert(old_id, old_file);
+        self.active_seg_id = new_id;
+        self.write_pos = 0;
+
+        // If S3 archival is enabled, upload the immutable rolled WAL segment asynchronously
+        // and persist a lightweight cold-segment manifest for instant node handoff.
+        if crate::s3::get_s3_config(self.port).is_some() {
+            let old_path = wal_segment_path(&self.dir, self.port, self.shard_id, old_id);
+            if let Ok(seg_bytes) = std::fs::read(&old_path) {
+                let prefix = format!("kafka_wal_s{}", self.shard_id);
+                if let Some(s3_key) =
+                    crate::s3::enqueue_chunk_upload(self.port, &prefix, old_id, seg_bytes)
+                {
+                    self.sealed_s3_keys.insert(old_id, s3_key);
+                    self.persist_s3_manifest();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_s3_manifest(&self) {
+        if self.sealed_s3_keys.is_empty() {
+            return;
+        }
+        let manifest_path = self.dir.join(format!(
+            "rudis_kafka_manifest_{}_s{}.json",
+            self.port, self.shard_id
+        ));
+        let mut entries: Vec<(u64, &String)> =
+            self.sealed_s3_keys.iter().map(|(&k, v)| (k, v)).collect();
+        entries.sort_by_key(|(k, _)| *k);
+        let mut body = String::from("{\"segments\":[");
+        for (i, (seg_id, s3_key)) in entries.iter().enumerate() {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!(
+                "{{\"seg_id\":{},\"s3_key\":\"{}\"}}",
+                seg_id, s3_key
+            ));
+        }
+        body.push_str("]}\n");
+        let _ = std::fs::write(manifest_path, body);
+    }
+
+    /// Appends one `KWAL` frame using a single `writev()` syscall (rolling to a new
+    /// segment when `write_pos >= max_seg_bytes`) and returns `(seg_id, batch_file_offset)`.
+    fn append(
+        &mut self,
+        key: &[u8],
+        base_offset: u64,
+        raw_batch: &[u8],
+        fsync: bool,
+    ) -> std::io::Result<(u64, u64)> {
+        let max_seg = get_wal_segment_bytes(self.port);
+        if self.write_pos >= max_seg && self.write_pos > 0 {
+            self.roll_segment()?;
+        }
+        let mut hdr = [0u8; 20];
+        hdr[0..4].copy_from_slice(b"KWAL");
+        hdr[4..8].copy_from_slice(&(key.len() as u32).to_le_bytes());
+        hdr[8..12].copy_from_slice(&(raw_batch.len() as u32).to_le_bytes());
+        hdr[12..20].copy_from_slice(&base_offset.to_le_bytes());
+        let batch_file_offset = self.write_pos + 20 + key.len() as u64;
+        let mut slices = [
+            IoSlice::new(&hdr),
+            IoSlice::new(key),
+            IoSlice::new(raw_batch),
+        ];
+        let frame_len = Self::write_all_vectored(&mut self.file, &mut slices)?;
         self.write_pos += frame_len as u64;
         if fsync {
             self.file.sync_data()?;
         }
-        Ok(batch_file_offset)
+        Ok((self.active_seg_id, batch_file_offset))
+    }
+
+    /// Appends a `KDEL` tombstone frame so deleted topics/partitions never resurrect on restart.
+    fn append_tombstone(&mut self, key: &[u8], fsync: bool) -> std::io::Result<()> {
+        let mut hdr = [0u8; 8];
+        hdr[0..4].copy_from_slice(b"KDEL");
+        hdr[4..8].copy_from_slice(&(key.len() as u32).to_le_bytes());
+        let mut slices = [IoSlice::new(&hdr), IoSlice::new(key)];
+        let frame_len = Self::write_all_vectored(&mut self.file, &mut slices)?;
+        self.write_pos += frame_len as u64;
+        if fsync {
+            self.file.sync_data()?;
+        }
+        Ok(())
+    }
+
+    /// Unlinks any rolled immutable segment (`seg_id < active_seg_id`) with zero live
+    /// references across all partitions on this shard, reclaiming disk & S3 space cleanly.
+    fn gc_unreferenced_segments(&mut self, live_seg_ids: &HashSet<u64>) -> usize {
+        let dead: Vec<u64> = self
+            .sealed_files
+            .keys()
+            .copied()
+            .filter(|id| *id < self.active_seg_id && !live_seg_ids.contains(id))
+            .collect();
+        let mut removed = 0usize;
+        for seg_id in dead {
+            self.sealed_files.remove(&seg_id);
+            let path = wal_segment_path(&self.dir, self.port, self.shard_id, seg_id);
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+            if let Some(s3k) = self.sealed_s3_keys.remove(&seg_id) {
+                crate::s3::enqueue_chunk_delete(self.port, s3k);
+            }
+        }
+        if removed > 0 {
+            self.persist_s3_manifest();
+        }
+        removed
     }
 
     #[cfg(unix)]
-    fn pread_into(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
-        self.file.read_exact_at(dst, offset)
+    fn pread_into(&self, seg_id: u64, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        if seg_id == self.active_seg_id {
+            self.file.read_exact_at(dst, offset)
+        } else if let Some(f) = self.sealed_files.get(&seg_id) {
+            f.read_exact_at(dst, offset)
+        } else if let Some(s3_key) = self.sealed_s3_keys.get(&seg_id) {
+            // S3 cold-segment fallback when local rolled segment was reclaimed.
+            let seg_bytes = crate::s3::get_chunk_from_s3(self.port, s3_key)
+                .ok()
+                .flatten()
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "s3 segment missing")
+                })?;
+            let start = offset as usize;
+            let end = start + dst.len();
+            if end > seg_bytes.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "s3 segment truncated",
+                ));
+            }
+            dst.copy_from_slice(&seg_bytes[start..end]);
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "wal segment not open",
+            ))
+        }
     }
 
     #[cfg(not(unix))]
-    fn pread_into(&mut self, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.read_exact(dst)
+    fn pread_into(&mut self, seg_id: u64, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        let target = if seg_id == self.active_seg_id {
+            &mut self.file
+        } else if let Some(f) = self.sealed_files.get_mut(&seg_id) {
+            f
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "wal segment not open",
+            ));
+        };
+        target.seek(SeekFrom::Start(offset))?;
+        target.read_exact(dst)
     }
 }
 
@@ -192,7 +382,7 @@ fn append_shard_wal(
     base_offset: u64,
     raw_batch: &[u8],
     mode: KafkaWalSync,
-) -> Result<Option<u64>, String> {
+) -> Result<Option<(u64, u64)>, String> {
     if mode == KafkaWalSync::None {
         return Ok(None);
     }
@@ -205,14 +395,46 @@ fn append_shard_wal(
             e.insert(wal);
         }
         let wal = map.get_mut(&(port, shard_id)).unwrap();
-        let off = wal
+        let loc = wal
             .append(key, base_offset, raw_batch, mode == KafkaWalSync::Fsync)
             .map_err(|e| format!("write kafka wal: {}", e))?;
-        Ok(Some(off))
+        Ok(Some(loc))
     })
 }
 
-fn read_wal_batch_into(port: u16, shard_id: usize, file_offset: u64, dst: &mut [u8]) -> bool {
+fn append_shard_wal_tombstone(port: u16, shard_id: usize, key: &[u8], mode: KafkaWalSync) {
+    if mode == KafkaWalSync::None {
+        return;
+    }
+    SHARD_WALS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let std::collections::hash_map::Entry::Vacant(e) = map.entry((port, shard_id)) {
+            let dir = crate::config::data_dir(port);
+            if let Ok(wal) = ShardWal::open(&dir, port, shard_id) {
+                e.insert(wal);
+            }
+        }
+        if let Some(wal) = map.get_mut(&(port, shard_id)) {
+            let _ = wal.append_tombstone(key, mode == KafkaWalSync::Fsync);
+        }
+    });
+}
+
+fn gc_shard_wal_segments(port: u16, shard_id: usize, live_seg_ids: &HashSet<u64>) {
+    SHARD_WALS.with(|cell| {
+        if let Some(wal) = cell.borrow_mut().get_mut(&(port, shard_id)) {
+            wal.gc_unreferenced_segments(live_seg_ids);
+        }
+    });
+}
+
+fn read_wal_batch_into(
+    port: u16,
+    shard_id: usize,
+    seg_id: u64,
+    file_offset: u64,
+    dst: &mut [u8],
+) -> bool {
     SHARD_WALS.with(|cell| {
         let mut map = cell.borrow_mut();
         if let std::collections::hash_map::Entry::Vacant(e) = map.entry((port, shard_id)) {
@@ -225,144 +447,212 @@ fn read_wal_batch_into(port: u16, shard_id: usize, file_offset: u64, dst: &mut [
         let Some(wal) = map.get_mut(&(port, shard_id)) else {
             return false;
         };
-        wal.pread_into(file_offset, dst).is_ok()
+        wal.pread_into(seg_id, file_offset, dst).is_ok()
     })
 }
 
-/// Startup crash recovery: scans this shard's `rudis_kafka_wal_{port}_s{shard_id}.log`
-/// (if present), validates every `KWAL` frame and its SSE4.2 CRC32C, cleanly truncates
-/// any torn tail frame from an abrupt crash (`kill -9` / power loss), registers topics
-/// in `TOPIC_REGISTRIES`, and indexes recovered batches as zero-RAM `WalBatchRef`s.
+/// Startup crash recovery: discovers all rolling WAL segments (`rudis_kafka_wal_{port}_s{shard_id}_seg*.log`
+/// plus legacy `rudis_kafka_wal_{port}_s{shard_id}.log`) sorted by segment ID, replays `KWAL`
+/// batches and `KDEL` deletion tombstones, truncates any torn tail frame from an abrupt crash,
+/// registers surviving topics, and opens the newest segment for seamless appending.
 pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
     let dir = crate::config::data_dir(base_port);
-    let path = dir.join(format!("rudis_kafka_wal_{}_s{}.log", base_port, shard_id));
-    if !path.exists() {
+    let mut seg_files: Vec<(u64, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(seg_id) = parse_wal_segment_id(&name, base_port, shard_id) {
+                seg_files.push((seg_id, entry.path()));
+            }
+        }
+    }
+    // Backward compatibility with legacy single-file WAL name (`rudis_kafka_wal_{port}_s{shard_id}.log`).
+    let legacy_path = dir.join(format!("rudis_kafka_wal_{}_s{}.log", base_port, shard_id));
+    if seg_files.is_empty() && legacy_path.exists() {
+        let migrated = wal_segment_path(&dir, base_port, shard_id, 0);
+        if std::fs::rename(&legacy_path, &migrated).is_ok() {
+            seg_files.push((0, migrated));
+        } else {
+            seg_files.push((0, legacy_path));
+        }
+    }
+    if seg_files.is_empty() {
         return 0;
     }
-    let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&path) else {
-        return 0;
-    };
-    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
-        return 0;
-    };
-    if file_len == 0 {
-        return 0;
-    }
+    seg_files.sort_by_key(|(id, _)| *id);
 
-    let mut pos = 0u64;
     let mut recovered_batches = 0usize;
-    let mut hdr = [0u8; 20];
+    let mut sealed_files: HashMap<u64, File> = HashMap::new();
+    let last_idx = seg_files.len() - 1;
+    let mut active_seg_id = seg_files[last_idx].0;
+    let mut active_write_pos = 0u64;
 
-    while pos + 20 <= file_len {
-        if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut hdr).is_err() {
-            break;
-        }
-        if &hdr[0..4] != b"KWAL" {
-            break;
-        }
-        let key_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-        let batch_len = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
-        let base_offset = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
-        let batch_file_offset = pos + 20 + key_len as u64;
-        let next_pos = batch_file_offset + batch_len as u64;
-        if key_len == 0 || batch_len < 61 || next_pos > file_len {
-            break;
-        }
+    for (idx, (seg_id, path)) in seg_files.iter().enumerate() {
+        let Ok(mut file) = OpenOptions::new().read(true).write(true).open(path) else {
+            continue;
+        };
+        let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+            continue;
+        };
+        let mut pos = 0u64;
+        let mut magic4 = [0u8; 4];
 
-        let mut key_buf = vec![0u8; key_len];
-        let mut batch_buf = vec![0u8; batch_len];
-        if file.read_exact(&mut key_buf).is_err() || file.read_exact(&mut batch_buf).is_err() {
-            break;
-        }
-
-        // Validate every concatenated RecordBatch v2 inside this WAL frame.
-        let mut bpos = 0usize;
-        let mut total_records = 0u32;
-        let mut frame_valid = true;
-        while bpos < batch_buf.len() {
-            if batch_buf.len() - bpos < 61 {
-                frame_valid = false;
+        while pos + 8 <= file_len {
+            if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut magic4).is_err() {
                 break;
             }
-            let blen_i32 = i32::from_be_bytes(batch_buf[bpos + 8..bpos + 12].try_into().unwrap());
-            if blen_i32 < 49 {
-                frame_valid = false;
+            if &magic4 == b"KDEL" {
+                let mut klen_buf = [0u8; 4];
+                if file.read_exact(&mut klen_buf).is_err() {
+                    break;
+                }
+                let key_len = u32::from_le_bytes(klen_buf) as usize;
+                let next_pos = pos + 8 + key_len as u64;
+                if key_len == 0 || next_pos > file_len {
+                    break;
+                }
+                let mut key_buf = vec![0u8; key_len];
+                if file.read_exact(&mut key_buf).is_err() {
+                    break;
+                }
+                RAW_PARTITION_LOGS.with(|cell| {
+                    cell.borrow_mut().remove(&(base_port, Bytes::from(key_buf)));
+                });
+                pos = next_pos;
+                continue;
+            }
+            if &magic4 != b"KWAL" || pos + 20 > file_len {
                 break;
             }
-            let blen = blen_i32 as usize;
-            let Some(frame_end) = bpos.checked_add(12).and_then(|v| v.checked_add(blen)) else {
-                frame_valid = false;
-                break;
-            };
-            if frame_end > batch_buf.len() {
-                frame_valid = false;
+            let mut rest_hdr = [0u8; 16];
+            if file.read_exact(&mut rest_hdr).is_err() {
                 break;
             }
-            let magic = batch_buf[bpos + 16] as i8;
-            let expected_crc =
-                u32::from_be_bytes(batch_buf[bpos + 17..bpos + 21].try_into().unwrap());
-            let actual_crc = crc32c(&batch_buf[bpos + 21..frame_end]);
-            if magic != 2 || actual_crc != expected_crc {
-                frame_valid = false;
+            let key_len = u32::from_le_bytes(rest_hdr[0..4].try_into().unwrap()) as usize;
+            let batch_len = u32::from_le_bytes(rest_hdr[4..8].try_into().unwrap()) as usize;
+            let base_offset = u64::from_le_bytes(rest_hdr[8..16].try_into().unwrap());
+            let batch_file_offset = pos + 20 + key_len as u64;
+            let next_pos = batch_file_offset + batch_len as u64;
+            if key_len == 0 || batch_len < 61 || next_pos > file_len {
                 break;
             }
-            let recs = i32::from_be_bytes(batch_buf[bpos + 57..bpos + 61].try_into().unwrap());
-            if recs <= 0 {
-                frame_valid = false;
-                break;
-            }
-            total_records += recs as u32;
-            bpos += 12 + blen;
-        }
-        if !frame_valid || total_records == 0 {
-            break;
-        }
 
-        // Register topic/partition in metadata registry if key is `__kafka:{topic}:{part}`.
-        if let Ok(key_str) = std::str::from_utf8(&key_buf)
-            && let Some(rest) = key_str.strip_prefix("__kafka:")
-            && let Some((topic, part_str)) = rest.rsplit_once(':')
-            && let Ok(part) = part_str.parse::<i32>()
-        {
-            crate::kafka::get_or_create_topic(base_port, topic, part + 1);
-        }
+            let mut key_buf = vec![0u8; key_len];
+            let mut batch_buf = vec![0u8; batch_len];
+            if file.read_exact(&mut key_buf).is_err() || file.read_exact(&mut batch_buf).is_err() {
+                break;
+            }
 
-        let key_bytes = Bytes::from(key_buf);
-        RAW_PARTITION_LOGS.with(|cell| {
-            let mut logs = cell.borrow_mut();
-            let log = logs.entry((base_port, key_bytes)).or_default();
-            log.wal_batches.push(WalBatchRef {
-                first_offset: base_offset,
-                record_count: total_records,
-                file_offset: batch_file_offset,
-                byte_len: batch_len as u32,
+            // Validate every concatenated RecordBatch v2 inside this WAL frame.
+            let mut bpos = 0usize;
+            let mut total_records = 0u32;
+            let mut frame_valid = true;
+            while bpos < batch_buf.len() {
+                if batch_buf.len() - bpos < 61 {
+                    frame_valid = false;
+                    break;
+                }
+                let blen_i32 =
+                    i32::from_be_bytes(batch_buf[bpos + 8..bpos + 12].try_into().unwrap());
+                if blen_i32 < 49 {
+                    frame_valid = false;
+                    break;
+                }
+                let blen = blen_i32 as usize;
+                let Some(frame_end) = bpos.checked_add(12).and_then(|v| v.checked_add(blen)) else {
+                    frame_valid = false;
+                    break;
+                };
+                if frame_end > batch_buf.len() {
+                    frame_valid = false;
+                    break;
+                }
+                let magic = batch_buf[bpos + 16] as i8;
+                let expected_crc =
+                    u32::from_be_bytes(batch_buf[bpos + 17..bpos + 21].try_into().unwrap());
+                let actual_crc = crc32c(&batch_buf[bpos + 21..frame_end]);
+                if magic != 2 || actual_crc != expected_crc {
+                    frame_valid = false;
+                    break;
+                }
+                let recs = i32::from_be_bytes(batch_buf[bpos + 57..bpos + 61].try_into().unwrap());
+                if recs <= 0 {
+                    frame_valid = false;
+                    break;
+                }
+                total_records += recs as u32;
+                bpos += 12 + blen;
+            }
+            if !frame_valid || total_records == 0 {
+                break;
+            }
+
+            let key_bytes = Bytes::from(key_buf);
+            RAW_PARTITION_LOGS.with(|cell| {
+                let mut logs = cell.borrow_mut();
+                let log = logs.entry((base_port, key_bytes)).or_default();
+                log.wal_batches.push(WalBatchRef {
+                    seg_id: *seg_id,
+                    first_offset: base_offset,
+                    record_count: total_records,
+                    file_offset: batch_file_offset,
+                    byte_len: batch_len as u32,
+                });
+                log.next_offset = log.next_offset.max(base_offset + total_records as u64);
             });
-            log.next_offset = log.next_offset.max(base_offset + total_records as u64);
-        });
 
-        pos = next_pos;
-        recovered_batches += 1;
+            pos = next_pos;
+            recovered_batches += 1;
+        }
+
+        // Truncate any torn tail frame left behind by a crash.
+        if pos < file_len {
+            let _ = file.set_len(pos);
+            let _ = file.sync_data();
+        }
+
+        if idx < last_idx {
+            sealed_files.insert(*seg_id, file);
+        } else {
+            active_seg_id = *seg_id;
+            active_write_pos = pos;
+        }
     }
 
-    // Truncate any torn tail frame left behind by a crash.
-    if pos < file_len {
-        let _ = file.set_len(pos);
-        let _ = file.sync_data();
-    }
+    // Register surviving topics/partitions in TOPIC_REGISTRIES (skipping deleted ones!).
+    RAW_PARTITION_LOGS.with(|cell| {
+        for (p, key_bytes) in cell.borrow().keys() {
+            if *p == base_port
+                && let Ok(key_str) = std::str::from_utf8(key_bytes)
+                && let Some(rest) = key_str.strip_prefix("__kafka:")
+                && let Some((topic, part_str)) = rest.rsplit_once(':')
+                && let Ok(part) = part_str.parse::<i32>()
+            {
+                crate::kafka::get_or_create_topic(base_port, topic, part + 1);
+            }
+        }
+    });
 
-    // Install the open WAL handle in append mode at `pos` for immediate preads & appends.
+    // Install the open WAL handle in append mode at `active_write_pos`.
+    let active_path = &seg_files[last_idx].1;
     if let Ok(append_file) = OpenOptions::new()
         .create(true)
         .append(true)
         .read(true)
-        .open(&path)
+        .open(active_path)
     {
         SHARD_WALS.with(|cell| {
             cell.borrow_mut().insert(
                 (base_port, shard_id),
                 ShardWal {
+                    dir,
+                    port: base_port,
+                    shard_id,
+                    active_seg_id,
                     file: append_file,
-                    write_pos: pos,
+                    write_pos: active_write_pos,
+                    sealed_files,
+                    sealed_s3_keys: HashMap::new(),
                 },
             );
         });
@@ -370,11 +660,10 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
 
     if recovered_batches > 0 {
         crate::log_notice!(
-            "[Shard {}] Recovered {} Kafka WAL batches ({} bytes) from {}",
+            "[Shard {}] Recovered {} Kafka WAL batches across {} segment(s)",
             shard_id,
             recovered_batches,
-            pos,
-            path.display()
+            seg_files.len(),
         );
     }
     recovered_batches
@@ -505,14 +794,15 @@ pub struct RawBatchEntry {
     pub first_offset: u64,
     pub record_count: u32,
     pub raw_bytes: Bytes,
-    /// Byte offset of `raw_bytes` inside the per-shard WAL when `--kafka-wal-sync` is active.
-    pub wal_file_offset: Option<u64>,
+    /// `(seg_id, file_offset)` inside the per-shard rolling WAL when `--kafka-wal-sync` is active.
+    pub wal_loc: Option<(u64, u64)>,
 }
 
-/// Lightweight 24-byte cold index entry pointing directly into the per-shard WAL file
+/// Lightweight 32-byte cold index entry pointing directly into a per-shard WAL segment
 /// (eliminates double-writing large durable batches to a second NVMe tier file!).
 #[derive(Debug, Clone, Copy)]
 pub struct WalBatchRef {
+    pub seg_id: u64,
     pub first_offset: u64,
     pub record_count: u32,
     pub file_offset: u64,
@@ -564,7 +854,7 @@ pub fn produce_raw_on_shard(
 
         let (rec_count, patched) = validate_and_patch_raw_batches(raw_batch, base_offset)?;
 
-        let wal_file_offset = if wal_mode != KafkaWalSync::None {
+        let wal_loc = if wal_mode != KafkaWalSync::None {
             append_shard_wal(base_port, shard_id, key, base_offset, &patched, wal_mode)
                 .map_err(|_| ERR_INVALID_REQUEST)?
         } else {
@@ -576,14 +866,15 @@ pub fn produce_raw_on_shard(
             first_offset: base_offset,
             record_count: rec_count,
             raw_bytes: patched,
-            wal_file_offset,
+            wal_loc,
         });
         log.hot_bytes += batch_len;
         log.next_offset += rec_count as u64;
 
         // WAL-as-Segment fast path: when WAL is enabled, data is ALREADY durably
-        // on disk at `wal_file_offset`. Evict oldest hot RAM entries directly into
-        // lightweight `WalBatchRef` pointers with ZERO second disk write!
+        // on disk at `wal_loc`. Evict oldest hot RAM entries directly into
+        // lightweight `WalBatchRef` pointers with ZERO second disk write, and enforce
+        // `retention_bytes` GC to unlink fully expired rolled WAL segments!
         if wal_mode != KafkaWalSync::None {
             let hot_cap = chunk_threshold.max(1024 * 1024);
             if log.hot_bytes >= hot_cap && log.hot_batches.len() > 1 {
@@ -592,8 +883,9 @@ pub fn produce_raw_on_shard(
                 for _ in 0..drain_n {
                     if let Some(b) = log.hot_batches.pop_front() {
                         log.hot_bytes = log.hot_bytes.saturating_sub(b.raw_bytes.len());
-                        if let Some(foff) = b.wal_file_offset {
+                        if let Some((seg_id, foff)) = b.wal_loc {
                             log.wal_batches.push(WalBatchRef {
+                                seg_id,
                                 first_offset: b.first_offset,
                                 record_count: b.record_count,
                                 file_offset: foff,
@@ -603,7 +895,36 @@ pub fn produce_raw_on_shard(
                     }
                 }
             }
-            return Ok((base_offset as i64, log.log_start_offset as i64, None));
+            let retention = crate::kafka::get_stream_retention_bytes(base_port);
+            let mut evicted_any = false;
+            if retention > 0 {
+                let mut total_wal: usize =
+                    log.wal_batches.iter().map(|w| w.byte_len as usize).sum();
+                while total_wal > retention && log.wal_batches.len() > 1 {
+                    let old = log.wal_batches.remove(0);
+                    total_wal = total_wal.saturating_sub(old.byte_len as usize);
+                    log.log_start_offset = old.first_offset + old.record_count as u64;
+                    evicted_any = true;
+                }
+            }
+            let ret = (base_offset as i64, log.log_start_offset as i64, None);
+            if evicted_any {
+                let mut live_segs = HashSet::new();
+                for ((p, _), l) in logs.iter() {
+                    if *p == base_port {
+                        for w in &l.wal_batches {
+                            live_segs.insert(w.seg_id);
+                        }
+                        for h in &l.hot_batches {
+                            if let Some((sid, _)) = h.wal_loc {
+                                live_segs.insert(sid);
+                            }
+                        }
+                    }
+                }
+                gc_shard_wal_segments(base_port, shard_id, &live_segs);
+            }
+            return Ok(ret);
         }
 
         // Non-WAL (`wal=none`) path: seal oldest hot batches into O_DIRECT NVMe segments.
@@ -711,7 +1032,7 @@ pub async fn finish_raw_seal_async(
                         first_offset: pending.first_offset,
                         record_count: pending.record_count as u32,
                         raw_bytes: Bytes::from(pending.payload),
-                        wal_file_offset: None,
+                        wal_loc: None,
                     });
                 }
             });
@@ -776,8 +1097,13 @@ pub fn fetch_raw_on_shard(
                 }
                 let old_len = out.len();
                 out.resize(old_len + blen, 0);
-                if !read_wal_batch_into(base_port, shard_id, wref.file_offset, &mut out[old_len..])
-                {
+                if !read_wal_batch_into(
+                    base_port,
+                    shard_id,
+                    wref.seg_id,
+                    wref.file_offset,
+                    &mut out[old_len..],
+                ) {
                     out.truncate(old_len);
                     break;
                 }
@@ -856,9 +1182,11 @@ pub fn list_raw_offsets_on_shard(base_port: u16, key: &Bytes) -> Option<(i64, i6
 
 pub fn delete_raw_log_on_shard(
     base_port: u16,
+    shard_id: usize,
     key: &[u8],
     tm: Option<&Rc<ShardTierManager>>,
 ) -> bool {
+    let wal_mode = get_kafka_wal_sync(base_port);
     RAW_PARTITION_LOGS.with(|cell| {
         let mut logs = cell.borrow_mut();
         let Some(log) = logs.remove(&(base_port, Bytes::copy_from_slice(key))) else {
@@ -871,6 +1199,23 @@ pub fn delete_raw_log_on_shard(
             if let Some(s3k) = seg.s3_key {
                 crate::s3::enqueue_chunk_delete(base_port, s3k);
             }
+        }
+        if wal_mode != KafkaWalSync::None {
+            append_shard_wal_tombstone(base_port, shard_id, key, wal_mode);
+            let mut live_segs = HashSet::new();
+            for ((p, _), l) in logs.iter() {
+                if *p == base_port {
+                    for w in &l.wal_batches {
+                        live_segs.insert(w.seg_id);
+                    }
+                    for h in &l.hot_batches {
+                        if let Some((sid, _)) = h.wal_loc {
+                            live_segs.insert(sid);
+                        }
+                    }
+                }
+            }
+            gc_shard_wal_segments(base_port, shard_id, &live_segs);
         }
         true
     })

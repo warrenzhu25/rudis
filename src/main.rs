@@ -89,6 +89,10 @@ struct Args {
     #[arg(long)]
     kafka_port: Option<u16>,
 
+    /// Optional Kafka advertised host for Metadata/FindCoordinator (e.g. --kafka-advertise-host 10.0.0.5)
+    #[arg(long)]
+    kafka_advertise_host: Option<String>,
+
     /// Kafka Produce WAL durability mode: none (default) | write | fsync
     #[arg(long)]
     kafka_wal_sync: Option<String>,
@@ -162,6 +166,7 @@ const RUDIS_FLAGS: &[(&str, bool)] = &[
     ("idle-poll-us", true),
     ("tls-port", true),
     ("kafka-port", true),
+    ("kafka-advertise-host", true),
     ("kafka-wal-sync", true),
     ("s3-snapshot-uri", true),
     ("durable-pubsub-prefix", true),
@@ -330,6 +335,9 @@ fn main() {
 
     if let Some(kp) = args.kafka_port {
         server_config.kafka_port = if kp == 0 { None } else { Some(kp) };
+    }
+    if let Some(ah) = args.kafka_advertise_host {
+        server_config.kafka_advertise_host = if ah.is_empty() { None } else { Some(ah) };
     }
     if let Some(ref mode_str) = args.kafka_wal_sync {
         match rudis::kafka::log::KafkaWalSync::parse(mode_str) {
@@ -786,6 +794,7 @@ fn main() {
         }
     }
     rudis::kafka::set_kafka_port(port, server_config.kafka_port);
+    rudis::kafka::set_kafka_advertise_host(port, server_config.kafka_advertise_host.clone());
     rudis::kafka::log::set_kafka_wal_sync(port, server_config.kafka_wal_sync);
     rudis::kafka::set_durable_pubsub_prefix(port, server_config.durable_pubsub_prefix.clone());
     log_notice!("  Listening:    port {} (bind {})", port, bind_display);

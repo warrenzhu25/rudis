@@ -1642,8 +1642,12 @@ impl ShardDb {
             }
         }
         let deleted = self.table.del(key);
-        let raw_deleted =
-            crate::kafka::log::delete_raw_log_on_shard(self.port, key, self.tier_manager.as_ref());
+        let raw_deleted = crate::kafka::log::delete_raw_log_on_shard(
+            self.port,
+            self.shard_id,
+            key,
+            self.tier_manager.as_ref(),
+        );
         if deleted || raw_deleted {
             self.sticky_keys.remove(key);
             self.drain_dropped_tier();

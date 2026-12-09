@@ -858,7 +858,9 @@ fn test_kafka_raw_passthrough_wal_durability_and_xrange() {
     std::fs::create_dir_all(&recover_dir).unwrap();
     // Copy original WAL to both shard slots (or exact shard name for recover_redis_port)
     let orig_name = orig_wal.file_name().unwrap().to_string_lossy().to_string();
-    let shard_suffix = orig_name.rsplit('_').next().unwrap(); // e.g. "s0.log"
+    let shard_suffix = orig_name
+        .strip_prefix(&format!("rudis_kafka_wal_{}_", redis_port))
+        .unwrap(); // e.g. "s0_seg00000000.log"
     let target_wal = recover_dir.join(format!(
         "rudis_kafka_wal_{}_{}",
         recover_redis_port, shard_suffix
@@ -940,4 +942,223 @@ fn test_kafka_raw_passthrough_wal_durability_and_xrange() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let _ = std::fs::remove_dir_all(&recover_dir);
+}
+
+#[test]
+fn test_kafka_rolling_wal_gc_tombstone_kip345_and_advertise_host() {
+    let redis_port = 16908;
+    let kafka_port = 19098;
+    let tmp_dir = std::env::temp_dir().join(format!("rudis_kafka_prod_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    rudis::config::set_data_dir(redis_port, tmp_dir.clone());
+    rudis::kafka::set_kafka_port(redis_port, Some(kafka_port));
+    rudis::kafka::set_kafka_advertise_host(redis_port, Some("rudis-broker.internal".to_string()));
+    rudis::kafka::log::set_kafka_wal_sync(redis_port, rudis::kafka::log::KafkaWalSync::Write);
+    // Small 4 KB rolling segments + 8 KB retention to exercise rolling + unlink GC!
+    rudis::kafka::log::set_wal_segment_bytes(redis_port, 4096);
+    rudis::kafka::set_stream_chunk_bytes(redis_port, 4096);
+    rudis::kafka::set_stream_retention_bytes(redis_port, 8192);
+    start_test_server(redis_port, 2);
+
+    let mut kstream = None;
+    for _ in 0..40 {
+        if let Ok(s) = TcpStream::connect(format!("127.0.0.1:{}", kafka_port)) {
+            kstream = Some(s);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let mut kstream = kstream.expect("failed to connect to Kafka port");
+    kstream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // 1. Verify `--kafka-advertise-host` in FindCoordinator v3
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_FIND_COORDINATOR, 3, 1, true);
+        w.write_string("cg-static", true);
+        w.write_i8(0);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 1);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let _err_msg = r.read_nullable_string(true).unwrap();
+        assert_eq!(r.read_i32().unwrap(), 0);
+        assert_eq!(r.read_string(true).unwrap(), "rudis-broker.internal");
+        assert_eq!(r.read_i32().unwrap(), kafka_port as i32);
+    }
+
+    // 2. Verify KIP-345 Static Membership (group.instance.id) rolling rejoin -> ZERO generation bump
+    //    and preference for `cooperative-sticky` protocol!
+    let (gen1, mid1) = {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_JOIN_GROUP, 7, 2, true);
+        w.write_string("cg-static", true);
+        w.write_i32(30_000);
+        w.write_i32(60_000);
+        w.write_string("", true);
+        w.write_nullable_string(Some("pod-consumer-0"), true); // group_instance_id
+        w.write_string("consumer", true);
+        w.write_array_len(2, true);
+        w.write_string("range", true);
+        w.write_nullable_bytes(Some(b"m1"), true);
+        w.write_empty_tagged_fields(true);
+        w.write_string("cooperative-sticky", true);
+        w.write_nullable_bytes(Some(b"m2"), true);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 2);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let g = r.read_i32().unwrap();
+        let _pt = r.read_nullable_string(true).unwrap();
+        assert_eq!(r.read_string(true).unwrap(), "cooperative-sticky");
+        let _leader = r.read_string(true).unwrap();
+        let mid = r.read_string(true).unwrap();
+        (g, mid)
+    };
+    // Rolling restart rejoins with empty member_id + SAME group_instance_id -> same member_id & same gen!
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_JOIN_GROUP, 7, 3, true);
+        w.write_string("cg-static", true);
+        w.write_i32(30_000);
+        w.write_i32(60_000);
+        w.write_string("", true);
+        w.write_nullable_string(Some("pod-consumer-0"), true);
+        w.write_string("consumer", true);
+        w.write_array_len(1, true);
+        w.write_string("cooperative-sticky", true);
+        w.write_nullable_bytes(Some(b"m2"), true);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 3);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        assert_eq!(
+            r.read_i32().unwrap(),
+            gen1,
+            "KIP-345 static rejoin must not bump generation"
+        );
+        let _pt = r.read_nullable_string(true).unwrap();
+        let _pn = r.read_string(true).unwrap();
+        let _leader = r.read_string(true).unwrap();
+        assert_eq!(
+            r.read_string(true).unwrap(),
+            mid1,
+            "KIP-345 must reuse static member_id"
+        );
+    }
+
+    // 3. Multi-partition parallel Produce across 4 partitions in ONE frame + rolling WAL segments
+    let payload = Bytes::from(vec![b'x'; 1024]);
+    for round in 0..8 {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_PRODUCE, 9, 10 + round, true);
+        w.write_nullable_string(None, true);
+        w.write_i16(1);
+        w.write_i32(5000);
+        w.write_array_len(1, true);
+        w.write_string("multi-part", true);
+        w.write_array_len(4, true);
+        for p in 0..4 {
+            let batch = encode_record_batch(&[KafkaRecord {
+                offset: 0,
+                timestamp_ms: 1700000000 + round as i64,
+                key: Some(Bytes::from(format!("p{}", p))),
+                value: Some(payload.clone()),
+            }]);
+            w.write_i32(p);
+            w.write_nullable_bytes(Some(&batch), true);
+            w.write_empty_tagged_fields(true);
+        }
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 10 + round);
+        r.skip_tagged_fields().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), "multi-part");
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 4);
+        for p in 0..4 {
+            assert_eq!(r.read_i32().unwrap(), p);
+            assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+            assert_eq!(r.read_i64().unwrap(), round as i64);
+            let _ts = r.read_i64().unwrap();
+            let _ls = r.read_i64().unwrap();
+            let _re = r.read_array_len(true).unwrap();
+            let _em = r.read_nullable_string(true).unwrap();
+            r.skip_tagged_fields().unwrap();
+        }
+    }
+
+    // Verify rolling WAL segments were created (`_seg00000000.log`, `_seg00000001.log`, ...)
+    let seg_count = std::fs::read_dir(&tmp_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains("_seg"))
+        .count();
+    assert!(
+        seg_count >= 2,
+        "expected rolling WAL segments, got {}",
+        seg_count
+    );
+
+    // 4. DeleteTopics writes KDEL tombstone -> verify deleted topic does NOT resurrect on recovery!
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_DELETE_TOPICS, 4, 50, true);
+        w.write_array_len(1, true);
+        w.write_string("multi-part", true);
+        w.write_i32(5000);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 50);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), "multi-part");
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+    }
+
+    // Recover the WAL directory on a fresh port and confirm `multi-part` stayed deleted!
+    let rec_redis = 16909;
+    let rec_kafka = 19099;
+    let rec_dir = std::env::temp_dir().join(format!("rudis_kafka_prod_rec_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&rec_dir);
+    std::fs::create_dir_all(&rec_dir).unwrap();
+    for entry in std::fs::read_dir(&tmp_dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(rest) = name.strip_prefix(&format!("rudis_kafka_wal_{}_", redis_port)) {
+            let dst = rec_dir.join(format!("rudis_kafka_wal_{}_{}", rec_redis, rest));
+            let _ = std::fs::copy(entry.path(), dst);
+        }
+    }
+    rudis::config::set_data_dir(rec_redis, rec_dir.clone());
+    rudis::kafka::set_kafka_port(rec_redis, Some(rec_kafka));
+    start_test_server(rec_redis, 2);
+
+    let mut rstream = TcpStream::connect(format!("127.0.0.1:{}", rec_redis)).unwrap();
+    assert_eq!(
+        send_and_read(&mut rstream, b"XLEN __kafka:multi-part:0\r\n"),
+        ":0\r\n",
+        "deleted topic must not resurrect after WAL recovery!"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::remove_dir_all(&rec_dir);
 }

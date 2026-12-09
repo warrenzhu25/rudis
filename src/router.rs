@@ -1469,6 +1469,55 @@ impl Router {
         }
     }
 
+    /// Non-blocking dispatch for parallel multi-partition Kafka `Produce`:
+    /// returns `Ok(None)` if the key belongs to this shard (caller runs locally),
+    /// or `Ok(Some(rx))` after enqueueing `ShardMessage::KafkaProduceRaw` to the remote shard.
+    pub fn try_dispatch_kafka_produce_raw_remote(
+        &self,
+        key: Bytes,
+        raw_batch: Bytes,
+    ) -> Result<Option<flume::Receiver<Result<crate::kafka::KafkaProduceOutcome, i16>>>, i16> {
+        let target = self.target_shard(&key);
+        if target == self.shard_id {
+            return Ok(None);
+        }
+        let (tx, rx) = flume::bounded(1);
+        let msg = ShardMessage::KafkaProduceRaw {
+            key,
+            raw_batch,
+            responder: tx,
+        };
+        self.senders[target]
+            .send(msg)
+            .map_err(|_| crate::kafka::protocol::ERR_INVALID_REQUEST)?;
+        Ok(Some(rx))
+    }
+
+    /// Non-blocking dispatch for parallel multi-partition Kafka `Fetch`.
+    pub fn try_dispatch_kafka_fetch_raw_remote(
+        &self,
+        key: Bytes,
+        fetch_offset: u64,
+        max_bytes: usize,
+    ) -> Result<Option<flume::Receiver<Result<crate::kafka::KafkaRawFetchOutcome, String>>>, String>
+    {
+        let target = self.target_shard(&key);
+        if target == self.shard_id {
+            return Ok(None);
+        }
+        let (tx, rx) = flume::bounded(1);
+        let msg = ShardMessage::KafkaFetchRaw {
+            key,
+            fetch_offset,
+            max_bytes,
+            responder: tx,
+        };
+        self.senders[target]
+            .send(msg)
+            .map_err(|_| "shard channel closed".to_string())?;
+        Ok(Some(rx))
+    }
+
     pub async fn kafka_produce_raw(
         &self,
         key: Bytes,

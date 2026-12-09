@@ -51,6 +51,8 @@ pub struct RudisConfig {
     pub tls_port: Option<u16>,
     /// Optional Kafka wire-protocol gateway port (e.g. `kafka-port 9092`). Off by default.
     pub kafka_port: Option<u16>,
+    /// Optional advertised host returned by Kafka `Metadata`/`FindCoordinator` (e.g. `kafka-advertise-host 10.0.0.5`).
+    pub kafka_advertise_host: Option<String>,
     /// WAL durability mode for Kafka `Produce` (`none` | `write` | `fsync`). Default `none`.
     pub kafka_wal_sync: crate::kafka::log::KafkaWalSync,
     /// Optional S3 URI for RDB snapshot backup/restore and cold Stream/Kafka chunk archival
@@ -123,6 +125,7 @@ impl Default for RudisConfig {
             requirepass: None,
             tls_port: None,
             kafka_port: None,
+            kafka_advertise_host: None,
             kafka_wal_sync: crate::kafka::log::KafkaWalSync::None,
             s3_snapshot_uri: None,
             durable_pubsub_prefix: None,
@@ -807,6 +810,10 @@ impl RudisConfig {
                         format!("Invalid kafka-port at line {}: {}", line_num + 1, e)
                     })?;
                     config.kafka_port = if p == 0 { None } else { Some(p) };
+                }
+                "kafka-advertise-host" => {
+                    let h = rest[0].trim().trim_matches('"').to_string();
+                    config.kafka_advertise_host = if h.is_empty() { None } else { Some(h) };
                 }
                 "kafka-wal-sync" => {
                     config.kafka_wal_sync = crate::kafka::log::KafkaWalSync::parse(rest[0])

@@ -107,6 +107,27 @@ thread_local! {
 }
 
 static KAFKA_PORTS: std::sync::OnceLock<RwLock<HashMap<u16, u16>>> = std::sync::OnceLock::new();
+static KAFKA_ADVERTISE_HOSTS: std::sync::OnceLock<RwLock<HashMap<u16, String>>> =
+    std::sync::OnceLock::new();
+
+pub fn set_kafka_advertise_host(base_port: u16, host: Option<String>) {
+    let map = KAFKA_ADVERTISE_HOSTS.get_or_init(|| RwLock::new(HashMap::new()));
+    let mut guard = map.write();
+    match host {
+        Some(h) if !h.is_empty() => {
+            guard.insert(base_port, h);
+        }
+        _ => {
+            guard.remove(&base_port);
+        }
+    }
+}
+
+pub fn get_kafka_advertise_host(base_port: u16) -> Option<String> {
+    KAFKA_ADVERTISE_HOSTS
+        .get()
+        .and_then(|m| m.read().get(&base_port).cloned())
+}
 static STREAM_CHUNK_BYTES: std::sync::OnceLock<RwLock<HashMap<u16, usize>>> =
     std::sync::OnceLock::new();
 static STREAM_CHUNK_GEN: AtomicU64 = AtomicU64::new(1);
@@ -952,10 +973,15 @@ pub async fn handle_kafka_connection(
     kafka_port: u16,
 ) {
     let _ = stream.set_nodelay(true);
-    let advertise_host = match peer_addr {
-        SocketAddr::V4(_) => "127.0.0.1".to_string(),
-        SocketAddr::V6(_) => "::1".to_string(),
-    };
+    let advertise_host = get_kafka_advertise_host(router.base_port()).unwrap_or_else(|| {
+        stream
+            .local_addr()
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|_| match peer_addr {
+                SocketAddr::V4(_) => "127.0.0.1".to_string(),
+                SocketAddr::V6(_) => "::1".to_string(),
+            })
+    });
 
     let mut len_buf = vec![0u8; 4];
     loop {
@@ -1290,41 +1316,107 @@ async fn handle_produce(
     let mut frame_opt = Some(frame);
     let mut topic_responses = Vec::with_capacity(parsed_topics.len());
 
-    for (topic_name, parts) in parsed_topics {
-        let mut part_responses = Vec::with_capacity(parts.len());
-        for (partition, range_opt) in parts {
-            let _ = get_or_create_topic(router.base_port(), &topic_name, partition + 1);
-            if partition < 0 {
-                part_responses.push((partition, ERR_UNKNOWN_TOPIC_OR_PARTITION, -1, -1, -1));
-                continue;
-            }
-            let Some((start, end)) = range_opt else {
-                part_responses.push((partition, ERR_NONE, 0, -1, 0));
-                continue;
-            };
-
-            let raw_slice = if total_non_empty == 1 {
-                frame_opt.take().unwrap().slice(start..end)
-            } else {
-                frame_opt.as_ref().unwrap().slice(start..end)
-            };
-            let key = kafka_stream_key(&topic_name, partition);
-            match router.kafka_produce_raw(key, raw_slice).await {
-                Ok(outcome) => {
-                    part_responses.push((
+    if total_non_empty <= 1 {
+        // Single-partition zero-copy fast path (frame consumed directly -> try_into_mut succeeds!).
+        for (topic_name, parts) in parsed_topics {
+            let mut part_responses = Vec::with_capacity(parts.len());
+            for (partition, range_opt) in parts {
+                let _ = get_or_create_topic(router.base_port(), &topic_name, partition + 1);
+                if partition < 0 {
+                    part_responses.push((partition, ERR_UNKNOWN_TOPIC_OR_PARTITION, -1, -1, -1));
+                    continue;
+                }
+                let Some((start, end)) = range_opt else {
+                    part_responses.push((partition, ERR_NONE, 0, -1, 0));
+                    continue;
+                };
+                let raw_slice = frame_opt.take().unwrap().slice(start..end);
+                let key = kafka_stream_key(&topic_name, partition);
+                match router.kafka_produce_raw(key, raw_slice).await {
+                    Ok(outcome) => part_responses.push((
                         partition,
                         ERR_NONE,
                         outcome.base_offset,
                         outcome.log_append_time_ms,
                         outcome.log_start_offset,
-                    ));
-                }
-                Err(code) => {
-                    part_responses.push((partition, code, -1, -1, -1));
+                    )),
+                    Err(code) => part_responses.push((partition, code, -1, -1, -1)),
                 }
             }
+            topic_responses.push((topic_name, part_responses));
         }
-        topic_responses.push((topic_name, part_responses));
+    } else {
+        // Multi-partition parallel cross-shard fan-out: dispatch all remote shard
+        // messages concurrently first (O(1) cross-shard RTT instead of O(P)!).
+        enum PendingProduce {
+            Ready(i32, i16, i64, i64, i64),
+            Local(i32, Bytes, Bytes),
+            Remote(i32, flume::Receiver<Result<KafkaProduceOutcome, i16>>),
+        }
+        let frame_ref = frame_opt.as_ref().unwrap();
+        let mut dispatched = Vec::with_capacity(parsed_topics.len());
+        for (topic_name, parts) in parsed_topics {
+            let mut p_items = Vec::with_capacity(parts.len());
+            for (partition, range_opt) in parts {
+                let _ = get_or_create_topic(router.base_port(), &topic_name, partition + 1);
+                if partition < 0 {
+                    p_items.push(PendingProduce::Ready(
+                        partition,
+                        ERR_UNKNOWN_TOPIC_OR_PARTITION,
+                        -1,
+                        -1,
+                        -1,
+                    ));
+                    continue;
+                }
+                let Some((start, end)) = range_opt else {
+                    p_items.push(PendingProduce::Ready(partition, ERR_NONE, 0, -1, 0));
+                    continue;
+                };
+                let raw_slice = frame_ref.slice(start..end);
+                let key = kafka_stream_key(&topic_name, partition);
+                match router.try_dispatch_kafka_produce_raw_remote(key.clone(), raw_slice.clone()) {
+                    Ok(Some(rx)) => p_items.push(PendingProduce::Remote(partition, rx)),
+                    Ok(None) => p_items.push(PendingProduce::Local(partition, key, raw_slice)),
+                    Err(code) => p_items.push(PendingProduce::Ready(partition, code, -1, -1, -1)),
+                }
+            }
+            dispatched.push((topic_name, p_items));
+        }
+        drop(frame_opt);
+
+        for (topic_name, p_items) in dispatched {
+            let mut part_responses = Vec::with_capacity(p_items.len());
+            for item in p_items {
+                match item {
+                    PendingProduce::Ready(p, e, b, t, s) => part_responses.push((p, e, b, t, s)),
+                    PendingProduce::Local(p, key, raw_slice) => {
+                        match router.kafka_produce_raw(key, raw_slice).await {
+                            Ok(o) => part_responses.push((
+                                p,
+                                ERR_NONE,
+                                o.base_offset,
+                                o.log_append_time_ms,
+                                o.log_start_offset,
+                            )),
+                            Err(c) => part_responses.push((p, c, -1, -1, -1)),
+                        }
+                    }
+                    PendingProduce::Remote(p, rx) => match rx.recv_async().await {
+                        Ok(Ok(o)) => part_responses.push((
+                            p,
+                            ERR_NONE,
+                            o.base_offset,
+                            o.log_append_time_ms,
+                            o.log_start_offset,
+                        )),
+                        Ok(Err(c)) => part_responses.push((p, c, -1, -1, -1)),
+                        Err(_) => part_responses.push((p, ERR_INVALID_REQUEST, -1, -1, -1)),
+                    },
+                }
+            }
+            topic_responses.push((topic_name, part_responses));
+        }
     }
 
     if acks == 0 {
@@ -1562,48 +1654,138 @@ async fn execute_fetch_pass(
     topic_reqs: &[FetchTopicReq],
     max_bytes: usize,
 ) -> (Vec<(String, Vec<FetchPartResult>)>, usize) {
+    let total_parts: usize = topic_reqs.iter().map(|t| t.partitions.len()).sum();
     let mut out = Vec::with_capacity(topic_reqs.len());
     let mut total_bytes = 0usize;
-    let mut remaining_budget = max_bytes;
 
+    if total_parts <= 1 {
+        let mut remaining_budget = max_bytes;
+        for tr in topic_reqs {
+            let mut part_out = Vec::with_capacity(tr.partitions.len());
+            for pr in &tr.partitions {
+                if pr.fetch_offset < 0 {
+                    part_out.push((
+                        pr.partition,
+                        protocol::ERR_OFFSET_OUT_OF_RANGE,
+                        0,
+                        0,
+                        Vec::new(),
+                    ));
+                    continue;
+                }
+                let part_budget =
+                    (pr.partition_max_bytes.max(1024) as usize).min(remaining_budget.max(1024));
+                let key = kafka_stream_key(&tr.topic, pr.partition);
+                match router
+                    .kafka_fetch_raw(key, pr.fetch_offset as u64, part_budget)
+                    .await
+                {
+                    Ok(outcome) => {
+                        let batch = outcome.raw_batches;
+                        total_bytes += batch.len();
+                        remaining_budget = remaining_budget.saturating_sub(batch.len());
+                        part_out.push((
+                            pr.partition,
+                            ERR_NONE,
+                            outcome.high_watermark,
+                            outcome.log_start_offset,
+                            batch,
+                        ));
+                    }
+                    Err(_) => {
+                        part_out.push((pr.partition, ERR_CORRUPT_MESSAGE, 0, 0, Vec::new()));
+                    }
+                }
+            }
+            out.push((tr.topic.clone(), part_out));
+        }
+        return (out, total_bytes);
+    }
+
+    // Multi-partition parallel cross-shard fan-out: dispatch all remote shard fetches
+    // concurrently first, run local shard fetches, then collect all responses (O(1) RTT!).
+    enum PendingFetch {
+        Ready(FetchPartResult),
+        Local(i32, Bytes, u64, usize),
+        Remote(i32, flume::Receiver<Result<KafkaRawFetchOutcome, String>>),
+    }
+    let per_part_cap = (max_bytes / total_parts.max(1)).max(4096);
+    let mut dispatched = Vec::with_capacity(topic_reqs.len());
     for tr in topic_reqs {
-        let mut part_out = Vec::with_capacity(tr.partitions.len());
+        let mut p_items = Vec::with_capacity(tr.partitions.len());
         for pr in &tr.partitions {
             if pr.fetch_offset < 0 {
-                part_out.push((
+                p_items.push(PendingFetch::Ready((
                     pr.partition,
                     protocol::ERR_OFFSET_OUT_OF_RANGE,
                     0,
                     0,
                     Vec::new(),
-                ));
+                )));
                 continue;
             }
-            let part_budget =
-                (pr.partition_max_bytes.max(1024) as usize).min(remaining_budget.max(1024));
+            let part_budget = (pr.partition_max_bytes.max(1024) as usize).min(per_part_cap);
             let key = kafka_stream_key(&tr.topic, pr.partition);
-            match router
-                .kafka_fetch_raw(key, pr.fetch_offset as u64, part_budget)
-                .await
-            {
-                Ok(outcome) => {
-                    let batch = outcome.raw_batches;
-                    total_bytes += batch.len();
-                    remaining_budget = remaining_budget.saturating_sub(batch.len());
-                    part_out.push((
-                        pr.partition,
-                        ERR_NONE,
-                        outcome.high_watermark,
-                        outcome.log_start_offset,
-                        batch,
-                    ));
-                }
-                Err(_) => {
-                    part_out.push((pr.partition, ERR_CORRUPT_MESSAGE, 0, 0, Vec::new()));
-                }
+            match router.try_dispatch_kafka_fetch_raw_remote(
+                key.clone(),
+                pr.fetch_offset as u64,
+                part_budget,
+            ) {
+                Ok(Some(rx)) => p_items.push(PendingFetch::Remote(pr.partition, rx)),
+                Ok(None) => p_items.push(PendingFetch::Local(
+                    pr.partition,
+                    key,
+                    pr.fetch_offset as u64,
+                    part_budget,
+                )),
+                Err(_) => p_items.push(PendingFetch::Ready((
+                    pr.partition,
+                    ERR_CORRUPT_MESSAGE,
+                    0,
+                    0,
+                    Vec::new(),
+                ))),
             }
         }
-        out.push((tr.topic.clone(), part_out));
+        dispatched.push((tr.topic.clone(), p_items));
+    }
+
+    for (topic, p_items) in dispatched {
+        let mut part_out = Vec::with_capacity(p_items.len());
+        for item in p_items {
+            match item {
+                PendingFetch::Ready(r) => part_out.push(r),
+                PendingFetch::Local(p, key, off, budget) => {
+                    match router.kafka_fetch_raw(key, off, budget).await {
+                        Ok(o) => {
+                            total_bytes += o.raw_batches.len();
+                            part_out.push((
+                                p,
+                                ERR_NONE,
+                                o.high_watermark,
+                                o.log_start_offset,
+                                o.raw_batches,
+                            ));
+                        }
+                        Err(_) => part_out.push((p, ERR_CORRUPT_MESSAGE, 0, 0, Vec::new())),
+                    }
+                }
+                PendingFetch::Remote(p, rx) => match rx.recv_async().await {
+                    Ok(Ok(o)) => {
+                        total_bytes += o.raw_batches.len();
+                        part_out.push((
+                            p,
+                            ERR_NONE,
+                            o.high_watermark,
+                            o.log_start_offset,
+                            o.raw_batches,
+                        ));
+                    }
+                    _ => part_out.push((p, ERR_CORRUPT_MESSAGE, 0, 0, Vec::new())),
+                },
+            }
+        }
+        out.push((topic, part_out));
     }
     (out, total_bytes)
 }
@@ -1846,6 +2028,11 @@ struct ConsumerGroupState {
     leader: String,
     members: HashMap<String, Vec<u8>>,     // member_id -> metadata
     assignments: HashMap<String, Vec<u8>>, // member_id -> assignment
+    /// KIP-345 static membership: `group_instance_id -> member_id` (avoids rebalance
+    /// storms on rolling restarts within `session_timeout_ms`).
+    static_members: HashMap<String, String>,
+    /// Reverse index `member_id -> group_instance_id`.
+    member_instances: HashMap<String, String>,
 }
 
 static GROUP_REGISTRIES: std::sync::OnceLock<
@@ -1907,9 +2094,11 @@ fn handle_join_group(
         let _rebalance_timeout_ms = r.read_i32()?;
     }
     let req_member_id = r.read_string(flex)?;
-    if v >= 5 {
-        let _group_instance_id = r.read_nullable_string(flex)?;
-    }
+    let group_instance_id = if v >= 5 {
+        r.read_nullable_string(flex)?
+    } else {
+        None
+    };
     let protocol_type = r.read_string(flex)?;
     let proto_count = r.read_array_len(flex)?.unwrap_or(0);
     let mut chosen_proto = String::new();
@@ -1920,7 +2109,8 @@ fn handle_join_group(
         if flex {
             r.skip_tagged_fields()?;
         }
-        if idx == 0 {
+        // Prefer cooperative-sticky incremental rebalance if advertised by client!
+        if idx == 0 || name == "cooperative-sticky" {
             chosen_proto = name;
             chosen_meta = meta;
         }
@@ -1929,21 +2119,49 @@ fn handle_join_group(
         r.skip_tagged_fields()?;
     }
 
-    let member_id = if req_member_id.is_empty() {
-        format!(
-            "{}-{}",
-            hdr.client_id.as_deref().unwrap_or("rudis-consumer"),
-            NEXT_MEMBER_SEQ.fetch_add(1, Ordering::Relaxed)
-        )
-    } else {
-        req_member_id
-    };
-
-    let (generation_id, leader, protocol_name, members_snapshot) = {
+    let (member_id, generation_id, leader, protocol_name, members_snapshot) = {
         let mut reg = group_registries().write();
         let port_groups = reg.entry(base_port).or_default();
         let grp = port_groups.entry(group_id).or_default();
-        grp.generation_id += 1;
+
+        // KIP-345 Static Membership: if a rolling-restart consumer rejoins with the same
+        // `group_instance_id`, reuse its `member_id` and keep `generation_id` unchanged
+        // (zero rebalance storm, zero stop-the-world pause!).
+        let (member_id, is_static_rejoin) = if let Some(ref gid) = group_instance_id {
+            if let Some(existing_mid) = grp.static_members.get(gid).cloned() {
+                let rejoined = grp.members.contains_key(&existing_mid);
+                (existing_mid, rejoined)
+            } else {
+                let mid = if req_member_id.is_empty() {
+                    format!(
+                        "{}-{}",
+                        gid,
+                        NEXT_MEMBER_SEQ.fetch_add(1, Ordering::Relaxed)
+                    )
+                } else {
+                    req_member_id
+                };
+                grp.static_members.insert(gid.clone(), mid.clone());
+                grp.member_instances.insert(mid.clone(), gid.clone());
+                (mid, false)
+            }
+        } else {
+            let mid = if req_member_id.is_empty() {
+                format!(
+                    "{}-{}",
+                    hdr.client_id.as_deref().unwrap_or("rudis-consumer"),
+                    NEXT_MEMBER_SEQ.fetch_add(1, Ordering::Relaxed)
+                )
+            } else {
+                req_member_id
+            };
+            (mid, false)
+        };
+
+        let is_new_member = !grp.members.contains_key(&member_id);
+        if grp.generation_id == 0 || (is_new_member && !is_static_rejoin) {
+            grp.generation_id += 1;
+        }
         grp.protocol_type = protocol_type.clone();
         if !chosen_proto.is_empty() {
             grp.protocol_name = chosen_proto;
@@ -1961,6 +2179,7 @@ fn handle_join_group(
             Vec::new()
         };
         (
+            member_id,
             grp.generation_id,
             grp.leader.clone(),
             grp.protocol_name.clone(),
