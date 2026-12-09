@@ -1867,3 +1867,171 @@ fn test_kafka_log_compaction_dedup_and_tombstone() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let _ = std::fs::remove_dir_all(&direct_dir);
 }
+
+#[test]
+fn test_kafka_kip848_two_phase_incremental_sticky_rebalance() {
+    let redis_port = 16932;
+    let kafka_port = 19932;
+    let tmp_dir = std::env::temp_dir().join(format!("rudis_kip848_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    rudis::config::set_data_dir(redis_port, tmp_dir.clone());
+    rudis::kafka::set_kafka_port(redis_port, Some(kafka_port));
+    rudis::kafka::create_topic(redis_port, "kip848-inc", 4).unwrap();
+    start_test_server(redis_port, 2);
+
+    let mut ks = loop {
+        if let Ok(s) = TcpStream::connect(format!("127.0.0.1:{}", kafka_port)) {
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            break s;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    type Kip848Assign = Vec<([u8; 16], Vec<i32>)>;
+    let send_hb = |s: &mut TcpStream,
+                   corr: i32,
+                   member_id: &str,
+                   member_epoch: i32,
+                   topics: Option<&[&str]>,
+                   owned: Option<&[([u8; 16], Vec<i32>)]>|
+     -> (i16, String, i32, Option<Kip848Assign>) {
+        let mut w = KafkaWriter::new_framed(128);
+        write_req_header(
+            &mut w,
+            rudis::kafka::protocol::API_CONSUMER_GROUP_HEARTBEAT,
+            0,
+            corr,
+            true,
+        );
+        w.write_string("cg-kip848-inc", true);
+        w.write_string(member_id, true);
+        w.write_i32(member_epoch);
+        w.write_nullable_string(None, true); // instance_id
+        w.write_nullable_string(None, true); // rack_id
+        w.write_i32(30_000); // rebalance_timeout_ms
+        match topics {
+            None => w.write_uvarint(0),
+            Some(ts) => {
+                w.write_array_len(ts.len(), true);
+                for t in ts {
+                    w.write_string(t, true);
+                }
+            }
+        }
+        w.write_nullable_string(Some("sticky"), true); // server_assignor
+        match owned {
+            None => w.write_uvarint(0),
+            Some(tps) => {
+                w.write_array_len(tps.len(), true);
+                for (u, ps) in tps {
+                    for b in u {
+                        w.write_i8(*b as i8);
+                    }
+                    w.write_array_len(ps.len(), true);
+                    for p in ps {
+                        w.write_i32(*p);
+                    }
+                    w.write_empty_tagged_fields(true);
+                }
+            }
+        }
+        w.write_empty_tagged_fields(true);
+
+        let resp = kafka_roundtrip(s, w.finish_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), corr);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        let err = r.read_i16().unwrap();
+        let _err_msg = r.read_nullable_string(true).unwrap();
+        let mid = r.read_nullable_string(true).unwrap().unwrap_or_default();
+        let ep = r.read_i32().unwrap();
+        let _hb_ms = r.read_i32().unwrap();
+        let assign_tag = r.read_i8().unwrap();
+        let assign = if assign_tag == -1 {
+            None
+        } else {
+            let n = r.read_array_len(true).unwrap().unwrap_or(0);
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                let mut u = [0u8; 16];
+                u.copy_from_slice(r.read_bytes_exact(16).unwrap());
+                let pn = r.read_array_len(true).unwrap().unwrap_or(0);
+                let mut ps = Vec::with_capacity(pn);
+                for _ in 0..pn {
+                    ps.push(r.read_i32().unwrap());
+                }
+                r.skip_tagged_fields().unwrap();
+                out.push((u, ps));
+            }
+            r.skip_tagged_fields().unwrap();
+            Some(out)
+        };
+        (err, mid, ep, assign)
+    };
+
+    // 1. Member A joins -> gets all 4 partitions [0, 1, 2, 3], epoch 1.
+    let (err, mid_a, ep_a, assign_a) = send_hb(&mut ks, 1, "", 0, Some(&["kip848-inc"]), None);
+    assert_eq!(err, ERR_NONE);
+    assert_eq!(ep_a, 1);
+    let assign_a = assign_a.unwrap();
+    assert_eq!(assign_a.len(), 1);
+    let topic_uuid = assign_a[0].0;
+    assert_eq!(assign_a[0].1, vec![0, 1, 2, 3]);
+
+    // 2. Member A confirms ownership of [0, 1, 2, 3].
+    let owned_all = vec![(topic_uuid, vec![0, 1, 2, 3])];
+    let (err, _, ep_a2, _) = send_hb(&mut ks, 2, &mid_a, 1, None, Some(&owned_all));
+    assert_eq!(err, ERR_NONE);
+    assert_eq!(ep_a2, 1);
+
+    // 3. Member B joins -> CRITICAL KIP-848 INVARIANT: A still owns [0,1,2,3],
+    //    so B MUST receive 0 partitions (no split-brain double consumption!).
+    let (err, mid_b, _ep_b, assign_b1) = send_hb(&mut ks, 3, "", 0, Some(&["kip848-inc"]), None);
+    assert_eq!(err, ERR_NONE);
+    assert!(
+        assign_b1.as_ref().unwrap().is_empty(),
+        "Member B must not receive partitions while Member A still owns them: {:?}",
+        assign_b1
+    );
+
+    // 4. Member A heartbeats (still owning [0,1,2,3]) -> Sticky assignor keeps [0,1]
+    //    uninterrupted on A and revokes ONLY [2,3]; epoch holds at 1 until revoked.
+    let (err, _, ep_a3, assign_a3) = send_hb(&mut ks, 4, &mid_a, 1, None, Some(&owned_all));
+    assert_eq!(err, ERR_NONE);
+    assert_eq!(ep_a3, 1, "epoch must hold until A drops revoked partitions");
+    let a_kept = &assign_a3.unwrap()[0].1;
+    assert_eq!(a_kept, &vec![0, 1], "sticky assignor must keep [0, 1] on A");
+
+    // 5. Member A finishes revoking [2,3] and heartbeats with owned=[0,1] -> advances to epoch 2!
+    let owned_a_kept = vec![(topic_uuid, vec![0, 1])];
+    let (err, _, ep_a4, assign_a4) = send_hb(&mut ks, 5, &mid_a, 1, None, Some(&owned_a_kept));
+    assert_eq!(err, ERR_NONE);
+    assert_eq!(ep_a4, 2);
+    assert_eq!(assign_a4.unwrap()[0].1, vec![0, 1]);
+
+    // 6. Member B heartbeats now that [2,3] are free -> immediately receives [2,3] at epoch 2!
+    let (err, _, ep_b2, assign_b2) = send_hb(&mut ks, 6, &mid_b, 1, None, None);
+    assert_eq!(err, ERR_NONE);
+    assert_eq!(ep_b2, 2);
+    assert_eq!(assign_b2.unwrap()[0].1, vec![2, 3]);
+
+    // 7. Member B leaves cleanly (epoch = -1) -> Member A reclaims [0,1,2,3] at epoch 3!
+    let (err, _, ep_b_leave, assign_b_leave) = send_hb(&mut ks, 7, &mid_b, -1, None, None);
+    assert_eq!(err, ERR_NONE);
+    assert_eq!(ep_b_leave, -1);
+    assert!(assign_b_leave.is_none());
+
+    let (err, _, ep_a5, assign_a5) = send_hb(&mut ks, 8, &mid_a, 2, None, Some(&owned_a_kept));
+    assert_eq!(err, ERR_NONE);
+    assert_eq!(ep_a5, 3);
+    assert_eq!(assign_a5.unwrap()[0].1, vec![0, 1, 2, 3]);
+
+    // 8. Fenced member epoch (> group_epoch) returns ERR_FENCED_MEMBER_EPOCH (110).
+    let (err, _, _, _) = send_hb(&mut ks, 9, &mid_a, 999, None, None);
+    assert_eq!(err, rudis::kafka::protocol::ERR_FENCED_MEMBER_EPOCH);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

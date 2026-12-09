@@ -32,11 +32,12 @@ use protocol::{
     API_API_VERSIONS, API_CONSUMER_GROUP_HEARTBEAT, API_CREATE_TOPICS, API_DELETE_TOPICS,
     API_FETCH, API_FIND_COORDINATOR, API_HEARTBEAT, API_INIT_PRODUCER_ID, API_JOIN_GROUP,
     API_LEAVE_GROUP, API_LIST_OFFSETS, API_METADATA, API_OFFSET_COMMIT, API_OFFSET_FETCH,
-    API_PRODUCE, API_SYNC_GROUP, ERR_CORRUPT_MESSAGE, ERR_ILLEGAL_GENERATION,
-    ERR_INVALID_PARTITIONS, ERR_INVALID_REQUEST, ERR_NONE, ERR_REQUEST_TIMED_OUT,
-    ERR_TOPIC_ALREADY_EXISTS, ERR_UNKNOWN_MEMBER_ID, ERR_UNKNOWN_TOPIC_OR_PARTITION,
-    ERR_UNSUPPORTED_VERSION, KafkaReader, KafkaRecord, KafkaWriter, RequestHeader, SUPPORTED_APIS,
-    decode_record_batches_zero_copy, encode_record_batch, is_flexible, write_response_header,
+    API_PRODUCE, API_SYNC_GROUP, ERR_CORRUPT_MESSAGE, ERR_FENCED_MEMBER_EPOCH,
+    ERR_ILLEGAL_GENERATION, ERR_INVALID_PARTITIONS, ERR_INVALID_REQUEST, ERR_NONE,
+    ERR_REQUEST_TIMED_OUT, ERR_TOPIC_ALREADY_EXISTS, ERR_UNKNOWN_MEMBER_ID,
+    ERR_UNKNOWN_TOPIC_OR_PARTITION, ERR_UNSUPPORTED_VERSION, KafkaReader, KafkaRecord, KafkaWriter,
+    RequestHeader, SUPPORTED_APIS, decode_record_batches_zero_copy, encode_record_batch,
+    is_flexible, write_response_header,
 };
 
 const MAX_KAFKA_FRAME_SIZE: usize = 64 * 1024 * 1024;
@@ -2203,6 +2204,23 @@ async fn handle_delete_topics(
 //    OffsetCommit, OffsetFetch) — offsets persisted in Rudis KV!
 // ---------------------------------------------------------------------------
 
+type TopicPartMap = std::collections::BTreeMap<[u8; 16], std::collections::BTreeSet<i32>>;
+
+#[derive(Debug, Clone, Default)]
+struct Kip848MemberState {
+    subscribed_topics: Vec<String>,
+    /// Partitions the client currently reports owning in `ConsumerGroupHeartbeat`.
+    owned_partitions: TopicPartMap,
+    /// Server-side Sticky Assignor target assignment for this member.
+    target_assignment: TopicPartMap,
+    /// Reconciled assignment actually granted to this member (two-phase safe).
+    current_assignment: TopicPartMap,
+    member_epoch: i32,
+    rebalance_timeout_ms: u64,
+    last_heartbeat_ms: u64,
+    assignor: String,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ConsumerGroupState {
     generation_id: i32,
@@ -2216,8 +2234,8 @@ struct ConsumerGroupState {
     static_members: HashMap<String, String>,
     /// Reverse index `member_id -> group_instance_id`.
     member_instances: HashMap<String, String>,
-    /// KIP-848 server-side member subscriptions (`member_id -> subscribed topics`).
-    kip848_members: HashMap<String, Vec<String>>,
+    /// KIP-848 server-side incremental rebalance member state table.
+    kip848_members: HashMap<String, Kip848MemberState>,
     /// KIP-848 group epoch (incremented only on membership/subscription changes).
     kip848_epoch: i32,
 }
@@ -2234,9 +2252,186 @@ fn deterministic_topic_uuid(topic: &str) -> [u8; 16] {
     uuid
 }
 
-/// KIP-848 `ConsumerGroupHeartbeat` (API Key 68, v0): server-side incremental
-/// consumer group coordination & uniform partition assignment in microseconds
-/// without client-side `JoinGroup`/`SyncGroup` stop-the-world storms.
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Server-side Sticky Assignor for KIP-848: preserves existing partition ownership
+/// up to each member's balanced quota, minimizing partition movement on scale-out/in.
+fn recompute_kip848_targets(grp: &mut ConsumerGroupState, base_port: u16) {
+    let mut member_ids: Vec<String> = grp.kip848_members.keys().cloned().collect();
+    member_ids.sort();
+    let mut all_topics = std::collections::BTreeSet::new();
+    for m in grp.kip848_members.values() {
+        for t in &m.subscribed_topics {
+            all_topics.insert(t.clone());
+        }
+    }
+    let mut new_targets: HashMap<String, TopicPartMap> = member_ids
+        .iter()
+        .map(|m| (m.clone(), TopicPartMap::new()))
+        .collect();
+
+    for topic in all_topics {
+        let subs: Vec<String> = member_ids
+            .iter()
+            .filter(|m| {
+                grp.kip848_members
+                    .get(*m)
+                    .is_some_and(|st| st.subscribed_topics.contains(&topic))
+            })
+            .cloned()
+            .collect();
+        if subs.is_empty() {
+            continue;
+        }
+        let n_parts = get_topic_partitions(base_port, &topic).unwrap_or(1).max(1);
+        let uuid = deterministic_topic_uuid(&topic);
+        let base_q = (n_parts as usize) / subs.len();
+        let rem_q = (n_parts as usize) % subs.len();
+        let quotas: Vec<usize> = (0..subs.len())
+            .map(|i| base_q + usize::from(i < rem_q))
+            .collect();
+
+        let mut assigned_parts = std::collections::BTreeSet::new();
+        let mut member_counts = vec![0usize; subs.len()];
+
+        // Pass 1 (Sticky): keep partitions each member already owns (or held in target) up to quota.
+        for (i, mid) in subs.iter().enumerate() {
+            let st = &grp.kip848_members[mid];
+            let preferred = st
+                .owned_partitions
+                .get(&uuid)
+                .or_else(|| st.target_assignment.get(&uuid));
+            if let Some(parts) = preferred {
+                for &p in parts {
+                    if p >= 0
+                        && p < n_parts
+                        && member_counts[i] < quotas[i]
+                        && assigned_parts.insert(p)
+                    {
+                        new_targets
+                            .get_mut(mid)
+                            .unwrap()
+                            .entry(uuid)
+                            .or_default()
+                            .insert(p);
+                        member_counts[i] += 1;
+                    }
+                }
+            }
+        }
+
+        // Pass 2 (Balanced fill): assign remaining unassigned partitions to members below quota.
+        let mut sub_idx = 0usize;
+        for p in 0..n_parts {
+            if assigned_parts.contains(&p) {
+                continue;
+            }
+            while sub_idx < subs.len() && member_counts[sub_idx] >= quotas[sub_idx] {
+                sub_idx += 1;
+            }
+            if sub_idx >= subs.len() {
+                break;
+            }
+            new_targets
+                .get_mut(&subs[sub_idx])
+                .unwrap()
+                .entry(uuid)
+                .or_default()
+                .insert(p);
+            member_counts[sub_idx] += 1;
+        }
+    }
+
+    for (mid, target) in new_targets {
+        if let Some(st) = grp.kip848_members.get_mut(&mid) {
+            st.target_assignment = target;
+        }
+    }
+}
+
+/// Two-phase KIP-848 incremental reconciliation for `mid`:
+/// - Phase 1: retain `current ∩ target` (unaffected partitions never pause).
+/// - Phase 2: grant partitions in `target \ current` ONLY when no other active member
+///   still owns them (guarantees zero split-brain double consumption!).
+fn reconcile_kip848_member(
+    grp: &mut ConsumerGroupState,
+    mid: &str,
+) -> (i32, Vec<([u8; 16], Vec<i32>)>) {
+    // Build set of (uuid, partition) currently held by any OTHER active member.
+    let mut held_by_others = std::collections::BTreeSet::new();
+    for (other_id, other_st) in &grp.kip848_members {
+        if other_id == mid {
+            continue;
+        }
+        for (u, ps) in &other_st.owned_partitions {
+            for &p in ps {
+                held_by_others.insert((*u, p));
+            }
+        }
+        for (u, ps) in &other_st.current_assignment {
+            for &p in ps {
+                held_by_others.insert((*u, p));
+            }
+        }
+    }
+
+    let group_epoch = grp.kip848_epoch;
+    let st = grp.kip848_members.get_mut(mid).unwrap();
+
+    // Phase 1 + Phase 2: keep intersection with target, plus target partitions free from others.
+    let mut next_assign = TopicPartMap::new();
+    let mut fully_assigned = true;
+    for (u, target_ps) in &st.target_assignment {
+        for &p in target_ps {
+            let already_mine = st
+                .current_assignment
+                .get(u)
+                .is_some_and(|ps| ps.contains(&p))
+                || st.owned_partitions.get(u).is_some_and(|ps| ps.contains(&p));
+            if already_mine || !held_by_others.contains(&(*u, p)) {
+                next_assign.entry(*u).or_default().insert(p);
+            } else {
+                fully_assigned = false;
+            }
+        }
+    }
+
+    // Check if member still owns any partition that has been revoked from target.
+    let mut has_pending_revocation = false;
+    for (u, owned_ps) in &st.owned_partitions {
+        for &p in owned_ps {
+            if !st
+                .target_assignment
+                .get(u)
+                .is_some_and(|ps| ps.contains(&p))
+            {
+                has_pending_revocation = true;
+                break;
+            }
+        }
+    }
+
+    st.current_assignment = next_assign.clone();
+    if fully_assigned && !has_pending_revocation {
+        st.member_epoch = group_epoch;
+    } else if st.member_epoch == 0 {
+        st.member_epoch = 1;
+    }
+
+    let wire: Vec<([u8; 16], Vec<i32>)> = next_assign
+        .into_iter()
+        .map(|(u, ps)| (u, ps.into_iter().collect()))
+        .collect();
+    (st.member_epoch, wire)
+}
+
+/// KIP-848 `ConsumerGroupHeartbeat` (API Key 68, v0..=v1): server-side sticky
+/// incremental consumer group rebalance with two-phase revocation-before-reassignment.
 fn handle_consumer_group_heartbeat(
     hdr: &RequestHeader,
     r: &mut KafkaReader<'_>,
@@ -2250,7 +2445,7 @@ fn handle_consumer_group_heartbeat(
     let req_member_epoch = r.read_i32()?;
     let instance_id = r.read_nullable_string(flex)?;
     let _rack_id = r.read_nullable_string(flex)?;
-    let _rebalance_timeout_ms = r.read_i32()?;
+    let rebalance_timeout_ms = r.read_i32()?;
     let subscribed_topics = match r.read_array_len(flex)? {
         None => None,
         Some(n) => {
@@ -2261,29 +2456,52 @@ fn handle_consumer_group_heartbeat(
             Some(ts)
         }
     };
-    let _server_assignor = r.read_nullable_string(flex)?;
-    // Skip currently owned TopicPartitions array if present.
-    if let Some(tp_count) = r.read_array_len(flex)? {
-        for _ in 0..tp_count {
-            let _uuid = r.read_bytes_exact(16)?;
-            if let Some(p_count) = r.read_array_len(flex)? {
-                for _ in 0..p_count {
-                    let _p = r.read_i32()?;
+    if v >= 1 {
+        let _subscribed_topic_regex = r.read_nullable_string(flex)?;
+    }
+    let server_assignor = r.read_nullable_string(flex)?;
+    // Parse currently owned TopicPartitions array (critical for two-phase safe handoff!).
+    let owned_topics = match r.read_array_len(flex)? {
+        None => None,
+        Some(tp_count) => {
+            let mut map = TopicPartMap::new();
+            for _ in 0..tp_count {
+                let uuid_slice = r.read_bytes_exact(16)?;
+                let mut uuid = [0u8; 16];
+                uuid.copy_from_slice(uuid_slice);
+                if let Some(p_count) = r.read_array_len(flex)? {
+                    let entry = map.entry(uuid).or_default();
+                    for _ in 0..p_count {
+                        entry.insert(r.read_i32()?);
+                    }
+                }
+                if flex {
+                    r.skip_tagged_fields()?;
                 }
             }
-            if flex {
-                r.skip_tagged_fields()?;
-            }
+            Some(map)
         }
-    }
+    };
     if flex && r.remaining() > 0 {
         r.skip_tagged_fields()?;
     }
 
-    let (member_id, member_epoch, assignment) = {
+    let now_ms = now_unix_ms();
+    let (err_code, member_id, member_epoch, assignment) = {
         let mut reg = group_registries().write();
         let port_groups = reg.entry(base_port).or_default();
         let grp = port_groups.entry(group_id).or_default();
+
+        // Evict timed-out KIP-848 members so dead consumers never pin partitions.
+        let before_len = grp.kip848_members.len();
+        grp.kip848_members.retain(|_, st| {
+            let timeout = st.rebalance_timeout_ms.max(45_000);
+            st.last_heartbeat_ms == 0 || now_ms.saturating_sub(st.last_heartbeat_ms) <= timeout
+        });
+        if grp.kip848_members.len() < before_len {
+            grp.kip848_epoch += 1;
+            recompute_kip848_targets(grp, base_port);
+        }
 
         // KIP-345 + KIP-848 static membership reuse if `instance_id` is supplied.
         let mid = if !req_member_id.is_empty() {
@@ -2303,61 +2521,54 @@ fn handle_consumer_group_heartbeat(
             format!("k848-{}", NEXT_MEMBER_SEQ.fetch_add(1, Ordering::Relaxed))
         };
 
-        // `member_epoch == -1` leaves the group cleanly.
+        // `member_epoch == -1` leaves the group cleanly and frees all owned partitions immediately.
         if req_member_epoch == -1 {
             if grp.kip848_members.remove(&mid).is_some() {
                 grp.kip848_epoch += 1;
+                recompute_kip848_targets(grp, base_port);
             }
-            (mid, -1, None)
+            (ERR_NONE, mid, -1, None)
+        } else if req_member_epoch > 0
+            && grp.kip848_epoch > 0
+            && req_member_epoch > grp.kip848_epoch
+        {
+            (ERR_FENCED_MEMBER_EPOCH, mid, grp.kip848_epoch, None)
         } else {
             let is_new = !grp.kip848_members.contains_key(&mid);
             let mut changed = is_new;
-            if let Some(ts) = subscribed_topics {
-                if grp.kip848_members.get(&mid) != Some(&ts) {
-                    changed = true;
+            {
+                let st = grp.kip848_members.entry(mid.clone()).or_default();
+                st.last_heartbeat_ms = now_ms;
+                if rebalance_timeout_ms > 0 {
+                    st.rebalance_timeout_ms = rebalance_timeout_ms as u64;
                 }
-                grp.kip848_members.insert(mid.clone(), ts);
-            } else if is_new {
-                grp.kip848_members.insert(mid.clone(), Vec::new());
+                if let Some(a) = server_assignor {
+                    st.assignor = a;
+                }
+                if let Some(ts) = subscribed_topics
+                    && st.subscribed_topics != ts
+                {
+                    changed = true;
+                    st.subscribed_topics = ts;
+                }
+                if let Some(owned) = owned_topics {
+                    st.owned_partitions = owned;
+                }
             }
             if changed || grp.kip848_epoch == 0 {
                 grp.kip848_epoch += 1;
+                recompute_kip848_targets(grp, base_port);
             }
 
-            // Compute deterministic uniform server-side assignment for this member.
-            let mut member_ids: Vec<&String> = grp.kip848_members.keys().collect();
-            member_ids.sort();
-            let my_topics = grp.kip848_members.get(&mid).cloned().unwrap_or_default();
-            let mut assigned: Vec<([u8; 16], Vec<i32>)> = Vec::new();
-            for topic in my_topics {
-                let subs: Vec<&String> = member_ids
-                    .iter()
-                    .copied()
-                    .filter(|m| {
-                        grp.kip848_members
-                            .get(*m)
-                            .is_some_and(|ts| ts.contains(&topic))
-                    })
-                    .collect();
-                let Some(my_idx) = subs.iter().position(|m| **m == mid) else {
-                    continue;
-                };
-                let n_parts = get_topic_partitions(base_port, &topic).unwrap_or(1);
-                let my_parts: Vec<i32> = (0..n_parts)
-                    .filter(|p| (*p as usize) % subs.len() == my_idx)
-                    .collect();
-                if !my_parts.is_empty() {
-                    assigned.push((deterministic_topic_uuid(&topic), my_parts));
-                }
-            }
-            (mid, grp.kip848_epoch, Some(assigned))
+            let (ep, wire) = reconcile_kip848_member(grp, &mid);
+            (ERR_NONE, mid, ep, Some(wire))
         }
     };
 
     let mut w = KafkaWriter::new_framed(128);
     write_response_header(&mut w, API_CONSUMER_GROUP_HEARTBEAT, v, hdr.correlation_id);
     w.write_i32(0); // throttle_time_ms
-    w.write_i16(ERR_NONE); // error_code
+    w.write_i16(err_code); // error_code
     w.write_nullable_string(None, flex); // error_message
     w.write_nullable_string(Some(&member_id), flex);
     w.write_i32(member_epoch);

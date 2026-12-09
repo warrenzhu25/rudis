@@ -47,6 +47,7 @@ pub const ERR_INVALID_PARTITIONS: i16 = 37;
 pub const ERR_OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45;
 pub const ERR_INVALID_PRODUCER_EPOCH: i16 = 47;
 pub const ERR_UNSUPPORTED_COMPRESSION_TYPE: i16 = 76;
+pub const ERR_FENCED_MEMBER_EPOCH: i16 = 110;
 
 pub const SUPPORTED_APIS: &[(i16, i16, i16)] = &[
     (API_PRODUCE, 0, 9),
@@ -64,7 +65,7 @@ pub const SUPPORTED_APIS: &[(i16, i16, i16)] = &[
     (API_CREATE_TOPICS, 0, 5),
     (API_DELETE_TOPICS, 0, 4),
     (API_INIT_PRODUCER_ID, 0, 4),
-    (API_CONSUMER_GROUP_HEARTBEAT, 0, 0),
+    (API_CONSUMER_GROUP_HEARTBEAT, 0, 1),
 ];
 
 /// Returns true if `(api_key, api_version)` uses Kafka flexible encoding
