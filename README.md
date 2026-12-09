@@ -26,10 +26,10 @@ core owns a shard of the keyspace and its own `io_uring` event loop — no globa
 table on the request path, and no `fork()` for snapshots.
 
 > [!NOTE]
-> Rudis is young (`0.1.0`) and maintained by one person. The core Redis feature set is tested hard
-> against 89 Redis/Valkey TCL suites and an 8-scenario live cluster chaos harness, but it is not yet
-> a drop-in production replacement for Redis. See the full
-> [Feature Matrix & Reference](docs/reference.md#subsystem--feature-matrix).
+> Rudis is young (`0.2.0`) and maintained by one person. The core Redis feature set is tested hard
+> against 89 Redis/Valkey TCL suites and an 8-scenario live cluster chaos harness, and now includes
+> a native Kafka `9092` wire-protocol gateway (WAL-as-Segment, KIP-345/KIP-848, `franz-go` verified).
+> See the full [Feature Matrix & Reference](docs/reference.md#subsystem--feature-matrix).
 
 ---
 
@@ -183,7 +183,8 @@ without a global lock.
 
 | Guide | Description |
 | :--- | :--- |
-| **[13-Part Engineering Blog (EN \| 中文)](docs/blog/README.md)** | Deep dives on architecture, SIMD traces, streaming RDB, chaos engineering, and bug war stories |
+| **[14-Part Engineering Blog (EN \| 中文)](docs/blog/README.md)** | Single-topic deep dives + embedded-font Kindle EPUBs (`rudis-blog-*.epub`) |
+| **[10-Part Source Code Reading & Audit Guide (中文)](docs/source-guide/README.md)** | Line-by-line Rust walkthroughs, syntax lessons, risk audits & Kindle EPUB |
 | **[Zero-Downtime Migration from Redis / Valkey](docs/migration-from-redis.md)** | Step-by-step live replication cutover and verification |
 | **[Configuration, Deployment & Feature Matrix](docs/reference.md)** | Full CLI flags, `rudis.conf`, systemd/Docker/K8s/Helm, design decisions, and TCL compatibility |
 | **[Operations & Built-in HA](docs/operations.md)** | 1M+2R Sentinel-compatible HA (`scripts/setup_ha.sh`), TLS reload, Prometheus & Grafana (`deploy/monitoring/`) |

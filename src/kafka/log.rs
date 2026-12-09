@@ -25,6 +25,7 @@ use std::io::{IoSlice, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::{Bytes, BytesMut};
@@ -368,6 +369,143 @@ impl ShardWal {
         };
         target.seek(SeekFrom::Start(offset))?;
         target.read_exact(dst)
+    }
+}
+
+/// Immutable snapshot of a partition's already-rolled WAL batches (`seg_id < active_seg_id`)
+/// published for lock-free cross-shard direct `pread` (1-writer N-reader read-hotspot fanout!).
+#[derive(Debug, Clone)]
+pub struct ColdWalSnapshot {
+    pub owner_shard: usize,
+    pub active_seg_id: u64,
+    pub high_watermark: i64,
+    pub log_start_offset: i64,
+    pub batches: Arc<Vec<WalBatchRef>>,
+}
+
+static COLD_WAL_SNAPSHOTS: std::sync::OnceLock<RwLock<HashMap<(u16, Bytes), ColdWalSnapshot>>> =
+    std::sync::OnceLock::new();
+
+fn cold_wal_snapshots() -> &'static RwLock<HashMap<(u16, Bytes), ColdWalSnapshot>> {
+    COLD_WAL_SNAPSHOTS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn publish_cold_wal_snapshot(
+    base_port: u16,
+    shard_id: usize,
+    key: &Bytes,
+    active_seg_id: u64,
+    log: &KafkaPartitionLog,
+) {
+    let immutable: Vec<WalBatchRef> = log
+        .wal_batches
+        .iter()
+        .copied()
+        .filter(|b| b.seg_id < active_seg_id)
+        .collect();
+    let mut map = cold_wal_snapshots().write();
+    if immutable.is_empty() {
+        map.remove(&(base_port, key.clone()));
+    } else {
+        map.insert(
+            (base_port, key.clone()),
+            ColdWalSnapshot {
+                owner_shard: shard_id,
+                active_seg_id,
+                high_watermark: log.next_offset as i64,
+                log_start_offset: log.log_start_offset as i64,
+                batches: Arc::new(immutable),
+            },
+        );
+    }
+}
+
+fn remove_cold_wal_snapshot(base_port: u16, key: &[u8]) {
+    if let Some(m) = COLD_WAL_SNAPSHOTS.get() {
+        m.write().remove(&(base_port, Bytes::copy_from_slice(key)));
+    }
+}
+
+thread_local! {
+    /// Per-shard read-only fd cache for lock-free direct `pread` of other shards'
+    /// immutable rolled WAL segments (eliminates reader contention on the writer shard!).
+    static COLD_READ_FDS: RefCell<HashMap<(u16, usize, u64), File>> = RefCell::new(HashMap::new());
+}
+
+/// Attempts to serve a Kafka `Fetch` for `fetch_offset` directly on the caller's shard
+/// from an immutable rolled WAL segment (`seg_id < active_seg_id`), avoiding any
+/// cross-shard mailbox hop to the partition's writer core!
+pub fn try_fetch_cold_direct(
+    base_port: u16,
+    key: &Bytes,
+    fetch_offset: u64,
+    max_bytes: usize,
+) -> Option<(Vec<u8>, i64, i64)> {
+    let snap = {
+        let map = COLD_WAL_SNAPSHOTS.get()?.read();
+        map.get(&(base_port, key.clone()))?.clone()
+    };
+    let idx = snap
+        .batches
+        .partition_point(|b| b.first_offset + b.record_count as u64 <= fetch_offset);
+    if idx >= snap.batches.len() {
+        return None;
+    }
+
+    let budget = max_bytes.max(1024);
+    let mut out = Vec::with_capacity(budget.min(64 * 1024));
+    let dir = crate::config::data_dir(base_port);
+
+    for wref in &snap.batches[idx..] {
+        if wref.seg_id >= snap.active_seg_id {
+            break;
+        }
+        let blen = wref.byte_len as usize;
+        if !out.is_empty() && out.len() + blen > budget {
+            break;
+        }
+        let old_len = out.len();
+        out.resize(old_len + blen, 0);
+        let ok = COLD_READ_FDS.with(|cell| {
+            let mut fds = cell.borrow_mut();
+            let fk = (base_port, snap.owner_shard, wref.seg_id);
+            if !fds.contains_key(&fk) {
+                let path = wal_segment_path(&dir, base_port, snap.owner_shard, wref.seg_id);
+                let Ok(f) = OpenOptions::new().read(true).open(path) else {
+                    return false;
+                };
+                if fds.len() >= 64 {
+                    fds.clear();
+                }
+                fds.insert(fk, f);
+            }
+            let Some(file) = fds.get_mut(&fk) else {
+                return false;
+            };
+            #[cfg(unix)]
+            {
+                file.read_exact_at(&mut out[old_len..], wref.file_offset)
+                    .is_ok()
+            }
+            #[cfg(not(unix))]
+            {
+                file.seek(SeekFrom::Start(wref.file_offset)).is_ok()
+                    && file.read_exact(&mut out[old_len..]).is_ok()
+            }
+        });
+        if !ok {
+            out.truncate(old_len);
+            if out.is_empty() {
+                return None;
+            }
+            break;
+        }
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some((out, snap.high_watermark, snap.log_start_offset))
     }
 }
 
@@ -908,6 +1046,12 @@ pub fn produce_raw_on_shard(
                 }
             }
             let ret = (base_offset as i64, log.log_start_offset as i64, None);
+            if let Some((active_seg, _)) = wal_loc
+                && active_seg > 0
+                && !log.wal_batches.is_empty()
+            {
+                publish_cold_wal_snapshot(base_port, shard_id, key, active_seg, log);
+            }
             if evicted_any {
                 let mut live_segs = HashSet::new();
                 for ((p, _), l) in logs.iter() {
@@ -1201,6 +1345,7 @@ pub fn delete_raw_log_on_shard(
             }
         }
         if wal_mode != KafkaWalSync::None {
+            remove_cold_wal_snapshot(base_port, key);
             append_shard_wal_tombstone(base_port, shard_id, key, wal_mode);
             let mut live_segs = HashSet::new();
             for ((p, _), l) in logs.iter() {

@@ -1062,6 +1062,53 @@ fn test_kafka_rolling_wal_gc_tombstone_kip345_and_advertise_host() {
         );
     }
 
+    // 2c. Verify KIP-848 ConsumerGroupHeartbeat (API Key 68, v0): server-side
+    //     partition assignment without JoinGroup/SyncGroup stop-the-world!
+    {
+        rudis::kafka::create_topic(redis_port, "kip848-events", 4).unwrap();
+        let mut w = KafkaWriter::default();
+        write_req_header(
+            &mut w,
+            rudis::kafka::protocol::API_CONSUMER_GROUP_HEARTBEAT,
+            0,
+            4,
+            true,
+        );
+        w.write_string("cg-kip848", true);
+        w.write_string("", true); // member_id empty -> server assigns
+        w.write_i32(0); // member_epoch = 0 -> join
+        w.write_nullable_string(Some("k848-pod-0"), true);
+        w.write_nullable_string(None, true);
+        w.write_i32(30_000);
+        w.write_array_len(1, true);
+        w.write_string("kip848-events", true);
+        w.write_nullable_string(Some("uniform"), true);
+        w.write_array_len(0, true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut kstream, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 4);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let _err_msg = r.read_nullable_string(true).unwrap();
+        let assigned_mid = r.read_nullable_string(true).unwrap().unwrap();
+        assert!(assigned_mid.starts_with("k848-pod-0-"));
+        assert_eq!(r.read_i32().unwrap(), 1); // member_epoch = 1
+        assert_eq!(r.read_i32().unwrap(), 5000); // heartbeat_interval_ms
+        assert_eq!(r.read_i8().unwrap(), 1); // non-null assignment struct
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1); // 1 topic assigned
+        let _uuid = r.read_bytes_exact(16).unwrap();
+        let p_len = r.read_array_len(true).unwrap().unwrap();
+        assert_eq!(
+            p_len, 4,
+            "single consumer must be assigned all 4 partitions"
+        );
+        for expected_p in 0..4 {
+            assert_eq!(r.read_i32().unwrap(), expected_p);
+        }
+    }
+
     // 3. Multi-partition parallel Produce across 4 partitions in ONE frame + rolling WAL segments
     let payload = Bytes::from(vec![b'x'; 1024]);
     for round in 0..8 {

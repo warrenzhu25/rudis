@@ -1872,11 +1872,19 @@ mod tests {
                 false,
             );
         }
-        assert_eq!(kicked_obs, None, "Observe mode must not disconnect replicas");
+        assert_eq!(
+            kicked_obs, None,
+            "Observe mode must not disconnect replicas"
+        );
 
         // 2b. In Auto mode: Master memory >= 85% for 3s + slow replica -> disconnects
         //     ONLY the worst replica (id 42) to protect master.
+        //     Keep string-compression on cooldown so this parallel unit test never
+        //     mutates global `STRING_COMPRESSION_ENABLED` while compact/table tests run.
         let mut st_auto = AutotuneState::new();
+        st_auto
+            .last_action_ts
+            .insert("string-compression".to_string(), 10_100);
         let mut kicked_id = None;
         for i in 0..3u64 {
             let s = MetricSample {

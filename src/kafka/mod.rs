@@ -26,13 +26,14 @@ use crate::table::{
     SealedStreamChunk, StreamId, TIER_TYPE_STREAM_CHUNK, decode_stream_chunk, encode_stream_chunk,
 };
 use protocol::{
-    API_API_VERSIONS, API_CREATE_TOPICS, API_DELETE_TOPICS, API_FETCH, API_FIND_COORDINATOR,
-    API_HEARTBEAT, API_INIT_PRODUCER_ID, API_JOIN_GROUP, API_LEAVE_GROUP, API_LIST_OFFSETS,
-    API_METADATA, API_OFFSET_COMMIT, API_OFFSET_FETCH, API_PRODUCE, API_SYNC_GROUP,
-    ERR_CORRUPT_MESSAGE, ERR_ILLEGAL_GENERATION, ERR_INVALID_PARTITIONS, ERR_INVALID_REQUEST,
-    ERR_NONE, ERR_TOPIC_ALREADY_EXISTS, ERR_UNKNOWN_MEMBER_ID, ERR_UNKNOWN_TOPIC_OR_PARTITION,
-    ERR_UNSUPPORTED_VERSION, KafkaReader, KafkaRecord, KafkaWriter, RequestHeader, SUPPORTED_APIS,
-    decode_record_batches_zero_copy, encode_record_batch, is_flexible, write_response_header,
+    API_API_VERSIONS, API_CONSUMER_GROUP_HEARTBEAT, API_CREATE_TOPICS, API_DELETE_TOPICS,
+    API_FETCH, API_FIND_COORDINATOR, API_HEARTBEAT, API_INIT_PRODUCER_ID, API_JOIN_GROUP,
+    API_LEAVE_GROUP, API_LIST_OFFSETS, API_METADATA, API_OFFSET_COMMIT, API_OFFSET_FETCH,
+    API_PRODUCE, API_SYNC_GROUP, ERR_CORRUPT_MESSAGE, ERR_ILLEGAL_GENERATION,
+    ERR_INVALID_PARTITIONS, ERR_INVALID_REQUEST, ERR_NONE, ERR_TOPIC_ALREADY_EXISTS,
+    ERR_UNKNOWN_MEMBER_ID, ERR_UNKNOWN_TOPIC_OR_PARTITION, ERR_UNSUPPORTED_VERSION, KafkaReader,
+    KafkaRecord, KafkaWriter, RequestHeader, SUPPORTED_APIS, decode_record_batches_zero_copy,
+    encode_record_batch, is_flexible, write_response_header,
 };
 
 const MAX_KAFKA_FRAME_SIZE: usize = 64 * 1024 * 1024;
@@ -1064,6 +1065,11 @@ async fn dispatch_frame(
         )?)),
         API_DELETE_TOPICS => Ok(Some(handle_delete_topics(&hdr, &mut r, router).await?)),
         API_INIT_PRODUCER_ID => Ok(Some(handle_init_producer_id(&hdr))),
+        API_CONSUMER_GROUP_HEARTBEAT => Ok(Some(handle_consumer_group_heartbeat(
+            &hdr,
+            &mut r,
+            router.base_port(),
+        )?)),
         _ => {
             // Return minimal unsupported error frame for unknown API keys.
             let mut w = KafkaWriter::with_capacity(16);
@@ -2033,6 +2039,172 @@ struct ConsumerGroupState {
     static_members: HashMap<String, String>,
     /// Reverse index `member_id -> group_instance_id`.
     member_instances: HashMap<String, String>,
+    /// KIP-848 server-side member subscriptions (`member_id -> subscribed topics`).
+    kip848_members: HashMap<String, Vec<String>>,
+    /// KIP-848 group epoch (incremented only on membership/subscription changes).
+    kip848_epoch: i32,
+}
+
+fn deterministic_topic_uuid(topic: &str) -> [u8; 16] {
+    let h1 = crate::table::hash_key(topic.as_bytes());
+    let mut b2 = Vec::with_capacity(topic.len() + 4);
+    b2.extend_from_slice(b"rud:");
+    b2.extend_from_slice(topic.as_bytes());
+    let h2 = crate::table::hash_key(&b2);
+    let mut uuid = [0u8; 16];
+    uuid[0..8].copy_from_slice(&h1.to_be_bytes());
+    uuid[8..16].copy_from_slice(&h2.to_be_bytes());
+    uuid
+}
+
+/// KIP-848 `ConsumerGroupHeartbeat` (API Key 68, v0): server-side incremental
+/// consumer group coordination & uniform partition assignment in microseconds
+/// without client-side `JoinGroup`/`SyncGroup` stop-the-world storms.
+fn handle_consumer_group_heartbeat(
+    hdr: &RequestHeader,
+    r: &mut KafkaReader<'_>,
+    base_port: u16,
+) -> Result<Vec<u8>, String> {
+    let v = hdr.api_version;
+    let flex = is_flexible(API_CONSUMER_GROUP_HEARTBEAT, v);
+
+    let group_id = r.read_string(flex)?;
+    let req_member_id = r.read_string(flex)?;
+    let req_member_epoch = r.read_i32()?;
+    let instance_id = r.read_nullable_string(flex)?;
+    let _rack_id = r.read_nullable_string(flex)?;
+    let _rebalance_timeout_ms = r.read_i32()?;
+    let subscribed_topics = match r.read_array_len(flex)? {
+        None => None,
+        Some(n) => {
+            let mut ts = Vec::with_capacity(n);
+            for _ in 0..n {
+                ts.push(r.read_string(flex)?);
+            }
+            Some(ts)
+        }
+    };
+    let _server_assignor = r.read_nullable_string(flex)?;
+    // Skip currently owned TopicPartitions array if present.
+    if let Some(tp_count) = r.read_array_len(flex)? {
+        for _ in 0..tp_count {
+            let _uuid = r.read_bytes_exact(16)?;
+            if let Some(p_count) = r.read_array_len(flex)? {
+                for _ in 0..p_count {
+                    let _p = r.read_i32()?;
+                }
+            }
+            if flex {
+                r.skip_tagged_fields()?;
+            }
+        }
+    }
+    if flex && r.remaining() > 0 {
+        r.skip_tagged_fields()?;
+    }
+
+    let (member_id, member_epoch, assignment) = {
+        let mut reg = group_registries().write();
+        let port_groups = reg.entry(base_port).or_default();
+        let grp = port_groups.entry(group_id).or_default();
+
+        // KIP-345 + KIP-848 static membership reuse if `instance_id` is supplied.
+        let mid = if !req_member_id.is_empty() {
+            req_member_id
+        } else if let Some(ref iid) = instance_id {
+            grp.static_members
+                .entry(iid.clone())
+                .or_insert_with(|| {
+                    format!(
+                        "{}-{}",
+                        iid,
+                        NEXT_MEMBER_SEQ.fetch_add(1, Ordering::Relaxed)
+                    )
+                })
+                .clone()
+        } else {
+            format!("k848-{}", NEXT_MEMBER_SEQ.fetch_add(1, Ordering::Relaxed))
+        };
+
+        // `member_epoch == -1` leaves the group cleanly.
+        if req_member_epoch == -1 {
+            if grp.kip848_members.remove(&mid).is_some() {
+                grp.kip848_epoch += 1;
+            }
+            (mid, -1, None)
+        } else {
+            let is_new = !grp.kip848_members.contains_key(&mid);
+            let mut changed = is_new;
+            if let Some(ts) = subscribed_topics {
+                if grp.kip848_members.get(&mid) != Some(&ts) {
+                    changed = true;
+                }
+                grp.kip848_members.insert(mid.clone(), ts);
+            } else if is_new {
+                grp.kip848_members.insert(mid.clone(), Vec::new());
+            }
+            if changed || grp.kip848_epoch == 0 {
+                grp.kip848_epoch += 1;
+            }
+
+            // Compute deterministic uniform server-side assignment for this member.
+            let mut member_ids: Vec<&String> = grp.kip848_members.keys().collect();
+            member_ids.sort();
+            let my_topics = grp.kip848_members.get(&mid).cloned().unwrap_or_default();
+            let mut assigned: Vec<([u8; 16], Vec<i32>)> = Vec::new();
+            for topic in my_topics {
+                let subs: Vec<&String> = member_ids
+                    .iter()
+                    .copied()
+                    .filter(|m| {
+                        grp.kip848_members
+                            .get(*m)
+                            .is_some_and(|ts| ts.contains(&topic))
+                    })
+                    .collect();
+                let Some(my_idx) = subs.iter().position(|m| **m == mid) else {
+                    continue;
+                };
+                let n_parts = get_topic_partitions(base_port, &topic).unwrap_or(1);
+                let my_parts: Vec<i32> = (0..n_parts)
+                    .filter(|p| (*p as usize) % subs.len() == my_idx)
+                    .collect();
+                if !my_parts.is_empty() {
+                    assigned.push((deterministic_topic_uuid(&topic), my_parts));
+                }
+            }
+            (mid, grp.kip848_epoch, Some(assigned))
+        }
+    };
+
+    let mut w = KafkaWriter::new_framed(128);
+    write_response_header(&mut w, API_CONSUMER_GROUP_HEARTBEAT, v, hdr.correlation_id);
+    w.write_i32(0); // throttle_time_ms
+    w.write_i16(ERR_NONE); // error_code
+    w.write_nullable_string(None, flex); // error_message
+    w.write_nullable_string(Some(&member_id), flex);
+    w.write_i32(member_epoch);
+    w.write_i32(5000); // heartbeat_interval_ms
+    match assignment {
+        None => w.write_i8(-1), // null assignment struct
+        Some(tps) => {
+            w.write_i8(1); // non-null assignment struct
+            w.write_array_len(tps.len(), flex);
+            for (uuid, parts) in tps {
+                for b in uuid {
+                    w.write_i8(b as i8);
+                }
+                w.write_array_len(parts.len(), flex);
+                for p in parts {
+                    w.write_i32(p);
+                }
+                w.write_empty_tagged_fields(flex);
+            }
+            w.write_empty_tagged_fields(flex);
+        }
+    }
+    w.write_empty_tagged_fields(flex);
+    Ok(w.finish_framed())
 }
 
 static GROUP_REGISTRIES: std::sync::OnceLock<

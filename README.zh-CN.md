@@ -25,8 +25,9 @@ Rudis 原生兼容 RESP2、RESP3、Redis Cluster 与 Memcached 文本协议，�
 一份分片数据与 `io_uring` 事件循环——请求路径无全局锁、无共享哈希表、快照无需 `fork()`。
 
 > [!NOTE]
-> Rudis 目前处于 `0.1.0` 早期个人维护阶段。核心功能已通过 89 套官方 Redis/Valkey TCL 测试套件与
-> 8 场景集群混沌工程验证，但暂不建议直接替代核心生产 Redis。完整支持矩阵请见
+> Rudis 目前处于 `0.2.0` 快速演进阶段。核心功能已通过 89 套官方 Redis/Valkey TCL 测试套件与
+> 8 场景集群混沌工程验证，现已内置原生 Kafka `9092` 二进制网关（零拷贝 WAL 即冷段、KIP-345/KIP-848、
+> `franz-go` 全链路实测通过）。完整支持矩阵请见
 > [功能矩阵与配置参考](docs/reference.md#subsystem--feature-matrix)。
 
 ---
@@ -171,7 +172,8 @@ HNSW / NVMe 分层状态；跨分片请求通过无锁 SPSC 环形队列路由�
 
 | 文档 | 说明 |
 | :--- | :--- |
-| **[内部原理深度博客（中文 13 篇 + 总纲 \| English 13 篇）](docs/blog/zh-CN/README.md)** | 架构对比、SIMD 逐 bit 追踪、流式 RDB、混沌工程与真实 Bug 踩坑复盘 |
+| **[内部原理深度博客（中文 14 篇 \| English 13 篇 + Kindle EPUB）](docs/blog/zh-CN/README.md)** | 单主题五段式深度拆解、同口径实测与内嵌等宽字体 Kindle EPUB |
+| **[源码阅读与解读系列（中文 10 篇完结 + Kindle EPUB）](docs/source-guide/README.md)** | 逐行精读 17 万行 Rust 源码、语法小课堂与真实风险排雷清单 |
 | **[Redis / Valkey 零停机迁移指南](docs/migration-from-redis.md)** | 在线复制切流步骤与一键验证脚本 |
 | **[配置、部署与功能矩阵参考](docs/reference.md)** | 完整 CLI 参数、`rudis.conf`、systemd / Docker / K8s / Helm 与 TCL 兼容清单 |
 | **[运维手册与内建 HA](docs/operations.md)** | 1M+2R 零 Sentinel 高可用（`scripts/setup_ha.sh`）、TLS 热重载、Prometheus & Grafana |

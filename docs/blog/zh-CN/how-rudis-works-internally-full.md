@@ -1911,7 +1911,7 @@ flowchart LR
 
 - **零拷贝解析与硬件校验：** 批量时间戳缓存消除了逐条取系统时钟的开销；每 shard 缓存 `pread()` 文件句柄（`pread` 是按显式偏移读取文件的 POSIX 系统调用，无需移动共享文件游标也无需加锁）替代了反复 `open()`/`close()`；零拷贝切片（`Bytes::slice_ref`，直接引用网络收包缓冲区而不重新分配）与硬件 **SSE4.2 `CRC32C`** 指令（`_mm_crc32_u64`）消除了逐条拷贝与软件校验瓶颈。
 - **Raw `RecordBatch v2` 直通 +「WAL 即冷段」（`src/kafka/log.rs`）：** **WAL（预写日志，Write-Ahead Log）** 是磁盘上的追加式持久化日志——在 `write` 模式下通过单次向量写系统调用 `writev()`（一次把帧头与载荷合并写出，免拷贝）刷进 OS page cache（进程崩溃不丢数据，对齐 Apache Iggy 默认模式）；在 `fdatasync` 模式下每批额外执行 `fdatasync()` 强制落盘到物理 SSD（机器断电不丢数据）。Rudis 不再把每条 Kafka 消息拆包再二次编码写入分层文件，而是只做一次 `CRC32C` 校验，原地回填 8 字节 **`base_offset`**（该批次的起始分区偏移，位于帧头 `[0..8]`，恰好落在 CRC 覆盖范围 `[21..]` 之外，校验和无需重算），单次 `writev()` 写入每分片 WAL；热尾超限时直接把内存字节淘汰为 24 字节 WAL 指针（**`WalBatchRef`**，记录文件偏移与长度），**零二次写盘**；冷读直接通过 `pread()` 透传 socket；重启自动扫描恢复并截断断电撕裂尾帧。
-- **主流第三方 SDK 实测验证：** 默认开箱即用的 Go Kafka SDK `franz-go v1.22.4` 零特殊参数全链路通过，涵盖 **KIP-511** `ApiVersions` 协议版本协商（兼容 v3+ 握手中的客户端元信息字段）、**`InitProducerId`**（为幂等生产者分配服务端 ID 与 epoch）、LZ4 压缩以及完整 **`ConsumerGroup`** 生命周期。
+- **主流第三方 SDK 与生产级运维能力：** 默认开箱即用的 Go Kafka SDK `franz-go v1.22.4` 零特殊参数全链路通过，涵盖 **KIP-511** `ApiVersions` 协商、**`InitProducerId`**、LZ4 压缩、**KIP-345** 静态成员（`group.instance.id` 滚动重启零 Rebalance）+ `cooperative-sticky` 优先协商，以及 Kafka 4.0 **KIP-848** 服务端协调 `ConsumerGroupHeartbeat`（API Key 68）。每分片滚动 WAL（默认 `64 MiB`）封存后自动异步归档 S3 并落盘冷段清单，支持 `retention_bytes` 无写放大 `unlink` 回收与 `KDEL` 删除墓碑（重启防复活）、单帧多分区并行跨核扇出（$O(1)$ RTT），以及不可变冷段无锁跨核直读（读热点扇出线性扩展到全核）。
 
 ---
 
@@ -1945,11 +1945,11 @@ flowchart LR
 
 | 引擎与模式 | Produce (K msgs/s) | Produce 带宽 (GB/s) | Produce P50 (ms) | 冷 Fetch (K msgs/s) | Fetch 带宽 (GB/s) | Fetch P50 (ms) | RSS (MB) | Fetch 提升 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Rudis 0.2.0（`wal=none`）** | 257 | 1.00 | **0.290** | 399 | 1.56 | **0.266** | 68.2 | **1.25×** |
-| **Rudis 0.2.0（`wal=write`，WAL 即冷段）** | **364** | 1.42 | 0.460 | **586** | **2.29** | 0.318 | **28.0** | **1.84×** |
-| **Apache Iggy `v0.10.0`（默认 WAL）** | **364** | **1.49** | — | 319 | 1.31 | — | 258 | 1.00× |
+| **Rudis 0.2.0（`wal=none`）** | 275 | 1.07 | **0.287** | 367 | 1.43 | 0.268 | 67.7 | **1.29×** |
+| **Rudis 0.2.0（`wal=write`，零拷贝 WAL 即冷段）** | **398** | **1.55** | 0.417 | **601** | **2.35** | **0.255** | **30.8** | **2.11×** |
+| **Apache Iggy `v0.10.0`（默认 WAL）** | 343 | 1.40 | — | 285 | 1.17 | — | 209 | 1.00× |
 
-「WAL 即冷段」消除双写后，Rudis 在 4 KB 持久写 Produce 上**打平 Apache Iggy `v0.10.0`（`364K` vs. `364K msgs/s`）**，冷盘 Fetch 领先 **`1.84×`（`2.29` vs. `1.31 GB/s`）**，且 245 MB 全量数据仅占 **`28.0 MB` RSS（内存低 `9.20×`）**！
+结合零拷贝 `Bytes::try_into_mut()` 原地回填 `base_offset` 与「WAL 即冷段」消除双写后，Rudis 在 4 KB 持久写 Produce 上**反超 Apache Iggy `v0.10.0` `1.16×`（`398K` vs. `343K msgs/s`）**，冷盘 Fetch 领先 **`2.11×`（`2.35` vs. `1.17 GB/s`）**，且 245 MB 全量数据仅占 **`30.8 MB` RSS（内存低 `6.79×`）**！
 
 开启 S3 归档（`nvme_plus_s3_4_workers`）后，Rudis 仍维持 **`439K msgs/s`**（p50 `0.66 ms`、p99 `2.27 ms`），并发上传 424 个分块（`62.4 MB`）且 `ΔRSS` 仅 **`8.91 MB`**。
 

@@ -1563,6 +1563,22 @@ impl Router {
             db.select_db(0);
             crate::kafka::fetch_raw_or_stream_on_shard(&mut db, &key, fetch_offset, max_bytes)
         } else {
+            // Read-hotspot fanout fast path: serve already-rolled immutable WAL segments
+            // directly on the reader's shard via lock-free pread (zero writer-core hop!).
+            if let Some((raw_batches, high_watermark, log_start_offset)) =
+                crate::kafka::log::try_fetch_cold_direct(
+                    self.base_port,
+                    &key,
+                    fetch_offset,
+                    max_bytes,
+                )
+            {
+                return Ok(crate::kafka::KafkaRawFetchOutcome {
+                    raw_batches,
+                    high_watermark,
+                    log_start_offset,
+                });
+            }
             let (tx, rx) = flume::bounded(1);
             let msg = ShardMessage::KafkaFetchRaw {
                 key,

@@ -117,7 +117,7 @@ Here is how those pieces fit together on the Kafka hot path:
 
 - **Zero-copy parsing & hardware checksums:** Batch timestamp caching removed per-record system-clock calls; a per-shard `pread()` file-descriptor cache (`pread` is the POSIX syscall that reads from an explicit file offset without moving a shared file cursor or taking a lock) eliminated repeated `open()`/`close()` calls; zero-copy buffer slicing (`Bytes::slice_ref`, referencing slices of the incoming network buffer without allocating) and hardware **SSE4.2 `CRC32C`** (`_mm_crc32_u64` CPU instructions) eliminated per-message copies and software checksum overhead.
 - **Raw `RecordBatch v2` pass-through + WAL-as-Segment (`src/kafka/log.rs`):** A **WAL (Write-Ahead Log)** is an append-only durability file on disk — in `write` mode, batches are flushed to the OS page cache via `writev()` (a single vectored syscall that writes header + payload together, surviving process crashes and matching Apache Iggy's default); in `fdatasync` mode, each batch also calls `fdatasync()` to force data onto the physical SSD before replying (surviving power loss). Rather than deserializing each Kafka message and re-encoding it into a second tier file, Rudis validates `CRC32C` once, patches the 8-byte **`base_offset`** (the batch's starting partition offset at bytes `[0..8]`, which sits *outside* the CRC-covered `[21..]` range so the checksum remains valid), persists the raw batch with one `writev()`, and when RAM fills, replaces the in-memory bytes with a compact 24-byte WAL pointer (**`WalBatchRef`**, storing file offset + length) — **zero second disk write**. Cold reads stream straight from the WAL via `pread()`, and restart automatically recovers the log while truncating any torn tail frame.
-- **Real-world SDK compatibility:** Out-of-the-box `franz-go v1.22.4` passes end-to-end with zero client workarounds, including **KIP-511** `ApiVersions` version negotiation (handling client software metadata fields in v3+ handshakes), **`InitProducerId`** (allocating broker-assigned producer IDs for idempotent producers), LZ4 compression, and the full **`ConsumerGroup`** lifecycle.
+- **Real-world SDK & operational compatibility:** Out-of-the-box `franz-go v1.22.4` passes end-to-end with zero client workarounds, including **KIP-511** `ApiVersions` negotiation, **`InitProducerId`**, LZ4 compression, **KIP-345** static membership (`group.instance.id` zero-rebalance rolling restarts) + `cooperative-sticky` preference, and **KIP-848** server-side `ConsumerGroupHeartbeat` (API Key 68). Rolling WAL segments (`64 MiB` default) automatically archive to S3 with a cold-segment manifest, reclaim unreferenced segments on `retention_bytes` GC, write `KDEL` tombstones so deleted topics never resurrect on restart, fan out multi-partition requests in parallel ($O(1)$ cross-shard RTT), and serve immutable rolled cold segments via lock-free cross-shard `pread` so read-hotspot fanout scales across all cores.
 
 ---
 
@@ -151,11 +151,11 @@ Under matching OS-cached WAL durability (`--kafka-wal-sync write`), Rudis leads 
 
 | Engine & Mode | Produce (K msgs/s) | Produce BW (GB/s) | Produce P50 (ms) | Cold Fetch (K msgs/s) | Fetch BW (GB/s) | Fetch P50 (ms) | RSS (MB) | Fetch Gain |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Rudis 0.2.0 (`wal=none`)** | 257 | 1.00 | **0.290** | 399 | 1.56 | **0.266** | 68.2 | **1.25×** |
-| **Rudis 0.2.0 (`wal=write`, WAL-as-Segment)** | **364** | 1.42 | 0.460 | **586** | **2.29** | 0.318 | **28.0** | **1.84×** |
-| **Apache Iggy `v0.10.0` (default WAL)** | **364** | **1.49** | — | 319 | 1.31 | — | 258 | 1.00× |
+| **Rudis 0.2.0 (`wal=none`)** | 275 | 1.07 | **0.287** | 367 | 1.43 | 0.268 | 67.7 | **1.29×** |
+| **Rudis 0.2.0 (`wal=write`, zero-copy WAL-as-Segment)** | **398** | **1.55** | 0.417 | **601** | **2.35** | **0.255** | **30.8** | **2.11×** |
+| **Apache Iggy `v0.10.0` (default WAL)** | 343 | 1.40 | — | 285 | 1.17 | — | 209 | 1.00× |
 
-With WAL-as-Segment eliminating double writes, Rudis **ties Apache Iggy `v0.10.0` on 4 KB durable Produce (`364K` vs. `364K msgs/s`)**, leads cold Fetch by **`1.84×` (`2.29` vs. `1.31 GB/s`)**, and holds the entire 245 MB dataset in **`28.0 MB` RSS (`9.20×` less RAM)**!
+With zero-copy `Bytes::try_into_mut()` in-place offset patching + WAL-as-Segment eliminating double writes, Rudis **beats Apache Iggy `v0.10.0` on 4 KB durable Produce by `1.16×` (`398K` vs. `343K msgs/s`)**, leads cold Fetch by **`2.11×` (`2.35` vs. `1.17 GB/s`)**, and holds the entire 245 MB dataset in **`30.8 MB` RSS (`6.79×` less RAM)**!
 
 With S3 archival enabled (`nvme_plus_s3_4_workers`), Rudis sustains **`439K msgs/s`** (p50 `0.66 ms`, p99 `2.27 ms`) while uploading 424 chunks (`62.4 MB`) at **`8.91 MB` ΔRSS**.
 
