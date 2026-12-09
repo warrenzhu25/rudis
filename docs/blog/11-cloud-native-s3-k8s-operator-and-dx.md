@@ -1,0 +1,121 @@
+> **Language:** **English** | [中文](zh-CN/11-cloud-native-s3-k8s-operator-and-dx.md)
+
+# Part 11: Cloud-Native Rudis — Zero-Dependency S3, Kubernetes Operator, and One-Command DX
+
+*Part 11 of [How Rudis Works Internally](README.md).*
+
+A fast storage engine only gets adopted if it is effortless to run on a laptop, back up to object storage, and operate on Kubernetes. Yet cloud-native infrastructure around databases often turns into bloat: pulling a 400-crate AWS SDK (and a second `tokio` async runtime) into a `monoio` binary, maintaining sprawling multi-CRD Kubernetes operators, or forcing new developers to hand-wire Docker, Prometheus, and seccomp profiles before running their first `SET`.
+
+In this part, we cover the three pieces that make Rudis cloud-native and approachable out of the box:
+
+1. **Zero-dependency AWS SigV4 S3 client (`src/s3.rs`)** unifying RDB cold-start restore/backup with cold Kafka/Stream chunk archival and retention GC.
+2. **Minimalist Rudis Kubernetes Operator (`deploy/k8s/operator/`)** modeled on the Dragonfly Operator's single-CRD ergonomics, adapted to standard `INFO replication` and `REPLICAOF` failover.
+3. **One-command DX (`src/doctor.rs`, `docker-compose.dev.yml`, `deploy/homebrew/rudis.rb`)** for host preflight checks, redacted support bundles, and instant local stacks.
+
+---
+
+## 1. Architecture: One S3 Layer, One CRD, One Dev Command
+
+```mermaid
+flowchart LR
+    K8S["Rudis K8s Operator (Go)<br/>Single CRD: kind: Rudis"] -->|Reconcile Pods & REPLICAOF| PODS["Rudis Pods (6379 + 9092 + 9121)<br/>io_uring Seccomp Profile"]
+    PODS -->|Cold-Start Restore & Async BGSAVE| S3["Zero-Dep SigV4 S3 Client (src/s3.rs)<br/>4-Worker Pool · ring + rustls"]
+    PODS -->|Sealed Chunks & Retention GC| S3
+    S3 -->|HTTPS System CA / HTTP| OBJ["AWS S3 / Cloudflare R2 / MinIO"]
+    DEV["Developer Laptop<br/>rudis doctor · support-bundle · compose"] --> PODS
+```
+
+Every piece follows the same principle: **zero unnecessary runtime dependencies and minimal moving parts**.
+
+---
+
+## 2. Zero-Dependency AWS SigV4 S3 Client (`src/s3.rs`)
+
+### Why We Didn't Pull `aws-sdk-s3`
+Rudis already links `ring` and `rustls` for TLS 1.3 and runs a `monoio` (`io_uring`) runtime on its shard threads. Pulling `aws-sdk-s3` would drag in `tokio`, `hyper`, and hundreds of transitive crates, bloat compile times, and risk blocking shard loops. Instead, `src/s3.rs` implements a **~720-line pure-Rust HTTP/1.1 + HTTPS S3 client** directly on `ring` (HMAC-SHA256 SigV4 signing) and `rustls`:
+
+- **System CA Root Certs (`load_system_root_certs`):** Loads PEM bundles from `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/cert.pem`, or `/etc/ssl/ca-bundle.pem` for HTTPS endpoints (AWS S3, Cloudflare R2, GCS S3-compatible), while supporting plain HTTP for local MinIO.
+- **One Flag for Everything (`--s3-snapshot-uri s3://bucket/prefix`):**
+  1. **Cold-start RDB restore (`restore_rdb_if_missing`):** If a fresh Kubernetes pod boots with an empty volume, Rudis downloads `{prefix}/rdb/latest.rdb` atomically via a `.rdb.s3tmp` rename *before* opening client traffic.
+  2. **Async RDB upload (`upload_rdb_async`):** After `SAVE` or `BGSAVE`, a dedicated background thread uploads the snapshot without touching shard event loops.
+  3. **Cold Stream/Kafka chunk archival & retention GC (`enqueue_chunk_upload`, `enqueue_chunk_delete`, `get_chunk_from_s3`):** Sealed 256 KB NVMe chunks are enqueued non-blockingly (`flume::bounded(2048)`) to `{prefix}/kafka/{stream}/{offset:020}.seg`. Expired chunks enqueue async `DELETE`, and cold reads fall back transparently to S3 if local NVMe cache is absent.
+
+### Cutting S3 Archival ΔRSS by −66.1% with a 4-Worker Uploader Pool
+Our first S3 implementation used a single background upload thread. Under sustained Kafka/Stream ingestion (**424 sealed chunks / 62.4 MB**), a single HTTP/1.1 uploader could not drain the `flume` queue as fast as four shards sealed chunks, causing pending `Vec<u8>` payloads to pile up in RAM (`ΔRSS = 26.3 MB`).
+
+Replacing the single thread with a **4-worker parallel uploader pool** (`rudis-s3-<port>-0..3`) sharing the bounded channel drained chunks as fast as they sealed — cutting server **ΔRSS by −66.1%** and trimming p99 ingest latency by **−22.4%**:
+
+| S3 Archival Configuration (424 Chunks / 62.4 MB) | Server ΔRSS | Ingest P99 Latency |
+|---|---:|---:|
+| Single S3 uploader thread | 26.3 MB | 2.92 ms |
+| **4-worker parallel S3 uploader pool** | **8.91 MB (−66.1%)** | **2.27 ms (−22.4%)** |
+
+---
+
+## 3. Minimalist Rudis Kubernetes Operator (`deploy/k8s/operator/`)
+
+Many Redis Kubernetes operators expose dozens of CRDs and require separate Sentinel deployments. We adopted the **Dragonfly Operator's single-CRD ergonomics** (`rudis.io/v1alpha1`, `kind: Rudis`, shortname `rd`) while adapting the reconciler (`internal/controller/reconciler.go`) to Rudis's standard protocol and flags:
+
+| Area | Dragonfly Operator | Rudis Operator |
+|---|---|---|
+| **CRD** | `dragonflydb.io/v1alpha1` `Dragonfly` | `rudis.io/v1alpha1` `Rudis` (`rd`) |
+| **Container Flags** | `--alsologtostderr`, `--proactor_threads`, `--admin_port` | `--port 6379`, `--threads`, `--maxmemory`, `--kafka-port`, `--s3-snapshot-uri` |
+| **Failover & Topology** | Dragonfly `REPLICAOF` + `DFLYCLUSTER` | Standard `INFO replication`, `REPLICAOF <master> 6379`, `REPLICAOF NO ONE` |
+| **Snapshots & Tiering** | `DFLY LOAD` / S3 | `--s3-snapshot-uri s3://...` (RDB cold-start restore + cold chunk archive) |
+| **Linux `io_uring`** | Default seccomp | `seccompProfile: Unconfined` or `deploy/seccomp/rudis-io-uring.json` |
+
+### Highest-Offset Primary Election (`PlanTopology`)
+On every reconcile loop, the controller probes ready pods via raw RESP (`SendRESP`) with `INFO replication` and parses `role`, `master_host`, and `slave_repl_offset`:
+1. If a ready pod is already `master`, keep it as primary and issue `REPLICAOF <master-ip> 6379` to any pod not yet replicating from it.
+2. If no ready `master` exists, elect the ready replica with the **highest `slave_repl_offset`** (breaking ties deterministically by pod name), promote it with `REPLICAOF NO ONE`, re-point remaining replicas to its IP, and update pod `role=master|replica` labels so Kubernetes Services route traffic immediately.
+
+```yaml
+apiVersion: rudis.io/v1alpha1
+kind: Rudis
+metadata:
+  name: rudis-sample
+spec:
+  image: ghcr.io/warrenzhu25/rudis:latest
+  replicas: 3
+  threads: 4
+  maxmemory: 2gb
+  kafkaPort: 9092
+  s3SnapshotUri: s3://rudis-backups/prod
+  seccompProfile: Unconfined
+```
+
+---
+
+## 4. One-Command Developer Experience
+
+### `rudis doctor` & `rudis support-bundle` (`src/doctor.rs`)
+- **`rudis doctor [--addr host:port] [--no-connect]`:** Runs a 1-second host and live-instance preflight check: platform/CPU count, whether Linux `io_uring` is active (and prints the exact Docker `--security-opt seccomp=./deploy/seccomp/rudis-io-uring.json` hint if blocked), `RLIMIT_NOFILE` (`>= 10,000`), `vm.overcommit_memory`, Transparent Huge Pages, plus live `PING`, `INFO`, and `SLOWLOG LEN`.
+- **`rudis support-bundle [--addr host:port] [-o file]`:** Collects host info, `INFO ALL`, `SLOWLOG GET 20`, `LATENCY LATEST`, and `CONFIG GET *` into a single shareable file — automatically redacting sensitive keys (`requirepass`, `masterauth`, `tls-key-file-pass`, `s3-snapshot-uri`) to `<REDACTED>` before writing to disk.
+
+### `docker-compose.dev.yml` & Homebrew (`deploy/homebrew/rudis.rb`)
+- **Full local stack in one command:** `docker compose -f docker-compose.dev.yml up --build` boots Rudis (`6379` RESP + `9092` Kafka + `9121` Prometheus `/metrics`, pre-configured with `deploy/seccomp/rudis-io-uring.json`), MinIO S3 (auto-creating the `rudis` bucket), Prometheus, and Grafana pre-loaded with Rudis's dashboard.
+- **macOS / Linux Homebrew:** `brew tap warrenzhu25/tap && brew install rudis` installs the binary with a launchd/systemd service definition running ports `6379`, `9092`, and `9121`, verified by `rudis doctor --no-connect`.
+
+---
+
+## 5. Trade-Offs, Limitations, and How to Reproduce
+
+- **Minimalist S3 client scope:** `src/s3.rs` intentionally implements single-part `PUT`/`GET`/`DELETE` with SigV4 (using `Connection: close` per request) rather than multipart uploads or STS AssumeRole token refresh. For multi-gigabyte RDBs or IRSA/OIDC short-lived credentials, keep RDBs compact or refresh credentials via sidecar/env.
+- **Single-primary Operator topology:** The initial `rudis.io/v1alpha1` Operator manages primary + replica StatefulSets (matching Dragonfly Operator's core model); multi-shard Redis Cluster autoscaling uses Rudis's native `CLUSTER MIGRATION` and Helm chart.
+
+```bash
+# 1. Host preflight & redacted support bundle
+cargo run --release -- doctor --no-connect
+cargo test --lib s3::tests
+cargo test --lib doctor::tests
+
+# 2. Rudis K8s Operator reconciler unit tests
+(cd deploy/k8s/operator && go test ./...)
+
+# 3. Full local dev stack (Rudis + MinIO + Prometheus + Grafana)
+docker compose -f docker-compose.dev.yml up --build
+```
+
+---
+
+*Previous: [Part 10: Self-Driving Operations — Hardware Auto-Configure, `AUTOTUNE`, and Cloud Gray-Failure Self-Healing](10-autotune-and-gray-failure-self-healing.md) | Next: [Part 12: Testing, Chaos Engineering, and Engineering Discipline](12-testing-chaos-and-engineering-discipline.md) | [Series Index](README.md)*

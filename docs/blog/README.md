@@ -3,92 +3,76 @@
 # How Rudis Works Internally — Engineering Blog Series
 
 Rudis's low-level reference docs in [`docs/internal/`](../internal/) cover all 21 subsystems in
-source-file detail (~1.3 MB of specs). That's useful when modifying a specific module, but hard to
-read end-to-end if you just want to understand **how Rudis actually works**, **how it differs from
-Valkey and Dragonfly**, **what the real benchmark numbers look like**, and **what bugs and
-bottlenecks we hit along the way**.
+source-file detail (~1.3 MB of specs). This **13-part single-topic series** tells the complete
+engineering story from first principles — one coherent subsystem per post, following a consistent
+arc (**Background → Architecture → Bottlenecks & Optimizations → Deep Engineering Lessons →
+Benchmarks & Reproduction**), grounded in measured numbers and real commits from the repository.
 
-This 15-part series tells the full engineering story in plain English, grounded in measured numbers
-and real commits from the repository.
+- **Kindle / E-Reader Edition (Embedded Monospace + CJK Fonts):**
+  - [English EPUB (`rudis-blog-en.epub`)](rudis-blog-en.epub)
+  - [中文 EPUB (`rudis-blog-zh-CN.epub`)](rudis-blog-zh-CN.epub)
+- **Launch Essay (Show HN):** [Testing a Redis-Compatible Database Like It Owes You Money](testing-a-database.md)
 
 ---
 
 ## Series Index
 
-- **Read as one single page (all 10 parts merged): [How Rudis Works Internally (Complete Edition)](how-rudis-works-internally-full.md)**
-- **Launch Essay (Show HN): [Testing a Redis-Compatible Database Like It Owes You Money](testing-a-database.md)**
 1. **[Part 1: Thread-per-Core, `io_uring`, and the Cross-Shard Mesh](01-thread-per-core-and-io-uring.md)**
    How Rudis partitions keys across cores without global locks, how pipeline squashing and
    lock-free cross-shard `MGET`/`MSET` work, 16-core benchmarks vs. Dragonfly v2.1 & Valkey 9.2,
-   and why taking locks on cross-shard `MSET` initially killed throughput by 98%.
+   and why taking locks on cross-shard `MSET` initially collapsed throughput by 98%.
 2. **[Part 2: Inside the Storage Engine — DashTable, 40-Byte Entries, and Fighting for Every Byte](02-storage-engine-and-memory.md)**
    Extendible hashing without stop-the-world resizes, `CompactKey` (24 B) + `CompactStr` (16 B)
-   memory layout, 94.1 B/key (32 B values) and 1,142 B/key (−15% vs. Valkey on 1 KiB values), and
-   how a 30% `unit/lazyfree` CI flake exposed a 3.5 MiB/entry `slowlog` leak.
-3. **[Part 3: Fork-less Snapshots, 3× Faster Full Sync, and Why `Vec<u8>` Lost to `memfd_create`](03-forkless-persistence-and-3x-full-sync.md)**
+   memory layout, jemalloc size-class snapping, 94.1 B/key (32 B values) and 1.14 KiB/key (−15% vs.
+   Valkey 9.2 on 1 KiB values), and how a 30% `unit/lazyfree` CI flake exposed a 3.5 MiB/entry
+   `slowlog` leak.
+3. **[Part 3: Collection Data Structures, Bit-Packed Strings, and Native Extensions](03-collection-data-structures-and-memory-packing.md)**
+   Multi-alphabet `CompactStr` bit-packing (64 B hex at 102.5 B/key, beating Valkey 9.2 by
+   14.2 B/key), `SmallHash`/`PackedHash` (zero-alloc `HGETALL`, `HEXPIRE`), `PackedList` (−7.0% vs.
+   Dragonfly v2.1), `PackedSet`, `PackedZSet` (−28.5%) + single-copy `ZIndex`, plus native Rust
+   JSON and Bloom/Cuckoo/CMS/Top-K probabilistic structures.
+4. **[Part 4: Forkless Persistence, Dual-Channel Replication, and Zero-Downtime Migration](04-persistence-replication-and-zero-downtime-migration.md)**
    Point-in-time RDB snapshots without `fork()`, parallel shard full sync (3.05 s → 0.97 s,
-   594 MB/s), dual-channel replication, and why a naive in-memory `Vec<u8>` diskless spool was
-   35% slower than temp-file `mmap` until we switched to Linux `memfd_create`.
-4. **[Part 4: Built-in Sentinel HA, Redis Cluster, and Atomic Slot Migration](04-cluster-ha-and-atomic-slot-migration.md)**
-   Zero-Sentinel 1M+2R HA (`cluster-replica-votes yes`, Sentinel discovery API, `+switch-master`,
-   `/readyz/master`), 3.42 s failover RTO with 0 lost `WAIT 1` writes, stepped copy-on-write
-   `CLUSTER MIGRATION`, and the RESP3/Docker bugs caught by real SDK & `kind` tests.
-5. **[Part 5: Beyond RAM — NVMe Tiered Storage, HNSW Vector Search, and AI / vLLM Workloads](05-nvme-tiering-and-ai-workloads.md)**
-   Spilling cold values to NVMe over `io_uring`, zero-copy large-value sharing for 1–4 MiB vLLM /
-   LMCache KV-cache chunks (5.26 GB/s on 4 MiB SET), and sub-millisecond multi-shard HNSW
-   semantic caching (p50 = 0.71 ms).
-6. **[Part 6: Testing a Database Like It Owes You Money](06-testing-and-engineering-discipline.md)**
-   89 unmodified Redis/Valkey TCL suites, a 7-SDK compatibility matrix (including `valkey-glide`),
-   24/7 6-node cluster chaos soak, fuzzing, `memtier` A/B regression gates, cutting local CI from
-   85 min to 16 min, and cutting multi-arch releases from 87 min (QEMU) to 6 min (native ARM64).
-7. **[Part 7: Contributor's Map — Codebase Layout, Adding a Command End-to-End, and Invariants](07-contributing-guide-and-codebase-map.md)**
-   File-by-file `src/` map, step-by-step checklist for adding a Redis command (parser → ACL →
-   routing → AOF/replication → RESP3 → tests), the 5 engineering invariants, and local test
-   commands for first-time contributors.
-8. **[Part 8: Profiling & Optimizing Every Subsystem with Linux `perf`](08-profiling-and-optimizing-subsystems.md)**
-   Full-subsystem benchmarks vs. Valkey 8.1.9 & Dragonfly v1.39 (RDB vs. 8-process Valkey, AOF
-   14.2× cold replay, Lua, Streams, JSON, Probabilistic, ACL/TLS 1.3), plus three `perf`-driven
-   optimization cycles: Pub/Sub +248% (9.27M deliv/s), HNSW KNN 4.1–5.4× (99.1% Recall@10),
-   Full-Text BM25 8.86× (18.5K QPS, beating Dragonfly), and Lua sandbox hardening.
-9. **[Part 9: Taming Skew — Hot Slots, Single Hot Keys, Cross-Shard Lua, and Mixed `MGET`/`MSET`](09-taming-skew-hot-slots-hot-keys-and-cross-shard-atomicity.md)**
-   Solving real-world skew and cross-shard concurrency bottlenecks on 8 cores: lock-free no-convoy
-   VLL cross-shard Lua (**89K/s**, +7.00×, beating Dragonfly), 2-tier auto hot-slot sub-sharding &
-   rebalancing (**371K/s** `HOT-LUA-1K` +4.82×, **−40.5%** noisy-neighbor p99), per-shard coherent
-   hot-key shadow cache (**4.17M/s**, p99 0.455 ms, 4.58× Dragonfly), and 1,024-stripe key seqlocks
-   for mixed 80/20 `MGET`/`MSET` (**377K/s**, +7.40×, 1.56× Dragonfly).
-10. **[Part 10: 250ms Live Cluster Autoscaling, 1,024-Stripe VLL Transactions, and Catching a Real Torn-Read Bug](10-250ms-live-cluster-autoscaling-and-striped-transactions.md)**
-   3-way online Cluster Autoscaling (`3M→4M→3M`, HA `3M+3R→4M+4R`, and 16-core `3M×4T→4M×4T`):
-   **0.237 s** Scale-Out (**102.9 MB/s**, 3.66× Dragonfly / 106.5× Valkey), **0.225 s** Scale-In
-   (**108.1 MB/s**, 1.36× Dragonfly / 359.5× Valkey), **0.166 s / 0.159 s** (`152.7 MB/s`) on 4T
-   nodes, pipelined cross-shard `MULTI/EXEC` at **696K–1.19M tx/s** (3.22×–4.61× Dragonfly), and
-   root-causing a pipelined cross-shard `MSET` torn-read bug before promotion.
-11. **[Part 11: Inside Search, Vector/Semantic Cache, Pub/Sub, and Self-Driving Auto-Tune](11-search-vector-and-pubsub-internals.md)**
-   How Rudis's native Rust `FT.*` / HNSW / Product Quantization / `SEMANTIC.*` engine, striped
-   lock-free presence-bitmask Pub/Sub & Redis 7 `SPUBLISH`, and default-on hardware Auto-Configure
-   + `AUTOTUNE` + `TS.*` self-metrics + zero-overhead `AUTOTUNE DIAGNOSE` differ from Redis,
-   Valkey, and Dragonfly, with explicit trade-offs.
-12. **[Part 12: Lua Without Global Locks, Streams, Native JSON, Probabilistic Structures, and Streaming RDB](12-lua-streams-json-and-probabilistic-internals.md)**
-   Per-shard Lua VMs with no-convoy VLL cross-shard atomicity & sandbox hardening, `io_uring`
-   blocking Streams, native Rust JSON & Bloom/Cuckoo/CMS/Top-K, and zero-disk streaming
-   incremental RDB + shard-to-shard `DFLY FLOW` replication (658.9 MB/s live Valkey migration,
-   1.06× Dragonfly).
-
-13. **[Part 13: Chaos Engineering, Cloud Gray-Failure Self-Healing, and Mining Upstream Production Bugs](13-chaos-engineering-gray-failures-and-upstream-bug-mining.md)**
-    8-scenario live Cluster Chaos suite (36 s, 0 lost `WAIT 1` writes, high-RTT WAN proxy),
-    zero-config gray-failure safeguards (slow-replica protect-master, per-core CPU steal core
-    avoidance, slow-disk AOF `fsync`/IO PSI degradation), and real bugs caught via Valkey/Dragonfly
-    commit mining and CI.
-14. **[Part 14: Collection Data Structures, Bit-Packed Strings, and Memory Packing](14-collection-data-structures-and-memory-packing.md)**
-    Multi-alphabet `CompactStr` bit-packing (inline up to 30 B hex, 64 B ASCII 117.9 B/k tying
-    Valkey 9.2, 64 B hex 102.5 B/k beating Valkey by 14.2 B/k), `RawSegment::grow_arena` jemalloc
-    size-class snapping, `SmallHash`/`PackedHash` (zero-alloc `HGETALL`, `HEXPIRE`), `PackedList`
-    (−7.0% vs. Dragonfly v2.1), `PackedSet`, `PackedZSet` (−28.5%) / single-copy `ZIndex`,
-    cross-shard `BlockHub` & `SORT`, plus full ΔPSS comparison vs. Valkey 9.2 & Dragonfly v2.1.
-15. **[Part 15: Unified Redis + Kafka on One `io_uring` Engine — Chunked NVMe/S3 Tiering & K8s Operator](15-unified-redis-kafka-chunked-nvme-s3-tiering.md)**
-    Native Kafka wire-protocol gateway (`--kafka-port 9092`, RecordBatch v2 + CRC32C + LZ4, Consumer
-    Groups, zero-spin `BlockHub` long-poll, live Redis Stream & Durable Pub/Sub interop), Apache
-    Iggy-style immutable chunked NVMe tiering (**966.6K msgs/s Produce**, **772.9K msgs/s Fetch** —
-    **82.7%** of official Apache Iggy `v0.10.0` at **5.1×–8.4× less RSS**; **1.63×–2.83×** vs.
-    Dragonfly `v2.1` on NVMe tiered KV; Durable `PUBLISH` **645.0K ops/s** at **20.2 MB ΔRSS**),
-    zero-dependency AWS SigV4 S3 backup/archival, `rudis doctor` / `support-bundle` / Docker dev
-    stack, and a minimalist Rudis K8s Operator.
+   594 MB/s), why `memfd_create` beat `Vec<u8>` by 35% on diskless loads, 14.2× cold AOF replay,
+   and shard-to-shard `DFLY FLOW` live Valkey migration (659 MB/s, 1.06× Dragonfly v2.1).
+5. **[Part 5: Built-in Sentinel HA, Atomic Slot Migration, and 250 ms Live Cluster Autoscaling](05-cluster-ha-and-live-autoscaling.md)**
+   Zero-Sentinel 1M+2R HA (`cluster-replica-votes yes`, Sentinel discovery API, `/readyz/master`),
+   3.42 s failover RTO with 0 lost `WAIT 1` writes, stepped CoW `CLUSTER MIGRATION`, and online
+   Cluster Autoscaling (**0.237 s** Scale-Out / **0.225 s** Scale-In, 3.66× Dragonfly v2.1 /
+   107× Valkey 9.2; **0.166 s / 0.159 s** on 4T nodes).
+6. **[Part 6: Taming Skew, 1.19M tx/s Striped Transactions, and Per-Core Lock-Free Lua](06-taming-skew-transactions-and-lua-sandbox.md)**
+   2-tier automatic hot-slot sub-sharding (**371K ops/s**, +4.82×), per-shard coherent single-hot-key
+   shadow cache (**4.17M ops/s**, 4.58× Dragonfly v2.1), 1,024-stripe key seqlocks for mixed
+   `MGET`/`MSET` (**377K ops/s**, +7.40×), pipelined cross-shard `MULTI/EXEC` (**696K–1.19M tx/s**,
+   3.22×–4.61× Dragonfly v2.1), per-shard Lua VMs with no-convoy VLL (**89.0K ops/s**, +7.00×),
+   and root-causing a cross-shard pipelined `MSET` torn-read bug.
+7. **[Part 7: Beyond RAM — Per-Shard NVMe Tiered Storage and AI KV-Cache Offloading](07-nvme-tiering-and-ai-kv-cache.md)**
+   Per-shard `io_uring` `O_DIRECT` NVMe tiering (**1.63×–2.83×** vs. Dragonfly v2.1 on tiered KV),
+   immutable chunked NVMe offloading, and zero-copy large-value sharing for 1–4 MiB vLLM / LMCache
+   KV-cache chunks (**5.26 GB/s** on 4 MiB `SET`).
+8. **[Part 8: Full-Text Search, HNSW Vector Graphs, Quantization, and the `perf` Optimization Journey](08-search-and-hnsw-vector-engine.md)**
+   Native Rust `FT.*` BM25 full-text search (**18.5K QPS**, +8.86× via `perf`, beating Dragonfly),
+   multi-shard HNSW vector graphs (**4.1×–5.4×** KNN speedup at 99.1% Recall@10, p50 = 0.71 ms),
+   Product Quantization (PQ), and `SEMANTIC.*` LLM semantic caching.
+9. **[Part 9: Messaging & Streaming — Thread-per-Core Pub/Sub, Streams, and Native Kafka `9092` with Chunked NVMe/S3 Tiering](09-pubsub-streams-and-kafka-gateway.md)**
+   Striped lock-free presence-bitmask Pub/Sub (**9.27M deliv/s**, +248%) & Durable `PUBLISH`
+   (**645K ops/s** at 20.2 MB ΔRSS), `io_uring` blocking Streams, and the native Kafka wire-protocol
+   gateway (`--kafka-port 9092`, hardware SSE4.2 CRC32C, zero-copy RecordBatch v2, Consumer Groups,
+   and apples-to-apples benchmarks vs. official Apache Iggy `v0.10.0`).
+10. **[Part 10: Self-Driving Operations — Hardware Auto-Configure, `AUTOTUNE`, and Cloud Gray-Failure Self-Healing](10-autotune-and-gray-failure-self-healing.md)**
+    Default-on hardware Auto-Configure, `AUTOTUNE` + `TS.*` self-metrics + zero-overhead
+    `AUTOTUNE DIAGNOSE`, and three zero-config cloud gray-failure safeguards (slow-replica
+    protect-master, per-core CPU steal avoidance, slow-disk AOF `fsync`/IO PSI degradation).
+11. **[Part 11: Cloud-Native Rudis — Zero-Dependency S3, Kubernetes Operator, and One-Command DX](11-cloud-native-s3-k8s-operator-and-dx.md)**
+    Zero-dependency AWS SigV4 S3 backup & cold-chunk archival (4-worker parallel uploader cutting
+    ΔRSS by 66.1%), minimalist Go Kubernetes Operator (`deploy/k8s/operator/`), `rudis doctor` &
+    `rudis support-bundle`, Docker Compose dev stack, and Homebrew formula.
+12. **[Part 12: Testing, Chaos Engineering, and Engineering Discipline](12-testing-chaos-and-engineering-discipline.md)**
+    89 unmodified Redis/Valkey TCL suites, 7-SDK compatibility matrix (`valkey-glide`, `redis-py`,
+    `go-redis`, `ioredis`, `Jedis`, `Lettuce`, `fred`), 8-scenario live Cluster Chaos suite (0 lost
+    `WAIT 1` writes), 24/7 chaos soak, upstream Valkey/Dragonfly bug mining, and cutting CI from
+    85 min to 16 min & multi-arch releases from 87 min to 6 min.
+13. **[Part 13: Contributor's Map — Codebase Layout, Adding a Command End-to-End, and Invariants](13-contributing-guide-and-codebase-map.md)**
+    File-by-file `src/` map, step-by-step checklist for adding a Redis command (parser → ACL →
+    routing → AOF/replication → RESP3 → tests), the 5 engineering invariants, and local test
+    commands for first-time contributors.

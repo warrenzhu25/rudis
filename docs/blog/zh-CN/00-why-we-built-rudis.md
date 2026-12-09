@@ -1,4 +1,4 @@
-> **系列总纲（首篇）** | [返回系列目录](README.md) | [GitHub 仓库](https://github.com/warrenzhu25/rudis)
+> **系列总纲（序章）** | [返回系列目录](README.md) | [GitHub 仓库](https://github.com/warrenzhu25/rudis)
 
 # 为什么我用 AI Agent + Rust 从零写了一个 Redis 兼容数据库：Rudis 的初心、架构权衡与实测
 
@@ -45,45 +45,48 @@
 </p>
 
 ### 1. 多核利用：Thread-per-Core + `io_uring`，用编译器锁死无锁隔离
-- **怎么做**：采用严格 Thread-per-Core 的 `Monoio`（Linux `io_uring`）运行时。每个 CPU 核心独占一个分片（`DashTable` 哈希表 + 40 字节紧凑条目布局）和事件循环，请求路径无全局锁；跨核请求通过无锁 SPSC 环形队列路由，跨核 `MGET`/`MSET` 用 1,024 条带键级 Seqlock 保证快照一致且线性扩展。
+
+- **怎么做**：采用严格 Thread-per-Core 的 `Monoio`（Linux `io_uring`）运行时。每个 CPU 核心独占一个分片（`RudisFlatTable` 哈希表 + 40 字节紧凑条目布局）和事件循环，请求路径无全局锁；跨核请求通过无锁 SPSC 环形队列路由，跨核 `MGET`/`MSET` 用乐观 Seqlock 保证快照一致且线性扩展。
 - **关键设计权衡**：
-  - 在 Rust 里，跨线程共享通常用 `Arc<Mutex<T>>`（每次访问要跑 CPU 跨核原子指令 + 加锁，高并发下缓存行跨核弹跳几十纳秒）；Rudis 因为每核独占数据，直接用单线程专用的 `Rc<RefCell<T>>`（普通整数 `+1/-1`、约 1 纳秒留在 L1 缓存），且编译器直接禁止跨核误访问。
-  - **代价**：多核下如果业务把多个 Key 放在不同分片里执行 Lua 脚本，会返回 `CROSSSLOT`（需使用 `{hash_tag}` 或 `--threads 1`）；而且在核数较少（8 核）且无 pipeline 时，跨核跳转会让单请求略慢于单主线程的 Valkey。
-- **实测效果**（32 物理核 Linux 虚拟机，服务端 16 核 vs 压测 16 核，1 KB Value，`scripts/benchmark_multicore_suite.py`）：
-  - `SET`（pipeline 16）：**2,614,721 ops/s**（Dragonfly v2.1 `2,380,912`、Valkey 9.2 `563,486`）
-  - `GET`（pipeline 16）：**2,394,607 ops/s**（Dragonfly v2.1 `1,626,119`、Valkey 9.2 `1,315,410`）
-  - 10 键随机 `MGET` / `DEL`（pipeline 8）：**1,021,404 / 851,234 ops/s**
-  - **客观短板**：8 核无 pipeline 的 `SET` 和 10 键 `DEL` 上 Valkey 9.2 表现更优；32 B 不可压缩小值单键 RSS（95 B）比 Valkey（89 B）多约 6 B、比 Dragonfly（87 B）多约 8 B（但 1 KiB 值上 Rudis 为 1,142 B，比 Valkey 的 1,346 B 省 15%）。
-- **深度阅读**：[第 1 篇：Thread-per-Core、`io_uring` 与跨 Shard Mesh](01-thread-per-core-and-io-uring.md) | [第 2 篇：存储引擎与每字节内存攻坚](02-storage-engine-and-memory.md)
+  - 在 Rust 里，跨线程共享通常用 `Arc<Mutex<T>>`（每次访问要跑 CPU 跨核原子指令 + 加锁，高并发下缓存行跨核弹跳几十纳秒）；Rudis 因为每核独占数据，直接用单线程专用的 `Rc<RefCell<T>>`（普通整数 `+1/-1`、约 1 ns 留在 L1 缓存），且编译器直接禁止跨核误访问。
+  - **代价**：多核下如果业务把多个 Key 放在不同分片里执行 Lua 脚本，需要通过无 convoy VLL 键级条带锁或 `{hash_tag}` 协调；而且在核数较少（8 核）且无 pipeline 时，跨核跳转会让单请求略慢于单主线程的 Valkey。
+- **实测效果**（32 物理核 Linux 虚拟机，服务端 16 核 vs 压测 16 核，1 KiB Value，`scripts/benchmark_multicore_suite.py`）：
+  - `SET`（pipeline 16）：**2.61M ops/s**（Dragonfly v2.1 `2.38M ops/s` / **1.10×**，Valkey 9.2 `563K ops/s` / **4.64×**）
+  - `GET`（pipeline 16）：**2.39M ops/s**（Dragonfly v2.1 `1.63M ops/s` / **1.47×**，Valkey 9.2 `1.32M ops/s` / **1.82×**）
+  - 10 键随机 `MGET` / `DEL`（pipeline 8）：**1.02M ops/s**（Dragonfly **2.41×**） / **851K ops/s**（Dragonfly **2.11×**）
+  - **客观短板**：8 核无 pipeline 的 `SET` 和 10 键 `DEL` 上 Valkey 9.2 表现更优；32 B 不可压缩小值单键 RSS（`94.1 B/key`）比 Valkey（`89.0 B/key`）多约 5 B、比 Dragonfly（`87.0 B/key`）多约 7 B（但 1 KiB 值上 Rudis 为 `1,142 B/key`，比 Valkey 的 `1,346 B/key` 省 **15.2%**）。
+- **深度阅读**：[第 1 篇：Thread-per-Core、`io_uring` 与跨 Shard Mesh](01-thread-per-core-and-io-uring.md) | [第 2 篇：存储引擎与每字节内存攻坚](02-storage-engine-and-memory.md) | [第 3 篇：集合数据结构、位压缩小字符串与原生扩展](03-collection-data-structures-and-memory-packing.md)
 
 ---
 
 ### 2. 消灭 `fork()` 内存税：无 `fork()` 快照 + 零落盘流式增量 RDB
+
 - **怎么做**：
-  - **持久化**：各分片基于 DashTable 段级协作式快照生成一致性 RDB，全程零 `fork()`、零 CoW 内存翻倍风险；
+  - **持久化**：各分片基于 `RudisFlatTable` 段级协作式快照生成一致性 RDB，全程零 `fork()`、零 CoW 内存翻倍风险；
   - **在线迁移（外部 Redis / Valkey → Rudis）**：实现 `StreamingRdbDemuxer`，主库一边发 TCP RDB 流，Shard 0 一边零解压增量计算 CRC64 并按 Key 实时切片发给各目标核并行 LZF 向量化解压入库，**全程不落临时盘**；还支持 `CONFIG SET rdb-skip-unsupported-modules yes` 跳过 Redis Stack 模块键不中断迁移；
   - **内部高速复制（Rudis ↔ Rudis）**：支持原生 per-shard 并行 `DFLY FLOW`，每个核直接建独立 TCP 流直载，避免单流瓶颈。
 - **关键设计权衡**：
   - `DFLY FLOW` 并行多流仅在 Rudis 之间生效，对接 Redis/Valkey 时自动回落标准 `PSYNC2` + 流式增量 RDB；
   - 早期我们尝试过纯内存 `Vec<u8>` 无盘缓存，反而比落盘 `mmap` 慢 35%，最终改用 Linux `memfd_create` 与流式直载才彻底翻盘。
 - **实测效果**（`scripts/test_valkey_migration.py`）：
-  - Valkey → Rudis 在线迁移（201K keys / 132.6 MB，8 线程）：**0.201 s（658.9 MB/s）**，`REPLICAOF NO ONE` 提升耗时 **0.39 ms**（Dragonfly 为 `0.214 s` / `29.20 ms`），支持反向复制回滚。注意提升耗时不等于业务停顿：业务实际切换多久，取决于客户端或代理多快切到新地址；
-  - 放大到 501K keys / 332.9 MB：Dragonfly 纯批量导入略快 ~1.5%（`0.528 s` vs Rudis `0.536 s`），Rudis 的 `REPLICAOF NO ONE` 提升耗时更短（`0.23 ms` vs `20.53 ms`）；
-  - Rudis → Rudis 原生 8 核并行 `DFLY FLOW`（1M × 512 B / 544.4 MiB）：**0.690 s（789.5 MiB/s）**。
-- **深度阅读**：[第 3 篇：无 `fork()` 快照与 `memfd_create` 复盘](03-forkless-persistence-and-3x-full-sync.md) | [第 12 篇：流式增量 RDB 与并行复制](12-lua-streams-json-and-probabilistic-internals.md) | [零停机迁移手册](../migration-from-redis.md)
+  - Valkey → Rudis 在线迁移（`201K` keys / `133 MB`，8 线程）：**0.201 s（659 MB/s）**，`REPLICAOF NO ONE` 提升耗时 **0.39 ms**（Dragonfly 为 `0.214 s` / `29.2 ms`），支持反向复制回滚。注意提升耗时不等于业务停顿：业务实际切换多久，取决于客户端或代理多快切到新地址；
+  - 放大到 `501K` keys / `333 MB`：Dragonfly 纯批量导入略快 ~1.5%（`0.528 s` vs Rudis `0.536 s`），Rudis 的 `REPLICAOF NO ONE` 提升耗时更短（`0.23 ms` vs `20.5 ms`）；
+  - Rudis → Rudis 原生 8 核并行 `DFLY FLOW`（`1M × 512 B` / `544 MiB`）：**0.690 s（790 MiB/s）**。
+- **深度阅读**：[第 4 篇：无 `fork()` 持久化、并行复制与零停机在线迁移](04-persistence-replication-and-zero-downtime-migration.md) | [零停机迁移手册](../migration-from-redis.md)
 
 ---
 
 ### 3. 可控在线扩缩容 + 免 Sentinel 内建高可用
+
 - **怎么做**：
-  - **在线扩缩容**：实现步进式写时复制的**原子槽迁移（ASM，`CLUSTER MIGRATION`）**，源节点始终把在途快照控制在 64 MB 以内，不阻塞正常读写；
+  - **在线扩缩容**：实现步进式写时复制的**原子槽迁移（ASM，`CLUSTER MIGRATION`）**，源节点始终把在途快照控制在 64 MiB 以内，不阻塞正常读写；
   - **免 Sentinel 高可用**：开启 `cluster-replica-votes yes` 后，1M+2R 节点内置 gossip 心跳与投票选主，同时对外暴露标准 **Sentinel 发现 API**（`SENTINEL GET-MASTER-ADDR-BY-NAME` / `+switch-master`）与 `/readyz/master` K8s 探针，现有客户端和云原生负载均衡零改动直连。
 - **关键设计权衡**：
   - 省掉独立 Sentinel 集群的前提是至少 3 节点形成多数派（1M+2R）；单主单从 2 节点无法自动防脑裂，这一点与所有共识/投票系统一致。
 - **实测效果**：
   - 1M+2R 故障切换平均写就绪 RTO **3.42 s**，0 丢 `WAIT 1` 确认写；
-  - 3M→4M 在线扩缩容 **0.237 s（102.9 MB/s）**，4 核节点达 **0.166 s（152.7 MB/s）**。
-- **深度阅读**：[第 4 篇：零 Sentinel 高可用与原子槽迁移](04-cluster-ha-and-atomic-slot-migration.md) | [第 10 篇：250ms 在线集群扩缩容](10-250ms-live-cluster-autoscaling-and-striped-transactions.md)
+  - 3M→4M 在线扩缩容 **0.237 s（103 MB/s）**，4 核节点达 **0.166 s（153 MB/s）**。
+- **深度阅读**：[第 5 篇：免 Sentinel 高可用与 250 ms 在线集群扩缩容](05-cluster-ha-and-live-autoscaling.md)
 
 ---
 
@@ -92,28 +95,29 @@
 这是我最看重的一块——尽量不引入新配置开关，用简单、防误伤、尽量不碰命令热路径的规则让数据库**自己诊断、自己保护**：
 
 - **热点倾斜自适应（Hot Key & Hot Slot）**：
-  - **Hot Slot 两层自动治理**：单槽打满单核（≥ 50K ops/s）时在节点内部将其标记为 `SUBSHARDED_SLOT`，按完整 Key 哈希把同槽里的无辜普通 Key 自动打散到本机其他核（跨节点依然严格遵守 Redis Cluster CRC16 槽位，客户端零感知）；同时后台可把繁忙核上的其他普通槽平滑挪往空闲核，邻居 p99 降低 **−40.5%**（`0.37ms → 0.22ms`）。
-  - **Hot Key 阴影缓存 + 写多自动退避**：1/64 采样识别读热点 Key，在各核 L1 缓存预编码 RESP 响应，单热 Key 读吞吐达 **4.17M ops/s**（p99 0.455 ms）。同时针对“写多反而得不偿失”的问题，做了**写频熔断**：若已缓存热 Key 在 1 秒内被写入 ≥ 16 次，立刻自动驱逐并进入 5 秒冷却期，避免写锁争抢与跨核 L1 失效抖动（读热路径 0 额外开销）。
+  - **Hot Slot 两层自动治理**：单槽打满单核（≥ `50K ops/s`）时在节点内部将其标记为 `SUBSHARDED_SLOT`，按完整 Key 哈希把同槽里的无辜普通 Key 自动打散到本机其他核（跨节点依然严格遵守 Redis Cluster CRC16 槽位，客户端零感知）；同时后台可把繁忙核上的其他普通槽平滑挪往空闲核，邻居 p99 降低 **−40.5%**（`0.37 ms → 0.22 ms`）。
+  - **Hot Key 阴影缓存 + 写多自动退避**：1/64 采样识别读热点 Key，在各核 L1 缓存预编码 RESP 响应，单热 Key 读吞吐达 **4.17M ops/s**（p99 `0.455 ms`）。同时针对“写多反而得不偿失”的问题，做了**写频熔断**：若已缓存热 Key 在 1 秒内被写入 ≥ 16 次，立刻自动驱逐并进入 5 秒冷却期，避免写锁争抢与跨核 L1 失效抖动（读热路径 0 额外开销）。
 - **内存与慢查询自诊断**：
   - 启动默认开启硬件感知 `Auto-Config`（探测 SMT / NUMA / IRQ / cgroup 边界），内建 `TS.*` 自监控时序，以及只在命令进入慢日志时才运行的 `AUTOTUNE DIAGNOSE` 慢查询归因；
   - 纯 Rust 自适应 LZF 字符串压缩（内存 ≥ 80% 可自动开启，1 KiB JSON 场景 `used_memory` **−80.8%**、RSS **−66.0%**，代价是约 +8%–12% 读写 CPU 开销）。
 - **三大云上灰故障零配置自愈（后台每秒采样，不在命令热路径上）**：
-  1. **慢 Replica 自动保主**：Master 内存正常时只打 `SLOW_REPLICA` 预警绝不误杀；只有当 Master 内存 ≥ 85% 且某从节点持续 3s 高积压时，自动**精准只断开这一个最慢从节点**保主，健康从节点零影响；
-  2. **物理核邻居抢占（CPU Steal）避让**：每秒解析 Linux `/proc/stat` 每核 `steal%`，某分片核持续 ≥ 20% 时在允许 `cpuset` 内用 `sched_setaffinity` 将该分片迁往健康空闲核（60s 防抖，满核时绝不抢占其他分片的核）；
+  1. **慢 Replica 自动保主**：Master 内存正常时只打 `SLOW_REPLICA` 预警绝不误杀；只有当 Master 内存 ≥ 85% 且某从节点持续 3 s 高积压时，自动**精准只断开这一个最慢从节点**保主，健康从节点零影响；
+  2. **物理核邻居抢占（CPU Steal）避让**：每秒解析 Linux `/proc/stat` 每核 `steal%`，某分片核持续 ≥ 20% 时在允许 `cpuset` 内用 `sched_setaffinity` 将该分片迁往健康空闲核（60 s 防抖，满核时绝不抢占其他分片的核）；
   3. **慢磁盘 / AOF `fsync` 降级**：监测 `fsync` 峰值耗时与 `/proc/pressure/io` IO PSI，持续慢盘自动开启 `no-appendfsync-on-rewrite yes` 保护前台延迟。
-- **深度阅读**：[第 9 篇：Hot Key / Hot Slot 与跨核并发](09-taming-skew-hot-slots-hot-keys-and-cross-shard-atomicity.md) | [第 11 篇：Auto-Tune、自监控与慢查询归因](11-search-vector-and-pubsub-internals.md) | [第 13 篇：混沌工程与云上灰故障自愈](13-chaos-engineering-gray-failures-and-upstream-bug-mining.md)
+- **深度阅读**：[第 6 篇：驯服倾斜、条带事务与 Lua 沙箱](06-taming-skew-transactions-and-lua-sandbox.md) | [第 10 篇：Auto-Tune 与云上灰故障自愈](10-autotune-and-gray-failure-self-healing.md)
 
 ---
 
 ### 5. 严苛测试红线：给 AI 写的代码上“四重保险”
 
 让 AI 写底层数据库，最怕“看起来能跑、上线就炸”。我们靠四层自动化门禁兜底：
+
 1. **89 套未修改的官方 Redis/Valkey TCL 测试套件** + 7 大主流语言 SDK 矩阵（含 `valkey-glide`）；
-2. **8 场景实时集群混沌工程套件**（`scripts/chaos_cluster.py`，36 秒零 root 全绿）：主节点 `SIGKILL`、`SIGSTOP` 冻结 8s 脑裂降级、ASM 槽迁移中途 `SIGKILL`、非对称断连 `PSYNC2 +CONTINUE`、淘汰风暴、慢 Replica 灰故障保主、80ms 高 RTT 抖动网络代理——严格验证 **0 丢 `WAIT 1` 确认写、0 脑裂、0 panic**；
+2. **8 场景实时集群混沌工程套件**（`scripts/chaos_cluster.py`，36 s 零 root 全绿）：主节点 `SIGKILL`、`SIGSTOP` 冻结 8 s 脑裂降级、ASM 槽迁移中途 `SIGKILL`、非对称断连 `PSYNC2 +CONTINUE`、淘汰风暴、慢 Replica 灰故障保主、80 ms 高 RTT 抖动网络代理——严格验证 **0 丢 `WAIT 1` 确认写、0 脑裂、0 panic**；
 3. **持续 6 小时集群 Soak 压测** + RESP / RDB / AOF / Cluster Bus 全路径 Fuzzing + `memtier` A/B 性能回归门禁；
 4. **主动挖掘 Valkey / Dragonfly 上游生产 Bug 与 CVE**（例如审计 Dragonfly #7913 时抓出我们自身 `DFLY FLOW` 级联复制漏断下游的真实缺陷并补齐 E2E 回归）。
 
-- **深度阅读**：[第 6 篇：5 层测试金字塔与工程红线](06-testing-and-engineering-discipline.md) | [第 13 篇：混沌工程与上游 Bug 挖掘实战](13-chaos-engineering-gray-failures-and-upstream-bug-mining.md)
+- **深度阅读**：[第 12 篇：测试金字塔、混沌工程与工程纪律](12-testing-chaos-and-engineering-discipline.md)
 
 ---
 
@@ -133,3 +137,7 @@ python3 scripts/chaos_cluster.py --rudis-bin target/release/rudis
 ```
 
 > **坦诚边界**：Rudis 目前仍是 `v0.1.0` 个人项目，暂不建议直接替换核心生产 Redis。如果你对 **AI Agent + Rust 写基础设施**、**多核内存数据库** 或 **Self-Healing 云原生运维** 感兴趣，欢迎翻看完整的 [13 篇内部原理系列目录](README.md)，也欢迎提 Issue 和 PR 一起交流！
+
+---
+
+*[返回系列目录](README.md) · 下一篇：[第 1 篇：Thread-per-Core、`io_uring` 与跨 Shard Mesh](01-thread-per-core-and-io-uring.md)*

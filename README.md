@@ -188,7 +188,7 @@ without a global lock.
 | **[Configuration, Deployment & Feature Matrix](docs/reference.md)** | Full CLI flags, `rudis.conf`, systemd/Docker/K8s/Helm, design decisions, and TCL compatibility |
 | **[Operations & Built-in HA](docs/operations.md)** | 1M+2R Sentinel-compatible HA (`scripts/setup_ha.sh`), TLS reload, Prometheus & Grafana (`deploy/monitoring/`) |
 | **[AI / LLM Examples](examples/)** | Runnable HNSW semantic cache and vLLM / LMCache KV-cache benchmarks |
-| **[Contributor's Map](docs/blog/07-contributing-guide-and-codebase-map.md)** | Codebase layout, adding a command end-to-end, and engineering invariants |
+| **[Contributor's Map](docs/blog/13-contributing-guide-and-codebase-map.md)** | Codebase layout, adding a command end-to-end, and engineering invariants |
 
 ---
 

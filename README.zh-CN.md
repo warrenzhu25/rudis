@@ -176,7 +176,7 @@ HNSW / NVMe 分层状态；跨分片请求通过无锁 SPSC 环形队列路由�
 | **[配置、部署与功能矩阵参考](docs/reference.md)** | 完整 CLI 参数、`rudis.conf`、systemd / Docker / K8s / Helm 与 TCL 兼容清单 |
 | **[运维手册与内建 HA](docs/operations.md)** | 1M+2R 零 Sentinel 高可用（`scripts/setup_ha.sh`）、TLS 热重载、Prometheus & Grafana |
 | **[AI / LLM 实战示例](examples/)** | HNSW 语义缓存与 vLLM / LMCache KV-Cache 基准示例 |
-| **[贡献者地图](docs/blog/zh-CN/07-contributing-guide-and-codebase-map.md)** | 源码结构、端到端新增命令步骤与工程红线 |
+| **[贡献者地图](docs/blog/zh-CN/13-contributing-guide-and-codebase-map.md)** | 源码结构、端到端新增命令步骤与工程红线 |
 
 ---
 
