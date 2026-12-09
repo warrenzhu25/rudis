@@ -93,6 +93,10 @@ struct Args {
     #[arg(long)]
     kafka_advertise_host: Option<String>,
 
+    /// Expose each shard as a virtual Kafka broker on `kafka_port + shard_id` for 0-hop partition direct routing
+    #[arg(long)]
+    kafka_per_shard_ports: bool,
+
     /// Kafka Produce WAL durability mode: none (default) | write | fsync
     #[arg(long)]
     kafka_wal_sync: Option<String>,
@@ -167,6 +171,7 @@ const RUDIS_FLAGS: &[(&str, bool)] = &[
     ("tls-port", true),
     ("kafka-port", true),
     ("kafka-advertise-host", true),
+    ("kafka-per-shard-ports", false),
     ("kafka-wal-sync", true),
     ("s3-snapshot-uri", true),
     ("durable-pubsub-prefix", true),
@@ -339,6 +344,9 @@ fn main() {
     if let Some(ah) = args.kafka_advertise_host {
         server_config.kafka_advertise_host = if ah.is_empty() { None } else { Some(ah) };
     }
+    if args.kafka_per_shard_ports {
+        server_config.kafka_per_shard_ports = true;
+    }
     if let Some(ref mode_str) = args.kafka_wal_sync {
         match rudis::kafka::log::KafkaWalSync::parse(mode_str) {
             Ok(m) => server_config.kafka_wal_sync = m,
@@ -496,7 +504,23 @@ fn main() {
         vec![port]
     };
     listen_ports.extend(server_config.tls_port);
-    listen_ports.extend(server_config.kafka_port);
+    if let Some(kp) = server_config.kafka_port {
+        if server_config.kafka_per_shard_ports && num_shards > 1 {
+            if kp.checked_add((num_shards - 1) as u16).is_none() {
+                log_fatal!(
+                    "FATAL CONFIG: --kafka-port {} + {} shards overflows u16 port range",
+                    kp,
+                    num_shards
+                );
+                std::process::exit(1);
+            }
+            for i in 0..num_shards as u16 {
+                listen_ports.push(kp + i);
+            }
+        } else {
+            listen_ports.push(kp);
+        }
+    }
     if cluster_enabled {
         listen_ports.push(port + 10000);
     }
@@ -795,6 +819,7 @@ fn main() {
     }
     rudis::kafka::set_kafka_port(port, server_config.kafka_port);
     rudis::kafka::set_kafka_advertise_host(port, server_config.kafka_advertise_host.clone());
+    rudis::kafka::set_kafka_per_shard_ports(port, server_config.kafka_per_shard_ports);
     rudis::kafka::log::set_kafka_wal_sync(port, server_config.kafka_wal_sync);
     rudis::kafka::set_durable_pubsub_prefix(port, server_config.durable_pubsub_prefix.clone());
     log_notice!("  Listening:    port {} (bind {})", port, bind_display);
@@ -806,12 +831,22 @@ fn main() {
         );
     }
     if let Some(kp) = server_config.kafka_port {
-        log_notice!(
-            "  Kafka Port:   {} (bind {}, wal-sync={:?})",
-            kp,
-            bind_display,
-            server_config.kafka_wal_sync
-        );
+        if server_config.kafka_per_shard_ports && num_shards > 1 {
+            log_notice!(
+                "  Kafka Ports:  {}..={} (per-shard virtual brokers, bind {}, wal-sync={:?})",
+                kp,
+                kp + (num_shards - 1) as u16,
+                bind_display,
+                server_config.kafka_wal_sync
+            );
+        } else {
+            log_notice!(
+                "  Kafka Port:   {} (bind {}, wal-sync={:?})",
+                kp,
+                bind_display,
+                server_config.kafka_wal_sync
+            );
+        }
     }
     log_notice!("  Shards:       {} worker threads ({})", num_shards, pinned);
     if let Some(plan) = rudis::autoconfig::startup_plan() {

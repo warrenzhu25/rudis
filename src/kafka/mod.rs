@@ -110,6 +110,25 @@ thread_local! {
 static KAFKA_PORTS: std::sync::OnceLock<RwLock<HashMap<u16, u16>>> = std::sync::OnceLock::new();
 static KAFKA_ADVERTISE_HOSTS: std::sync::OnceLock<RwLock<HashMap<u16, String>>> =
     std::sync::OnceLock::new();
+static KAFKA_PER_SHARD_PORTS: std::sync::OnceLock<RwLock<HashMap<u16, bool>>> =
+    std::sync::OnceLock::new();
+
+pub fn set_kafka_per_shard_ports(base_port: u16, enabled: bool) {
+    let map = KAFKA_PER_SHARD_PORTS.get_or_init(|| RwLock::new(HashMap::new()));
+    let mut guard = map.write();
+    if enabled {
+        guard.insert(base_port, true);
+    } else {
+        guard.remove(&base_port);
+    }
+}
+
+pub fn is_kafka_per_shard_ports(base_port: u16) -> bool {
+    KAFKA_PER_SHARD_PORTS
+        .get()
+        .and_then(|m| m.read().get(&base_port).copied())
+        .unwrap_or(false)
+}
 
 pub fn set_kafka_advertise_host(base_port: u16, host: Option<String>) {
     let map = KAFKA_ADVERTISE_HOSTS.get_or_init(|| RwLock::new(HashMap::new()));
@@ -1040,7 +1059,7 @@ async fn dispatch_frame(
         API_METADATA => Ok(Some(handle_metadata(
             &hdr,
             &mut r,
-            router.base_port(),
+            router,
             advertise_host,
             kafka_port,
         )?)),
@@ -1138,10 +1157,12 @@ fn handle_api_versions(hdr: &RequestHeader) -> Vec<u8> {
 fn handle_metadata(
     hdr: &RequestHeader,
     r: &mut KafkaReader<'_>,
-    base_port: u16,
+    router: &Router,
     advertise_host: &str,
     kafka_port: u16,
 ) -> Result<Vec<u8>, String> {
+    let base_port = router.base_port();
+    let per_shard = is_kafka_per_shard_ports(base_port) && router.num_shards > 1;
     let v = hdr.api_version;
     let flex = is_flexible(API_METADATA, v);
 
@@ -1203,15 +1224,19 @@ fn handle_metadata(
         w.write_i32(0); // throttle_time_ms
     }
 
-    // Brokers array (single broker node_id = 0)
-    w.write_array_len(1, flex);
-    w.write_i32(0); // node_id
-    w.write_string(advertise_host, flex);
-    w.write_i32(kafka_port as i32);
-    if v >= 1 {
-        w.write_nullable_string(None, flex); // rack
+    // Brokers array: either N virtual brokers (one per shard on `kafka_port + shard_id`)
+    // for zero-hop partition-leader direct routing, or a single shared broker (`node_id = 0`).
+    let broker_count = if per_shard { router.num_shards } else { 1 };
+    w.write_array_len(broker_count, flex);
+    for shard_idx in 0..broker_count {
+        w.write_i32(shard_idx as i32); // node_id
+        w.write_string(advertise_host, flex);
+        w.write_i32((kafka_port + shard_idx as u16) as i32);
+        if v >= 1 {
+            w.write_nullable_string(None, flex); // rack
+        }
+        w.write_empty_tagged_fields(flex);
     }
-    w.write_empty_tagged_fields(flex);
 
     if v >= 2 {
         w.write_nullable_string(Some("rudis-kafka"), flex); // cluster_id
@@ -1230,18 +1255,24 @@ fn handle_metadata(
         }
         w.write_array_len(num_partitions.max(0) as usize, flex);
         for p in 0..num_partitions {
+            let leader_id = if per_shard {
+                let key = kafka_stream_key(&name, p);
+                router.target_shard(&key) as i32
+            } else {
+                0
+            };
             w.write_i16(ERR_NONE); // partition error_code
             w.write_i32(p); // partition_index
-            w.write_i32(0); // leader_id
+            w.write_i32(leader_id); // leader_id
             if v >= 7 {
                 w.write_i32(0); // leader_epoch
             }
-            // replica_nodes: [0]
+            // replica_nodes: [leader_id]
             w.write_array_len(1, flex);
-            w.write_i32(0);
-            // isr_nodes: [0]
+            w.write_i32(leader_id);
+            // isr_nodes: [leader_id]
             w.write_array_len(1, flex);
-            w.write_i32(0);
+            w.write_i32(leader_id);
             if v >= 5 {
                 // offline_replicas: []
                 w.write_array_len(0, flex);

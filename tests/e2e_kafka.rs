@@ -1209,3 +1209,158 @@ fn test_kafka_rolling_wal_gc_tombstone_kip345_and_advertise_host() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let _ = std::fs::remove_dir_all(&rec_dir);
 }
+
+#[test]
+fn test_kafka_per_shard_virtual_brokers_zero_hop_routing() {
+    let redis_port = 16912;
+    let kafka_port = 19120; // Reserves 19120..=19123 for 4 shards.
+    rudis::kafka::set_kafka_port(redis_port, Some(kafka_port));
+    rudis::kafka::set_kafka_per_shard_ports(redis_port, true);
+    start_test_server(redis_port, 4);
+
+    // Wait for all 4 per-shard virtual broker ports to come up.
+    for shard_id in 0..4u16 {
+        let mut connected = false;
+        for _ in 0..40 {
+            if TcpStream::connect(format!("127.0.0.1:{}", kafka_port + shard_id)).is_ok() {
+                connected = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            connected,
+            "failed to connect to per-shard Kafka virtual broker port {}",
+            kafka_port + shard_id
+        );
+    }
+
+    // 1. Create a 4-partition topic on bootstrap broker 0 (port 19120).
+    let mut boot = TcpStream::connect(format!("127.0.0.1:{}", kafka_port)).unwrap();
+    boot.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    {
+        let mut w = KafkaWriter::with_capacity(128);
+        write_req_header(&mut w, API_CREATE_TOPICS, 5, 1, true);
+        w.write_array_len(1, true);
+        w.write_string("direct-topic", true);
+        w.write_i32(4); // 4 partitions
+        w.write_i16(1); // replication_factor
+        w.write_array_len(0, true); // assignments
+        w.write_array_len(0, true); // configs
+        w.write_empty_tagged_fields(true);
+        w.write_i32(5000);
+        w.write_bool(false);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut boot, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 1);
+    }
+
+    // 2. Query Metadata v9 from BOTH shard 0 (19120) and shard 2 (19122) to confirm
+    //    identical broker list (ports 19120..=19123) and partition leader_id mappings.
+    let mut leaders = [-1i32; 4];
+    for query_port in [kafka_port, kafka_port + 2] {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{}", query_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut w = KafkaWriter::with_capacity(128);
+        write_req_header(&mut w, API_METADATA, 9, 2, true);
+        w.write_array_len(1, true);
+        w.write_string("direct-topic", true);
+        w.write_empty_tagged_fields(true);
+        w.write_bool(false);
+        w.write_bool(false);
+        w.write_bool(false);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(&mut s, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 2);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        let brokers_n = r.read_array_len(true).unwrap().unwrap();
+        assert_eq!(brokers_n, 4, "expected 4 virtual brokers");
+        for idx in 0..4i32 {
+            assert_eq!(r.read_i32().unwrap(), idx);
+            let _host = r.read_string(true).unwrap();
+            assert_eq!(r.read_i32().unwrap(), (kafka_port + idx as u16) as i32);
+            let _rack = r.read_nullable_string(true).unwrap();
+            r.skip_tagged_fields().unwrap();
+        }
+        let _cluster_id = r.read_nullable_string(true).unwrap();
+        assert_eq!(r.read_i32().unwrap(), 0); // controller_id
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        assert_eq!(r.read_string(true).unwrap(), "direct-topic");
+        let _is_internal = r.read_bool().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 4);
+        for _ in 0..4 {
+            assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+            let p = r.read_i32().unwrap();
+            let leader = r.read_i32().unwrap();
+            assert!((0..4).contains(&leader), "leader_id {} out of range", leader);
+            let _epoch = r.read_i32().unwrap();
+            let replicas_n = r.read_array_len(true).unwrap().unwrap();
+            assert_eq!(replicas_n, 1);
+            assert_eq!(r.read_i32().unwrap(), leader);
+            let isr_n = r.read_array_len(true).unwrap().unwrap();
+            assert_eq!(isr_n, 1);
+            assert_eq!(r.read_i32().unwrap(), leader);
+            let _offline = r.read_array_len(true).unwrap().unwrap();
+            r.skip_tagged_fields().unwrap();
+            if query_port == kafka_port {
+                leaders[p as usize] = leader;
+            } else {
+                assert_eq!(leaders[p as usize], leader);
+            }
+        }
+    }
+    let mut sorted_leaders = leaders;
+    sorted_leaders.sort_unstable();
+    assert_eq!(
+        sorted_leaders,
+        [0, 1, 2, 3],
+        "4 partitions must spread 1-to-1 across all 4 shards (no birthday-paradox hotspot)"
+    );
+
+    // 3. Produce & Fetch each partition directly on its advertised leader virtual broker port!
+    for (p, &leader) in leaders.iter().enumerate() {
+        let mut ls = TcpStream::connect(format!("127.0.0.1:{}", kafka_port + leader as u16)).unwrap();
+        ls.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let payload = format!("zero-hop-p{}-shard{}", p, leader);
+        let prod_req = build_produce_v9(
+            10 + p as i32,
+            1,
+            "direct-topic",
+            p as i32,
+            &[KafkaRecord {
+                offset: 0,
+                timestamp_ms: 1_700_000_000_000,
+                key: Some(Bytes::from(format!("k{}", p))),
+                value: Some(Bytes::from(payload.clone())),
+            }],
+        );
+        let _ = kafka_roundtrip(&mut ls, prod_req);
+
+        let fetch_req = build_fetch_v12(20 + p as i32, 0, "direct-topic", p as i32, 0);
+        let fresp = kafka_roundtrip(&mut ls, fetch_req);
+        let mut r = KafkaReader::new(&fresp);
+        assert_eq!(r.read_i32().unwrap(), 20 + p as i32);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let _sess = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), "direct-topic");
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), p as i32);
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let _hw = r.read_i64().unwrap();
+        let _lso = r.read_i64().unwrap();
+        let _log_start = r.read_i64().unwrap();
+        let _aborted = r.read_array_len(true).unwrap().unwrap();
+        let _pref_rep = r.read_i32().unwrap();
+        let records_bytes = r.read_nullable_bytes(true).unwrap().unwrap();
+        let recs = decode_record_batches(records_bytes).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].value.as_ref().unwrap().as_ref(), payload.as_bytes());
+    }
+}

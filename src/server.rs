@@ -603,8 +603,13 @@ pub fn run_shard_worker(
             crate::kafka::log::recover_shard_wal_on_shard(base_port, shard_id);
         }
         let kafka_listeners: Vec<monoio::net::TcpListener> = if let Some(kp) = kafka_port {
-            crate::netsec::bind_all_on_cpu(&bind_addrs, kp, tcp_backlog, incoming_cpu)
-                .unwrap_or_else(|e| panic!("[Shard {}] Kafka: {}", shard_id, e))
+            let bind_kp = if crate::kafka::is_kafka_per_shard_ports(base_port) && num_shards > 1 {
+                kp + shard_id as u16
+            } else {
+                kp
+            };
+            crate::netsec::bind_all_on_cpu(&bind_addrs, bind_kp, tcp_backlog, incoming_cpu)
+                .unwrap_or_else(|e| panic!("[Shard {}] Kafka (port {}): {}", shard_id, bind_kp, e))
                 .into_iter()
                 .map(|(_, l)| {
                     monoio::net::TcpListener::from_std(l)

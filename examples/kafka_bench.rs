@@ -6,8 +6,10 @@
 
 use bytes::Bytes;
 use rudis::kafka::protocol::{
-    API_FETCH, API_PRODUCE, KafkaRecord, KafkaWriter, encode_record_batch,
+    API_CREATE_TOPICS, API_FETCH, API_METADATA, API_PRODUCE, KafkaReader, KafkaRecord, KafkaWriter,
+    encode_record_batch,
 };
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::thread;
@@ -80,6 +82,91 @@ fn roundtrip(stream: &mut TcpStream, req: &[u8], resp_buf: &mut Vec<u8>) {
     stream.read_exact(resp_buf).expect("read body failed");
 }
 
+fn discover_partition_leaders(bootstrap: &str, topic: &str, partitions: usize) -> Vec<String> {
+    let mut stream = TcpStream::connect(bootstrap).expect("bootstrap connect failed");
+    let _ = stream.set_nodelay(true);
+    let mut resp_buf = Vec::with_capacity(1024);
+
+    // 1. CreateTopics v5 so all `partitions` exist before Metadata lookup.
+    let mut cw = KafkaWriter::with_capacity(128);
+    write_req_header(&mut cw, API_CREATE_TOPICS, 5, 100);
+    cw.write_array_len(1, true);
+    cw.write_string(topic, true);
+    cw.write_i32(partitions as i32);
+    cw.write_i16(1);
+    cw.write_array_len(0, true);
+    cw.write_array_len(0, true);
+    cw.write_empty_tagged_fields(true);
+    cw.write_i32(5000);
+    cw.write_bool(false);
+    cw.write_empty_tagged_fields(true);
+    roundtrip(&mut stream, &cw.into_framed(), &mut resp_buf);
+
+    // 2. Metadata v9 to resolve broker addresses and per-partition leader_id.
+    let mut mw = KafkaWriter::with_capacity(128);
+    write_req_header(&mut mw, API_METADATA, 9, 101);
+    mw.write_array_len(1, true);
+    mw.write_string(topic, true);
+    mw.write_empty_tagged_fields(true);
+    mw.write_bool(true);
+    mw.write_bool(false);
+    mw.write_bool(false);
+    mw.write_empty_tagged_fields(true);
+    roundtrip(&mut stream, &mw.into_framed(), &mut resp_buf);
+
+    let mut r = KafkaReader::new(&resp_buf);
+    let _corr = r.read_i32().expect("corr");
+    r.skip_tagged_fields().expect("hdr tags");
+    let _throttle = r.read_i32().expect("throttle");
+    let brokers_n = r.read_array_len(true).expect("brokers").unwrap_or(0);
+    let mut brokers = HashMap::with_capacity(brokers_n);
+    for _ in 0..brokers_n {
+        let node_id = r.read_i32().expect("node_id");
+        let host = r.read_string(true).expect("host");
+        let port = r.read_i32().expect("port");
+        let _rack = r.read_nullable_string(true).expect("rack");
+        r.skip_tagged_fields().expect("broker tags");
+        brokers.insert(node_id, format!("{}:{}", host, port));
+    }
+    let _cluster_id = r.read_nullable_string(true).expect("cluster_id");
+    let _controller_id = r.read_i32().expect("controller_id");
+    let topics_n = r.read_array_len(true).expect("topics").unwrap_or(0);
+    let mut part_addrs = vec![bootstrap.to_string(); partitions];
+    for _ in 0..topics_n {
+        let _err = r.read_i16().expect("topic err");
+        let _name = r.read_string(true).expect("topic name");
+        let _internal = r.read_bool().expect("is_internal");
+        let parts_n = r.read_array_len(true).expect("parts").unwrap_or(0);
+        for _ in 0..parts_n {
+            let _perr = r.read_i16().expect("part err");
+            let p_idx = r.read_i32().expect("part idx") as usize;
+            let leader = r.read_i32().expect("leader");
+            let _epoch = r.read_i32().expect("epoch");
+            let reps = r.read_array_len(true).expect("reps").unwrap_or(0);
+            for _ in 0..reps {
+                let _ = r.read_i32().expect("rep");
+            }
+            let isrs = r.read_array_len(true).expect("isrs").unwrap_or(0);
+            for _ in 0..isrs {
+                let _ = r.read_i32().expect("isr");
+            }
+            let off = r.read_array_len(true).expect("off").unwrap_or(0);
+            for _ in 0..off {
+                let _ = r.read_i32().expect("off_id");
+            }
+            r.skip_tagged_fields().expect("part tags");
+            if p_idx < partitions
+                && let Some(leader_addr) = brokers.get(&leader)
+            {
+                part_addrs[p_idx] = leader_addr.clone();
+            }
+        }
+        let _auth = r.read_i32().expect("topic auth");
+        r.skip_tagged_fields().expect("topic tags");
+    }
+    part_addrs
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let addr = args
@@ -93,12 +180,13 @@ fn main() {
 
     let total_msgs = partitions * batches * batch_size;
     let raw_mb = (total_msgs * payload_bytes) as f64 / (1024.0 * 1024.0);
+    let part_addrs = discover_partition_leaders(&addr, "rbench", partitions);
 
-    // 1. Parallel Produce (same 4 partitions, 500 batches x 100 msgs x 256B as iggy-bench)
+    // 1. Parallel Produce (routed directly to each partition's Metadata leader_id)
     let t0 = Instant::now();
     let mut handles = Vec::with_capacity(partitions);
-    for p in 0..partitions {
-        let addr = addr.clone();
+    for (p, target_addr) in part_addrs.iter().enumerate() {
+        let addr = target_addr.clone();
         handles.push(thread::spawn(move || {
             let mut stream = TcpStream::connect(&addr).expect("connect failed");
             let _ = stream.set_nodelay(true);
@@ -130,12 +218,12 @@ fn main() {
     let p_elapsed = t0.elapsed().as_secs_f64();
     p_lats.sort_unstable();
 
-    // 2. Parallel Fetch (same 100 msgs/batch polling as iggy-bench: ~30 KB per fetch)
+    // 2. Parallel Fetch (routed directly to each partition's Metadata leader_id)
     let fetch_max_bytes = (batch_size * (payload_bytes + 40)) as i32;
     let t1 = Instant::now();
     let mut f_handles = Vec::with_capacity(partitions);
-    for p in 0..partitions {
-        let addr = addr.clone();
+    for (p, target_addr) in part_addrs.iter().enumerate() {
+        let addr = target_addr.clone();
         f_handles.push(thread::spawn(move || {
             let mut stream = TcpStream::connect(&addr).expect("connect failed");
             let _ = stream.set_nodelay(true);

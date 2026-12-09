@@ -669,12 +669,42 @@ pub fn subshard_for_key(key: &[u8], num_shards: usize) -> usize {
     }
 }
 
+/// Deterministic round-robin shard placement for Kafka partition stream keys
+/// (`__kafka:{topic}:{partition}`). Guarantees that a topic with `P` partitions
+/// spreads evenly across all `num_shards` cores (`(hash(topic) + partition) % num_shards`),
+/// avoiding birthday-paradox hotspots while keeping different single-partition topics
+/// balanced across cores.
+#[inline(always)]
+fn kafka_partition_shard(key: &[u8], num_shards: usize) -> Option<usize> {
+    if !key.starts_with(b"__kafka:") {
+        return None;
+    }
+    let rest = &key[8..];
+    let colon = rest.iter().rposition(|&b| b == b':')?;
+    let topic = &rest[..colon];
+    let part_bytes = &rest[colon + 1..];
+    if part_bytes.is_empty() {
+        return None;
+    }
+    let mut part: usize = 0;
+    for &b in part_bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        part = part.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+    }
+    let base = shard_of_hash(crate::table::hash_key(topic), num_shards);
+    Some((base + part) % num_shards)
+}
+
 pub fn target_shard(key: &[u8], num_shards: usize) -> usize {
     if num_shards <= 1 {
         0
     } else if crate::cluster::HAS_ACTIVE_CLUSTER.load(atomic::Ordering::Relaxed) {
         let slot = key_slot(key);
         slot_to_shard(slot, num_shards)
+    } else if let Some(s) = kafka_partition_shard(key, num_shards) {
+        s
     } else {
         let tag = extract_hash_tag(key);
         shard_of_hash(crate::table::hash_key(tag), num_shards)
@@ -689,6 +719,8 @@ pub fn target_shard_and_hash(key: &[u8], num_shards: usize) -> (usize, u64) {
     } else if crate::cluster::HAS_ACTIVE_CLUSTER.load(atomic::Ordering::Relaxed) {
         let slot = key_slot(key);
         (slot_to_shard(slot, num_shards), key_hash)
+    } else if let Some(s) = kafka_partition_shard(key, num_shards) {
+        (s, key_hash)
     } else {
         let tag = extract_hash_tag(key);
         let shard_hash = if tag.len() == key.len() {

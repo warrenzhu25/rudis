@@ -53,6 +53,9 @@ pub struct RudisConfig {
     pub kafka_port: Option<u16>,
     /// Optional advertised host returned by Kafka `Metadata`/`FindCoordinator` (e.g. `kafka-advertise-host 10.0.0.5`).
     pub kafka_advertise_host: Option<String>,
+    /// Expose each shard as a dedicated Kafka virtual broker on `kafka_port + shard_id`
+    /// and advertise exact partition `leader_id = owner_shard` in `Metadata` for 0-hop direct routing.
+    pub kafka_per_shard_ports: bool,
     /// WAL durability mode for Kafka `Produce` (`none` | `write` | `fsync`). Default `none`.
     pub kafka_wal_sync: crate::kafka::log::KafkaWalSync,
     /// Optional S3 URI for RDB snapshot backup/restore and cold Stream/Kafka chunk archival
@@ -126,6 +129,7 @@ impl Default for RudisConfig {
             tls_port: None,
             kafka_port: None,
             kafka_advertise_host: None,
+            kafka_per_shard_ports: false,
             kafka_wal_sync: crate::kafka::log::KafkaWalSync::None,
             s3_snapshot_uri: None,
             durable_pubsub_prefix: None,
@@ -814,6 +818,10 @@ impl RudisConfig {
                 "kafka-advertise-host" => {
                     let h = rest[0].trim().trim_matches('"').to_string();
                     config.kafka_advertise_host = if h.is_empty() { None } else { Some(h) };
+                }
+                "kafka-per-shard-ports" => {
+                    config.kafka_per_shard_ports =
+                        matches!(rest[0].to_lowercase().as_str(), "yes" | "true" | "1");
                 }
                 "kafka-wal-sync" => {
                     config.kafka_wal_sync = crate::kafka::log::KafkaWalSync::parse(rest[0])
