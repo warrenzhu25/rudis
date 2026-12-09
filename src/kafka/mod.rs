@@ -1412,13 +1412,13 @@ async fn handle_produce(
     // single-partition Produce holds refcount == 1 and patches `base_offset`
     // in-place via `Bytes::try_into_mut()` with zero allocation/memcpy!
     let base_ptr = frame.as_ptr() as usize;
-    let (acks, parsed_topics) = {
+    let (acks, timeout_ms, parsed_topics) = {
         let mut r = KafkaReader::new(&frame[body_offset..]);
         if v >= 3 {
             let _transactional_id = r.read_nullable_string(flex)?;
         }
         let acks = r.read_i16()?;
-        let _timeout_ms = r.read_i32()?;
+        let timeout_ms = r.read_i32()?;
 
         let topic_count = r.read_array_len(flex)?.unwrap_or(0);
         let mut topics = Vec::with_capacity(topic_count);
@@ -1445,7 +1445,7 @@ async fn handle_produce(
         if flex && r.remaining() > 0 {
             r.skip_tagged_fields()?;
         }
-        (acks, topics)
+        (acks, timeout_ms, topics)
     };
 
     let total_non_empty: usize = parsed_topics
@@ -1561,6 +1561,13 @@ async fn handle_produce(
 
     if acks == 0 {
         return Ok(None);
+    }
+
+    // P1-1: Multi-replica HA durability for `acks == -1` (Kafka `acks=all`):
+    // wait for at least 1 PSYNC2 replica to ACK the replicated offset before returning.
+    if acks == -1 && crate::replication::is_replication_active(router.base_port()) {
+        let wait_ms = timeout_ms.clamp(100, 30_000) as u64;
+        let _ = crate::replication::wait_replicas(router.base_port(), 1, wait_ms).await;
     }
 
     let mut w = KafkaWriter::new_framed(256);

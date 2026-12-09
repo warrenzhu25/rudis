@@ -1685,6 +1685,35 @@ impl Router {
         }
     }
 
+    pub async fn kafka_apply_replicated_raw(
+        &self,
+        key: Bytes,
+        base_offset: u64,
+        raw_batch: Bytes,
+    ) {
+        let target = self.target_shard(&key);
+        if target == self.shard_id {
+            crate::kafka::log::apply_replicated_raw_batch_on_shard(
+                self.base_port,
+                self.shard_id,
+                &key,
+                base_offset,
+                raw_batch,
+            );
+        } else {
+            let (tx, rx) = flume::bounded(1);
+            let msg = ShardMessage::KafkaApplyReplicated {
+                key,
+                base_offset,
+                raw_batch,
+                responder: tx,
+            };
+            if self.senders[target].send(msg).is_ok() {
+                let _ = rx.recv_async().await;
+            }
+        }
+    }
+
     pub fn set_base_port(&mut self, base_port: u16) {
         self.base_port = base_port;
         self.is_saving = crate::snapshot::is_saving(base_port);

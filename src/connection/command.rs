@@ -1028,6 +1028,17 @@ pub(super) async fn execute_command_inner(
             crate::timeseries::run_for_port(router.base_port, cmd, &args, out);
             false
         }
+        Command::KafkaReplicate {
+            key,
+            base_offset,
+            raw_batch,
+        } => {
+            router
+                .kafka_apply_replicated_raw(key, base_offset, raw_batch)
+                .await;
+            out.extend_from_slice(b"+OK\r\n");
+            false
+        }
         cmd @ Command::Tier(..) => server::exec_tier(cmd, router, out).await,
         cmd @ (Command::ConfigGet(..) | Command::ConfigSet(..)) => other::exec_config_get(cmd, router, client_id, out).await,
         cmd @ Command::Cluster(..) => cluster::exec_cluster(cmd, router, out).await,

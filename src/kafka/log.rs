@@ -46,6 +46,60 @@ pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 static WAL_SEGMENT_BYTES: std::sync::OnceLock<RwLock<HashMap<u16, u64>>> =
     std::sync::OnceLock::new();
 
+static LOCAL_WAL_RETENTION_SEGS: std::sync::OnceLock<RwLock<HashMap<u16, usize>>> =
+    std::sync::OnceLock::new();
+
+/// Configures how many rolled immutable WAL segments stay on local NVMe once archived to S3
+/// (0 = unlimited local retention, the default). Excess archived segments are unlinked from
+/// local NVMe while keeping `sealed_s3_keys` for transparent S3 cold reads (KIP-405 style).
+pub fn set_local_wal_retention_segments(base_port: u16, max_local_segs: usize) {
+    let map = LOCAL_WAL_RETENTION_SEGS.get_or_init(|| RwLock::new(HashMap::new()));
+    let mut g = map.write();
+    if max_local_segs == 0 {
+        g.remove(&base_port);
+    } else {
+        g.insert(base_port, max_local_segs);
+    }
+}
+
+fn get_local_wal_retention_segments(base_port: u16) -> usize {
+    LOCAL_WAL_RETENTION_SEGS
+        .get()
+        .and_then(|m| m.read().get(&base_port).copied())
+        .unwrap_or(0)
+}
+
+thread_local! {
+    /// Per-shard 4-entry LRU cache of cold WAL segments downloaded from S3 on demand,
+    /// avoiding repeated S3 GETs across sequential batches inside the same archived segment.
+    static S3_WAL_SEG_CACHE: RefCell<VecDeque<(String, Vec<u8>)>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn load_s3_wal_segment_cached(port: u16, s3_key: &str) -> Option<Vec<u8>> {
+    if let Some(hit) = S3_WAL_SEG_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(k, _)| k == s3_key) {
+            let entry = cache.remove(pos).unwrap();
+            let bytes = entry.1.clone();
+            cache.push_back(entry);
+            Some(bytes)
+        } else {
+            None
+        }
+    }) {
+        return Some(hit);
+    }
+    let bytes = crate::s3::get_chunk_from_s3(port, s3_key).ok().flatten()?;
+    S3_WAL_SEG_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 4 {
+            cache.pop_front();
+        }
+        cache.push_back((s3_key.to_string(), bytes.clone()));
+    });
+    Some(bytes)
+}
+
 pub fn set_wal_segment_bytes(base_port: u16, bytes: u64) {
     let map = WAL_SEGMENT_BYTES.get_or_init(|| RwLock::new(HashMap::new()));
     map.write().insert(base_port, bytes.max(4096));
@@ -262,8 +316,12 @@ impl ShardWal {
         fsync: bool,
     ) -> std::io::Result<(u64, u64)> {
         let max_seg = get_wal_segment_bytes(self.port);
-        if self.write_pos >= max_seg && self.write_pos > 0 {
+        if max_seg > 0 && self.write_pos >= max_seg && self.write_pos > 0 {
             self.roll_segment()?;
+            let max_local = get_local_wal_retention_segments(self.port);
+            if max_local > 0 {
+                self.reclaim_local_archived_segments(max_local);
+            }
         }
         let mut hdr = [0u8; 20];
         hdr[0..4].copy_from_slice(b"KWAL");
@@ -324,6 +382,32 @@ impl ShardWal {
         removed
     }
 
+    /// Unlinks local `.log` files for rolled segments that have already been archived to S3
+    /// when local rolled segment count exceeds `max_local_segs`, while preserving
+    /// `sealed_s3_keys` so `pread_into()` serves historical fetches transparently from S3.
+    fn reclaim_local_archived_segments(&mut self, max_local_segs: usize) -> usize {
+        if max_local_segs == 0 {
+            return 0;
+        }
+        let mut archived_local: Vec<u64> = self
+            .sealed_files
+            .keys()
+            .copied()
+            .filter(|id| *id < self.active_seg_id && self.sealed_s3_keys.contains_key(id))
+            .collect();
+        archived_local.sort_unstable();
+        let excess = archived_local.len().saturating_sub(max_local_segs);
+        let mut reclaimed = 0usize;
+        for seg_id in archived_local.into_iter().take(excess) {
+            self.sealed_files.remove(&seg_id);
+            let path = wal_segment_path(&self.dir, self.port, self.shard_id, seg_id);
+            if std::fs::remove_file(&path).is_ok() {
+                reclaimed += 1;
+            }
+        }
+        reclaimed
+    }
+
     #[cfg(unix)]
     fn pread_into(&self, seg_id: u64, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
         if seg_id == self.active_seg_id {
@@ -331,13 +415,10 @@ impl ShardWal {
         } else if let Some(f) = self.sealed_files.get(&seg_id) {
             f.read_exact_at(dst, offset)
         } else if let Some(s3_key) = self.sealed_s3_keys.get(&seg_id) {
-            // S3 cold-segment fallback when local rolled segment was reclaimed.
-            let seg_bytes = crate::s3::get_chunk_from_s3(self.port, s3_key)
-                .ok()
-                .flatten()
-                .ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "s3 segment missing")
-                })?;
+            // Transparent S3 cold-segment fallback (cached per-shard) when local segment was reclaimed!
+            let seg_bytes = load_s3_wal_segment_cached(self.port, s3_key).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "s3 segment missing")
+            })?;
             let start = offset as usize;
             let end = start + dst.len();
             if end > seg_bytes.len() {
@@ -1065,6 +1146,21 @@ pub fn produce_raw_on_shard(
             );
         }
 
+        // P1-1: Replicate raw Kafka batch to connected PSYNC2 replicas (1 relaxed atomic check when standalone).
+        if crate::replication::is_replication_active(base_port) {
+            let off_str = base_offset.to_string();
+            let mut frame = Vec::with_capacity(64 + key.len() + off_str.len() + patched.len());
+            frame.extend_from_slice(b"*4\r\n$15\r\nKAFKA.REPLICATE\r\n");
+            frame.extend_from_slice(format!("${}\r\n", key.len()).as_bytes());
+            frame.extend_from_slice(key);
+            frame.extend_from_slice(b"\r\n");
+            frame.extend_from_slice(format!("${}\r\n{}\r\n", off_str.len(), off_str).as_bytes());
+            frame.extend_from_slice(format!("${}\r\n", patched.len()).as_bytes());
+            frame.extend_from_slice(&patched);
+            frame.extend_from_slice(b"\r\n");
+            crate::replication::propagate_shard_bytes(base_port, shard_id, &frame);
+        }
+
         let batch_len = patched.len();
         log.hot_batches.push_back(RawBatchEntry {
             first_offset: base_offset,
@@ -1382,6 +1478,74 @@ pub fn fetch_raw_on_shard(
         }
 
         Some((out, hwm, start_off))
+    })
+}
+
+/// P1-1: Applies a replicated raw RecordBatch v2 received over the `PSYNC2` stream
+/// directly into this replica shard's `KafkaPartitionLog` (and local WAL if enabled).
+pub fn apply_replicated_raw_batch_on_shard(
+    base_port: u16,
+    shard_id: usize,
+    key: &Bytes,
+    base_offset: u64,
+    raw_batch: Bytes,
+) {
+    if raw_batch.len() < 61 {
+        return;
+    }
+    let wal_mode = get_kafka_wal_sync(base_port);
+    let max_ts = i64::from_be_bytes(raw_batch[35..43].try_into().unwrap());
+    let Ok((rec_count, patched)) = validate_and_patch_raw_batches(raw_batch, base_offset) else {
+        return;
+    };
+    let wal_loc = if wal_mode != KafkaWalSync::None {
+        append_shard_wal(base_port, shard_id, key, base_offset, &patched, wal_mode)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    if let Ok(key_str) = std::str::from_utf8(key)
+        && let Some(rest) = key_str.strip_prefix("__kafka:")
+        && let Some((topic, part_str)) = rest.rsplit_once(':')
+        && let Ok(part) = part_str.parse::<i32>()
+    {
+        crate::kafka::get_or_create_topic(base_port, topic, part + 1);
+    }
+
+    RAW_PARTITION_LOGS.with(|cell| {
+        let mut logs = cell.borrow_mut();
+        let log = logs.entry((base_port, key.clone())).or_default();
+        // Idempotent guard: skip if already applied at or past `base_offset`.
+        if base_offset < log.next_offset {
+            return;
+        }
+        let blen = patched.len();
+        log.hot_batches.push_back(RawBatchEntry {
+            first_offset: base_offset,
+            record_count: rec_count,
+            max_timestamp: max_ts,
+            raw_bytes: patched,
+            wal_loc,
+        });
+        log.hot_bytes += blen;
+        log.next_offset = base_offset + rec_count as u64;
+    });
+}
+
+/// P1-2: Explicitly reclaims local disk files for S3-archived rolled WAL segments on this shard
+/// (keeping `sealed_s3_keys` intact for transparent S3 cold reads).
+pub fn reclaim_archived_wal_segments_on_shard(
+    base_port: u16,
+    shard_id: usize,
+    keep_local: usize,
+) -> usize {
+    SHARD_WALS.with(|cell| {
+        cell.borrow_mut()
+            .get_mut(&(base_port, shard_id))
+            .map(|w| w.reclaim_local_archived_segments(keep_local))
+            .unwrap_or(0)
     })
 }
 

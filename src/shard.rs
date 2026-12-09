@@ -526,6 +526,12 @@ pub enum ShardMessage {
         timestamp_ms: i64,
         responder: flume::Sender<Result<crate::kafka::KafkaOffsetsOutcome, String>>,
     },
+    KafkaApplyReplicated {
+        key: Bytes,
+        base_offset: u64,
+        raw_batch: Bytes,
+        responder: flume::Sender<()>,
+    },
     ActiveDefrag {
         responder: flume::Sender<usize>,
     },

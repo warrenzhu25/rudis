@@ -4410,6 +4410,14 @@ impl TxStreamBlock {
 }
 
 #[inline(always)]
+pub fn is_replication_active(port: u16) -> bool {
+    if !HAS_ACTIVE_REPLICATION.load(Ordering::Relaxed) || PROPAGATION_SUPPRESSED.get() {
+        return false;
+    }
+    cached_hub(port).replication_active.load(Ordering::Relaxed)
+}
+
+#[inline(always)]
 pub fn propagate_bytes(port: u16, bytes: &[u8]) {
     if !HAS_ACTIVE_REPLICATION.load(Ordering::Relaxed) || PROPAGATION_SUPPRESSED.get() {
         return;

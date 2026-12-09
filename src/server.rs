@@ -1215,6 +1215,21 @@ pub fn run_shard_worker(
                         let res = crate::kafka::list_offsets_on_shard(&mut sdb, &key, timestamp_ms);
                         let _ = responder.send(res);
                     }
+                    ShardMessage::KafkaApplyReplicated {
+                        key,
+                        base_offset,
+                        raw_batch,
+                        responder,
+                    } => {
+                        crate::kafka::log::apply_replicated_raw_batch_on_shard(
+                            base_port,
+                            shard_id,
+                            &key,
+                            base_offset,
+                            raw_batch,
+                        );
+                        let _ = responder.send(());
+                    }
                     ShardMessage::DelKeys { db, keys, responder } => {
                         crate::connection::CURRENT_DB.set(db);
                         let mut count = 0usize;

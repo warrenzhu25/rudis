@@ -1501,3 +1501,106 @@ fn test_kafka_idempotent_dedup_timestamp_index_and_sticky_migration() {
         assert_eq!(hwm, 4, "must have exactly 4 records (no duplicate from retry!)");
     }
 }
+
+#[test]
+fn test_kafka_p1_multireplica_acks_all_via_psync2() {
+    let master_redis = 16918;
+    let master_kafka = 19140;
+    let replica_redis = 16919;
+    let replica_kafka = 19141;
+
+    rudis::kafka::set_kafka_port(master_redis, Some(master_kafka));
+    rudis::kafka::set_kafka_port(replica_redis, Some(replica_kafka));
+    start_test_server(master_redis, 2);
+    start_test_server(replica_redis, 2);
+
+    // Wait for both Kafka ports and Redis ports.
+    for p in [master_redis, replica_redis, master_kafka, replica_kafka] {
+        for _ in 0..40 {
+            if TcpStream::connect(format!("127.0.0.1:{}", p)).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    // Attach replica to master via standard Redis PSYNC2.
+    let mut rconn = TcpStream::connect(format!("127.0.0.1:{}", replica_redis)).unwrap();
+    rconn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert_eq!(
+        send_and_read(&mut rconn, format!("REPLICAOF 127.0.0.1 {}\r\n", master_redis).as_bytes()),
+        "+OK\r\n"
+    );
+
+    // Wait until PSYNC2 link is up on the replica.
+    let mut linked = false;
+    for _ in 0..80 {
+        let info = send_and_read(&mut rconn, b"INFO replication\r\n");
+        if info.contains("master_link_status:up") {
+            linked = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(linked, "replica failed to complete PSYNC2 handshake with master");
+
+    // Produce a batch with `acks = -1` (Kafka `acks=all`) on the MASTER.
+    let mut mk = TcpStream::connect(format!("127.0.0.1:{}", master_kafka)).unwrap();
+    mk.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let prod_req = build_produce_v9(
+        1,
+        -1, // acks = all (waits for PSYNC2 replica ACK!)
+        "ha-topic",
+        0,
+        &[
+            KafkaRecord {
+                offset: 0,
+                timestamp_ms: 1_700_000_100_000,
+                key: Some(Bytes::from_static(b"ha-k0")),
+                value: Some(Bytes::from_static(b"replicated-ha-payload-0")),
+            },
+            KafkaRecord {
+                offset: 1,
+                timestamp_ms: 1_700_000_100_001,
+                key: Some(Bytes::from_static(b"ha-k1")),
+                value: Some(Bytes::from_static(b"replicated-ha-payload-1")),
+            },
+        ],
+    );
+    let _ = kafka_roundtrip(&mut mk, prod_req);
+
+    // Fetch directly from the REPLICA's Kafka port and confirm exact zero-copy replication!
+    let mut rk = TcpStream::connect(format!("127.0.0.1:{}", replica_kafka)).unwrap();
+    rk.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut replicated_ok = false;
+    for _ in 0..40 {
+        let fresp = kafka_roundtrip(&mut rk, build_fetch_v12(2, 0, "ha-topic", 0, 0));
+        let mut r = KafkaReader::new(&fresp);
+        assert_eq!(r.read_i32().unwrap(), 2);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let _sess = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        let _t = r.read_string(true).unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), 0);
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let hwm = r.read_i64().unwrap();
+        let _lso = r.read_i64().unwrap();
+        let _log_start = r.read_i64().unwrap();
+        let _aborted = r.read_array_len(true).unwrap().unwrap();
+        let _pref_rep = r.read_i32().unwrap();
+        if hwm >= 2 {
+            let records_bytes = r.read_nullable_bytes(true).unwrap().unwrap();
+            let recs = decode_record_batches(records_bytes).unwrap();
+            assert_eq!(recs.len(), 2);
+            assert_eq!(recs[0].value.as_ref().unwrap().as_ref(), b"replicated-ha-payload-0");
+            assert_eq!(recs[1].value.as_ref().unwrap().as_ref(), b"replicated-ha-payload-1");
+            replicated_ok = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(replicated_ok, "Kafka acks=-1 batch was not replicated to replica via PSYNC2");
+}

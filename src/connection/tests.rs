@@ -4041,6 +4041,7 @@ fn variant_name(cmd: &Command) -> &'static str {
         Command::Hotkeys(..) => "Hotkeys",
         Command::Autotune(..) => "Autotune",
         Command::TimeSeries { .. } => "TimeSeries",
+        Command::KafkaReplicate { .. } => "KafkaReplicate",
         Command::Failover { .. } => "Failover",
         Command::Replconf(..) => "Replconf",
         Command::Role => "Role",

@@ -915,6 +915,12 @@ pub enum Command {
         cmd: &'static str,
         args: Vec<Bytes>,
     },
+    /// Internal `PSYNC2` replication carrier for zero-copy raw Kafka `RecordBatch v2` frames.
+    KafkaReplicate {
+        key: Bytes,
+        base_offset: u64,
+        raw_batch: Bytes,
+    },
     /// `FAILOVER ABORT`, or `FAILOVER [TO host port [FORCE]] [TIMEOUT ms]`.
     Failover {
         abort: bool,
@@ -3672,6 +3678,18 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             cmd: "TS.INFO",
             args: args[1..].to_vec(),
         })),
+        "KAFKA.REPLICATE" => {
+            arity_exact(&args, 4, "kafka.replicate")?;
+            let base_offset = std::str::from_utf8(&args[2])
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| "ERR invalid kafka.replicate base_offset".to_string())?;
+            Ok(Some(Command::KafkaReplicate {
+                key: args[1].clone(),
+                base_offset,
+                raw_batch: args[3].clone(),
+            }))
+        }
         "MONITOR" => {
             arity_exact(&args, 1, "monitor")?;
             Ok(Some(Command::Monitor))
