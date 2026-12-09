@@ -4,7 +4,7 @@
 
 *Part 9 of [How Rudis Works Internally](README.md).*
 
-Modern backends routinely deploy two separate stateful clusters for real-time messaging: Redis or Valkey for sub-millisecond Pub/Sub and Streams, and Kafka, Redpanda, or Apache Iggy for durable partitioned logs. Yet underneath, **Rudis already runs the exact same shared-nothing, thread-per-core `monoio` (`io_uring`) runtime** — complete with `SO_REUSEPORT` ingress, a full `RudisStream` engine, zero-spin `BlockHub` wakeups, and `O_DIRECT` NVMe tiered storage.
+Modern backends routinely deploy two separate stateful clusters for real-time messaging: Redis or Valkey for sub-millisecond Pub/Sub and Streams, and Kafka, Redpanda, or Apache Iggy for durable partitioned logs. Yet underneath, **Rudis already runs the exact same shared-nothing, thread-per-core `monoio` (`io_uring`) runtime** (a Rust async runtime built on Linux's asynchronous I/O ring interface) — complete with **`SO_REUSEPORT`** ingress (allowing every core to accept sockets directly on the same port without a central acceptor bottleneck), a native stream engine (`RudisStream`), zero-spin **`BlockHub`** long-poll wakeups (a per-shard async waiter registry that parks blocking readers as coroutines instead of OS threads), and **`O_DIRECT`** NVMe tiered storage (direct disk I/O that bypasses the OS page cache).
 
 This part shows how Rudis unifies **in-memory Pub/Sub (`9.27M deliv/s` 1→100 fan-out, `1.88M ops/s` on 4 cores)**, **Durable Pub/Sub (`645K ops/s` at `20.2 MB` ΔRSS)**, **Redis Streams (`1.41M ops/s` `XADD`)**, and a **native Kafka `9092` gateway** with Apache Iggy-style immutable chunked NVMe/S3 tiering — outperforming official Apache Iggy `v0.10.0` on **both Produce (`1.33M msgs/s`, `1.14×`) and Fetch (`1.55M msgs/s`, `1.63×`)** with **`5.1×–8.4×` less RSS**.
 
@@ -25,7 +25,7 @@ Rudis solves the first with **striped lock-free presence bitmasks + pipeline squ
 
 ### 2.1 Thread-per-Core Pub/Sub & Sharded Pub/Sub (`src/pubsub.rs`, `src/router.rs`)
 
-Each shard keeps its subscriber registries (`PubSubHub.channels`, `.patterns`, `.shard_channels`) **100% thread-local (`RefCell`, zero locks)**. To skip shards that hold zero matching subscribers, Rudis maintains a tiny **striped atomic presence bitmask**:
+Each shard keeps its subscriber registries (the thread-local `PubSubHub` storing exact channels, glob patterns, and sharded channels) **100% thread-local (`RefCell`, zero locks)**. To skip shards that hold zero matching subscribers, Rudis maintains a tiny **striped atomic presence bitmask** — an array of 64-bit integers where bit `i` is `1` if shard `i` has at least one subscriber hashed to that stripe, letting publishers skip idle shards with a single atomic read:
 
 ```text
 PUBLISH "orders:us" payload   (arrives on Shard 0)
@@ -38,11 +38,11 @@ PUBLISH "orders:us" payload   (arrives on Shard 0)
           (Shards 1–6 are NEVER woken!)
 ```
 
-For **Redis 7 Sharded Pub/Sub (`SPUBLISH` / `SSUBSCRIBE`)**, channels bind to a single hash slot (`CRC16(channel) % 16384`), routing point-to-point to **1 owning shard** with zero bitmask scan and zero `PSUBSCRIBE` interference.
+(Each cross-shard hop uses a lock-free single-producer, single-consumer **SPSC mailbox** ring.) For **Redis 7 Sharded Pub/Sub (`SPUBLISH` / `SSUBSCRIBE`)** — which binds each channel to a single cluster hash slot (`CRC16(channel) % 16384`) rather than broadcasting globally — messages route point-to-point to **1 owning shard** with zero bitmask scan and zero `PSUBSCRIBE` interference.
 
 ### 2.2 Redis Streams on `io_uring` (`src/table.rs`, `src/block.rs`)
 
-Each stream key lives on its owning shard (`target_shard(key)`), so non-blocking `XADD`, `XRANGE`, `XACK`, and `XCLAIM` run lock-free on one core. For blocking `XREAD BLOCK` and `XREADGROUP BLOCK`, waiters register lightweight async notification handles on `BlockHub` and suspend as Monoio coroutines on their own `io_uring` ring (**zero OS thread-per-waiter**). The instant `XADD` appends an entry, the owning shard wakes only the waiting coroutines for that key in microseconds.
+Each stream key lives on its owning shard (`target_shard(key)`), so non-blocking `XADD`, `XRANGE`, `XACK`, and `XCLAIM` run lock-free on one core. For blocking `XREAD BLOCK` and `XREADGROUP BLOCK`, waiters register lightweight async notification handles on **`BlockHub`** (Rudis's per-shard long-poll waiter table) and suspend as Monoio coroutines on their own `io_uring` ring (**zero OS thread-per-waiter**). The instant `XADD` appends an entry, the owning shard wakes only the waiting coroutines for that key in microseconds.
 
 ### 2.3 Native Kafka `9092` Gateway & Live Redis Stream Interop (`src/kafka/`)
 
@@ -60,16 +60,16 @@ flowchart LR
 
 - **Partition-to-shard pinning:** Each Kafka `(topic, partition)` maps deterministically to `__kafka:{topic}:{partition}`, pinning all `Produce`, `Fetch`, and `ListOffsets` traffic for that partition to a single shard core with zero cross-core locks.
 - **$O(1)$ offset mapping:** Kafka integer offsets (`0, 1, 2, ...`) map directly to valid Redis `StreamId { ms: 0, seq: offset + 1 }` (`0-1`, `0-2`, ...), turning range fetches into direct `BTreeMap::range` lookups.
-- **Zero-spin long-polling:** Kafka `Fetch` with `max_wait_ms > 0` suspends on the exact same `BlockHub` table as `XREAD BLOCK`, waking immediately when a Kafka `Produce` or Redis `XADD` appends new records.
-- **Live interop & Consumer Groups:** Messages written on port `9092` are immediately readable via `XLEN`/`XRANGE` on port `6379`. Consumer Group state (`FindCoordinator`, `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, `OffsetCommit`, `OffsetFetch`) stores offsets as standard KV keys (`__kafka_offset:{group}:{topic}:{partition}`), inheriting RDB, AOF, and replication automatically. All RecordBatch v2 framing and Castagnoli CRC32C live natively in Rust with zero external Kafka crates.
+- **Zero-spin long-polling:** Kafka `Fetch` with `max_wait_ms > 0` (the Kafka protocol's long-poll timeout for waiting until new records arrive) suspends on the exact same `BlockHub` table as `XREAD BLOCK`, waking immediately when a Kafka `Produce` or Redis `XADD` appends new records.
+- **Live interop & `ConsumerGroup` support:** Messages written on port `9092` are immediately readable via `XLEN`/`XRANGE` on port `6379`. Kafka **`ConsumerGroup`** coordination — the protocol that assigns partitions across consumers and tracks each group's committed progress (`FindCoordinator`, `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, `OffsetCommit`, `OffsetFetch`) — stores offsets as standard KV keys (`__kafka_offset:{group}:{topic}:{partition}`), inheriting RDB, AOF, and replication automatically. All **Kafka `RecordBatch v2`** framing (Kafka's standard binary wire and on-disk container that packs multiple records with a header, starting `base_offset`, and checksum) and **Castagnoli `CRC32C`** checksums live natively in Rust with zero external Kafka crates.
 
 ### 2.4 Immutable Chunked NVMe & S3 Tiering (Streams, Kafka & Durable Pub/Sub)
 
-Borrowing Apache Iggy's segmented log design, `RudisStream` splits every log into:
+Borrowing Apache Iggy's segmented log design, Rudis's stream engine (`RudisStream`) splits every log into:
 
 - **Hot RAM Tail (`entries`):** Only the newest writes live in DRAM.
-- **Sealed Cold Chunks (`sealed_chunks: Vec<SealedStreamChunk>`):** Once the active tail reaches `stream_chunk_bytes` (default `256 KB`), Rudis drains the oldest entries into a compact immutable chunk (`TIER_TYPE_STREAM_CHUNK`) and offloads it asynchronously via `ShardTierManager::stash_record` (`io_uring` `O_DIRECT`, 4 KB-aligned extents with XXH3-64 checksums).
-- **Transparent Cold Reads & GC:** Kafka `Fetch` (binary-searching `first_offset`) and Redis `XRANGE`/`XLEN` transparently stitch cold NVMe chunks with the hot RAM tail. Retention GC calls `fallocate(FALLOC_FL_PUNCH_HOLE)` on local NVMe extents and enqueues async S3 `DELETE` when `--s3-snapshot-uri` archival is enabled. **Durable Pub/Sub** reuses the exact same chunked NVMe engine so published messages persist durably without ballooning RAM.
+- **Sealed Cold Chunks (`sealed_chunks`):** Once the active tail reaches `stream_chunk_bytes` (default `256 KB`), Rudis drains the oldest entries into a compact immutable chunk and offloads it asynchronously via the per-shard NVMe tier manager (`ShardTierManager::stash_record`, using `io_uring` `O_DIRECT` 4 KB-aligned extents with XXH3-64 checksums).
+- **Transparent Cold Reads & GC:** Kafka `Fetch` (binary-searching each chunk's `first_offset`) and Redis `XRANGE`/`XLEN` transparently stitch cold NVMe chunks with the hot RAM tail. Retention GC reclaims expired disk blocks in place via Linux's hole-punching syscall (`fallocate(FALLOC_FL_PUNCH_HOLE)`) and enqueues async S3 `DELETE` when `--s3-snapshot-uri` archival is enabled. **Durable Pub/Sub** reuses the exact same chunked NVMe engine so published messages persist durably without ballooning RAM.
 
 ---
 
@@ -79,7 +79,7 @@ Borrowing Apache Iggy's segmented log design, `RudisStream` splits every log int
 
 Before optimization, Rudis led on no-subscriber `PUBLISH` (`3.38M ops/s`) thanks to the presence bitmask, yet trailed Dragonfly on **1→100 fan-out** (`2.66M` vs. `6.14M deliv/s`) and **64ch/64sub `PUBLISH`** (`394K` vs. `511K ops/s`).
 
-`perf record -e task-clock:u` revealed **over 22% of total CPU** burned inside `flume` responder channels and `IoUringDriver::inner_park`. `Command::Publish` and `Command::Spublish` had not been wired into `src/connection/squash.rs`, so every pipelined `PUBLISH` executed a sequential cross-shard `flume` round trip instead of coalescing into a single `ShardMessage::Batch` — preventing subscriber sockets from coalescing writes into one `io_uring` submit.
+`perf record -e task-clock:u` revealed **over 22% of total CPU** burned inside `flume` cross-thread responder channels and `io_uring` event-loop parking (`IoUringDriver::inner_park`). `PUBLISH` and `SPUBLISH` had not been wired into Rudis's pipeline-batching layer (`src/connection/squash.rs`, which groups pipelined commands by target shard), so every pipelined `PUBLISH` executed a sequential cross-shard `flume` round trip instead of coalescing into a single cross-shard batch (`ShardMessage::Batch`) — preventing subscriber sockets from coalescing writes into one `io_uring` submit.
 
 ```text
 BEFORE (un-squashed P8/P16 PUBLISH pipeline):
@@ -92,22 +92,32 @@ AFTER (squashed into remote_batches + BatchResponder):
                                  ──► Lock-free BatchResponder + coalesced io_uring socket write!
 ```
 
-Wiring `Publish`/`Spublish` into `squash.rs` + `BatchResponder` and hoisting `self_cid` / `has_resp3` out of the subscriber loop jumped **1→100 fan-out `3.48×` to `9.27M deliv/s`** (cutting p99.9 latency `−37.5%` to **`564 µs`**), **64ch/64sub `PUBLISH` `2.56×` to `1.01M ops/s`**, and **`SPUBLISH` `2.15×` to `1.06M ops/s`**.
+Wiring `Publish` and `Spublish` into `squash.rs` and its lock-free `BatchResponder` (and hoisting connection-ID and RESP3 protocol checks out of the subscriber loop) jumped **1→100 fan-out `3.48×` to `9.27M deliv/s`** (cutting p99.9 latency `−37.5%` to **`564 µs`**), **64ch/64sub `PUBLISH` `2.56×` to `1.01M ops/s`**, and **`SPUBLISH` `2.15×` to `1.06M ops/s`**.
 
 ### 3.2 Kafka `9092`, Durable Pub/Sub & S3 Hot-Path Optimizations
 
-Benchmarking the Kafka gateway and Durable Pub/Sub head-to-head against Apache Iggy `v0.10.0` surfaced four concrete hot-path bottlenecks (plus an S3 archival memory spike):
+Benchmarking the Kafka gateway and Durable Pub/Sub head-to-head against Apache Iggy `v0.10.0` surfaced six concrete hot-path optimizations (covering Kafka framing, cold reads, S3 archival memory, and Write-Ahead Log durability):
 
-| Optimization | Before | After | Gain |
-|---|---:|---:|---:|
-| **1. Batch timestamp caching** (`src/kafka/mod.rs`) — Kafka Produce | `662K msgs/s` (p99 `3.69 ms`) | **`967K msgs/s`** (p99 **`0.91 ms`**) | **`+46.0%` / `−75.4%` p99** |
-| **2. Cached `pread` fd + 4-slot chunk LRU** (`tiering.rs`, `kafka/mod.rs`) — Cold Fetch | `604K msgs/s` (p50 `5.51 ms`) | **`773K msgs/s`** (p50 **`4.55 ms`**) | **`+28.0%` / `−17.4%` p50** |
-| **3. HW SSE4.2 CRC32C + zero-copy `Bytes::slice_ref` + in-place framing** (`protocol.rs`, `kafka/mod.rs`) — Produce / Fetch | `966K` / `956K msgs/s` | **`1.33M`** / **`1.55M msgs/s`** | **`+37.6%` Produce / `+61.9%` Fetch** |
-| **4. Parallel cross-shard fanout** (`squash.rs`) — Durable `PUBLISH` | `435K ops/s` (p99 `8.38 ms`) | **`645K ops/s`** (p99 **`4.51 ms`**) | **`+48.2%` / `−46.2%` p99** |
-| **5. 4-worker parallel S3 uploader pool** (`s3.rs`) — NVMe + S3 (424 chunks / `62.4 MB`) | `ΔRSS 26.3 MB` (p99 `2.92 ms`) | **`ΔRSS 8.91 MB`** (p99 **`2.27 ms`**) | **`−66.1%` RAM / `−22.4%` p99** |
-| **6. Raw RecordBatch v2 pass-through + WAL-as-Segment (`writev()` + direct `pread` + crash recovery)** (`src/kafka/log.rs`) — Matching WAL Produce / Fetch | `1.33M` / `1.55M msgs/s` (`wal=none`) | **`3.00M`** / **`3.63M msgs/s`** (`wal=write`) | **`2.26×` Produce / `2.34×` Fetch (with WAL on!)** |
+| Optimization | Metric | Before | After | Gain |
+|---|---|---:|---:|---:|
+| **1. Batch timestamp caching** (`src/kafka/mod.rs`) | Produce (K msgs/s) | 662 | **967** | **+46.0%** |
+| | Produce P99 (ms) | 3.69 | **0.91** | **−75.4%** |
+| **2. Cached `pread` fd + 4-slot chunk LRU** (`tiering.rs`) | Cold Fetch (K msgs/s) | 604 | **773** | **+28.0%** |
+| | Cold Fetch P50 (ms) | 5.51 | **4.55** | **−17.4%** |
+| **3. HW SSE4.2 CRC32C + zero-copy framing** (`protocol.rs`) | Produce (M msgs/s) | 0.966 | **1.33** | **+37.6%** |
+| | Fetch (M msgs/s) | 0.956 | **1.55** | **+61.9%** |
+| **4. Parallel cross-shard fan-out** (`squash.rs`) | Durable `PUBLISH` (K ops/s) | 435 | **645** | **+48.2%** |
+| | Durable `PUBLISH` P99 (ms) | 8.38 | **4.51** | **−46.2%** |
+| **5. 4-worker parallel S3 uploader pool** (`s3.rs`) | NVMe + S3 ΔRSS (MB) | 26.3 | **8.91** | **−66.1%** |
+| | NVMe + S3 P99 (ms) | 2.92 | **2.27** | **−22.4%** |
+| **6. Raw RecordBatch v2 + WAL-as-Segment** (`log.rs`, `wal=none → write`) | Produce (M msgs/s) | 1.33 | **3.00** | **2.26×** |
+| | Fetch (M msgs/s) | 1.55 | **3.63** | **2.34×** |
 
-Replacing per-record system-clock calls with batch timestamp caching, eliminating repeated `open()`/`close()` syscalls with a per-shard `pread` fd cache, switching RecordBatch v2 checksums to hardware SSE4.2 `_mm_crc32_u64`, and finally unifying **zero-deserialization raw RecordBatch v2 pass-through with WAL-as-Segment** (`src/kafka/log.rs` — validate CRC32C once, patch `base_offset` at `[0..8]` outside the CRC-covered `[21..]` range, persist via single-syscall `writev()` per-shard WAL, evict cold RAM entries into 24-byte `WalBatchRef` pointers with **zero second disk write**, serve cold reads via direct `pread`, and auto-recover with torn-tail truncation on restart) pushed Rudis cleanly past Apache Iggy `v0.10.0` across both small and large workloads. Real third-party SDK verification with out-of-the-box `franz-go v1.22.4` (including KIP-511 `ApiVersions` downgrade, `InitProducerId`, LZ4 compression, and full `ConsumerGroup` lifecycle) passes end-to-end with zero client workarounds.
+Here is how those pieces fit together on the Kafka hot path:
+
+- **Zero-copy parsing & hardware checksums:** Batch timestamp caching removed per-record system-clock calls; a per-shard `pread()` file-descriptor cache (`pread` is the POSIX syscall that reads from an explicit file offset without moving a shared file cursor or taking a lock) eliminated repeated `open()`/`close()` calls; zero-copy buffer slicing (`Bytes::slice_ref`, referencing slices of the incoming network buffer without allocating) and hardware **SSE4.2 `CRC32C`** (`_mm_crc32_u64` CPU instructions) eliminated per-message copies and software checksum overhead.
+- **Raw `RecordBatch v2` pass-through + WAL-as-Segment (`src/kafka/log.rs`):** A **WAL (Write-Ahead Log)** is an append-only durability file on disk — in `write` mode, batches are flushed to the OS page cache via `writev()` (a single vectored syscall that writes header + payload together, surviving process crashes and matching Apache Iggy's default); in `fdatasync` mode, each batch also calls `fdatasync()` to force data onto the physical SSD before replying (surviving power loss). Rather than deserializing each Kafka message and re-encoding it into a second tier file, Rudis validates `CRC32C` once, patches the 8-byte **`base_offset`** (the batch's starting partition offset at bytes `[0..8]`, which sits *outside* the CRC-covered `[21..]` range so the checksum remains valid), persists the raw batch with one `writev()`, and when RAM fills, replaces the in-memory bytes with a compact 24-byte WAL pointer (**`WalBatchRef`**, storing file offset + length) — **zero second disk write**. Cold reads stream straight from the WAL via `pread()`, and restart automatically recovers the log while truncating any torn tail frame.
+- **Real-world SDK compatibility:** Out-of-the-box `franz-go v1.22.4` passes end-to-end with zero client workarounds, including **KIP-511** `ApiVersions` version negotiation (handling client software metadata fields in v3+ handshakes), **`InitProducerId`** (allocating broker-assigned producer IDs for idempotent producers), LZ4 compression, and the full **`ConsumerGroup`** lifecycle.
 
 ---
 
@@ -128,22 +138,22 @@ All 4-core Kafka, Pub/Sub, and Streams numbers come from `docs/benchmarks/result
 
 **Suite A — Small Payloads (`200K × 256 B`, 100 msgs/batch, matching WAL durability):**
 
-| Engine & Durability Mode | Produce Throughput | Fetch / Consume Throughput | Server RSS |
-|---|---:|---:|---:|
-| **Rudis 0.2.0 (`--kafka-wal-sync none`)** | **1.93M msgs/s** (`471 MB/s`, p50 `0.078 ms`) | **2.22M msgs/s** (`543 MB/s`, p50 `0.099 ms`) | **`56.1 MB`** |
-| **Rudis 0.2.0 (`--kafka-wal-sync write`, matches Iggy default)** | **3.00M msgs/s** (`732 MB/s`, p50 `0.114 ms`) | **3.63M msgs/s** (`886 MB/s`, p50 `0.072 ms`) | **`26.8 MB`** |
-| **Rudis 0.2.0 (`--kafka-wal-sync fsync`, per-batch `fdatasync`)** | **2.58M msgs/s** (`631 MB/s`, p50 `0.115 ms`) | **2.91M msgs/s** (`710 MB/s`, p50 `0.110 ms`) | **`26.6 MB`** |
-| **Apache Iggy `v0.10.0` (default OS-cached WAL)** | 1.41M msgs/s (`360 MB/s`) | 1.00M msgs/s (`256 MB/s`) | `250 MB` |
+| Engine & Mode | Produce (M msgs/s) | Produce BW (MB/s) | Produce P50 (ms) | Fetch (M msgs/s) | Fetch BW (MB/s) | Fetch P50 (ms) | RSS (MB) | Fetch Gain |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Rudis 0.2.0 (`wal=none`)** | 1.93 | 471 | **0.078** | 2.22 | 543 | 0.099 | 56.1 | **2.22×** |
+| **Rudis 0.2.0 (`wal=write`, matches Iggy)** | **3.00** | **732** | 0.114 | **3.63** | **886** | **0.072** | 26.8 | **3.63×** |
+| **Rudis 0.2.0 (`wal=fsync`, per-batch)** | 2.58 | 631 | 0.115 | 2.91 | 710 | 0.110 | **26.6** | **2.90×** |
+| **Apache Iggy `v0.10.0` (default WAL)** | 1.41 | 360 | — | 1.00 | 256 | — | 250 | 1.00× |
 
 Under matching OS-cached WAL durability (`--kafka-wal-sync write`), Rudis leads Apache Iggy `v0.10.0` by **`2.13×` on Produce** and **`3.63×` on Fetch** at **`9.33×` less RSS**. Even with per-batch `fdatasync()` + crash recovery enabled (`--kafka-wal-sync fsync`), Rudis beats Iggy's default OS-cached WAL by **`1.84×` Produce / `2.90×` Fetch**.
 
 **Suite B — Large Payloads & Cold NVMe Replay (`60K × 4 KB` ≈ `245 MB` raw, 50 msgs/batch):**
 
-| Engine & Durability Mode | Produce Throughput | Cold Fetch Throughput | Server RSS |
-|---|---:|---:|---:|
-| **Rudis 0.2.0 (`--kafka-wal-sync none`)** | 257K msgs/s (`1.00 GB/s`, p50 `0.290 ms`) | 399K msgs/s (`1.56 GB/s`, p50 `0.266 ms`) | **`68.2 MB`** |
-| **Rudis 0.2.0 (`--kafka-wal-sync write`, WAL-as-Segment)** | **364K msgs/s** (`1.42 GB/s`, p50 `0.460 ms`) | **586K msgs/s** (**`2.29 GB/s`**, p50 `0.318 ms`) | **`28.0 MB`** |
-| **Apache Iggy `v0.10.0` (default OS-cached WAL)** | **364K msgs/s** (`1.49 GB/s`) | 319K msgs/s (`1.31 GB/s`) | `258 MB` |
+| Engine & Mode | Produce (K msgs/s) | Produce BW (GB/s) | Produce P50 (ms) | Cold Fetch (K msgs/s) | Fetch BW (GB/s) | Fetch P50 (ms) | RSS (MB) | Fetch Gain |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Rudis 0.2.0 (`wal=none`)** | 257 | 1.00 | **0.290** | 399 | 1.56 | **0.266** | 68.2 | **1.25×** |
+| **Rudis 0.2.0 (`wal=write`, WAL-as-Segment)** | **364** | 1.42 | 0.460 | **586** | **2.29** | 0.318 | **28.0** | **1.84×** |
+| **Apache Iggy `v0.10.0` (default WAL)** | **364** | **1.49** | — | 319 | 1.31 | — | 258 | 1.00× |
 
 With WAL-as-Segment eliminating double writes, Rudis **ties Apache Iggy `v0.10.0` on 4 KB durable Produce (`364K` vs. `364K msgs/s`)**, leads cold Fetch by **`1.84×` (`2.29` vs. `1.31 GB/s`)**, and holds the entire 245 MB dataset in **`28.0 MB` RSS (`9.20×` less RAM)**!
 
@@ -151,23 +161,30 @@ With S3 archival enabled (`nvme_plus_s3_4_workers`), Rudis sustains **`439K msgs
 
 ### 5.2 In-Memory Pub/Sub, Durable Pub/Sub & Streams (4 Cores, 64 Channels/Streams, 128 B)
 
-| Workload (`memtier` `-t 4 -c 16 -P 16`) | **Rudis 0.1.0** | **Valkey 9.2** | **Dragonfly v2.1** |
-|---|---:|---:|---:|
-| **In-Memory `PUBLISH`** | **1.88M ops/s** (p99 **`1.15 ms`**) | 1.20M ops/s (`2.13 ms`) | 1.72M ops/s (`1.34 ms`) |
-| **Durable `PUBLISH` (Chunked NVMe)** | **645K ops/s** (p99 `4.51 ms`, **`20.2 MB` ΔRSS**) | N/A | N/A |
-| **Stream `XADD`** | **983K ops/s** | 488K ops/s (`434 MB` ΔRSS) | 943K ops/s (`830 MB` ΔRSS) |
+| Workload & Metric (`memtier` `-t 4 -c 16 -P 16`) | Rudis 0.1.0 | Valkey 9.2 | Dragonfly v2.1 | Gain (vs. Valkey) |
+|---|---:|---:|---:|---:|
+| **In-Memory `PUBLISH` (M ops/s)** | **1.88** | 1.20 | 1.72 | **1.57×** |
+| **In-Memory `PUBLISH` P99 (ms)** | **1.15** | 2.13 | 1.34 | **−46.0%** |
+| **Durable `PUBLISH` (K ops/s)** | **645** | N/A | N/A | — |
+| **Durable `PUBLISH` P99 (ms)** | **4.51** | N/A | N/A | — |
+| **Durable `PUBLISH` ΔRSS (MB)** | **20.2** | N/A | N/A | — |
+| **Stream `XADD` (K ops/s)** | **983** | 488 | 943 | **2.01×** |
+| **Stream `XADD` ΔRSS (MB)** | — | 434 | 830 | — |
 
 Durable `PUBLISH` persists **3.87M messages** to NVMe in 6 seconds using only **`20.2 MB` ΔRSS** — **`21.5×` less RAM** than Valkey `XADD` and **`41.2×` less RAM** than Dragonfly `XADD`.
 
 ### 5.3 8-Core Pub/Sub Fan-Out & Streams (`docs/benchmarks/pubsub.md`, `subsystems.md`)
 
-| Workload (8 Physical Cores) | **Rudis 0.1.0** | **Valkey 8.1.9** | **Dragonfly v1.39** |
-|---|---:|---:|---:|
-| **No-Sub `PUBLISH` (P16)** | **3.55M ops/s** | 854K ops/s | 1.82M ops/s |
-| **1→100 Fan-Out (P8)** | **104K ops/s (`9.27M deliv/s`)** | 34.9K ops/s (`3.10M deliv/s`) | 63.1K ops/s (`6.25M deliv/s`) |
-| **1→100 E2E p99.9 Latency** | **`564 µs`** | `961 µs` | `1.07 ms` |
-| **64ch/64sub `PUBLISH` / `SPUBLISH` (P16)** | **1.01M / 1.06M ops/s** | 558K / 567K ops/s | 481K / 513K ops/s |
-| **Streams `XADD` / `XREAD` (P16)** | **1.41M / 894K ops/s** | 322K / 189K ops/s | 1.13M / 250K ops/s |
+| Workload (8 Physical Cores) | Rudis 0.1.0 | Valkey 8.1.9 | Dragonfly v1.39 | Gain (vs. Valkey) |
+|---|---:|---:|---:|---:|
+| **No-Sub `PUBLISH`, P16 (M ops/s)** | **3.55** | 0.854 | 1.82 | **4.16×** |
+| **1→100 Fan-Out, P8 (K ops/s)** | **104** | 34.9 | 63.1 | **2.98×** |
+| **1→100 Fan-Out Deliveries, P8 (M deliv/s)** | **9.27** | 3.10 | 6.25 | **2.99×** |
+| **1→100 E2E P99.9 Latency (ms)** | **0.564** | 0.961 | 1.07 | **−41.3%** |
+| **64ch/64sub `PUBLISH`, P16 (M ops/s)** | **1.01** | 0.558 | 0.481 | **1.81×** |
+| **64ch/64sub `SPUBLISH`, P16 (M ops/s)** | **1.06** | 0.567 | 0.513 | **1.87×** |
+| **Streams `XADD`, P16 (M ops/s)** | **1.41** | 0.322 | 1.13 | **4.38×** |
+| **Streams `XREAD`, P16 (M ops/s)** | **0.894** | 0.189 | 0.250 | **4.73×** |
 
 ### Reproducing Locally
 

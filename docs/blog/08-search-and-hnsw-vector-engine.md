@@ -4,9 +4,9 @@
 
 *Part 8 of [How Rudis Works Internally](README.md).*
 
-Modern AI applications rarely need only key-value lookups. Agentic pipelines and RAG backends need **hybrid search** — combining exact metadata filters (`@model:{gpt4o}`, `@price:[10 50]`), keyword relevance (**BM25**), and **sub-millisecond vector similarity (HNSW)** — plus a **semantic cache** to intercept paraphrased prompts before paying an LLM round trip.
+Modern AI applications rarely need only key-value lookups. Agentic pipelines and RAG backends need **hybrid search** — combining exact metadata filters (`@model:{gpt4o}`, `@price:[10 50]`), keyword relevance (**BM25**, the standard probabilistic ranking formula for full-text search), and **sub-millisecond vector similarity (HNSW**, a multi-layer proximity graph for approximate nearest-neighbor search) — plus a **semantic cache** to intercept paraphrased prompts before paying an LLM round trip.
 
-Rudis compiles both a full-text inverted index and an HNSW / Product Quantization vector engine natively in Rust (`src/search.rs`, `src/vector.rs`) inside the same shared-nothing, thread-per-core binary. This part walks through the data structures from first principles, then traces the exact Linux `perf` optimization journey that took Rudis from trailing on baseline search benchmarks to beating Dragonfly across **all four query workloads** (`24.1K QPS` BM25, `20.3K QPS` Pure HNSW KNN-10 at **`99.2%` Recall@10**), accelerating ingestion **`22.2×`**, and cutting memory footprint **`−69.2%`** (`90.7 MB` total PSS).
+Rudis compiles both a full-text inverted index and an HNSW / **Product Quantization (PQ)** (a vector compression technique that replaces sub-vectors with compact 8-bit centroid codes) vector engine natively in Rust (`src/search.rs`, `src/vector.rs`) inside the same shared-nothing, thread-per-core binary. This part walks through the data structures from first principles, then traces the exact Linux `perf` optimization journey that took Rudis from trailing on baseline search benchmarks to beating Dragonfly across **all four query workloads** (`24.1K QPS` BM25, `20.3K QPS` Pure HNSW KNN-10 at **`99.2%` Recall@10** — the fraction of true top-10 nearest neighbors found compared to exact brute-force search), accelerating ingestion **`22.2×`**, and cutting memory footprint **`−69.2%`** (`90.7 MB` total **PSS**, or Proportional Set Size — actual physical RAM usage).
 
 ---
 
@@ -50,11 +50,11 @@ At write time (`HSET` or `JSON.SET`), Rudis tokenizes `TEXT` fields and maintain
 
 - **Half-precision (`FLOAT16` / `BFLOAT16`):** 2 bytes/dim (**2× smaller**), virtually lossless.
 - **Scalar Quantization (`SQ8` / `INT8` / `UINT8`):** 1 byte/dim (**4× smaller**) with minimal recall impact.
-- **Product Quantization (`ProductQuantizer` / `PQVector`):** Splits vectors into sub-vectors quantized to 8-bit k-means centroids (**8×–32× smaller**), scoring candidates via fast Asymmetric Distance Computation (ADC) lookup tables.
+- **Product Quantization (`PQ`, implemented via `ProductQuantizer` / `PQVector`):** Splits each high-dimensional vector into smaller sub-vectors and replaces each sub-vector with an 8-bit ID pointing to its nearest k-means cluster centroid (**8×–32× smaller**), scoring candidates via fast Asymmetric Distance Computation (ADC) lookup tables.
 
 ### 2.3 Multi-Shard Scatter-Gather, Hybrid RRF & `SEMANTIC.*` Cache
 
-Each shard owns its local inverted index and HNSW graph over its own keys — **zero global write locks** on `HSET` or `JSON.SET`. Queries (`FT.SEARCH`, hybrid BM25 + KNN **Reciprocal Rank Fusion `RRF`**, or `SEMANTIC.*`) fan out in parallel across all shards, apply local `TAG`/`NUMERIC` pre-filters + HNSW KNN, and merge the per-shard top-$k$ heaps on the coordinator:
+Each shard owns its local inverted index and HNSW graph over its own keys — **zero global write locks** on `HSET` or `JSON.SET`. Queries (`FT.SEARCH`, hybrid BM25 + KNN via **Reciprocal Rank Fusion (`RRF`)** — merging keyword and vector rankings by summing `1 / (k + rank)` — or `SEMANTIC.*`) fan out in parallel across all shards, apply local `TAG`/`NUMERIC` pre-filters + HNSW KNN, and merge the per-shard top-$k$ heaps on the coordinator:
 
 ```text
   Client ──► FT.SEARCH idx:llm_cache "@model:{gpt4o}=>[KNN 1 @embedding $vec]"
@@ -92,16 +92,16 @@ Using `-e task-clock:u` at `999 Hz` works unprivileged on cloud VMs with zero lo
 
 ### Stage 1: Clearing Hidden O(N) Scans (`155710b`)
 
-An initial audit exposed four algorithmic bottlenecks: `knn_search` scanned all 20K `DocMeta` entries per query just to compute a `has_multi_chunks` boolean; `TagFilter` had no inverted index and scanned all 20K docs linearly; `bm25_score` recomputed `ln()` inside the inner posting loop; and `add_hash_document` decoded binary 512-byte vectors via lossy UTF-8 into ~1.5 KB garbage strings while duplicating single-chunk vectors into `multi_vector_fields`.
+An initial audit exposed four algorithmic bottlenecks: vector search (`knn_search`) scanned all 20K per-document metadata records (`DocMeta`) on every query just to check whether any document had multiple vector chunks; tag filtering (`TagFilter`) lacked an inverted index and scanned all 20K docs linearly; BM25 scoring (`bm25_score`) recomputed `ln()` inside the inner posting loop; and hash document ingestion (`add_hash_document`) decoded binary 512-byte vectors via lossy UTF-8 into ~1.5 KB garbage strings while duplicating single-chunk vectors into a multi-vector map.
 
-Fixing all four (`multi_chunk_counts` O(1) counter, inverted `tag_index`, hoisted `idf`/`inv_avgdl`, `select_nth_unstable_by`, and removing UTF-8 garbage/duplicate copies) jumped `KNN-10` **`3.35×`** (`2.78K → 9.32K QPS`), `TAG+KNN` **`5.53×`** (`1.22K → 6.74K QPS`), `BM25` **`3.58×`** (`2.08K → 7.47K QPS`), and cut RAM **`−29.7%`**.
+Fixing all four — tracking multi-chunk fields with an O(1) counter, adding an inverted tag index (`tag_index`), hoisting `idf` and inverse average document length out of the inner loop, using partial selection (`select_nth_unstable_by`), and removing the UTF-8 garbage and duplicate vector copies — jumped `KNN-10` **`3.35×`** (`2.78K → 9.32K QPS`), `TAG+KNN` **`5.53×`** (`1.22K → 6.74K QPS`), `BM25` **`3.58×`** (`2.08K → 7.47K QPS`), and cut RAM **`−29.7%`**.
 
 ### Stage 2: HNSW Inner Loop — Precomputed `inv_norm` & `VisitedTable` (`74cd336`)
 
 `perf` on Pure HNSW KNN-10 showed two symbols eating **60% of total CPU**:
 
-1. **`cosine_distance_avx2` (`49.8%` CPU):** Naive cosine distance $1 - \frac{a \cdot b}{\|a\|\|b\|}$ computed **three** 128D dot products plus `sqrt` on every graph edge — even though node vector $b$ never changes after insert and query vector $a$ never changes during search. Precomputing `inv_norm = 1.0 / ||v||` once on each `HnswNode` collapsed every edge check into **one AVX2 FMA dot product**: `1.0 - dot_avx2(q, node) * q_inv_norm * node.inv_norm` (zero `sqrt`, two-thirds fewer SIMD loads, zero `Cow` indirection).
-2. **`HashSet<usize>` in `search_layer` (`10.1%` CPU):** Every query allocated a fresh `HashSet` and ran cryptographic SipHash on dense integer node IDs `0..N`. Replacing it with a thread-local generation-stamped **`VisitedTable`** (`Vec<u32>` + monotonic `epoch: u32`) turned per-query reset into a single integer increment (`epoch += 1`) — zero heap allocation, zero `memset`, zero SipHash:
+1. **SIMD cosine distance (`cosine_distance_avx2`, `49.8%` CPU):** Naive cosine distance $1 - \frac{a \cdot b}{\|a\|\|b\|}$ computed **three** 128D dot products plus `sqrt` on every graph edge — even though stored node vector $b$ never changes after insert and query vector $a$ never changes during search. Precomputing each vector's inverse length (`inv_norm = 1.0 / ||v||`) once on each graph node (`HnswNode`) collapsed every edge check into **one AVX2 FMA (256-bit SIMD fused multiply-add) dot product**: `1.0 - dot_avx2(q, node) * q_inv_norm * node.inv_norm` (zero `sqrt`, two-thirds fewer SIMD loads, zero `Cow` indirection).
+2. **Visited-node `HashSet<usize>` in graph traversal (`search_layer`, `10.1%` CPU):** Every query allocated a fresh `HashSet` and ran cryptographic SipHash on dense integer node IDs `0..N`. Replacing it with a thread-local generation-stamped **`VisitedTable`** (a reusable `Vec<u32>` paired with a monotonic `epoch` counter) turned per-query reset into a single integer increment (`epoch += 1`) — zero heap allocation, zero `memset`, zero SipHash:
 
 ```rust
 struct VisitedTable {
@@ -130,15 +130,15 @@ Result: `Pure HNSW KNN-10` reached **`4.1×–5.4×`** (`11.4K–15.1K QPS`, pre
 
 ### Stage 3: Full-Text BM25 — **`8.86×`** to **`18.5K QPS`** (`29246bf`)
 
-`perf` on BM25 revealed **77% of CPU** concentrated in three places: `evaluate_ast` (`47.3%`) probing `id_to_meta: HashMap<u32, DocMeta>` on every posting just to read a `u32` document length; `std::collections::HashMap` SipHash (`16.2%`) hashing internal sequential `u32` `DocId`s; and `QueryAst::FieldScope` (`13.7%`) allocating and re-hashing a second `HashMap`.
+`perf` on BM25 revealed **77% of CPU** concentrated in three places: query AST evaluation (`evaluate_ast`, `47.3%`) probing the `HashMap<u32, DocMeta>` metadata table on every posting just to read a `u32` document length; Rust's default `std::collections::HashMap` SipHash (`16.2%`) hashing internal sequential `u32` document IDs; and field-scoped queries (`QueryAst::FieldScope`, `13.7%`) allocating and re-hashing a second `HashMap`.
 
-Adding a dense `doc_lens: Vec<u32>` array, switching internal ID maps to `hashbrown` (`foldhash`), and filtering `FieldScope` in place via `sub_scores.retain(...)` propelled **Full-Text BM25** **`8.86×`** vs. baseline to **`18.5K QPS`** (p50 `1.47 ms`), overtaking Dragonfly (`16.2K QPS`), while `Text+KNN` reached **`11.7K QPS`** (`8.52×`).
+Adding a dense document-length array (`doc_lens: Vec<u32>`), switching internal ID maps to `hashbrown` with `foldhash` (a fast non-cryptographic hash), and filtering field-scoped scores in place via `sub_scores.retain(...)` propelled **Full-Text BM25** **`8.86×`** vs. baseline to **`18.5K QPS`** (p50 `1.47 ms`), overtaking Dragonfly (`16.2K QPS`), while `Text+KNN` reached **`11.7K QPS`** (`8.52×`).
 
 ### Stage 4: The Mystery of `1.49K docs/s` — Eliminating Global `SEARCH_INDICES` Double-Write (`af2551f`)
 
 Despite beating Dragonfly on BM25 and `TAG+KNN`, ingestion still crawled at **`1.49K docs/s`** (`13.4 s`) using only ~1.5 of 8 cores, and memory sat at `8.48K B/doc` (`182 MB` PSS).
 
-Auditing the write hooks uncovered an architectural hangover: after we sharded search into lock-free `ShardDb::search_indices`, every `HSET`, `JSON.SET`, `DEL`, and `FT.CREATE` backfill *still* called the legacy global `SEARCH_INDICES` `RwLock.write()`!
+Auditing the write hooks uncovered an architectural hangover: after we sharded search into lock-free per-shard index maps (`ShardDb::search_indices`), every `HSET`, `JSON.SET`, `DEL`, and `FT.CREATE` backfill *still* acquired the legacy global index registry's (`SEARCH_INDICES`) `RwLock.write()`!
 
 ```text
 BEFORE (Legacy Global RwLock Double-Indexing):
@@ -162,9 +162,9 @@ Demoting `SEARCH_INDICES` to a tiny schema-only registry and routing `FT.INFO` /
 
 Two final targeted passes squeezed out the remaining CPU and memory overhead:
 
-1. **Fast `inv_norm` in HNSW insertion & ad-hoc pre-filtering:** Wired single-dot-product AVX2 distance into `prune_neighbors`, upper-layer insertion descent (`18.8%` of ingestion CPU), and ad-hoc ≤10% brute-force pre-filtering (`distance_to_key_fast`). Replaced `sort_by` with in-place `sort_unstable_by` and pre-allocated `BinaryHeap::with_capacity(ef + 2)`.
-2. **Dense bitset pre-filtering & `_mm_prefetch`:** Replaced per-node `HashMap` filter closures during in-graph HNSW search with a 1-cycle `search_filtered_by_bitset` check, and issued x86_64 `_mm_prefetch` hints for the next neighbor's vector to hide L2/L3 miss latency.
-3. **Compact `DocMeta` & `HnswNode`:** Removed per-insert `schema.clone()` and duplicate 512 B vector copies in `DocMeta::vector_fields`, and boxed rarely used optional `HashMap` / quantized fields inside `DocMeta` and `HnswNode`, trimming another ~306 B/doc.
+1. **Fast `inv_norm` in HNSW insertion & ad-hoc pre-filtering:** Wired single-dot-product AVX2 distance into neighbor pruning (`prune_neighbors`), upper-layer insertion descent (`18.8%` of ingestion CPU), and low-selectivity (≤10%) brute-force pre-filtering (`distance_to_key_fast`). Replaced stable `sort_by` with in-place `sort_unstable_by` and pre-allocated the candidate heap (`BinaryHeap::with_capacity(ef + 2)`).
+2. **Dense bitset pre-filtering & `_mm_prefetch`:** Replaced per-node `HashMap` filter checks during in-graph HNSW traversal with a 1-cycle dense bitset lookup (`search_filtered_by_bitset`), and issued x86_64 `_mm_prefetch` hints (CPU software prefetch instructions) for the next neighbor's vector to hide L2/L3 cache-miss latency.
+3. **Compact document & graph structs:** Removed per-insert schema cloning and duplicate 512 B vector copies inside per-document metadata (`DocMeta`), and boxed rarely used optional maps and quantized fields inside `DocMeta` and `HnswNode`, trimming another ~306 B/doc.
 
 ---
 
@@ -181,15 +181,24 @@ Two final targeted passes squeezed out the remaining CPU and memory overhead:
 
 Committed benchmark results (`docs/benchmarks/search_hnsw.md`, 20K × 128D clustered vectors, 8 physical cores):
 
-| Search / HNSW Workload (20K × 128D, 8 Cores) | Rudis Baseline | Rudis Cycle 4 | **Rudis Final** | Total Gain | Dragonfly v1.39 |
+**Query Throughput & Latency (20K × 128D, 8 Cores):**
+
+| Query Workload | Baseline (K QPS) | Baseline P50 (ms) | Cycle 4 (K QPS) | Rudis Final (K QPS) | Rudis P50 (ms) | Dragonfly v1.39 (K QPS) | Dragonfly P50 (ms) | Gain |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Full-Text BM25** | 2.08 | 13.9 | 21.8 | **24.1** | **1.11** | 17.0 | 1.81 | **11.6×** |
+| **Pure HNSW KNN-10** | 2.78 | 10.6 | 19.7 | **20.3** | **1.27** | 17.9 | 1.70 | **7.31×** |
+| **Text Pre-Filter KNN-10** | 1.38 | 21.2 | 15.6 | **16.4** | **1.53** | 14.4 | 2.10 | **11.9×** |
+| **TAG Pre-Filter KNN-10 (10% sel.)** | 1.22 | 23.6 | 11.6 | **10.5** | **2.67** | 5.46 | 5.63 | **8.60×** |
+
+**Recall, Ingestion & Memory Footprint (20K × 128D, 8 Cores):**
+
+| Metric | Rudis Baseline | Rudis Cycle 4 | Rudis Final | Dragonfly v1.39 | Gain |
 |---|---:|---:|---:|---:|---:|
-| **Full-Text BM25** | 2.08K QPS (`13.9 ms`) | 21.8K QPS | **24.1K QPS** (p50 **`1.11 ms`**) | **11.6×** | 17.0K QPS (`1.81 ms`) |
-| **Pure HNSW KNN-10** | 2.78K QPS (`10.6 ms`) | 19.7K QPS | **20.3K QPS** (p50 **`1.27 ms`**) | **7.31×** | 17.9K QPS (`1.70 ms`) |
-| **Text Pre-Filter KNN-10** | 1.38K QPS (`21.2 ms`) | 15.6K QPS | **16.4K QPS** (p50 **`1.53 ms`**) | **11.9×** | 14.4K QPS (`2.10 ms`) |
-| **TAG Pre-Filter KNN-10 (10% sel.)** | 1.22K QPS (`23.6 ms`) | 11.6K QPS | **10.5K QPS** (p50 **`2.67 ms`**) | **8.60×** | 5.46K QPS (`5.63 ms`) |
-| **Recall@10 (100 queries)** | 99.1% | 99.3% | **99.2%** | — | 73.5% |
-| **Ingestion (20K HNSW+TEXT+TAG)** | 1.06K docs/s (`18.8 s`) | 20.8K docs/s (`0.96 s`) | **23.6K docs/s** (**`0.85 s`**) | **22.2×** | 36.1K docs/s (`0.55 s`) |
-| **Memory Footprint (PSS)** | 12.1K B/doc (`251 MB`) | 4.79K B/doc (`111 MB`) | **3.73K B/doc** (**`90.7 MB`**) | **−69.2%** | 2.63K B/doc (`104 MB`) |
+| **Recall@10 (100 queries, %)** | 99.1 | 99.3 | **99.2** | 73.5 | — |
+| **Ingestion Rate (K docs/s)** | 1.06 | 20.8 | **23.6** | 36.1 | **22.2×** |
+| **Ingestion Time (s)** | 18.8 | 0.96 | **0.85** | 0.55 | — |
+| **Memory per Doc (KB/doc)** | 12.1 | 4.79 | **3.73** | 2.63 | **−69.2%** |
+| **Total Memory PSS (MB)** | 251 | 111 | **90.7** | 104 | — |
 
 Rudis leads Dragonfly v1.39 across **all four query workloads** (`+41.5%` BM25, `+13.2%` Pure HNSW KNN-10 at **`99.2%` vs. `73.5%` Recall@10**, `+13.7%` Text+KNN, and **`1.92×`** TAG+KNN) while using **`13.0 MB` less total PSS** (`90.7 MB` vs. `104 MB`).
 

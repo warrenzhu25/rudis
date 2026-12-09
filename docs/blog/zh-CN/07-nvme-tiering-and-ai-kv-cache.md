@@ -4,9 +4,9 @@
 
 *《[Rudis 内部原理](README.md)》系列第 7 篇。*
 
-过去十几年里，Redis 的典型负载高度可预测：几百万个几十字节的小 key（会话、限流计数器、排行榜），稳稳放进 DRAM。现代 AI 推理基础设施彻底打破了这个假设——运行 **vLLM + LMCache** 的集群会产生海量 **1–4 MiB 的 KV-Cache 张量块**，迅速打爆 GPU 显存和主机内存；而大规模特征库与会话缓存则带着庞大的冷长尾，把每个字节都死死钉在 DRAM 里会多烧 10–20 倍的硬件成本。
+过去十几年里，Redis 的典型负载高度可预测：几百万个几十字节的小 key（会话、限流计数器、排行榜），稳稳放进 DRAM。现代 AI 推理基础设施彻底打破了这个假设——运行 **vLLM + LMCache** 的集群会产生海量 **1–4 MiB 的 KV-Cache 张量块**（大模型在 prompt 预填充阶段算出的 Key-Value 注意力缓存，由 LMCache 在多台 vLLM worker 之间共享以避免重复计算），迅速打爆 GPU 显存和主机内存；而大规模特征库与会话缓存则带着庞大的冷长尾，把每个字节都死死钉在 DRAM 里会多烧 10–20 倍的硬件成本。
 
-Rudis 不需要团队额外维护第二套存储系统。通过把 shared-nothing、thread-per-core 的 `io_uring` 架构一路延伸到 NVMe SSD（`src/tiering.rs`），每个 shard 都能通过 `O_DIRECT` 异步下沉冷数据——既不阻塞热内存请求，也不产生 4 KiB 写放大或晋升抖动。
+Rudis 不需要团队额外维护第二套存储系统。通过把 shared-nothing、thread-per-core 的 **`io_uring`** 架构（Linux 异步 I/O 环形队列接口，可在不阻塞工作线程的前提下提交和收割磁盘读写）一路延伸到 NVMe SSD（`src/tiering.rs`），每个 shard 都能通过 **`O_DIRECT`**（绕过操作系统 page cache、让用户态缓冲区直连 SSD 的文件标志）异步下沉冷数据——既不阻塞热内存请求，也不产生 4 KiB 写放大或晋升抖动。
 
 ---
 
@@ -26,7 +26,7 @@ Rudis 的答案是**应用层自主管控的 per-shard 异步 `io_uring` NVMe �
 
 ## 2. 架构设计：Per-Shard NVMe 分层存储（`src/tiering.rs`）
 
-配置 `--maxmemory` 与 `--tier-path /mnt/nvme/rudis` 后，每个 shard 各自打开私有 NVMe 数据文件，并运行独立的 `ShardTierManager` 与 `OpManager`。从网络、内存到 NVMe 队列，全程 shared-nothing，零共享磁盘锁。
+配置 `--maxmemory` 与 `--tier-path /mnt/nvme/rudis` 后，每个 shard 各自打开私有 NVMe 数据文件，并运行两个线程局部组件：负责管理本 shard 冷文件、打包页与磁盘 extent 的 **`ShardTierManager`**，以及负责追踪和去重在途异步磁盘 I/O 的 **`OpManager`**。从网络、内存到 NVMe 队列，全程 shared-nothing，零共享磁盘锁。
 
 ```text
   Shard 工作线程（1 个物理核，1 个私有 io_uring 环）
@@ -50,12 +50,12 @@ Rudis 的答案是**应用层自主管控的 per-shard 异步 `io_uring` NVMe �
 
 ### 2.1 `SmallBins` 与 Direct Extents
 
-Rudis 以 `SMALL_VALUE_LIMIT = 2,048` 字节（`src/tiering.rs`）切分冷值：
+Rudis 以 `2,048` 字节（`src/tiering.rs` 中的 `SMALL_VALUE_LIMIT`）切分冷值：
 
-- **小冷值（`<= 2 KiB`）：** 聚合进内存中的 4 KiB **`ActiveBin`**（`SmallBins`），附带 4 字节 `TIER` magic header 后一次对齐 `O_DIRECT` 刷盘，保住 SSD 空间利用率并摊薄 IOPS。
+- **小冷值（`<= 2 KiB`）：** 聚合进内存中的 4 KiB 暂存页（`SmallBins` 打包器内的 **`ActiveBin`**），附带 4 字节 `TIER` magic header 后一次对齐 `O_DIRECT` 刷盘，保住 SSD 空间利用率并摊薄 IOPS。
 - **大冷值（`> 2 KiB`，例如 1–4 MiB KV-Cache 张量块）：** 直接作为多页对齐 extent 落盘，零额外打包拷贝。
 
-Value 下沉到 NVMe 后，key 本身依然留在内存 `RudisFlatTable` 中，16 字节 `RudisValue` 从 `CompactStr` 切换为紧凑的 `TieredPointer`（文件偏移 + 字节长度）。因此元数据命令（`EXISTS`、`TTL`、`EXPIRE`、`SCAN`）全程仍是纯内存操作；只有真正读值（`GET`）时才向本 shard 的 `io_uring` 环提交异步 `O_DIRECT` 读盘请求，期间当前核心照常高速处理同核所有热内存连接。`DEL`/`UNLINK` 会标记死块交由后台打洞 GC 回收，`BGSAVE` 则透明回源拉取冷值写出标准 RDB，保证备份完全可移植。
+Value 下沉到 NVMe 后，key 本身依然留在内存哈希表（`RudisFlatTable`）中，16 字节的值槽位（`RudisValue`）则从内存字符串（`CompactStr`）切换为紧凑的磁盘指针（`TieredPointer`，记录文件偏移与字节长度）。因此元数据命令（`EXISTS`、`TTL`、`EXPIRE`、`SCAN`）全程仍是纯内存操作；只有真正读值（`GET`）时才向本 shard 的 `io_uring` 环提交异步 `O_DIRECT` 读盘请求，期间当前核心照常高速处理同核所有热内存连接。`DEL`/`UNLINK` 会标记死块交由后台打洞 GC 回收，`BGSAVE` 则透明回源拉取冷值写出标准 RDB，保证备份完全可移植。
 
 ### 2.2 `OpManager`：单飞读合并与写入背压
 
@@ -63,8 +63,8 @@ Value 下沉到 NVMe 后，key 本身依然留在内存 `RudisFlatTable` 中，1
 
 每个 shard 内置的 `OpManager`（`src/tiering.rs`）同时解决读风暴与写泛洪：
 
-- **单飞 4 KiB 页读合并（`read_page_coalesced`）：** 按 `page_start` 偏移维护 `in_flight_reads`。只有首个协程提交 `io_uring` `read_exact_at` DMA 读盘；其余并发等待者挂载到同一等待队列，待单个 CQE 完成时直接共享引用计数的 `Rc<Vec<u8>>`——零重复 IOPS、零重复 DMA 分配。
-- **在途下沉背压（`pending_stash_bytes`）：** 实时统计在途写入 NVMe 的总字节数，单 shard 超过 `16 MiB` 时触发背压，防止后台冷降打满 `io_uring` 提交队列或撑爆 DMA 缓冲内存。
+- **单飞 4 KiB 页读合并（`read_page_coalesced`）：** 按对齐页偏移（`page_start`）维护在途读表。只有首个协程提交 `io_uring` DMA 读盘（`read_exact_at`）；其余并发等待者挂载到同一等待队列，待单个完成事件（CQE）返回时直接共享引用计数缓冲区（`Rc<Vec<u8>>`）——零重复 IOPS、零重复 DMA 分配。
+- **在途下沉背压（`pending_stash_bytes`）：** 实时统计在途写入 NVMe 的总字节数，单 shard 超过 `16 MiB` 时触发背压，防止后台冷降打满 `io_uring` 提交队列（SQ）或撑爆 DMA 缓冲内存。
 
 ### 2.3 双水位防抖动与 `streaming_reads`
 
@@ -81,7 +81,7 @@ Rudis 用两条独立水位线把“下沉”和“提回”彻底解耦：
 
 Rudis 的两项设计让 1–4 MiB 大值端到端保持高速：
 
-1. **零拷贝大值（`CompactStr::Shared(Box<Bytes>)`）：** 大于等于 `SHARE_MIN` 的值在 `GET`、`BGSAVE` 和复制路径上走引用计数共享，彻底消除热路径上的多 MB `memcpy` 尖刺。
+1. **零拷贝大值（`CompactStr::Shared(Box<Bytes>)`）：** 超过大值共享阈值（`SHARE_MIN`）的载荷存入引用计数共享缓冲区，在 `GET`、`BGSAVE` 和复制路径上零拷贝复用，彻底消除热路径上的多 MB `memcpy` 尖刺。
 2. **NVMe 直接对齐 Extent：** 当 L2 DRAM 写满时，1–4 MiB KV-Cache 块直接以多页对齐 extent 下沉到 L3 NVMe，不经过 `SmallBins` 二次打包。
 
 ---
@@ -103,7 +103,7 @@ pub struct ShardRealMem {
 }
 ```
 
-每个 shard 仅在批写入与 cron tick 后更新自己的 cache line。将各 shard 的 `net - slack` 求和，加上每 `100 ms` 对齐一次 jemalloc `stats.allocated` 的 `unattributed` 修正项，再减去 `aof_buffer_bytes`，每个核心都能以 **O(1)、无锁、无漂移** 拿到全局内存视图——并且冷值一旦下沉到 NVMe，释放出的额度**立刻生效**，不必等待 jemalloc 异步归还脏页。
+每个 shard 仅在批写入与周期性维护 tick 后更新自己的 cache line。将各 shard 的 `net - slack` 求和，加上每 `100 ms` 对齐一次 jemalloc `stats.allocated` 的 `unattributed` 修正项，再减去待刷盘的 AOF 缓冲字节（`aof_buffer_bytes`），每个核心都能以 **O(1)、无锁、无漂移** 拿到全局内存视图——并且冷值一旦下沉到 NVMe，释放出的额度**立刻生效**，不必等待 jemalloc 异步归还脏页。
 
 ---
 
@@ -121,11 +121,11 @@ pub struct ShardRealMem {
 
 在 32 物理核 Linux VM 上测试，服务端绑定 **4 个物理核**、`maxmemory = 1,024 MB`，写入 **350K × 4 KB key（`1.43 GB` 数据集）** 强制持续触发 NVMe 下沉与冷读（`docs/benchmarks/results/kafka_pubsub_iggy_s3_results.json`）：
 
-| 负载（`350K × 4 KB`，4 核） | **Rudis 0.1.0** | **Dragonfly v2.1** | 加速比 |
-|---|---:|---:|---:|
-| **`SET`（活跃 NVMe 下沉）** | **352K ops/s**（`1.39 GB/s`） | 217K ops/s（`856 MB/s`） | **1.63×** |
-| **`GET`（分层冷读）** | **354K ops/s**（`1.40 GB/s`，p99 `5.54 ms`） | 158K ops/s（`625 MB/s`，p99 `12.9 ms`） | **2.24×** |
-| **`MIX 1:1`（混合 `SET`/`GET`）** | **414K ops/s**（`1.63 GB/s`，p99 `7.81 ms`） | 146K ops/s（`578 MB/s`，p99 `14.3 ms`） | **2.83×** |
+| 负载（`350K × 4 KB`，4 核） | Rudis 吞吐 (K/s) | Dragonfly 吞吐 (K/s) | Rudis 带宽 (GB/s) | Dragonfly 带宽 (GB/s) | Rudis P99 (ms) | Dragonfly P99 (ms) | 提升 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`SET`（活跃 NVMe 下沉）** | **352** | 217 | **1.39** | 0.856 | — | — | **1.63×** |
+| **`GET`（分层冷读）** | **354** | 158 | **1.40** | 0.625 | **5.54** | 12.9 | **2.24×** |
+| **`MIX 1:1`（混合 `SET`/`GET`）** | **414** | 146 | **1.63** | 0.578 | **7.81** | 14.3 | **2.83×** |
 
 在混合读写压力下，Rudis 达到 **`414K ops/s`（Dragonfly v2.1 的 `2.83×`）**，同时把 `GET` p99 延迟压低了一半以上（`5.54 ms` vs. `12.9 ms`）。
 

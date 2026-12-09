@@ -4,9 +4,9 @@
 
 *Part 7 of [How Rudis Works Internally](README.md).*
 
-For most of Redis's history, workloads were predictable: millions of small keys (sessions, rate-limit counters, leaderboards) that fit comfortably inside DRAM. Modern AI inference infrastructure breaks that assumption. A cluster running **vLLM + LMCache** generates gigabytes of **1–4 MiB KV-cache tensor blocks** that rapidly exhaust GPU HBM and host DRAM, while large feature stores and session caches carry massive cold tails where keeping every byte pinned in RAM burns 10–20× more money than necessary.
+For most of Redis's history, workloads were predictable: millions of small keys (sessions, rate-limit counters, leaderboards) that fit comfortably inside DRAM. Modern AI inference infrastructure breaks that assumption. A cluster running **vLLM + LMCache** generates gigabytes of **1–4 MiB KV-cache tensor blocks** — the cached Key-Value attention tensors computed during LLM prompt processing, shared across workers so long prompts do not have to be recomputed — that rapidly exhaust GPU HBM and host DRAM. Meanwhile, large feature stores and session caches carry massive cold tails where keeping every byte pinned in RAM burns 10–20× more money than necessary.
 
-Rudis solves this without asking operators to deploy a second storage system. By extending its shared-nothing, thread-per-core `io_uring` architecture straight down to NVMe SSDs (`src/tiering.rs`), each shard spills cold values asynchronously over `O_DIRECT` without stalling hot DRAM traffic, without 4 KiB write amplification, and without promotion thrashing.
+Rudis solves this without asking operators to deploy a second storage system. By extending its shared-nothing, thread-per-core **`io_uring`** architecture (Linux's asynchronous I/O ring interface, which submits and completes disk operations without blocking the worker thread) straight down to NVMe SSDs (`src/tiering.rs`), each shard spills cold values asynchronously over **`O_DIRECT`** (a Linux file flag that bypasses the OS page cache so reads and writes go straight between user-space buffers and the SSD) without stalling hot DRAM traffic, without 4 KiB write amplification, and without promotion thrashing.
 
 ---
 
@@ -26,7 +26,7 @@ Rudis replaces OS swap with **application-managed, per-shard asynchronous `io_ur
 
 ## 2. Architecture: Per-Shard NVMe Tiering (`src/tiering.rs`)
 
-When Rudis starts with `--maxmemory` and `--tier-path /mnt/nvme/rudis`, each shard opens its own private NVMe backing file and owns an independent `ShardTierManager` and `OpManager`. Just like the RAM path, there is no shared disk queue and no cross-core lock anywhere on the NVMe path.
+When Rudis starts with `--maxmemory` and `--tier-path /mnt/nvme/rudis`, each shard opens its own private NVMe backing file and owns two thread-local components: a **`ShardTierManager`** (which manages spilled files, packing bins, and disk extents for that shard) and an **`OpManager`** (which tracks and deduplicates in-flight asynchronous disk operations). Just like the RAM path, there is no shared disk queue and no cross-core lock anywhere on the NVMe path.
 
 ```text
   Shard Worker (1 Physical Core, 1 Private io_uring Ring)
@@ -50,21 +50,21 @@ When Rudis starts with `--maxmemory` and `--tier-path /mnt/nvme/rudis`, each sha
 
 ### 2.1 `SmallBins` vs. Direct Extents
 
-Rudis splits cold records at `SMALL_VALUE_LIMIT = 2,048` bytes (`src/tiering.rs`):
+Rudis splits cold records at `2,048` bytes (`SMALL_VALUE_LIMIT` in `src/tiering.rs`):
 
-- **Small cold values (`<= 2 KiB`):** Accumulated into an in-memory 4 KiB **`ActiveBin`** (`SmallBins`), framed with a 4-byte `TIER` magic header and flushed in a single aligned `O_DIRECT` write. Packing multiple small values per page preserves SSD space efficiency and amortizes IOPS.
+- **Small cold values (`<= 2 KiB`):** Accumulated into an in-memory 4 KiB staging buffer (**`ActiveBin`** inside the shard's `SmallBins` packer), framed with a 4-byte `TIER` magic header and flushed in a single aligned `O_DIRECT` write. Packing multiple small values per page preserves SSD space efficiency and amortizes IOPS.
 - **Large cold values (`> 2 KiB`, such as 1–4 MiB KV-cache tensors):** Written directly as aligned multi-page extents with zero extra packing copy.
 
-Once spilled, the key itself remains in RAM inside `RudisFlatTable`, while its 16-byte `RudisValue` transitions from `CompactStr` to a compact `TieredPointer` (file offset + byte length). Metadata commands (`EXISTS`, `TTL`, `EXPIRE`, `SCAN`) remain 100% pure RAM operations. Only a value read (`GET`) submits an asynchronous `O_DIRECT` read on the shard's `io_uring` ring while the core keeps serving hot DRAM traffic for every other connection. `DEL`/`UNLINK` marks dead extents for background hole-punching GC, and `BGSAVE` transparently hydrates tiered values into standard RDB records so backups stay portable.
+Once spilled, the key itself remains in RAM inside the shard's hash table (`RudisFlatTable`), while its 16-byte value slot (`RudisValue`) transitions from an in-memory string (`CompactStr`) to a compact disk pointer (`TieredPointer`, storing the file offset and byte length). Metadata commands (`EXISTS`, `TTL`, `EXPIRE`, `SCAN`) remain 100% pure RAM operations. Only a value read (`GET`) submits an asynchronous `O_DIRECT` read on the shard's `io_uring` ring while the core keeps serving hot DRAM traffic for every other connection. `DEL`/`UNLINK` marks dead extents for background hole-punching GC, and `BGSAVE` transparently hydrates tiered values into standard RDB records so backups stay portable.
 
 ### 2.2 `OpManager`: Single-Flight Read Coalescing & Write Backpressure
 
 When hundreds of concurrent clients request cold keys that happen to live inside the same 4 KiB `SmallBins` page (or the exact same cold key), naive async tiering fires duplicate `O_DIRECT` reads for the same page, burning IOPS and DMA buffers.
 
-Rudis's `OpManager` (`src/tiering.rs`) solves both read storms and write floods on every shard:
+Each shard's `OpManager` (`src/tiering.rs`) solves both read storms and write floods:
 
-- **Single-flight 4 KiB read coalescing (`read_page_coalesced`):** Tracks `in_flight_reads` keyed by `page_start` offset. Only the first coroutine submits the `io_uring` `read_exact_at` DMA read; concurrent waiters subscribe to that page's waiter list and receive a reference-counted `Rc<Vec<u8>>` slice the instant the single CQE completes — zero duplicate IOPS, zero duplicate DMA allocations.
-- **In-flight stash backpressure (`pending_stash_bytes`):** Tracks total bytes currently in flight to NVMe and engages backpressure once pending stashes exceed `16 MiB` per shard, preventing background cooling from flooding the `io_uring` SQ or spiking DMA buffer memory.
+- **Single-flight 4 KiB read coalescing (`read_page_coalesced`):** Maintains an in-flight map keyed by aligned page offset (`page_start`). Only the first coroutine submits the `io_uring` DMA read (`read_exact_at`); concurrent waiters subscribe to that page's waiter list and receive a reference-counted shared buffer (`Rc<Vec<u8>>`) the instant the single completion event (CQE) arrives — zero duplicate IOPS, zero duplicate DMA allocations.
+- **In-flight stash backpressure (`pending_stash_bytes`):** Tracks total bytes currently queued to NVMe and engages backpressure once pending writes exceed `16 MiB` per shard, preventing background cooling from flooding the `io_uring` submission queue (SQ) or spiking DMA buffer memory.
 
 ### 2.3 Two-Watermark Hysteresis & `streaming_reads`
 
@@ -81,7 +81,7 @@ In LLM serving, computing Key-Value (KV) attention tensors for long prompts ("pr
 
 Two Rudis design choices make 1–4 MiB payloads fast end-to-end:
 
-1. **Zero-copy large values (`CompactStr::Shared(Box<Bytes>)`):** Values at or above `SHARE_MIN` are reference-counted rather than cloned on `GET`, `BGSAVE`, or replication, eliminating multi-megabyte `memcpy` spikes on the hot path.
+1. **Zero-copy large values (`CompactStr::Shared(Box<Bytes>)`):** Values above the large-value sharing threshold (`SHARE_MIN`) are stored in reference-counted byte buffers rather than cloned on `GET`, `BGSAVE`, or replication, eliminating multi-megabyte `memcpy` spikes on the hot path.
 2. **Direct aligned extents on NVMe:** When L2 DRAM fills up, 1–4 MiB KV-cache blocks spill cleanly to L3 NVMe as multi-page aligned extents without touching `SmallBins` packing.
 
 ---
@@ -104,7 +104,7 @@ pub struct ShardRealMem {
 }
 ```
 
-Each shard updates only its own 64-byte-aligned slot (zero false sharing) after write batches and cron ticks. Summing `net - slack` across shards plus an `unattributed` residual (recalibrated every `100 ms` against jemalloc's process-wide `stats.allocated`) minus `aof_buffer_bytes` gives every core an **O(1), lock-free, drift-free** view of global memory — and ensures that spilling a cold value to NVMe frees `maxmemory` headroom *immediately* without waiting for jemalloc's asynchronous dirty-page decay.
+Each shard updates only its own 64-byte-aligned slot (zero false sharing) after write batches and periodic maintenance ticks. Summing `net - slack` across shards, adding an `unattributed` residual (recalibrated every `100 ms` against jemalloc's process-wide `stats.allocated`), and subtracting pending AOF buffer bytes (`aof_buffer_bytes`) gives every core an **O(1), lock-free, drift-free** view of global memory — and ensures that spilling a cold value to NVMe frees `maxmemory` headroom *immediately* without waiting for jemalloc's asynchronous dirty-page decay.
 
 ---
 
@@ -122,11 +122,11 @@ Each shard updates only its own 64-byte-aligned slot (zero false sharing) after 
 
 Measured on a 32-physical-core Linux VM with server threads pinned to **4 physical cores**, `1,024 MB` `maxmemory`, and **350K × 4 KB keys (`1.43 GB` dataset)** forcing continuous NVMe offload and tiered reads (`docs/benchmarks/results/kafka_pubsub_iggy_s3_results.json`):
 
-| Workload (`350K × 4 KB`, 4 Cores) | **Rudis 0.1.0** | **Dragonfly v2.1** | Speedup |
-|---|---:|---:|---:|
-| **`SET` (Active NVMe Offload)** | **352K ops/s** (`1.39 GB/s`) | 217K ops/s (`856 MB/s`) | **1.63×** |
-| **`GET` (Tiered Read)** | **354K ops/s** (`1.40 GB/s`, p99 `5.54 ms`) | 158K ops/s (`625 MB/s`, p99 `12.9 ms`) | **2.24×** |
-| **`MIX 1:1` (`SET`/`GET`)** | **414K ops/s** (`1.63 GB/s`, p99 `7.81 ms`) | 146K ops/s (`578 MB/s`, p99 `14.3 ms`) | **2.83×** |
+| Workload (`350K × 4 KB`, 4 Cores) | Rudis Ops (K/s) | Dragonfly Ops (K/s) | Rudis BW (GB/s) | Dragonfly BW (GB/s) | Rudis P99 (ms) | Dragonfly P99 (ms) | Gain |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`SET` (Active NVMe Offload)** | **352** | 217 | **1.39** | 0.856 | — | — | **1.63×** |
+| **`GET` (Tiered Read)** | **354** | 158 | **1.40** | 0.625 | **5.54** | 12.9 | **2.24×** |
+| **`MIX 1:1` (`SET`/`GET`)** | **414** | 146 | **1.63** | 0.578 | **7.81** | 14.3 | **2.83×** |
 
 Under mixed read/write memory pressure, Rudis sustains **`414K ops/s` (`2.83×` Dragonfly v2.1)** while cutting `GET` p99 latency by more than half (`5.54 ms` vs. `12.9 ms`).
 

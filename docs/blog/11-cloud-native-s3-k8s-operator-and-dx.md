@@ -4,13 +4,13 @@
 
 *Part 11 of [How Rudis Works Internally](README.md).*
 
-A fast storage engine only gets adopted if it is effortless to run on a laptop, back up to object storage, and operate on Kubernetes. Yet cloud-native infrastructure around databases often turns into bloat: pulling a 400-crate AWS SDK (and a second `tokio` async runtime) into a `monoio` binary, maintaining sprawling multi-CRD Kubernetes operators, or forcing new developers to hand-wire Docker, Prometheus, and seccomp profiles before running their first `SET`.
+A fast storage engine only gets adopted if it is effortless to run on a laptop, back up to object storage, and operate on Kubernetes. Yet cloud-native infrastructure around databases often turns into bloat: pulling a 400-crate AWS SDK (and a second `tokio` work-stealing async runtime) into a `monoio` (a thread-per-core Rust async runtime built on Linux's `io_uring` interface) binary, maintaining sprawling multi-**CRD** (Custom Resource Definition — a Kubernetes API extension for custom resources) Kubernetes operators, or forcing new developers to hand-wire Docker, Prometheus, and **seccomp** (Linux's system-call filter for containers) profiles before running their first `SET`.
 
 In this part, we cover the three pieces that make Rudis cloud-native and approachable out of the box:
 
-1. **Zero-dependency AWS SigV4 S3 client (`src/s3.rs`)** unifying RDB cold-start restore/backup with cold Kafka/Stream chunk archival and retention GC.
-2. **Minimalist Rudis Kubernetes Operator (`deploy/k8s/operator/`)** modeled on the Dragonfly Operator's single-CRD ergonomics, adapted to standard `INFO replication` and `REPLICAOF` failover.
-3. **One-command DX (`src/doctor.rs`, `docker-compose.dev.yml`, `deploy/homebrew/rudis.rb`)** for host preflight checks, redacted support bundles, and instant local stacks.
+1. **Zero-dependency AWS SigV4 S3 client (`src/s3.rs`):** Rudis's built-in object-storage client, unifying **RDB** (Redis's binary point-in-time snapshot) cold-start restore/backup with cold Kafka/Stream chunk archival and retention GC.
+2. **Minimalist Rudis Kubernetes Operator (`deploy/k8s/operator/`):** A lightweight Go controller modeled on the Dragonfly Operator's single-CRD ergonomics, adapted to standard `INFO replication` and `REPLICAOF` failover.
+3. **One-command DX (`src/doctor.rs`, `docker-compose.dev.yml`, `deploy/homebrew/rudis.rb`):** Built-in CLI diagnostics for host preflight checks, redacted support bundles, and instant local stacks.
 
 ---
 
@@ -32,9 +32,9 @@ Every piece follows the same principle: **zero unnecessary runtime dependencies 
 ## 2. Zero-Dependency AWS SigV4 S3 Client (`src/s3.rs`)
 
 ### Why We Didn't Pull `aws-sdk-s3`
-Rudis already links `ring` and `rustls` for TLS 1.3 and runs a `monoio` (`io_uring`) runtime on its shard threads. Pulling `aws-sdk-s3` would drag in `tokio`, `hyper`, and hundreds of transitive crates, bloat compile times, and risk blocking shard loops. Instead, `src/s3.rs` implements a **~720-line pure-Rust HTTP/1.1 + HTTPS S3 client** directly on `ring` (HMAC-SHA256 SigV4 signing) and `rustls`:
+Rudis already links `ring` and `rustls` for TLS 1.3 and runs a `monoio` (`io_uring`) runtime on its shard threads. Pulling `aws-sdk-s3` would drag in `tokio`, `hyper`, and hundreds of transitive crates, bloat compile times, and risk blocking shard loops. Instead, `src/s3.rs` (Rudis's built-in object-storage client) implements a **~720-line pure-Rust HTTP/1.1 + HTTPS S3 client** directly on `ring` and `rustls`, using **AWS SigV4** (AWS Signature Version 4 — the HMAC-SHA256 request-signing scheme used by AWS S3, Cloudflare R2, and MinIO):
 
-- **System CA Root Certs (`load_system_root_certs`):** Loads PEM bundles from `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/cert.pem`, or `/etc/ssl/ca-bundle.pem` for HTTPS endpoints (AWS S3, Cloudflare R2, GCS S3-compatible), while supporting plain HTTP for local MinIO.
+- **System CA Root Certs (`load_system_root_certs`):** Reads OS certificate bundles from `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/cert.pem`, or `/etc/ssl/ca-bundle.pem` for HTTPS endpoints (AWS S3, Cloudflare R2, GCS S3-compatible), while supporting plain HTTP for local MinIO.
 - **One Flag for Everything (`--s3-snapshot-uri s3://bucket/prefix`):**
   1. **Cold-start RDB restore (`restore_rdb_if_missing`):** If a fresh Kubernetes pod boots with an empty volume, Rudis downloads `{prefix}/rdb/latest.rdb` atomically via a `.rdb.s3tmp` rename *before* opening client traffic.
   2. **Async RDB upload (`upload_rdb_async`):** After `SAVE` or `BGSAVE`, a dedicated background thread uploads the snapshot without touching shard event loops.
@@ -45,16 +45,16 @@ Our first S3 implementation used a single background upload thread. Under sustai
 
 Replacing the single thread with a **4-worker parallel uploader pool** (`rudis-s3-<port>-0..3`) sharing the bounded channel drained chunks as fast as they sealed — cutting server **ΔRSS by −66.1%** and trimming p99 ingest latency by **−22.4%**:
 
-| S3 Archival Configuration (424 Chunks / 62.4 MB) | Server ΔRSS | Ingest P99 Latency |
-|---|---:|---:|
-| Single S3 uploader thread | 26.3 MB | 2.92 ms |
-| **4-worker parallel S3 uploader pool** | **8.91 MB (−66.1%)** | **2.27 ms (−22.4%)** |
+| S3 Archival Mode (424 Chunks / 62.4 MB) | ΔRSS (MB) | Ingest P99 (ms) | Gain |
+|---|---:|---:|---|
+| Single uploader thread | 26.3 | 2.92 | Baseline |
+| **4-worker parallel pool** | **8.91** | **2.27** | **−66.1% ΔRSS, −22.4% P99** |
 
 ---
 
 ## 3. Minimalist Rudis Kubernetes Operator (`deploy/k8s/operator/`)
 
-Many Redis Kubernetes operators expose dozens of CRDs and require separate Sentinel deployments. We adopted the **Dragonfly Operator's single-CRD ergonomics** (`rudis.io/v1alpha1`, `kind: Rudis`, shortname `rd`) while adapting the reconciler (`internal/controller/reconciler.go`) to Rudis's standard protocol and flags:
+A **Kubernetes Operator** is an in-cluster controller that continuously runs a **reconciliation loop** — watching live pods and issuing commands until actual cluster state matches your desired YAML spec. Many Redis operators expose dozens of CRDs and require separate Sentinel deployments. We adopted the **Dragonfly Operator's single-CRD ergonomics** (`rudis.io/v1alpha1`, `kind: Rudis`, shortname `rd`) while adapting the reconciler (`internal/controller/reconciler.go`, the Go reconciliation loop) to Rudis's standard protocol and flags:
 
 | Area | Dragonfly Operator | Rudis Operator |
 |---|---|---|
@@ -65,7 +65,7 @@ Many Redis Kubernetes operators expose dozens of CRDs and require separate Senti
 | **Linux `io_uring`** | Default seccomp | `seccompProfile: Unconfined` or `deploy/seccomp/rudis-io-uring.json` |
 
 ### Highest-Offset Primary Election (`PlanTopology`)
-On every reconcile loop, the controller probes ready pods via raw RESP (`SendRESP`) with `INFO replication` and parses `role`, `master_host`, and `slave_repl_offset`:
+On every reconcile loop, `PlanTopology` (the primary-election planner in `reconciler.go`) probes ready pods via `SendRESP` (a minimal raw **RESP** — Redis Serialization Protocol — client helper) with `INFO replication` and parses `role`, `master_host`, and `slave_repl_offset`:
 1. If a ready pod is already `master`, keep it as primary and issue `REPLICAOF <master-ip> 6379` to any pod not yet replicating from it.
 2. If no ready `master` exists, elect the ready replica with the **highest `slave_repl_offset`** (breaking ties deterministically by pod name), promote it with `REPLICAOF NO ONE`, re-point remaining replicas to its IP, and update pod `role=master|replica` labels so Kubernetes Services route traffic immediately.
 
@@ -89,8 +89,9 @@ spec:
 ## 4. One-Command Developer Experience
 
 ### `rudis doctor` & `rudis support-bundle` (`src/doctor.rs`)
-- **`rudis doctor [--addr host:port] [--no-connect]`:** Runs a 1-second host and live-instance preflight check: platform/CPU count, whether Linux `io_uring` is active (and prints the exact Docker `--security-opt seccomp=./deploy/seccomp/rudis-io-uring.json` hint if blocked), `RLIMIT_NOFILE` (`>= 10,000`), `vm.overcommit_memory`, Transparent Huge Pages, plus live `PING`, `INFO`, and `SLOWLOG LEN`.
-- **`rudis support-bundle [--addr host:port] [-o file]`:** Collects host info, `INFO ALL`, `SLOWLOG GET 20`, `LATENCY LATEST`, and `CONFIG GET *` into a single shareable file — automatically redacting sensitive keys (`requirepass`, `masterauth`, `tls-key-file-pass`, `s3-snapshot-uri`) to `<REDACTED>` before writing to disk.
+Implemented in `src/doctor.rs` (Rudis's built-in diagnostics subcommand suite):
+- **`rudis doctor [--addr host:port] [--no-connect]`:** Runs a 1-second host and live-instance preflight check — verifying platform/CPU count, whether Linux `io_uring` is active (printing the exact Docker `--security-opt seccomp=./deploy/seccomp/rudis-io-uring.json` hint if blocked), `RLIMIT_NOFILE` (open file-descriptor limit, recommended `>= 10,000`), `vm.overcommit_memory` (Linux's virtual-memory allocation policy), **Transparent Huge Pages (THP)** (kernel page coalescing that can cause latency spikes), plus live `PING`, `INFO`, and `SLOWLOG LEN`.
+- **`rudis support-bundle [--addr host:port] [-o file]`:** Collects host info, `INFO ALL`, `SLOWLOG GET 20`, `LATENCY LATEST`, and `CONFIG GET *` into a single shareable diagnostic file — automatically redacting sensitive keys (`requirepass`, `masterauth`, `tls-key-file-pass`, `s3-snapshot-uri`) to `<REDACTED>` before writing to disk.
 
 ### `docker-compose.dev.yml` & Homebrew (`deploy/homebrew/rudis.rb`)
 - **Full local stack in one command:** `docker compose -f docker-compose.dev.yml up --build` boots Rudis (`6379` RESP + `9092` Kafka + `9121` Prometheus `/metrics`, pre-configured with `deploy/seccomp/rudis-io-uring.json`), MinIO S3 (auto-creating the `rudis` bucket), Prometheus, and Grafana pre-loaded with Rudis's dashboard.
@@ -101,7 +102,7 @@ spec:
 ## 5. Trade-Offs, Limitations, and How to Reproduce
 
 - **Minimalist S3 client scope:** `src/s3.rs` intentionally implements single-part `PUT`/`GET`/`DELETE` with SigV4 (using `Connection: close` per request) rather than multipart uploads or STS AssumeRole token refresh. For multi-gigabyte RDBs or IRSA/OIDC short-lived credentials, keep RDBs compact or refresh credentials via sidecar/env.
-- **Single-primary Operator topology:** The initial `rudis.io/v1alpha1` Operator manages primary + replica StatefulSets (matching Dragonfly Operator's core model); multi-shard Redis Cluster autoscaling uses Rudis's native `CLUSTER MIGRATION` and Helm chart.
+- **Single-primary Operator topology:** The initial `rudis.io/v1alpha1` Operator manages primary + replica **StatefulSets** (Kubernetes controllers for stateful pods with stable network names and persistent volumes, matching Dragonfly Operator's core model); multi-shard Redis Cluster autoscaling uses Rudis's native `CLUSTER MIGRATION` and Helm chart.
 
 ```bash
 # 1. Host preflight & redacted support bundle

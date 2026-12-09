@@ -68,13 +68,13 @@ Imagine a client sends either a single `SET foo bar` or a pipelined `MGET k1 k2`
                                       └─────────────────────────────────┘
 ```
 
-1. **Socket read (`src/connection/client_loop.rs`):** Each accepted TCP connection is owned by one pinned shard thread running a Monoio async task — zero cross-thread locking.
-2. **Zero-copy parsing (`src/resp.rs`, `src/resp/`):** Decodes RESP2, RESP3, or Memcached frames directly into `enum Command` variants, slicing `Bytes` views over the read buffer.
-3. **Pipeline squashing (`src/connection/squash.rs`):** Inspects each command (`is_special_pipeline_cmd` for barriers like `MULTI`/`EXEC`, `BLPOP`, `SUBSCRIBE`, `SELECT`, `WAIT`) and folds normal commands into per-shard `remote_batches`.
-4. **Routing (`src/router.rs`, `src/connection/cmd_meta.rs`):** Extracts key(s), computes hash and owning shard (`target_shard_and_hash`), executes locally or dispatches across the lock-free mesh (`execute_remote*`) with `XShardWriteGuard` striped seqlocks.
-5. **Shard execution & storage (`src/shard.rs` → `src/table.rs`, `src/table/`):** Each core's `ShardDb` actor owns its `RudisFlatTable` (DashTable) exclusively — no `Mutex`, no `RwLock`, no false sharing.
-6. **Deterministic AOF & replication (`src/aof/encode.rs`, `src/aof.rs`, `src/replication.rs`):** Re-encodes every mutation via `command_to_resp` before appending to AOF and shipping to replicas.
-7. **Compact reply & batched write (`CompactResp` → `src/connection/resp_write.rs`):** Returns replies up to 30 bytes inline in a 64-byte `CompactResp`, then flushes the entire pipeline batch in one `io_uring` write.
+1. **Socket read (`src/connection/client_loop.rs`, the per-connection TCP loop):** Each accepted TCP connection is owned by one pinned shard thread running a Monoio (`io_uring`) async task — zero cross-thread locking.
+2. **Zero-copy parsing (`src/resp.rs`, `src/resp/`):** Decodes **RESP2/RESP3** (versions 2 and 3 of Redis's TCP wire protocol; RESP3 adds native maps, sets, doubles, and typed nulls) or Memcached frames directly into `enum Command` variants, slicing `Bytes` views over the read buffer.
+3. **Pipeline squashing (`src/connection/squash.rs`):** When a client **pipelines** (sends multiple commands back-to-back without waiting for each reply), the squasher checks barrier commands (`is_special_pipeline_cmd` for `MULTI`/`EXEC`, `BLPOP`, `SUBSCRIBE`, `SELECT`, `WAIT`) and folds normal commands into per-shard `remote_batches`.
+4. **Routing (`src/router.rs`, Rudis's `Router` and shard mesh, plus `src/connection/cmd_meta.rs`):** Extracts key(s), computes hash and owning shard (`target_shard_and_hash`), and either executes locally or dispatches across the lock-free shard mesh (`execute_remote*`) using `XShardWriteGuard` (a cross-shard write barrier backed by striped **seqlocks** — lock-free sequence counters that let readers detect concurrent writes and retry without taking a mutex).
+5. **Shard execution & storage (`src/shard.rs` → `src/table.rs`, `src/table/`):** Each core's `ShardDb` (the per-core shard actor owning one partition of keys) owns its `RudisFlatTable` (Rudis's flat DashTable hash table) exclusively — no `Mutex`, no `RwLock`, no false sharing.
+6. **Deterministic AOF & replication (`src/aof/encode.rs`, `src/aof.rs`, `src/replication.rs`):** Re-encodes every mutation via `command_to_resp` (the deterministic wire re-encoder) before appending to **AOF** (Append-Only File durability log) and shipping to replicas.
+7. **Compact reply & batched write (`CompactResp` → `src/connection/resp_write.rs`):** Returns replies up to 30 bytes inline in a 64-byte `CompactResp` (the fixed-size inline reply envelope), then flushes the entire pipeline batch in one `io_uring` write.
 
 ---
 
@@ -88,17 +88,17 @@ Imagine a client sends either a single `SET foo bar` or a pipelined `MGET k1 k2`
 | `src/resp.rs`, `src/resp/` | Zero-copy RESP2/RESP3/Memcached parser (`spec.rs`, `parse/`) & `enum Command` | Adding a command variant or flags |
 | `src/command_info.rs`, `src/command_docs.rs`, `src/connection/cmd_meta.rs` | `COMMAND` / `INFO` / `DOCS` metadata, key extraction (`cmd_single_key`, `for_each_cmd_key`) | Registering metadata & key specs |
 | `src/connection/client_loop.rs`, `squash.rs`, `resp_write.rs` | Socket loop, pipeline squashing (`remote_batches`), RESP2/RESP3 reply encoding | Batching fast paths, RESP3 framing |
-| `src/router.rs`, `src/block.rs` | Key hashing, cross-shard mesh (`execute_remote*`), 1,024-stripe seqlocks, zero-spin `BlockHub` | Multi-key or blocking orchestration |
+| `src/router.rs`, `src/block.rs` | Key hashing, cross-shard mesh (`execute_remote*`), 1,024-stripe seqlocks, zero-spin `BlockHub` (waiter registry for blocking commands like `BLPOP`) | Multi-key or blocking orchestration |
 | `src/shard.rs` | Per-shard actor loop (`ShardDb`, `ShardMessage`), 64-byte `CompactResp`, command dispatch | Wiring a `Command` into shard execution |
 | `src/table.rs`, `src/table/`, `src/compact.rs`, `src/smallhash.rs`, `src/packed*.rs`, `src/zindex.rs` | `RudisFlatTable` (DashTable), `CompactKey` (24 B), `CompactStr` (16 B), packed collections (`SmallHash`, `PackedHash`, `PackedList`, `PackedSet`, `PackedZSet`, `ZIndex`) | Data-structure commands, TTLs, memory layout |
-| `src/aof.rs`, `src/aof/encode.rs`, `src/redis_rdb.rs` | RDB v11 save/load, streaming RDB demuxer, AOF persistence, deterministic `command_to_resp` | Any new mutating command or RDB/AOF change |
+| `src/aof.rs`, `src/aof/encode.rs`, `src/redis_rdb.rs` | **RDB** v11 binary snapshot save/load, streaming RDB demuxer, AOF persistence, deterministic `command_to_resp` | Any new mutating command or RDB/AOF change |
 | `src/replication.rs` | `PSYNC2`, parallel `DFLY FLOW` full sync, dual-channel replication, `RdbSpool` (`memfd_create`), `WAIT`/`WAITAOF` | Replication protocol or failover sync |
 | `src/cluster.rs`, `src/asm.rs` | Gossip, `CLUSTER *`, `MOVED`/`ASK`, ASM (`CLUSTER MIGRATION`), built-in Sentinel HA | Cluster commands & HA |
 | `src/pubsub.rs`, `src/kafka/mod.rs`, `src/kafka/protocol.rs` | Striped-bitmask Pub/Sub & `SPUBLISH`, native Kafka wire gateway (`--kafka-port 9092`), RecordBatch v2 + CRC32C, Consumer Groups | Messaging, Kafka APIs, Stream interop |
 | `src/tiering.rs`, `src/s3.rs` | Per-shard `O_DIRECT` NVMe tiering (`ShardTierManager`), chunked Stream/Kafka offload, zero-dep AWS SigV4 S3 client (4-worker pool, RDB restore/backup, chunk archival) | Tiered storage, S3 object storage |
-| `src/search.rs`, `src/vector.rs`, `src/scripting.rs`, `src/acl.rs`, `src/telemetry.rs` | Native `FT.*` / HNSW / PQ / `SEMANTIC.*`, Lua 5.4 VM & VLL, ACL rules, `/metrics` & `/healthz`/`/readyz` | Search, vector AI, Lua, security, HTTP |
-| `src/doctor.rs` | `rudis doctor` host/live preflight & redacted `rudis support-bundle` exporter | Diagnostics and developer UX |
-| `deploy/k8s/operator/` | Go Kubernetes Operator (`rudis.io/v1alpha1`, `kind: Rudis`) with highest-offset `REPLICAOF` failover & `io_uring` seccomp | K8s CRD, reconciler, RBAC |
+| `src/search.rs`, `src/vector.rs`, `src/scripting.rs`, `src/acl.rs`, `src/telemetry.rs` | Native `FT.*` / **HNSW** (graph vector index) / **PQ** (Product Quantization) / `SEMANTIC.*`, Lua 5.4 VM & **VLL** (Very Lightweight Locking), **ACL** (per-user permissions), `/metrics` & `/healthz`/`/readyz` | Search, vector AI, Lua, security, HTTP |
+| `src/doctor.rs` | `rudis doctor` (host/live preflight check) & redacted `rudis support-bundle` (diagnostic exporter) | Diagnostics and developer UX |
+| `deploy/k8s/operator/` | Go Kubernetes Operator (`rudis.io/v1alpha1`, `kind: Rudis` **CRD**) with highest-offset `REPLICAOF` failover & `io_uring` seccomp | K8s CRD, reconciler, **RBAC** (role permissions) |
 
 ---
 
@@ -106,8 +106,8 @@ Imagine a client sends either a single `SET foo bar` or a pipelined `MGET k1 k2`
 
 Every new command touches the same **six checkpoints** in order:
 
-1. **Parse the Wire Command (`src/resp.rs` & `src/resp/`):** Add a variant to `enum Command` and wire parsing in `parse_command` / `build_command`. Validate arity and argument types up front using Redis's exact error prefixes (`ERR wrong number of arguments for '<cmd>' command`, `ERR value is not an integer or out of range`), which official TCL suites and SDKs assert verbatim.
-2. **Register Metadata, Key Specs, and ACLs (`src/connection/cmd_meta.rs`, `src/command_info.rs`, `src/acl_categories.rs`):** Add your variant to `cmd_single_key` / `cmd_primary_key` / `for_each_cmd_key` for shard routing and per-key ACL checks. Because `command_info.rs` dynamically probes `crate::resp::build_command`, standard upstream commands automatically surface in `COMMAND`, `COMMAND INFO`, `COMMAND DOCS`, and ACL categories — verify flags (`readonly`, `write`, `fast`, `noscript`).
+1. **Parse the Wire Command (`src/resp.rs` & `src/resp/`):** Add a variant to `enum Command` and wire parsing in `parse_command` / `build_command`. Validate arity and argument types up front using Redis's exact error prefixes (`ERR wrong number of arguments for '<cmd>' command`, `ERR value is not an integer or out of range`), which official **TCL test suites** (Redis/Valkey's Tcl-scripted compatibility tests) and SDKs assert verbatim.
+2. **Register Metadata, Key Specs, and ACLs (`src/connection/cmd_meta.rs`, `src/command_info.rs`, `src/acl_categories.rs`):** Add your variant to `cmd_single_key` / `cmd_primary_key` / `for_each_cmd_key` for shard routing and per-key **ACL** (Access Control List) checks. Because `command_info.rs` dynamically probes `crate::resp::build_command`, standard upstream commands automatically surface in `COMMAND`, `COMMAND INFO`, `COMMAND DOCS`, and ACL categories — verify flags (`readonly`, `write`, `fast`, `noscript`).
 3. **Route and Execute (`src/connection/`, `src/router.rs`, `src/shard.rs`, `src/table.rs`):**
    - *Single-key:* Route via `target_shard_and_hash(key)`, dispatch through `ShardDb`, implement logic on `RudisTable` / `src/table/<type>.rs`, and check `is_special_pipeline_cmd` in `squash.rs`.
    - *Key-less server/cluster command:* Handle directly in `src/connection/command.rs` / `local_command.rs` or `src/cluster.rs`.
@@ -121,10 +121,10 @@ Every new command touches the same **six checkpoints** in order:
 ## 4. Five Engineering Invariants That Reviewers Enforce
 
 1. **Never block a Monoio shard event loop.** Every shard thread multiplexes hundreds or thousands of connections on one `io_uring`/epoll loop. Calling `std::thread::sleep`, blocking `std::net` I/O, or synchronous disk I/O inside a shard task stalls every client on that core. Use `monoio::time::sleep` and async I/O (or a dedicated background worker pool like `src/s3.rs`).
-2. **Document every `unsafe` block with `// SAFETY:`.** `#![deny(clippy::undocumented_unsafe_blocks)]` is enabled crate-wide. Changes to `src/compact.rs` or `src/smallhash.rs` must pass `scripts/miri_compact.sh` / `scripts/miri_smallhash.sh`.
-3. **Protect compile-time struct sizes.** `RudisEntry == 40 B`, `RudisValue == 16 B`, `CompactKey == 24 B`, and `CompactResp == 64 B` are enforced by compile-time assertions. Adding 8 bytes to `RudisEntry` adds **+80 MB** across 10M keys; pushing `CompactResp` past 64 bytes spills a second cache line on every cross-shard reply.
-4. **Never hide a real bug in `scripts/tcl_skips/`.** Skip entries are strictly reserved for documented architectural differences with an explicit comment.
-5. **One logical change per commit, Conventional Commit headers.** `ci_local.sh --pre-push` validates every commit individually, keeping `git bisect` fast and clean.
+2. **Document every `unsafe` block with `// SAFETY:`.** `#![deny(clippy::undocumented_unsafe_blocks)]` is enabled crate-wide. Changes to `src/compact.rs` or `src/smallhash.rs` must pass `scripts/miri_compact.sh` / `scripts/miri_smallhash.sh` (**Miri** is Rust's interpreter for detecting Undefined Behavior in `unsafe` code).
+3. **Protect compile-time struct sizes.** `RudisEntry == 40 B`, `RudisValue == 16 B`, `CompactKey == 24 B`, and `CompactResp == 64 B` (the core in-memory key/value/reply structs) are enforced by compile-time assertions. Adding 8 bytes to `RudisEntry` adds **+80 MB** across 10M keys; pushing `CompactResp` past 64 bytes spills a second **CPU cache line** (the 64-byte chunk a CPU fetches from RAM into L1/L2 cache at once) on every cross-shard reply.
+4. **Never hide a real bug in `scripts/tcl_skips/`.** Skip entries in `scripts/tcl_skips/` (our architectural TCL skip list) are strictly reserved for documented architectural differences with an explicit comment.
+5. **One logical change per commit, Conventional Commit headers.** Using **Conventional Commits** (prefixes like `feat:`, `fix:`, `perf:`) alongside `scripts/ci_local.sh --pre-push` (which validates every commit individually) keeps `git bisect` fast and clean.
 
 ---
 
@@ -154,7 +154,7 @@ bash scripts/ci_local.sh --pre-push origin/main HEAD
 (cd deploy/k8s/operator && go test ./...)
 ```
 
-> **Tip:** `e2e_*` binaries bind fixed local ports within a single binary, so pass `--test-threads=1` when running them directly via `cargo test`. `scripts/ci_local.sh` wraps each binary in its own Linux network namespace (`unshare -rn`) so multiple binaries run in parallel safely.
+> **Tip:** `e2e_*` binaries bind fixed local ports within a single binary, so pass `--test-threads=1` when running them directly via `cargo test`. `scripts/ci_local.sh` wraps each binary in its own **Linux network namespace** (`unshare -rn`, giving each process an isolated `localhost` port space) so multiple binaries run in parallel safely.
 
 Ready to pick up your first issue? Browse [`good first issue`](https://github.com/warrenzhu25/rudis/labels/good%20first%20issue) and [`help wanted`](https://github.com/warrenzhu25/rudis/labels/help%20wanted) on GitHub — every PR automatically runs the pre-review checks and CI pipeline.
 

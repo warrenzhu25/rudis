@@ -4,16 +4,16 @@
 
 *Part 4 of [How Rudis Works Internally](README.md).*
 
-For fifteen years, Redis's secret weapon for persistence and replication has been a single Unix system call: `fork()`. Whenever Redis needs to write a point-in-time RDB snapshot (`BGSAVE`), compact its Append-Only File (AOF), or stream a full copy of the database to a brand-new replica, it calls `fork()`. The Linux virtual-memory subsystem freezes a point-in-time view of the heap via copy-on-write (CoW) page tables, and the child process streams that snapshot to disk or over the network while the parent keeps serving clients.
+For fifteen years, Redis's secret weapon for persistence and replication has been a single Unix system call: `fork()`. Whenever Redis needs to write a point-in-time **RDB** (Redis Database binary snapshot) file (`BGSAVE`), compact its **AOF** (Append-Only File, a write-ahead log of every mutating command), or stream a full copy of the database to a brand-new replica, it calls `fork()`. The Linux virtual-memory subsystem freezes a point-in-time view of the heap via **copy-on-write (CoW)** page tables—meaning parent and child share the same RAM pages until a write forces the kernel to copy a modified page—and the child process streams that snapshot to disk or over the network while the parent keeps serving clients.
 
-On a single-threaded C process, `fork()` is an extraordinarily clever trick. On a multi-threaded `io_uring` engine, however, `fork()` is a non-starter: live `io_uring` submission/completion rings and 16 running worker threads cannot safely cross `fork()`. Even in single-threaded Redis and Valkey, `fork()` carries a hidden tax that production operators eventually hit under peak load: page-table duplication stalls and 4 KiB CoW memory spikes that can double RSS and shatter tail latency.
+On a single-threaded C process, `fork()` is an extraordinarily clever trick. On a multi-threaded **`io_uring`** (Linux's asynchronous I/O ring interface) engine, however, `fork()` is a non-starter: live `io_uring` submission/completion rings and 16 running worker threads cannot safely cross `fork()`. Even in single-threaded Redis and Valkey, `fork()` carries a hidden tax that production operators eventually hit under peak load: page-table duplication stalls and 4 KiB CoW memory spikes that can double **RSS** (Resident Set Size, the process's physical RAM usage) and shatter tail latency.
 
 This fourth part of the series walks through Rudis's forkless persistence and replication stack from first principles to production benchmarks:
 
-1. **Background:** Why `fork()` page-level CoW hurts under write load and how `PSYNC2` works on the wire.
-2. **Architecture:** Key-level userspace CoW (`AofImage`), dual-channel replication, zero-disk streaming RDB demux, and shard-to-shard `DFLY FLOW`.
-3. **Bottlenecks & Optimizations:** Cutting full sync by **3.14×** (`3.05 s` → `0.97 s`, `594 MB/s`) and accelerating LZF decompression by >3×.
-4. **Deep Engineering Lessons:** Why in-memory `Vec<u8>` lost to temp-file `mmap` by 35% until we switched to `memfd_create`, how shared `AofImage` `SELECTDB` framing broke ASM, and how dual-channel replication eliminated 18× reconnect storms.
+1. **Background:** Why `fork()` page-level CoW hurts under write load and how **`PSYNC2`** (Redis's partial/full replication sync protocol) works on the wire.
+2. **Architecture:** Key-level userspace CoW (`AofImage`), dual-channel replication, zero-disk streaming RDB demux, and shard-to-shard **`DFLY FLOW`** (Dragonfly's parallel per-shard replication protocol).
+3. **Bottlenecks & Optimizations:** Cutting full sync by **3.14×** (`3.05 s` → `0.97 s`, `594 MB/s`) and accelerating **LZF** (the fast lossless compression Redis uses inside RDB files) decompression by >3×.
+4. **Deep Engineering Lessons:** Why in-memory `Vec<u8>` lost to temp-file `mmap` (memory-mapped file I/O) by 35% until we switched to **`memfd_create`** (a Linux syscall for anonymous RAM-backed file descriptors), how shared `AofImage` `SELECTDB` framing broke Atomic Slot Migration, and how dual-channel replication eliminated 18× reconnect storms.
 5. **Benchmarks:** Head-to-head numbers against Valkey 9.2.0 / 8.1.9 and Dragonfly v2.1 / v1.39, including **659 MB/s** live Valkey migration.
 
 ---
@@ -42,7 +42,7 @@ Rudis is 100% wire-compatible with Redis/Valkey `PSYNC2` in both directions. Whe
 
 ### Userspace Key-Level CoW (`AofImage`)
 
-A point-in-time snapshot at logical time $T$ only needs to defend against one race: a live client overwriting or deleting a key *before* the background iterator visits it. Rudis solves this completely in userspace with `AofImage` (`src/aof.rs`, `src/replication.rs`):
+A point-in-time snapshot at logical time $T$ only needs to defend against one race: a live client overwriting or deleting a key *before* the background iterator visits it. Rudis solves this completely in userspace with `AofImage` (Rudis's userspace key-level snapshot iterator in `src/aof.rs` and `src/replication.rs`):
 
 ```text
   Traditional Redis/Valkey: fork() Page-Level CoW
@@ -68,15 +68,15 @@ A point-in-time snapshot at logical time $T$ only needs to defend against one ra
        └─► Apply SET k "new_val" to DashTable
 ```
 
-1. **Coordinated cut (`ReplicationHub::apply_token`):** Cross-shard writes pause for less than 1 ms so all shards stamp the exact same snapshot epoch $T$. Cross-shard `MSET` and `MULTI/EXEC` land either wholly inside the snapshot or wholly after it in the replication/AOF stream.
-2. **Incremental per-shard scan:** Each shard walks its own `RawSegment`s in small cooperative slices interleaved with client requests, emitting ~2 MiB standard RDB v11 chunks with zero inter-core locks.
+1. **Coordinated cut (`ReplicationHub::apply_token`):** A brief (<1 ms) synchronization barrier pauses cross-shard writes so all shards stamp the exact same snapshot epoch $T$. Cross-shard `MSET` and `MULTI/EXEC` land either wholly inside the snapshot or wholly after it in the replication/AOF stream.
+2. **Incremental per-shard scan:** Each shard walks its own `RawSegment`s (fixed-size contiguous chunks of its hash table) in small cooperative slices interleaved with client requests, emitting ~2 MiB standard RDB v11 chunks with zero inter-core locks.
 3. **Key-level pre-image hook:** If a live write mutates, expires, or deletes a key ahead of the cursor, the shard serializes its pre-mutation value first, marks it dumped for epoch $T$, and then applies the write.
 
 The same `AofImage` iterator powers Rudis's **Multipart AOF** rewrites (`src/aof.rs`), generating a fresh base snapshot without `fork()` while live writes append to an incremental AOF part file.
 
 ### Dual-Channel Replication (`repl-rdb-channel yes`, Default ON)
 
-In traditional single-connection `PSYNC2`, live writes arriving during a full sync cannot be transmitted until the entire RDB finishes transferring, so they accumulate in the master's per-replica output buffer (`client-output-buffer-limit replica`).
+In traditional single-connection `PSYNC2`, live writes arriving during a full sync cannot be transmitted until the entire RDB finishes transferring, so they accumulate in the master's per-replica output buffer (`client-output-buffer-limit replica`, the memory cap on queued writes before the master disconnects a lagging replica).
 
 Rudis implements Valkey 8 / Redis 8-compatible **dual-channel replication** (enabled by default via `repl-rdb-channel yes`): the replica opens a second TCP connection dedicated solely to the bulk RDB stream, freeing the primary replication socket to drain live writes into the replica's buffer immediately as they happen.
 
@@ -98,7 +98,7 @@ Internal Replication (Rudis <-> Rudis via DFLY FLOW, `CONFIG SET repl-parallel-f
   Master Shard N-1 ─TCP flow N-1─► Replica Shard N-1 (100% parallel full sync + parallel live stream!)
 ```
 
-- **External migration (`PSYNC2` + `StreamingRdbDemuxer`):** As TCP chunks arrive from Valkey or Redis, the demuxer parses key headers on the fly, computes incremental CRC64, and dispatches compressed payloads directly to owning shards—with zero LZF decompression on the demux thread. Each shard decompresses and inserts into a staging `ShardDb` in parallel, then performs an atomic swap on `OP_EOF`.
+- **External migration (`PSYNC2` + `StreamingRdbDemuxer`):** As TCP chunks arrive from Valkey or Redis, `StreamingRdbDemuxer` (Rudis's single-pass RDB stream router) parses key headers on the fly, computes incremental CRC64 checksums, and dispatches still-compressed payloads directly to owning shards—with zero LZF decompression on the demux thread. Each shard decompresses and inserts into a staging `ShardDb` (each core's private in-memory key-value store) in parallel, then performs an atomic swap on `OP_EOF`.
 - **Rudis-to-Rudis (`DFLY FLOW`):** Each master shard streams directly to its peer replica shard over a dedicated TCP connection running on that shard's own `io_uring` reactor—eliminating re-hashing and parallelizing both full sync and live replication streams.
 
 ---
@@ -126,8 +126,8 @@ The three-part fix (`9825e1c`):
                                                        (crc_verified = true; 0 redundant CRC!)
 ```
 
-- **Parallel master shard serialization:** All $N$ shards serialize ~2 MiB chunks concurrently into a shared TCP writer. Each chunk is prefixed with a 2-byte RDB `SELECTDB` opcode (`0xFE <db>`) so arbitrarily interleaved chunks remain 100% valid RDB v11 for Rudis, Redis, and Valkey alike.
-- **SIMD EOF scanning with 39-byte carry:** Replaced `windows(40)` with `memchr::memmem::find` plus a 39-byte `carry` boundary buffer in `RdbSpool::feed_slice` to catch 40-byte markers split across consecutive TCP reads with zero rescans.
+- **Parallel master shard serialization:** All $N$ shards serialize ~2 MiB chunks concurrently into a shared TCP writer. Each chunk is prefixed with a 2-byte RDB `SELECTDB` opcode (`0xFE <db>`, the RDB marker that tells the loader which logical database index the following keys belong to) so arbitrarily interleaved chunks remain 100% valid RDB v11 for Rudis, Redis, and Valkey alike.
+- **SIMD EOF scanning with 39-byte carry:** Replaced `windows(40)` with `memchr::memmem::find` plus a 39-byte `carry` boundary buffer in `RdbSpool::feed_slice` (the replica's incoming RDB spooler) to catch 40-byte markers split across consecutive TCP reads with zero rescans.
 - **Streaming CRC64 in the receive loop:** `RdbSpool` holds back the trailing 8 bytes in a sliding `tail: [u8; 8]` array and feeds every byte shifted out into `crc64_update`:
 
 ```rust
@@ -158,15 +158,15 @@ Replacing byte-by-byte `Vec::push` in the RDB LZF decoder with safe Rust SIMD pr
 
 When we implemented diskless loading (`repl-diskless-load=on-empty-db`), our intuition was obvious: spooling the incoming RDB into an in-memory `Vec<u8>` should beat writing a temporary file and `mmap`ing it. The 3-round A/B benchmark on `545 MiB` (`1M × 512 B`) proved the opposite:
 
-| Diskless Load Spool Mode (`1M × 512 B`, `545 MiB` RAM) | Median Time | Throughput | Disk I/O |
-| :--- | ---: | ---: | :--- |
-| `disabled` (temp file + `mmap`) | 1.13 s | 484 MiB/s | Writes 524 MB temp file |
-| `on-empty-db` (`Vec<u8>`) | **1.52 s (−35% slower)** | 360 MiB/s | Zero |
-| **`on-empty-db` (`memfd_create` + `mmap`)** | **1.25 s (+21% vs. `Vec`)** | **437 MiB/s** | **Zero** |
+| Diskless Load Spool Mode (`1M × 512 B`, `545 MiB` RAM) | Duration (s) | Throughput (MiB/s) | Disk Write (MB) | Gain |
+| :--- | ---: | ---: | ---: | ---: |
+| `disabled` (temp file + `mmap`) | 1.13 | 484 | 524 | Baseline |
+| `on-empty-db` (`Vec<u8>`) | 1.52 | 360 | 0 | −35% |
+| **`on-empty-db` (`memfd_create` + `mmap`)** | **1.25** | **437** | **0** | **+21% vs. `Vec`** |
 
 Because diskless `$EOF:<mark>` streaming does not announce total RDB length up front, `Vec::with_capacity(1 MiB)` grew geometrically—doubling at 2, 4, 8, …, 512, and **1,024 MiB**. Every doubling forced jemalloc to allocate a brand-new huge contiguous extent and `memcpy` the entire buffer, moving **~1.5 GB of RAM** to receive a 524 MB stream. By contrast, `write()` to a temp file lands directly in the Linux page cache in 4 KiB increments with zero reallocations and maps in O(1) via `mmap()`.
 
-The Linux-native fix (`2e65902`, `src/replication.rs`, `src/aof.rs`) is **`libc::memfd_create`**:
+The Linux-native fix (`2e65902`, `src/replication.rs`, `src/aof.rs`) is **`libc::memfd_create`** (a Linux system call that creates an anonymous, RAM-backed file descriptor with no path on disk):
 
 1. `RdbSpool::in_memory` creates an anonymous RAM-backed file descriptor (`MFD_CLOEXEC`) with zero filesystem touch and zero disk I/O (works inside read-only containers).
 2. Socket reads append via `file.write_all(slice)`, growing anonymous `shmem` pages in 4 KiB increments with zero geometric reallocations and zero `memcpy`.
@@ -190,14 +190,14 @@ Under a continuous **60 MB/s** write stream with a 32 MB `client-output-buffer-l
 
 ### Dual-Channel Full Sync Under Live Write Load (Valkey 9.2.0 & Dragonfly v2.1)
 
-Measured on a **32-physical-core Linux VM** (`taskset` pinned: 6 CPUs master, 6 CPUs replica, 6 CPUs `memtier_benchmark`, `400K × 256 B` keys, continuous `SET` load during full sync; full report in [`docs/benchmarks/replication_dual_channel.md`](../benchmarks/replication_dual_channel.md)):
+Measured on a **32-physical-core Linux VM** (`taskset` pinned: 6 CPUs master, 6 CPUs replica, 6 CPUs `memtier_benchmark`, `400K × 256 B` keys, continuous `SET` load during full sync; full report in [`docs/benchmarks/replication_dual_channel.md`](../benchmarks/replication_dual_channel.md)). **ΔPSS** (Proportional Set Size delta) measures the actual physical RAM added to the master during the sync:
 
-| Engine / Mode | Full-Sync Time | Master Peak ΔPSS | Master Peak Repl Buffer | Master Foreground Write | Foreground p99 |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **Rudis 0.1.0 (dual-channel ON, default)** | **535 ms** | 45.3 MB | **4.45 MB** | **845K ops/s** | 0.99 ms |
-| **Rudis 0.1.0 (dual-channel OFF)** | **254 ms** | 68.8 MB | 14.1 MB | 795K ops/s | 1.10 ms |
-| **Valkey 9.2.0** | 6.99 s | 261 MB | 215 MB | 556K ops/s | 1.03 ms |
-| **Dragonfly v2.1** | 618 ms | **23.9 MB** | N/A\* | 703K ops/s | **0.82 ms** |
+| Engine / Mode | Full Sync (s) | Master ΔPSS (MB) | Repl Buffer (MB) | Write (ops/s) | P99 (ms) | Sync Gain vs. Valkey |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Rudis 0.1.0 (dual-channel ON, default)** | **0.535** | 45.3 | **4.45** | **845K** | 0.99 | **13.1×** |
+| **Rudis 0.1.0 (dual-channel OFF)** | **0.254** | 68.8 | 14.1 | 795K | 1.10 | **27.5×** |
+| **Valkey 9.2.0** | 6.99 | 261 | 215 | 556K | 1.03 | 1.00× |
+| **Dragonfly v2.1** | 0.618 | **23.9** | N/A\* | 703K | **0.82** | 11.3× |
 
 > \* Dragonfly does not populate Redis's `mem_total_replication_buffers` field; its master physical memory growth is captured directly via `/proc/<pid>/smaps_rollup` (`23.9 MB`).
 
@@ -210,25 +210,29 @@ Measured on a **32-physical-core Linux VM** (`taskset` pinned: 6 CPUs master, 6 
 
 Measured on **1M × 1 KB** incompressible random keys (~1 GB on real NVMe, 8 physical cores; full report in [`docs/benchmarks/rdb_snapshot.md`](../benchmarks/rdb_snapshot.md)):
 
-| Engine (8 Physical Cores) | Idle `BGSAVE` | Active `SET` (Retention) | Active p99 / p99.9 | Active CoW `+PSS` | Cold Load |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **Rudis 0.1.0 (RDB)** | **1.97 s** (504 MB/s) | **1.31M ops/s (90.5%)** | **1.01 / 2.72 ms** | **+52.5 MB (+4.8%)** | **1.04 s** |
-| **Valkey 8.1.9 (1×8 RDB)** | 7.88 s (126 MB/s) | 194K ops/s (45.4%) | 7.78 / 16.9 ms | +224 MB (+17.1%) | 2.97 s |
-| **Valkey 8.1.9 (8×1 Multi-Proc)** | 1.25 s (792 MB/s) | 1.64M ops/s (87.0%) | 0.75 / 3.71 ms | **+941 MB (+70.6%)** | 0.40 s |
-| **Dragonfly v1.39 (RDB)** | 17.4 s (57.1 MB/s) | 728K ops/s (80.2%) | 1.18 / 4.00 ms | +729 MB (+67.0%) | 2.78 s |
-| **Dragonfly v1.39 (Native DFS)** | 4.52 s (197 MB/s) | 624K ops/s (72.0%) | 1.65 / 5.38 ms | +29.0 MB (+2.7%) | 0.38 s |
+| Engine (8 Cores) | Idle Save (s) | Save BW (MB/s) | Active `SET` (ops/s) | Retention (%) | P99 (ms) | P99.9 (ms) | CoW +PSS (MB) | Cold Load (s) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Rudis 0.1.0 (RDB)** | **1.97** | 504 | **1.31M** | **90.5** | **1.01** | **2.72** | **52.5** | **1.04** |
+| **Valkey 8.1.9 (1×8 RDB)** | 7.88 | 126 | 194K | 45.4 | 7.78 | 16.9 | 224 | 2.97 |
+| **Valkey 8.1.9 (8×1 Multi-Proc)** | 1.25 | 792 | 1.64M | 87.0 | 0.75 | 3.71 | 941 | 0.40 |
+| **Dragonfly v1.39 (RDB)** | 17.4 | 57.1 | 728K | 80.2 | 1.18 | 4.00 | 729 | 2.78 |
+| **Dragonfly v1.39 (Native DFS)** | 4.52 | 197 | 624K | 72.0 | 1.65 | 5.38 | 29.0 | 0.38 |
 
-Valkey 8×1 multi-process achieves fast idle save (`1.25 s`) and cold load (`0.40 s`), but when active writes run during `BGSAVE`, all 8 processes `fork()` simultaneously and spike memory by **+941 MB** (nearly 2× RAM). Rudis keeps a single endpoint and standard `dump.rdb`, retains **90.5%** write throughput, and holds CoW overhead to **+52.5 MB** (**17.9×** smaller than Valkey 8×1 and **13.9×** smaller than Dragonfly RDB).
+Valkey 8×1 multi-process achieves fast idle save (`1.25 s`) and cold load (`0.40 s`), but when active writes run during `BGSAVE`, all 8 processes `fork()` simultaneously and spike memory by **+941 MB** (`+70.6%`, nearly 2× RAM). Rudis keeps a single endpoint and standard `dump.rdb`, retains **90.5%** write throughput, and holds CoW overhead to **+52.5 MB** (`+4.8%` — **17.9×** smaller than Valkey 8×1 and **13.9×** smaller than Dragonfly RDB's `+729 MB` / `+67.0%`).
 
 ### Zero-Downtime Valkey Migration & Parallel `DFLY FLOW` (8 Cores)
 
-| Scenario (8-Thread Release Build) | Before / Baseline | After (Streaming / `DFLY FLOW`) | Highlight |
-| :--- | ---: | ---: | :--- |
-| **Valkey → Rudis live migration** (`201K` keys / `133 MB`) | 0.33 s (401 MB/s) | **0.20 s (659 MB/s)** | **1.06×** Dragonfly v1.39; **0.39 ms** cutover (**75×** faster) + reverse-repl rollback |
-| **Rudis → Rudis streaming `PSYNC2`** (`1M × 512 B`, `544 MiB`) | 1.25 s (436 MiB/s) | **0.85 s (641 MiB/s)** | Zero-disk streaming incremental demux |
-| **Rudis → Rudis native `DFLY FLOW`** (`1M × 512 B`, `544 MiB`) | 1.25 s (436 MiB/s) | **0.69 s (790 MiB/s)** | **1.81×** vs. buffered `PSYNC2`, **+23.2%** vs. streaming `PSYNC2` |
+| Scenario (8 Threads) | Baseline (s) | Baseline BW (MB/s\*) | Optimized (s) | Optimized BW (MB/s\*) | Gain |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Valkey → Rudis live migration** (`201K` keys, `133 MB`) | 0.33 | 401 | **0.20** | **659** | **1.64×** |
+| **Rudis → Rudis streaming `PSYNC2`** (`1M × 512 B`, `544 MiB`) | 1.25 | 436 | **0.85** | **641** | **1.47×** |
+| **Rudis → Rudis native `DFLY FLOW`** (`1M × 512 B`, `544 MiB`) | 1.25 | 436 | **0.69** | **790** | **1.81×** |
 
-> **Trade-off:** `DFLY FLOW` requires both master and replica to be Rudis; when replicating from Redis or Valkey, Rudis automatically falls back to standard `PSYNC2` with zero-disk streaming RDB demux.
+> \* Row 1 reports decimal MB/s; rows 2–3 report binary MiB/s for the `544 MiB` dataset.
+
+- **Valkey → Rudis live migration:** **1.06×** faster than Dragonfly v1.39, with a **0.39 ms** write cutover (**75×** faster) and automatic reverse-replication rollback if needed.
+- **Rudis → Rudis `DFLY FLOW`:** **1.81×** faster than buffered `PSYNC2` and **+23.2%** faster than zero-disk streaming `PSYNC2`.
+- **Trade-off:** `DFLY FLOW` requires both master and replica to be Rudis; when replicating from Redis or Valkey, Rudis automatically falls back to standard `PSYNC2` with zero-disk streaming RDB demux.
 
 ### Reproduce Yourself
 

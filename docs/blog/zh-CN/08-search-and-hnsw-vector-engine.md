@@ -4,9 +4,9 @@
 
 *《[Rudis 内部原理](README.md)》系列第 8 篇。*
 
-现代 AI 应用早已不再只需要简单的键值读写。Agent 流水线与 RAG 后端普遍要求**混合检索**——把精确元数据过滤（`@model:{gpt4o}`、`@price:[10 50]`）、关键词相关性排序（**BM25**）和**亚毫秒级向量相似度检索（HNSW）**融为一体，并用**语义缓存**在昂贵的大模型推理之前拦截语义等价的 prompt。
+现代 AI 应用早已不再只需要简单的键值读写。Agent 流水线与 RAG 后端普遍要求**混合检索**——把精确元数据过滤（`@model:{gpt4o}`、`@price:[10 50]`）、关键词相关性排序（**BM25**，全文检索最经典的概率相关性打分公式）和**亚毫秒级向量相似度检索（HNSW**，用于近似最近邻搜索的多层近邻图）融为一体，并用**语义缓存**在昂贵的大模型推理之前拦截语义等价的 prompt。
 
-Rudis 直接在同一个 shared-nothing、thread-per-core 二进制中用纯 Rust 实现了全文倒排索引与 HNSW / 乘积量化（PQ）向量引擎（`src/search.rs`、`src/vector.rs`）。本篇从第一性原理讲透核心数据结构，再完整复盘如何借助 Linux `perf` 一步步把 Rudis 从基线落后优化到**四大查询负载全面反超 Dragonfly**（BM25 `24.1K QPS`、纯 HNSW KNN-10 `20.3K QPS` 且保持 **`99.2%` Recall@10**）、索引写入提速 **`22.2×`**、内存占用骤降 **`−69.2%`**（总 PSS 仅 `90.7 MB`）。
+Rudis 直接在同一个 shared-nothing、thread-per-core 二进制中用纯 Rust 实现了全文倒排索引与 HNSW / **乘积量化（PQ**，将高维向量切分为子向量并以紧凑的 8-bit 聚类中心编码替代的压缩技术）向量引擎（`src/search.rs`、`src/vector.rs`）。本篇从第一性原理讲透核心数据结构，再完整复盘如何借助 Linux `perf` 一步步把 Rudis 从基线落后优化到**四大查询负载全面反超 Dragonfly**（BM25 `24.1K QPS`、纯 HNSW KNN-10 `20.3K QPS` 且保持 **`99.2%` Recall@10**——即近似索引命中的真实 Top-10 近邻占比）、索引写入提速 **`22.2×`**、内存占用骤降 **`−69.2%`**（总 **PSS** 仅 `90.7 MB`，PSS 即 Proportional Set Size，衡量进程实际占用的物理内存）。
 
 ---
 
@@ -50,11 +50,11 @@ Rudis 直接在同一个 shared-nothing、thread-per-core 二进制中用纯 Rus
 
 - **半精度（`FLOAT16` / `BFLOAT16`）：** 每维 2 字节（**2× 压缩**），几乎无损。
 - **标量量化（`SQ8` / `INT8` / `UINT8`）：** 每维 1 字节（**4× 压缩**），召回损失极小。
-- **乘积量化（`ProductQuantizer` / `PQVector`）：** 将向量切分为子向量并量化到 8-bit k-means 码本（**8×–32× 压缩**），通过非对称距离查表（ADC）高速估算距离。
+- **乘积量化（`PQ`，由 `ProductQuantizer` / `PQVector` 实现）：** 将高维向量切分为多个子向量，并用 8-bit 编号指向最近的 k-means 聚类中心（**8×–32× 压缩**），查询时通过非对称距离查表（ADC）高速估算距离。
 
 ### 2.3 多 Shard 并行 Scatter-Gather、混合 RRF 与 `SEMANTIC.*` 缓存
 
-每个 shard 仅维护归属本核 key 的本地倒排与 HNSW 图——写入路径**零全局锁**。执行 `FT.SEARCH`、BM25 + KNN **倒数排名融合（`RRF`）**或 `SEMANTIC.*` 时，协调 shard 并行广播到全部核心，各核独立完成本地过滤与 HNSW 搜索后回传 Top-$k$ 堆归并：
+每个 shard 仅维护归属本核 key 的本地倒排与 HNSW 图——写入路径**零全局锁**。执行 `FT.SEARCH`、BM25 + KNN **倒数排名融合（`RRF`**，通过累加 `1 / (k + rank)` 融合关键词与向量两路排序）或 `SEMANTIC.*` 时，协调 shard 并行广播到全部核心，各核独立完成本地过滤与 HNSW 搜索后回传 Top-$k$ 堆归并：
 
 ```text
   Client ──► FT.SEARCH idx:llm_cache "@model:{gpt4o}=>[KNN 1 @embedding $vec]"
@@ -92,16 +92,16 @@ perf record -e task-clock:u -F 999 -g --call-graph dwarf -p <pid> -- sleep 10
 
 ### 阶段 1：清除隐藏的 O(N) 扫描（`155710b`）
 
-首轮审计就揪出四个算法缺陷：`knn_search` 每次查询都线性扫描全部 20K `DocMeta` 只为算一个 `has_multi_chunks` 布尔值；`TagFilter` 没有倒排索引、每次全表扫 20K 文档；`bm25_score` 在倒排内循环重复算 `ln()`；`add_hash_document` 把 512 字节二进制向量按 UTF-8 有损解码成 ~1.5 KB 乱码字符串，还把单块向量重复拷进了 `multi_vector_fields`。
+首轮审计就揪出四个算法缺陷：向量检索（`knn_search`）每次查询都线性扫描全部 20K 条文档元数据（`DocMeta`），只为判断是否存在多块向量文档；标签过滤器（`TagFilter`）没有倒排索引、每次全表扫 20K 文档；BM25 打分（`bm25_score`）在倒排内循环重复计算 `ln()`；哈希写入（`add_hash_document`）把 512 字节二进制向量按 UTF-8 有损解码成 ~1.5 KB 乱码字符串，还把单块向量重复拷进了多向量映射表。
 
-修复后（`multi_chunk_counts` O(1) 计数、`tag_index` 倒排、循环外提 `idf`/`inv_avgdl`、`select_nth_unstable_by` 以及删掉乱码与冗余拷贝），`KNN-10` 立刻飙升 **`3.35×`**（`2.78K → 9.32K QPS`）、`TAG+KNN` **`5.53×`**（`1.22K → 6.74K QPS`）、`BM25` **`3.58×`**（`2.08K → 7.47K QPS`），内存下降 **`−29.7%`**。
+修复这四处——用 O(1) 计数器追踪多块字段、补建标签倒排索引（`tag_index`）、把 `idf` 和平均文档长度倒数提到循环外、改用局部选择算法（`select_nth_unstable_by`）并删掉乱码与冗余拷贝——后，`KNN-10` 立刻飙升 **`3.35×`**（`2.78K → 9.32K QPS`）、`TAG+KNN` **`5.53×`**（`1.22K → 6.74K QPS`）、`BM25` **`3.58×`**（`2.08K → 7.47K QPS`），内存下降 **`−29.7%`**。
 
 ### 阶段 2：HNSW 内循环 — 预计算 `inv_norm` 与 `VisitedTable`（`74cd336`）
 
 对纯 HNSW KNN-10 采样的 `perf` 显示两大热点吞掉了 **60% CPU**：
 
-1. **`cosine_distance_avx2`（`49.8%` CPU）：** 朴素余弦距离 $1 - \frac{a \cdot b}{\|a\|\|b\|}$ 每条边都要算**三次** 128 维点积加一次 `sqrt`——但节点向量 $b$ 入库后永不改变，查询向量 $a$ 在整次检索中也不变。在 `HnswNode` 入库时预存 `inv_norm = 1.0 / ||v||`，每条边瞬间坍缩为**单次 AVX2 FMA 点积**：`1.0 - dot_avx2(q, node) * q_inv_norm * node.inv_norm`（零 `sqrt`、SIMD 加载量砍掉三分之二）。
-2. **`search_layer` 里的 `HashSet<usize>`（`10.1%` CPU）：** 每次查询都新建 `HashSet` 并对稠密整数节点 ID `0..N` 跑密码学 SipHash。改用线程局部**版本号标记表 `VisitedTable`**（`Vec<u32>` + 单调 `epoch: u32`），查询间重置退化为一次整数自增（`epoch += 1`）——零堆分配、零 `memset`、零 SipHash：
+1. **SIMD 余弦距离（`cosine_distance_avx2`，`49.8%` CPU）：** 朴素余弦距离 $1 - \frac{a \cdot b}{\|a\|\|b\|}$ 每条边都要算**三次** 128 维点积加一次 `sqrt`——但节点向量 $b$ 入库后永不改变，查询向量 $a$ 在整次检索中也不变。在图节点（`HnswNode`）入库时预存向量长度倒数 `inv_norm = 1.0 / ||v||`，每条边瞬间坍缩为**单次 AVX2 FMA（256-bit SIMD 融合乘加）点积**：`1.0 - dot_avx2(q, node) * q_inv_norm * node.inv_norm`（零 `sqrt`、SIMD 加载量砍掉三分之二）。
+2. **图遍历中的 `HashSet<usize>`（`search_layer`，`10.1%` CPU）：** 每次查询都新建 `HashSet` 并对稠密整数节点 ID `0..N` 跑密码学 SipHash。改用线程局部**版本号标记表 `VisitedTable`**（复用的 `Vec<u32>` + 单调 `epoch` 计数器），查询间重置退化为一次整数自增（`epoch += 1`）——零堆分配、零 `memset`、零 SipHash：
 
 ```rust
 struct VisitedTable {
@@ -130,15 +130,15 @@ impl VisitedTable {
 
 ### 阶段 3：全文 BM25 — **`8.86×`** 冲上 **`18.5K QPS`**（`29246bf`）
 
-BM25 的 `perf` 火焰图把 **77% CPU** 锁定在三处：`evaluate_ast`（`47.3%`）每条倒排都要查 `id_to_meta: HashMap` 只为读一个 `u32` 文档长度；`std::collections::HashMap` 的 SipHash（`16.2%`）在给内部顺序 `u32` `DocId` 做防哈希碰撞加密；`QueryAst::FieldScope`（`13.7%`）每次新建第二个 `HashMap` 并重新哈希拷贝。
+BM25 的 `perf` 火焰图把 **77% CPU** 锁定在三处：查询语法树求值（`evaluate_ast`，`47.3%`）每条倒排都要查 `HashMap<u32, DocMeta>` 元数据表只为读一个 `u32` 文档长度；Rust 默认 `std::collections::HashMap` 的 SipHash（`16.2%`）在给内部顺序 `u32` 文档 ID 做防哈希碰撞加密；字段限定查询（`QueryAst::FieldScope`，`13.7%`）每次新建第二个 `HashMap` 并重新哈希拷贝。
 
-引入稠密数组 `doc_lens: Vec<u32>`、将内部整数表切换为 `hashbrown`（`foldhash`），并用 `sub_scores.retain(...)` 原地过滤 `FieldScope` 后，**全文 BM25** 较基线暴涨 **`8.86×`** 达到 **`18.5K QPS`**（p50 `1.47 ms`），反超 Dragonfly（`16.2K QPS`）；`Text+KNN` 升至 **`11.7K QPS`**（`8.52×`）。
+引入稠密文档长度数组（`doc_lens: Vec<u32>`）、将内部整数表切换为 `hashbrown` 搭配快速非加密哈希 `foldhash`，并用 `sub_scores.retain(...)` 原地过滤字段得分后，**全文 BM25** 较基线暴涨 **`8.86×`** 达到 **`18.5K QPS`**（p50 `1.47 ms`），反超 Dragonfly（`16.2K QPS`）；`Text+KNN` 升至 **`11.7K QPS`**（`8.52×`）。
 
 ### 阶段 4：`1.49K docs/s` 悬案 — 消灭全局 `SEARCH_INDICES` 双写（`af2551f`）
 
 尽管查询已反超，但 20K 文档索引写入仍卡在 **`1.49K docs/s`**（`13.4 s`），8 核仅跑满 ~1.5 核，内存仍高达 `8.48K B/doc`（`182 MB` PSS）。
 
-排查写入钩子揭开了历史包袱：**双写**。早年检索迁移到分片无锁 `ShardDb::search_indices` 后，`HSET`、`JSON.SET`、`DEL` 与 `FT.CREATE` 回填居然*仍然*在调旧版全局 `SEARCH_INDICES` 的 `RwLock.write()`！
+排查写入钩子揭开了历史包袱：**双写**。早年检索迁移到分片无锁索引表（`ShardDb::search_indices`）后，`HSET`、`JSON.SET`、`DEL` 与 `FT.CREATE` 回填居然*仍然*在抢占旧版全局索引注册表（`SEARCH_INDICES`）的 `RwLock.write()`！
 
 ```text
 优化前（遗留全局 RwLock 双写）：
@@ -162,9 +162,9 @@ BM25 的 `perf` 火焰图把 **77% CPU** 锁定在三处：`evaluate_ast`（`47.
 
 最后两轮精准打磨榨干了剩余的 CPU 与内存红利：
 
-1. **写入与预过滤接入快速距离：** 将预计算 `inv_norm` 接入 HNSW 建图 `prune_neighbors`（原占写入 CPU `18.8%`）与 ≤10% 选择率的暴力预过滤（`distance_to_key_fast`）；把 `sort_by` 换为原地 `sort_unstable_by` 并预分配 `BinaryHeap::with_capacity(ef + 2)`。
-2. **稠密 Bitset 预过滤与 `_mm_prefetch`：** 将图内过滤从每节点两次 `HashMap` 查找换为单周期 `search_filtered_by_bitset` 位测试，并在 `search_layer` 内为下一个邻居向量发出 x86_64 `_mm_prefetch` 掩盖 L2/L3 延迟。
-3. **瘦身 `DocMeta` 与 `HnswNode`：** 去掉每次写入的 `schema.clone()` 与 `DocMeta::vector_fields` 里的 512 B 冗余向量拷贝，将可选 `HashMap` / 量化字段装箱（`Box`），每文档再省 ~306 B。
+1. **写入与预过滤接入快速距离：** 将预计算 `inv_norm` 接入 HNSW 邻居剪枝（`prune_neighbors`，原占写入 CPU `18.8%`）与 ≤10% 低选择率的暴力预过滤（`distance_to_key_fast`）；把稳定排序 `sort_by` 换为原地 `sort_unstable_by` 并预分配候选堆（`BinaryHeap::with_capacity(ef + 2)`）。
+2. **稠密 Bitset 预过滤与 `_mm_prefetch`：** 将图内过滤从每节点两次 `HashMap` 查找换为单周期稠密位图测试（`search_filtered_by_bitset`），并在 `search_layer` 内为下一个邻居向量发出 x86_64 `_mm_prefetch` 软件预取指令，提前把数据拉进 L1/L2 缓存以掩盖 L2/L3 延迟。
+3. **瘦身文档与图节点结构体：** 去掉每次写入的 schema 克隆与文档元数据（`DocMeta`）里的 512 B 冗余向量拷贝，将很少用到的可选 `HashMap` 与量化字段装箱（`Box`），每文档再省 ~306 B。
 
 ---
 
@@ -181,15 +181,24 @@ BM25 的 `perf` 火焰图把 **77% CPU** 锁定在三处：`evaluate_ast`（`47.
 
 完整压测报告见 `docs/benchmarks/search_hnsw.md`（20K × 128 维聚类向量，8 物理核）：
 
-| 检索 / HNSW 负载（20K × 128D，8 核） | Rudis 基线 | Rudis 第 4 轮 | **Rudis 最终版** | 总提升 | Dragonfly v1.39 |
+**查询吞吐与延迟（20K × 128D，8 核）：**
+
+| 查询负载 | 基线 (K QPS) | 基线 P50 (ms) | 第 4 轮 (K QPS) | Rudis 最终版 (K QPS) | Rudis P50 (ms) | Dragonfly v1.39 (K QPS) | Dragonfly P50 (ms) | 提升 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **全文 BM25** | 2.08 | 13.9 | 21.8 | **24.1** | **1.11** | 17.0 | 1.81 | **11.6×** |
+| **纯 HNSW KNN-10** | 2.78 | 10.6 | 19.7 | **20.3** | **1.27** | 17.9 | 1.70 | **7.31×** |
+| **文本预过滤 KNN-10** | 1.38 | 21.2 | 15.6 | **16.4** | **1.53** | 14.4 | 2.10 | **11.9×** |
+| **TAG 预过滤 KNN-10（10% 选择率）** | 1.22 | 23.6 | 11.6 | **10.5** | **2.67** | 5.46 | 5.63 | **8.60×** |
+
+**召回率、索引写入与内存占用（20K × 128D，8 核）：**
+
+| 指标 | Rudis 基线 | Rudis 第 4 轮 | Rudis 最终版 | Dragonfly v1.39 | 提升 |
 |---|---:|---:|---:|---:|---:|
-| **全文 BM25** | 2.08K QPS（`13.9 ms`） | 21.8K QPS | **24.1K QPS**（p50 **`1.11 ms`**） | **11.6×** | 17.0K QPS（`1.81 ms`） |
-| **纯 HNSW KNN-10** | 2.78K QPS（`10.6 ms`） | 19.7K QPS | **20.3K QPS**（p50 **`1.27 ms`**） | **7.31×** | 17.9K QPS（`1.70 ms`） |
-| **文本预过滤 KNN-10** | 1.38K QPS（`21.2 ms`） | 15.6K QPS | **16.4K QPS**（p50 **`1.53 ms`**） | **11.9×** | 14.4K QPS（`2.10 ms`） |
-| **TAG 预过滤 KNN-10（10% 选择率）** | 1.22K QPS（`23.6 ms`） | 11.6K QPS | **10.5K QPS**（p50 **`2.67 ms`**） | **8.60×** | 5.46K QPS（`5.63 ms`） |
-| **Recall@10（100 次查询）** | 99.1% | 99.3% | **99.2%** | — | 73.5% |
-| **索引写入（20K HNSW+TEXT+TAG）** | 1.06K docs/s（`18.8 s`） | 20.8K docs/s（`0.96 s`） | **23.6K docs/s**（**`0.85 s`**） | **22.2×** | 36.1K docs/s（`0.55 s`） |
-| **内存占用（PSS）** | 12.1K B/doc（`251 MB`） | 4.79K B/doc（`111 MB`） | **3.73K B/doc**（**`90.7 MB`**） | **−69.2%** | 2.63K B/doc（`104 MB`） |
+| **Recall@10（100 次查询，%）** | 99.1 | 99.3 | **99.2** | 73.5 | — |
+| **索引写入速率 (K docs/s)** | 1.06 | 20.8 | **23.6** | 36.1 | **22.2×** |
+| **索引写入耗时 (s)** | 18.8 | 0.96 | **0.85** | 0.55 | — |
+| **单文档内存 (KB/doc)** | 12.1 | 4.79 | **3.73** | 2.63 | **−69.2%** |
+| **总内存 PSS (MB)** | 251 | 111 | **90.7** | 104 | — |
 
 Rudis 在**全部四项查询负载**上均领先 Dragonfly v1.39（BM25 `+41.5%`、纯 HNSW KNN-10 `+13.2%` 且 Recall@10 为 **`99.2%` vs. `73.5%`**、Text+KNN `+13.7%`、TAG+KNN **`1.92×`**），同时总 PSS 内存比 Dragonfly 还低 **`13.0 MB`**（`90.7 MB` vs. `104 MB`）。
 

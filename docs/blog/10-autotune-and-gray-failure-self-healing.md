@@ -6,10 +6,10 @@
 
 Most in-memory databases ship with conservative single-core defaults (`maxmemory 0`, no CPU affinity, no NUMA awareness, no built-in telemetry) and assume a dedicated SRE team will hand-tune every host. On a modern multi-socket Linux VM or Kubernetes pod, that assumption breaks in two ways:
 
-1. **Day-0 misconfiguration:** Placing two shard threads on sibling SMT hyper-threads halves throughput; pinning shard 0 onto the NIC's IRQ core spikes tail latency; ignoring cgroup v2 `memory.max` triggers silent OOM kills.
-2. **Day-2 cloud gray failures:** The process is alive and `/healthz` returns `200 OK`, yet a stalled replica's output buffer quietly pushes the master toward OOM, a noisy-neighbor VM steals 30% of one shard's CPU, or a degraded EBS/PD volume stalls `fsync` for 200 ms.
+1. **Day-0 misconfiguration:** Placing two shard threads on sibling **SMT** (Simultaneous Multithreading — e.g., Hyper-Threading, where two logical CPUs share one physical core's execution units) hyper-threads halves throughput; pinning shard 0 onto the network card's **IRQ** (hardware interrupt) core spikes tail latency; ignoring Linux **cgroup v2** (`memory.max`, the container RAM limit enforced by Docker/Kubernetes) triggers silent OOM kills.
+2. **Day-2 cloud gray failures:** The process is alive and `/healthz` returns `200 OK`, yet a stalled replica's output buffer quietly pushes the master toward OOM, a noisy-neighbor VM steals 30% of one shard's CPU, or a degraded EBS/PD volume stalls `fsync` (the system call that flushes writes to physical disk) for 200 ms.
 
-Rudis embeds a **self-driving operational layer** directly into the binary — combining startup hardware auto-configuration (`src/autoconfig.rs`), built-in `TS.*` self-monitoring (`src/timeseries.rs`), closed-loop `AUTOTUNE` (`src/autotune.rs`), zero-overhead slow-query diagnosis (`src/slowlog.rs`), and three zero-config gray-failure safeguards.
+Rudis embeds a **self-driving operational layer** directly into the binary — combining startup hardware auto-configuration (`src/autoconfig.rs`, which probes host/container topology before spawning shards), built-in `TS.*` self-monitoring (`src/timeseries.rs`, Rudis's native time-series store), closed-loop `AUTOTUNE` (`src/autotune.rs`, the background self-tuning controller), zero-overhead slow-query diagnosis (`src/slowlog.rs`, the slow-command recorder and classifier), and three zero-config gray-failure safeguards.
 
 ---
 
@@ -27,24 +27,24 @@ flowchart LR
 ```
 
 Four design invariants govern the entire layer:
-1. **Zero false positives:** Every alert and automatic action requires multi-second hysteresis and multi-signal gating so transient bursts never trigger disconnects or migrations.
+1. **Zero false positives:** Every alert and automatic action requires multi-second **hysteresis** (a sustained threshold window so brief spikes never trigger flapping) and multi-signal gating, so transient bursts never cause disconnects or migrations.
 2. **Protect the master first:** When a degraded peer or disk threatens node stability, Rudis sheds or degrades only the offending component.
-3. **Zero manual configuration:** Gray-failure safeguards reuse existing limits (`maxmemory`, `client-output-buffer-limit`, and `autoconfig`'s permitted `cpuset`) rather than adding knobs operators must remember.
+3. **Zero manual configuration:** Gray-failure safeguards reuse existing limits (`maxmemory`, `client-output-buffer-limit`, and `autoconfig`'s permitted `cpuset` — the set of CPU cores the OS or container allows Rudis to use) rather than adding knobs operators must remember.
 4. **Bounded memory:** Internal 1-second (3,600 samples = 1 h) and 1-minute downsampled (1,440 samples = 24 h) ring buffers occupy **< 512 KiB** total.
 
 ---
 
 ## 2. Startup Hardware Auto-Configure (`src/autoconfig.rs`)
 
-Enabled by default (`--auto-configure`), Rudis probes the host and container topology before spawning shard threads and builds an explicit `AutoConfigPlan`:
+Enabled by default (`--auto-configure`), `src/autoconfig.rs` probes the host and container topology before spawning shard threads and builds an explicit `AutoConfigPlan` (the finalized core-pinning, NUMA, and memory-budget plan):
 
 | Probe | Source | Automatic Action |
 |---|---|---|
-| **Physical cores vs. SMT** | `/sys/devices/system/cpu/` topology + `sched_getaffinity` | Deduplicates SMT siblings and pins each shard strictly to a distinct physical core — never placing two shards on hyper-threads of the same core. |
-| **NUMA locality** | Node topology masks | Prefers keeping all shards on a single NUMA node when enough physical cores fit, and applies `MPOL_PREFERRED` per shard to avoid remote-NUMA memory penalties. |
-| **Network IRQ reservation** | `/proc/interrupts` | Identifies the busiest hardware/NIC IRQ cores and reserves them for OS and SoftIRQ processing instead of blindly pinning Shard 0 onto CPU 0. |
+| **Physical cores vs. SMT** | `/sys/devices/system/cpu/` + `sched_getaffinity` | Deduplicates SMT siblings and pins each shard strictly to a distinct physical core — never placing two shards on hyper-threads of the same core. |
+| **NUMA locality** | Node topology masks | Keeps shards on a single **NUMA** (Non-Uniform Memory Access — multi-socket servers where remote-socket RAM is slower) node when enough physical cores fit, and sets `MPOL_PREFERRED` (Linux's policy preferring local-node RAM with safe fallback) per shard. |
+| **Network IRQ reservation** | `/proc/interrupts` | Identifies the busiest hardware/NIC IRQ cores and reserves them for OS and SoftIRQ (deferred kernel network processing) instead of blindly pinning Shard 0 onto CPU 0. |
 | **Container cgroup limits** | cgroup v1 & v2 (`cpu.max`, `memory.max`) | Computes `effective_memory = min(host_ram, cgroup_ram)` and derives a safe `maxmemory` budget with headroom for OS page cache, allocator fragmentation, and fork-less CoW. |
-| **Kernel socket limits** | `/proc/sys/net/core/somaxconn`, `RLIMIT_NOFILE` | Configures `SO_INCOMING_CPU`, scales the TCP listen backlog, and warns or overrides unsafe `--threads` / `--maxmemory` combinations while always respecting explicit valid user flags. |
+| **Kernel socket limits** | `/proc/sys/net/core/somaxconn`, `RLIMIT_NOFILE` | Enables `SO_INCOMING_CPU` (steering each connection to the CPU core that received its packets), scales the TCP listen backlog, and warns or overrides unsafe `--threads` / `--maxmemory` combinations while always respecting explicit valid user flags. |
 
 ---
 
@@ -63,7 +63,7 @@ In `auto` mode, it safely adapts five runtime controls:
 - **`tiered-offload-threshold`:** Adjusts NVMe spill aggressiveness as RAM tightens.
 
 ### 3.3 Zero-Overhead `AUTOTUNE DIAGNOSE` & `AUTOTUNE REPORT`
-Slow-query root-cause classification (`src/slowlog.rs` + `src/autotune.rs`) executes **strictly on the slow-only path** (`duration_us >= slowlog-log-slower-than`), adding **0 ns** to fast commands. Every slow entry is classified into a concrete root cause:
+`AUTOTUNE DIAGNOSE` (a live command that classifies recent slow queries by root cause) and `AUTOTUNE REPORT` (a single-call JSON health dump) live in `src/slowlog.rs` + `src/autotune.rs`. Classification executes **strictly on the slow-only path** (`duration_us >= slowlog-log-slower-than`), adding **0 ns** to fast commands. Every slow entry is classified into a concrete root cause:
 
 - `O_N_FULL_SCAN` (e.g., `KEYS *`, unbounded `HGETALL`/`SMEMBERS`)
 - `LARGE_BATCH_OR_PAYLOAD`
@@ -82,17 +82,18 @@ Running `AUTOTUNE REPORT` returns a single structured JSON snapshot containing h
 Sampled once per second on Shard 0's background tick, three surgical safeguards protect live nodes from the most common cloud VM gray failures:
 
 ### 4.1 Slow Replica Backpressure → Protect-Master
-- **Telemetry:** `ReplicationHub::replica_health_snapshot()` tracks the worst online replica's `obuf_pct` (against `client-output-buffer-limit replica`) and `ack_lag_secs`, exporting `rudis:metrics:repl_max_obuf_pct` and `rudis:metrics:repl_max_ack_lag_s`.
+- **Telemetry:** `ReplicationHub::replica_health_snapshot()` (the replication hub's per-replica health aggregator) tracks the worst online replica's `obuf_pct` (output-buffer usage against `client-output-buffer-limit replica`) and `ack_lag_secs`, exporting `rudis:metrics:repl_max_obuf_pct` and `rudis:metrics:repl_max_ack_lag_s`.
 - **Alert (`SLOW_REPLICA`):** Fires after **5 consecutive seconds** of `obuf_pct >= 75%` or (`ack_lag >= 10 s` and `obuf >= 1 MiB`).
 - **Safeguard:** While master memory is healthy (`< 85%`), Rudis only warns — never prematurely disconnecting a replica. Once master memory reaches **`>= 85%`** AND the slowest replica remains backed up (`obuf_pct >= 70%` or `obuf >= 16 MiB && ack_lag >= 5 s`) for **3 consecutive seconds**, Rudis disconnects **only that single slowest replica** (with a **30 s cooldown**), immediately reclaiming its output buffer while keeping healthy replicas online.
 
 ### 4.2 Per-Core Hypervisor CPU Steal → Dynamic Core Avoidance
-In a thread-per-core engine, one noisy-neighbor core on a shared cloud VM spikes p99 latency on a single shard while other shards sit idle.
-- **Telemetry:** Each shard registers its Linux kernel `tid` and pinned CPU at startup. Once per second, `AUTOTUNE` parses per-CPU `steal` jiffies from `/proc/stat` (~5 µs) and exports `rudis_autotune_cpu_max_steal_pct`.
-- **Alert & Avoidance (`NOISY_NEIGHBOR_CORE`):** After **5 s** of `steal >= 15%`, Rudis logs a warning naming the exact `shard_id` and `cpu_id`. At **`>= 20%` for 5 s**, if an unallocated spare core exists inside Rudis's permitted `cpuset` (excluding IRQ-reserved cores and other shards' cores) with `steal <= 5%` (at least 10% cleaner), Rudis migrates **only that shard** via `sched_setaffinity(2)` with a **60 s anti-ping-pong cooldown**.
+**CPU steal** is time a cloud VM's virtual CPU waits to run because the host hypervisor gave the physical core to another tenant's VM. In a thread-per-core engine, one noisy-neighbor core spikes p99 latency on a single shard while other shards sit idle.
+- **Telemetry:** Each shard registers its Linux kernel `tid` (thread ID) and pinned CPU at startup. Once per second, `AUTOTUNE` parses per-CPU `steal` jiffies from `/proc/stat` (~5 µs) and exports `rudis_autotune_cpu_max_steal_pct`.
+- **Alert & Avoidance (`NOISY_NEIGHBOR_CORE`):** After **5 s** of `steal >= 15%`, Rudis logs a warning naming the exact `shard_id` and `cpu_id`. At **`>= 20%` for 5 s**, if an unallocated spare core exists inside Rudis's permitted `cpuset` (excluding IRQ-reserved cores and other shards' cores) with `steal <= 5%` (at least 10% cleaner), Rudis migrates **only that shard** via `sched_setaffinity(2)` (the Linux syscall that re-pins a thread to a CPU core) with a **60 s anti-ping-pong cooldown**.
 
 ### 4.3 Slow Disk / AOF `fsync` & IO PSI → Automatic Degradation
-- **Telemetry:** Tracks peak `file.sync_data()` duration in `src/aof.rs` (`take_max_aof_fsync_ms`) alongside Linux `/proc/pressure/io` (`some avg10` IO PSI).
+**Linux PSI** (Pressure Stall Information, exposed at `/proc/pressure/io`) reports the percentage of time tasks are stalled waiting on disk I/O.
+- **Telemetry:** Tracks peak `file.sync_data()` duration in `src/aof.rs` (Rudis's Append-Only File durability writer, via `take_max_aof_fsync_ms`) alongside Linux `/proc/pressure/io` (`some avg10` IO PSI).
 - **Safeguard (`SLOW_DISK_IO`):** After **3 consecutive seconds** of `aof_fsync >= 100 ms` or `IO PSI >= 20%`, Rudis emits `SLOW_DISK_IO` and automatically enables `CONFIG SET no-appendfsync-on-rewrite yes` to shield foreground p99 latency during AOF rewrites.
 
 All three gray-failure signals are pre-wired into `deploy/monitoring/prometheus-alerts.yaml`, the Helm `PrometheusRule`, and Panels 11–12 of `deploy/monitoring/grafana-dashboard.json`.
@@ -103,18 +104,18 @@ All three gray-failure signals are pre-wired into `deploy/monitoring/prometheus-
 
 ### Adaptive LZF String Compression (`100,000 × ~1 KiB` JSON, 4 Threads, Release Build)
 
-| Mode | `used_memory` | Process RSS | `SET 100K` | `GET 10K` |
-|---|---:|---:|---:|---:|
-| `string-compression no` (default) | 106 MiB | 134 MiB | 0.721 s | 46.2 ms |
-| `string-compression yes` (or `auto` at `>= 80%` RAM) | **20.3 MiB (−80.8%)** | **47.8 MiB (−64.4%)** | 0.810 s | **49.9 ms** |
+| Mode | `used_memory` (MiB) | RSS (MiB) | `SET 100K` (s) | `GET 10K` (ms) | Gain |
+|---|---:|---:|---:|---:|---|
+| `string-compression no` (default) | 106 | 134 | 0.721 | 46.2 | Baseline |
+| `string-compression yes` (`auto` at `>= 80%` RAM) | **20.3** | **47.8** | 0.810 | 49.9 | **−80.8% RAM, −64.4% RSS** |
 
 ### Gray-Failure Safeguard Verification (Live Release Cluster)
 
-| Safeguard | Injected Condition | Measured Reaction |
-|---|---|---|
-| **Slow-Replica Protect-Master** | Healthy replica + stalled TCP replica under `>= 85%` master RAM | Disconnects **only** the slow replica in **0.20–0.40 s**; healthy replica stays online |
-| **Per-Core CPU Steal Avoidance** | Synthetic `>= 20%` steal for 5 s on one shard with clean spare core | Migrates only the affected shard via `sched_setaffinity(2)` with 60 s cooldown |
-| **Slow-Disk IO Degradation** | `aof_fsync >= 100 ms` or IO PSI `>= 20%` for 3 s | Emits `SLOW_DISK_IO` and toggles `no-appendfsync-on-rewrite yes` automatically |
+| Safeguard | Injected Fault | Automatic Action | Reaction (s) |
+|---|---|---|---:|
+| **Slow-Replica Protect-Master** | Healthy + stalled TCP replica, master RAM `>= 85%` | Disconnects only slow replica; healthy stays online | **0.20–0.40** |
+| **Per-Core CPU Steal Avoidance** | `>= 20%` steal on 1 shard, clean spare core available | Migrates affected shard via `sched_setaffinity(2)` (60 s cooldown) | **5.0** |
+| **Slow-Disk IO Degradation** | `aof_fsync >= 100 ms` or IO PSI `>= 20%` | Emits `SLOW_DISK_IO`; enables `no-appendfsync-on-rewrite yes` | **3.0** |
 
 ---
 
