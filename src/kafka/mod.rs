@@ -6,6 +6,7 @@
 //! interoperable with Redis Streams (`XREAD`, `XRANGE`, `XLEN`) and Rudis
 //! persistence (AOF / RDB / replication).
 
+pub mod log;
 pub mod protocol;
 
 use std::cell::RefCell;
@@ -275,6 +276,13 @@ pub struct KafkaProduceOutcome {
 #[derive(Debug, Clone)]
 pub struct KafkaFetchOutcome {
     pub records: Vec<KafkaRecord>,
+    pub high_watermark: i64,
+    pub log_start_offset: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct KafkaRawFetchOutcome {
+    pub raw_batches: Vec<u8>,
     pub high_watermark: i64,
     pub log_start_offset: i64,
 }
@@ -692,8 +700,145 @@ pub fn fetch_on_shard(
     })
 }
 
+/// Fast-path raw RecordBatch v2 Produce: validates CRC32C once with SSE4.2,
+/// patches `base_offset` in-place, optionally persists to per-shard WAL,
+/// wakes `BlockHub` long-poll consumers, propagates to connected replicas
+/// (zero overhead when no replicas are attached), and seals cold segments to NVMe/S3.
+pub async fn produce_raw_and_seal_async(
+    db_cell: &Rc<RefCell<ShardDb>>,
+    shard_id: usize,
+    key: &Bytes,
+    raw_batch: Bytes,
+    base_port: u16,
+) -> Result<KafkaProduceOutcome, i16> {
+    // If this key already exists as a Redis Stream (e.g. XADD / Durable Pub/Sub),
+    // preserve full interoperability by appending through the RudisStream path.
+    let is_existing_stream = {
+        let mut db = db_cell.borrow_mut();
+        db.select_db(0);
+        matches!(db.table.get_stream(key), Ok(Some(_)))
+    };
+    if is_existing_stream {
+        let records = decode_record_batches_zero_copy(&raw_batch, Some(&raw_batch))?;
+        return produce_and_seal_async(db_cell, key, records, base_port)
+            .await
+            .map_err(|_| ERR_INVALID_REQUEST);
+    }
+
+    let append_ts = now_ms();
+    let (has_tier, tm) = {
+        let db = db_cell.borrow();
+        (db.tier_manager.is_some(), db.tier_manager.clone())
+    };
+
+    let (base_offset, log_start_offset, pending) =
+        log::produce_raw_on_shard(base_port, shard_id, key, &raw_batch, has_tier)?;
+
+    // Wake any Kafka Fetch / Redis XREAD waiters registered on this partition key.
+    {
+        let mut db = db_cell.borrow_mut();
+        crate::connection::notify_stream_or_defer(&mut db, key);
+    }
+
+    // Replicate to connected replicas as standard Redis `XADD` commands (zero cost
+    // when no replicas are connected).
+    if crate::replication::has_connected_replicas(base_port)
+        && let Ok(records) = decode_record_batches_zero_copy(&raw_batch, Some(&raw_batch))
+    {
+        let mut resp = Vec::with_capacity(256);
+        for (i, rec) in records.into_iter().enumerate() {
+            let off = (base_offset as u64).saturating_add(i as u64);
+            let id_str = format!("0-{}", off + 1);
+            let ts_str = if rec.timestamp_ms > 0 {
+                rec.timestamp_ms.to_string()
+            } else {
+                append_ts.to_string()
+            };
+            let mut argc = 5usize; // XADD key id ts <ts>
+            if rec.key.is_some() {
+                argc += 2;
+            }
+            if rec.value.is_some() {
+                argc += 2;
+            }
+            resp.clear();
+            let push_bulk = |buf: &mut Vec<u8>, b: &[u8]| {
+                use std::io::Write;
+                let _ = write!(buf, "${}\r\n", b.len());
+                buf.extend_from_slice(b);
+                buf.extend_from_slice(b"\r\n");
+            };
+            {
+                use std::io::Write;
+                let _ = write!(resp, "*{}\r\n", argc);
+            }
+            push_bulk(&mut resp, b"XADD");
+            push_bulk(&mut resp, key);
+            push_bulk(&mut resp, id_str.as_bytes());
+            if let Some(ref k) = rec.key {
+                push_bulk(&mut resp, b"key");
+                push_bulk(&mut resp, k);
+            }
+            if let Some(ref v) = rec.value {
+                push_bulk(&mut resp, b"value");
+                push_bulk(&mut resp, v);
+            }
+            push_bulk(&mut resp, b"ts");
+            push_bulk(&mut resp, ts_str.as_bytes());
+            crate::replication::propagate_bytes(base_port, &resp);
+        }
+    }
+
+    if let (Some(seal), Some(tm)) = (pending, tm) {
+        log::finish_raw_seal_async(base_port, key, seal, &tm).await;
+    }
+
+    Ok(KafkaProduceOutcome {
+        base_offset,
+        log_append_time_ms: append_ts,
+        log_start_offset,
+    })
+}
+
+/// Fast-path zero-deserialization Fetch: serves raw RecordBatch v2 bytes directly
+/// from `KafkaPartitionLog` (RAM tail + 16 MiB raw NVMe/S3 cache), falling back
+/// to `RudisStream` encoding for Redis-originated `XADD` / Durable Pub/Sub streams.
+pub fn fetch_raw_or_stream_on_shard(
+    db: &mut ShardDb,
+    key: &Bytes,
+    fetch_offset: u64,
+    max_bytes: usize,
+) -> Result<KafkaRawFetchOutcome, String> {
+    if let Some((raw_batches, high_watermark, log_start_offset)) = log::fetch_raw_on_shard(
+        db.port,
+        key,
+        fetch_offset,
+        max_bytes,
+        db.tier_manager.as_ref(),
+    ) {
+        return Ok(KafkaRawFetchOutcome {
+            raw_batches,
+            high_watermark,
+            log_start_offset,
+        });
+    }
+    let outcome = fetch_on_shard(db, key, fetch_offset, max_bytes)?;
+    let raw_batches = encode_record_batch(&outcome.records);
+    Ok(KafkaRawFetchOutcome {
+        raw_batches,
+        high_watermark: outcome.high_watermark,
+        log_start_offset: outcome.log_start_offset,
+    })
+}
+
 /// Returns `(earliest_offset, latest_offset)` for a partition's stream.
 pub fn list_offsets_on_shard(db: &mut ShardDb, key: &Bytes) -> Result<KafkaOffsetsOutcome, String> {
+    if let Some((earliest_offset, latest_offset)) = log::list_raw_offsets_on_shard(db.port, key) {
+        return Ok(KafkaOffsetsOutcome {
+            earliest_offset,
+            latest_offset,
+        });
+    }
     let Some(stream) = db.table.get_stream(key).map_err(|e| e.to_string())? else {
         return Ok(KafkaOffsetsOutcome {
             earliest_offset: 0,
@@ -1031,23 +1176,17 @@ async fn handle_produce(
                 continue;
             };
 
-            match decode_record_batches_zero_copy(raw, Some(frame)) {
-                Ok(records) => {
-                    let key = kafka_stream_key(&topic_name, partition);
-                    match router.kafka_produce(key, records).await {
-                        Ok(outcome) => {
-                            part_responses.push((
-                                partition,
-                                ERR_NONE,
-                                outcome.base_offset,
-                                outcome.log_append_time_ms,
-                                outcome.log_start_offset,
-                            ));
-                        }
-                        Err(_) => {
-                            part_responses.push((partition, ERR_INVALID_REQUEST, -1, -1, -1));
-                        }
-                    }
+            let raw_slice = frame.slice_ref(raw);
+            let key = kafka_stream_key(&topic_name, partition);
+            match router.kafka_produce_raw(key, raw_slice).await {
+                Ok(outcome) => {
+                    part_responses.push((
+                        partition,
+                        ERR_NONE,
+                        outcome.base_offset,
+                        outcome.log_append_time_ms,
+                        outcome.log_start_offset,
+                    ));
                 }
                 Err(code) => {
                     part_responses.push((partition, code, -1, -1, -1));
@@ -1319,11 +1458,11 @@ async fn execute_fetch_pass(
                 (pr.partition_max_bytes.max(1024) as usize).min(remaining_budget.max(1024));
             let key = kafka_stream_key(&tr.topic, pr.partition);
             match router
-                .kafka_fetch(key, pr.fetch_offset as u64, part_budget)
+                .kafka_fetch_raw(key, pr.fetch_offset as u64, part_budget)
                 .await
             {
                 Ok(outcome) => {
-                    let batch = encode_record_batch(&outcome.records);
+                    let batch = outcome.raw_batches;
                     total_bytes += batch.len();
                     remaining_budget = remaining_budget.saturating_sub(batch.len());
                     part_out.push((

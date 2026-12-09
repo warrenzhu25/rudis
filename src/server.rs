@@ -1119,6 +1119,22 @@ pub fn run_shard_worker(
                         .await;
                         let _ = responder.send(res);
                     }
+                    ShardMessage::KafkaProduceRaw {
+                        key,
+                        raw_batch,
+                        responder,
+                    } => {
+                        crate::connection::CURRENT_DB.set(0);
+                        let res = crate::kafka::produce_raw_and_seal_async(
+                            &cross_shard_db,
+                            shard_id,
+                            &key,
+                            raw_batch,
+                            base_port,
+                        )
+                        .await;
+                        let _ = responder.send(res);
+                    }
                     ShardMessage::KafkaFetch {
                         key,
                         fetch_offset,
@@ -1129,6 +1145,23 @@ pub fn run_shard_worker(
                         let mut sdb = cross_shard_db.borrow_mut();
                         sdb.select_db(0);
                         let res = crate::kafka::fetch_on_shard(&mut sdb, &key, fetch_offset, max_bytes);
+                        let _ = responder.send(res);
+                    }
+                    ShardMessage::KafkaFetchRaw {
+                        key,
+                        fetch_offset,
+                        max_bytes,
+                        responder,
+                    } => {
+                        crate::connection::CURRENT_DB.set(0);
+                        let mut sdb = cross_shard_db.borrow_mut();
+                        sdb.select_db(0);
+                        let res = crate::kafka::fetch_raw_or_stream_on_shard(
+                            &mut sdb,
+                            &key,
+                            fetch_offset,
+                            max_bytes,
+                        );
                         let _ = responder.send(res);
                     }
                     ShardMessage::KafkaListOffsets { key, responder } => {

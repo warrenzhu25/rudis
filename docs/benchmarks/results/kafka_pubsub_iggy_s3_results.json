@@ -35,6 +35,73 @@
       "delta_rss_mb": 11.77
     }
   },
+  "kafka_vs_apache_iggy_0_10_0_apples_to_apples": {
+    "small_256b_4_cores": {
+      "workload": "4 partitions/streams, 200,000 x 256 B (51.2 MB raw), 100 msgs/batch, server pinned 4 cores",
+      "rudis_wal_none": {
+        "produce_msgs_sec": 1591353.0,
+        "produce_mb_sec": 388.5,
+        "produce_p50_ms": 0.086,
+        "fetch_msgs_sec": 2277025.0,
+        "fetch_mb_sec": 555.9,
+        "fetch_p50_ms": 0.084,
+        "rss_mb": 57.7
+      },
+      "rudis_wal_write_matching_iggy_default": {
+        "produce_msgs_sec": 1792321.0,
+        "produce_mb_sec": 437.6,
+        "produce_p50_ms": 0.124,
+        "fetch_msgs_sec": 2452449.0,
+        "fetch_mb_sec": 598.7,
+        "fetch_p50_ms": 0.090,
+        "rss_mb": 57.7
+      },
+      "rudis_wal_fsync_per_batch": {
+        "produce_msgs_sec": 1657353.0,
+        "produce_mb_sec": 404.6,
+        "produce_p50_ms": 0.117,
+        "fetch_msgs_sec": 2547628.0,
+        "fetch_mb_sec": 622.0,
+        "fetch_p50_ms": 0.086,
+        "rss_mb": 57.9
+      },
+      "apache_iggy_0_10_0_default_wal": {
+        "produce_msgs_sec": 1211805.0,
+        "produce_mb_sec": 310.2,
+        "fetch_msgs_sec": 940804.0,
+        "fetch_mb_sec": 240.8,
+        "rss_mb": 223.2
+      }
+    },
+    "large_4kb_cold_nvme_4_cores": {
+      "workload": "4 partitions/streams, 60,000 x 4 KB (~245 MB raw), 50 msgs/batch, heavy NVMe cold segment replay",
+      "rudis_wal_none": {
+        "produce_msgs_sec": 254424.0,
+        "produce_mb_sec": 993.9,
+        "produce_p50_ms": 0.266,
+        "fetch_msgs_sec": 439433.0,
+        "fetch_mb_sec": 1716.5,
+        "fetch_p50_ms": 0.230,
+        "rss_mb": 65.4
+      },
+      "rudis_wal_write_matching_iggy_default": {
+        "produce_msgs_sec": 195946.0,
+        "produce_mb_sec": 765.4,
+        "produce_p50_ms": 0.502,
+        "fetch_msgs_sec": 406796.0,
+        "fetch_mb_sec": 1589.0,
+        "fetch_p50_ms": 0.253,
+        "rss_mb": 65.9
+      },
+      "apache_iggy_0_10_0_default_wal": {
+        "produce_msgs_sec": 287723.0,
+        "produce_mb_sec": 1178.5,
+        "fetch_msgs_sec": 299002.0,
+        "fetch_mb_sec": 1224.7,
+        "rss_mb": 256.1
+      }
+    }
+  },
   "pubsub_and_streams_4_cores": {
     "workload": "memtier_benchmark -t 4 -c 16 --pipeline=16 -d 128 --test-time=6, 64 channels/keys",
     "rudis": {

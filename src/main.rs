@@ -89,6 +89,10 @@ struct Args {
     #[arg(long)]
     kafka_port: Option<u16>,
 
+    /// Kafka Produce WAL durability mode: none (default) | write | fsync
+    #[arg(long)]
+    kafka_wal_sync: Option<String>,
+
     /// Optional S3 URI for RDB backup/restore & cold Kafka/Stream chunk archival (e.g. s3://bucket/prefix)
     #[arg(long)]
     s3_snapshot_uri: Option<String>,
@@ -322,6 +326,15 @@ fn main() {
 
     if let Some(kp) = args.kafka_port {
         server_config.kafka_port = if kp == 0 { None } else { Some(kp) };
+    }
+    if let Some(ref mode_str) = args.kafka_wal_sync {
+        match rudis::kafka::log::KafkaWalSync::parse(mode_str) {
+            Ok(m) => server_config.kafka_wal_sync = m,
+            Err(e) => {
+                log_fatal!("FATAL CONFIG: {}", e);
+                std::process::exit(1);
+            }
+        }
     }
     if let Some(uri) = args.s3_snapshot_uri {
         server_config.s3_snapshot_uri = if uri.is_empty() { None } else { Some(uri) };
@@ -769,6 +782,7 @@ fn main() {
         }
     }
     rudis::kafka::set_kafka_port(port, server_config.kafka_port);
+    rudis::kafka::log::set_kafka_wal_sync(port, server_config.kafka_wal_sync);
     rudis::kafka::set_durable_pubsub_prefix(port, server_config.durable_pubsub_prefix.clone());
     log_notice!("  Listening:    port {} (bind {})", port, bind_display);
     if let Some(ref tls_cfg) = tls_config {
@@ -779,7 +793,12 @@ fn main() {
         );
     }
     if let Some(kp) = server_config.kafka_port {
-        log_notice!("  Kafka Port:   {} (bind {})", kp, bind_display);
+        log_notice!(
+            "  Kafka Port:   {} (bind {}, wal-sync={:?})",
+            kp,
+            bind_display,
+            server_config.kafka_wal_sync
+        );
     }
     log_notice!("  Shards:       {} worker threads ({})", num_shards, pinned);
     if let Some(plan) = rudis::autoconfig::startup_plan() {

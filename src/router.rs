@@ -1457,6 +1457,67 @@ impl Router {
         }
     }
 
+    pub async fn kafka_produce_raw(
+        &self,
+        key: Bytes,
+        raw_batch: Bytes,
+    ) -> Result<crate::kafka::KafkaProduceOutcome, i16> {
+        let target = self.target_shard(&key);
+        if target == self.shard_id {
+            crate::connection::CURRENT_DB.set(0);
+            crate::kafka::produce_raw_and_seal_async(
+                &self.local_db,
+                self.shard_id,
+                &key,
+                raw_batch,
+                self.base_port,
+            )
+            .await
+        } else {
+            let (tx, rx) = flume::bounded(1);
+            let msg = ShardMessage::KafkaProduceRaw {
+                key,
+                raw_batch,
+                responder: tx,
+            };
+            self.senders[target]
+                .send(msg)
+                .map_err(|_| crate::kafka::protocol::ERR_INVALID_REQUEST)?;
+            rx.recv_async()
+                .await
+                .map_err(|_| crate::kafka::protocol::ERR_INVALID_REQUEST)?
+        }
+    }
+
+    pub async fn kafka_fetch_raw(
+        &self,
+        key: Bytes,
+        fetch_offset: u64,
+        max_bytes: usize,
+    ) -> Result<crate::kafka::KafkaRawFetchOutcome, String> {
+        let target = self.target_shard(&key);
+        if target == self.shard_id {
+            crate::connection::CURRENT_DB.set(0);
+            let mut db = self.local_db.borrow_mut();
+            db.select_db(0);
+            crate::kafka::fetch_raw_or_stream_on_shard(&mut db, &key, fetch_offset, max_bytes)
+        } else {
+            let (tx, rx) = flume::bounded(1);
+            let msg = ShardMessage::KafkaFetchRaw {
+                key,
+                fetch_offset,
+                max_bytes,
+                responder: tx,
+            };
+            self.senders[target]
+                .send(msg)
+                .map_err(|_| "shard channel closed".to_string())?;
+            rx.recv_async()
+                .await
+                .map_err(|_| "shard response channel closed".to_string())?
+        }
+    }
+
     pub async fn kafka_fetch(
         &self,
         key: Bytes,

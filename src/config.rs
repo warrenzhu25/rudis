@@ -51,6 +51,8 @@ pub struct RudisConfig {
     pub tls_port: Option<u16>,
     /// Optional Kafka wire-protocol gateway port (e.g. `kafka-port 9092`). Off by default.
     pub kafka_port: Option<u16>,
+    /// WAL durability mode for Kafka `Produce` (`none` | `write` | `fsync`). Default `none`.
+    pub kafka_wal_sync: crate::kafka::log::KafkaWalSync,
     /// Optional S3 URI for RDB snapshot backup/restore and cold Stream/Kafka chunk archival
     /// (e.g. `s3-snapshot-uri s3://my-bucket/rudis`). Off by default.
     pub s3_snapshot_uri: Option<String>,
@@ -121,6 +123,7 @@ impl Default for RudisConfig {
             requirepass: None,
             tls_port: None,
             kafka_port: None,
+            kafka_wal_sync: crate::kafka::log::KafkaWalSync::None,
             s3_snapshot_uri: None,
             durable_pubsub_prefix: None,
             tls_cert_file: None,
@@ -804,6 +807,12 @@ impl RudisConfig {
                         format!("Invalid kafka-port at line {}: {}", line_num + 1, e)
                     })?;
                     config.kafka_port = if p == 0 { None } else { Some(p) };
+                }
+                "kafka-wal-sync" => {
+                    config.kafka_wal_sync = crate::kafka::log::KafkaWalSync::parse(rest[0])
+                        .map_err(|e| {
+                            format!("Invalid kafka-wal-sync at line {}: {}", line_num + 1, e)
+                        })?;
                 }
                 "s3-snapshot-uri" => {
                     let uri = rest[0].trim().trim_matches('"').to_string();

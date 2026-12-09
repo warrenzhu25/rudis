@@ -1,0 +1,646 @@
+//! High-performance Raw RecordBatch v2 Pass-Through Partition Log for Rudis Kafka.
+//!
+//! Design:
+//! 1. **Zero-deserialization Pass-Through**: Validates RecordBatch v2 header + SSE4.2
+//!    hardware CRC32C once on `Produce`, patches `base_offset` at `[0..8]` in-place
+//!    (outside the CRC-covered `[21..]` region per Kafka v2 spec!), and stores the
+//!    raw RecordBatch v2 bytes directly.
+//! 2. **Zero-copy `Fetch`**: Returns raw RecordBatch v2 bytes directly to the socket
+//!    without decoding/re-encoding records or recomputing CRC32C.
+//! 3. **Per-Shard WAL (`--kafka-wal-sync none|write|fsync`)**: Appends every batch
+//!    sequentially to a per-shard WAL file before acknowledging `Produce`, matching
+//!    Apache Iggy's WAL-first durability model when enabled.
+//! 4. **Immutable NVMe Segment Offload + 16 MiB/shard Raw `Bytes` Page Cache**:
+//!    Seals hot batches to `ShardTierManager` (`O_DIRECT` NVMe + optional async S3)
+//!    when `hot_bytes >= chunk_threshold`, and caches cold segments as zero-copy
+//!    `Bytes` slices (up to 16 MiB per shard) for high-fanout consumers.
+//! 5. **On-Demand Redis Stream Interop**: `XLEN` and `XRANGE` decode raw batches
+//!    on demand with zero cost on the Kafka hot path.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{IoSlice, Write};
+use std::path::Path;
+use std::rc::Rc;
+
+use bytes::Bytes;
+use parking_lot::RwLock;
+
+use crate::kafka::protocol::{
+    ERR_CORRUPT_MESSAGE, ERR_INVALID_REQUEST, KafkaRecord, crc32c, decode_record_batches,
+};
+use crate::table::{StreamId, TIER_TYPE_STREAM_CHUNK, TieredPointer};
+use crate::tiering::ShardTierManager;
+
+/// Per-shard raw segment byte cache budget (16 MiB).
+const RAW_CACHE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+
+/// WAL durability mode for Kafka `Produce` (`--kafka-wal-sync`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KafkaWalSync {
+    /// Hot tail in RAM + async NVMe chunk offload (default, fastest).
+    #[default]
+    None,
+    /// Sequential `write()` to per-shard WAL file on every `Produce` (OS page-cache durable).
+    Write,
+    /// Sequential `write()` + `fdatasync()` on every `Produce` (crash-safe / power-loss durable).
+    Fsync,
+}
+
+impl KafkaWalSync {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "no" => Ok(Self::None),
+            "write" | "os" | "everysec" => Ok(Self::Write),
+            "fsync" | "always" | "sync" => Ok(Self::Fsync),
+            other => Err(format!(
+                "invalid kafka-wal-sync '{}' (expected none|write|fsync)",
+                other
+            )),
+        }
+    }
+}
+
+static WAL_SYNC_MODES: std::sync::OnceLock<RwLock<HashMap<u16, KafkaWalSync>>> =
+    std::sync::OnceLock::new();
+
+pub fn set_kafka_wal_sync(base_port: u16, mode: KafkaWalSync) {
+    let map = WAL_SYNC_MODES.get_or_init(|| RwLock::new(HashMap::new()));
+    map.write().insert(base_port, mode);
+}
+
+pub fn get_kafka_wal_sync(base_port: u16) -> KafkaWalSync {
+    WAL_SYNC_MODES
+        .get()
+        .and_then(|m| m.read().get(&base_port).copied())
+        .unwrap_or(KafkaWalSync::None)
+}
+
+// ---------------------------------------------------------------------------
+// Per-shard WAL writer (thread-local, zero locks!)
+// ---------------------------------------------------------------------------
+
+struct ShardWal {
+    file: File,
+}
+
+impl ShardWal {
+    fn open(dir: &Path, port: u16, shard_id: usize) -> std::io::Result<Self> {
+        let _ = std::fs::create_dir_all(dir);
+        let path = dir.join(format!("rudis_kafka_wal_{}_s{}.log", port, shard_id));
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(path)?;
+        Ok(Self { file })
+    }
+
+    fn append(
+        &mut self,
+        key: &[u8],
+        base_offset: u64,
+        raw_batch: &[u8],
+        fsync: bool,
+    ) -> std::io::Result<()> {
+        let mut hdr = [0u8; 20];
+        hdr[0..4].copy_from_slice(b"KWAL");
+        hdr[4..8].copy_from_slice(&(key.len() as u32).to_le_bytes());
+        hdr[8..12].copy_from_slice(&(raw_batch.len() as u32).to_le_bytes());
+        hdr[12..20].copy_from_slice(&base_offset.to_le_bytes());
+        // Single writev() syscall instead of 3 separate write() syscalls.
+        let mut slices = [
+            IoSlice::new(&hdr),
+            IoSlice::new(key),
+            IoSlice::new(raw_batch),
+        ];
+        let mut total_left = hdr.len() + key.len() + raw_batch.len();
+        let mut idx = 0usize;
+        while total_left > 0 {
+            let n = self.file.write_vectored(&slices[idx..])?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "short writev to kafka wal",
+                ));
+            }
+            total_left -= n;
+            let mut rem = n;
+            while idx < slices.len() && rem > 0 {
+                let len = slices[idx].len();
+                if rem >= len {
+                    rem -= len;
+                    idx += 1;
+                } else {
+                    slices[idx].advance(rem);
+                    rem = 0;
+                }
+            }
+        }
+        if fsync {
+            self.file.sync_data()?;
+        }
+        Ok(())
+    }
+}
+
+thread_local! {
+    static SHARD_WALS: RefCell<HashMap<(u16, usize), ShardWal>> = RefCell::new(HashMap::new());
+}
+
+fn append_shard_wal(
+    port: u16,
+    shard_id: usize,
+    key: &[u8],
+    base_offset: u64,
+    raw_batch: &[u8],
+    mode: KafkaWalSync,
+) -> Result<(), String> {
+    if mode == KafkaWalSync::None {
+        return Ok(());
+    }
+    SHARD_WALS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let std::collections::hash_map::Entry::Vacant(e) = map.entry((port, shard_id)) {
+            let dir = crate::config::data_dir(port);
+            let wal = ShardWal::open(&dir, port, shard_id)
+                .map_err(|err| format!("open kafka wal: {}", err))?;
+            e.insert(wal);
+        }
+        let wal = map.get_mut(&(port, shard_id)).unwrap();
+        wal.append(key, base_offset, raw_batch, mode == KafkaWalSync::Fsync)
+            .map_err(|e| format!("write kafka wal: {}", e))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Per-shard 16 MiB byte-budgeted Raw `Bytes` LRU cache for cold NVMe segments
+// ---------------------------------------------------------------------------
+
+struct RawSegmentCache {
+    entries: VecDeque<(TieredPointer, Bytes)>,
+    total_bytes: usize,
+}
+
+impl RawSegmentCache {
+    const fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn get(&mut self, ptr: TieredPointer) -> Option<Bytes> {
+        let pos = self.entries.iter().position(|(p, _)| *p == ptr)?;
+        let (p, b) = self.entries.remove(pos)?;
+        let cloned = b.clone();
+        self.entries.push_back((p, b));
+        Some(cloned)
+    }
+
+    fn insert(&mut self, ptr: TieredPointer, data: Bytes) {
+        let sz = data.len();
+        if sz > RAW_CACHE_BUDGET_BYTES {
+            return;
+        }
+        while self.total_bytes + sz > RAW_CACHE_BUDGET_BYTES {
+            if let Some((_, old)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            } else {
+                break;
+            }
+        }
+        self.total_bytes += sz;
+        self.entries.push_back((ptr, data));
+    }
+}
+
+thread_local! {
+    static RAW_SEG_CACHE: RefCell<RawSegmentCache> = const { RefCell::new(RawSegmentCache::new()) };
+    /// Thread-local per-shard raw partition logs keyed by `(port, stream_key)`.
+    static RAW_PARTITION_LOGS: RefCell<HashMap<(u16, Bytes), KafkaPartitionLog>> =
+        RefCell::new(HashMap::new());
+}
+
+// ---------------------------------------------------------------------------
+// Raw RecordBatch v2 validation & in-place `base_offset` patching
+// ---------------------------------------------------------------------------
+
+/// Validates one or more concatenated RecordBatch v2 blobs with hardware SSE4.2
+/// CRC32C, patches each batch's `base_offset` sequentially starting from
+/// `assign_base_offset` (outside the CRC-covered `[21..]` region!), and returns
+/// `(total_records_count, patched_raw_bytes)`.
+pub fn validate_and_patch_raw_batches(
+    raw: &[u8],
+    assign_base_offset: u64,
+) -> Result<(u32, Bytes), i16> {
+    if raw.len() < 61 {
+        return Err(ERR_CORRUPT_MESSAGE);
+    }
+    let mut owned = raw.to_vec();
+    let mut pos = 0usize;
+    let mut cur_offset = assign_base_offset;
+    let mut total_records = 0u32;
+
+    while pos < owned.len() {
+        if owned.len() - pos < 61 {
+            return Err(ERR_CORRUPT_MESSAGE);
+        }
+        let batch_length =
+            i32::from_be_bytes(owned[pos + 8..pos + 12].try_into().unwrap()) as usize;
+        if batch_length < 49 || pos + 12 + batch_length > owned.len() {
+            return Err(ERR_CORRUPT_MESSAGE);
+        }
+        let magic = owned[pos + 16] as i8;
+        if magic != 2 {
+            return Err(ERR_INVALID_REQUEST);
+        }
+        let expected_crc = u32::from_be_bytes(owned[pos + 17..pos + 21].try_into().unwrap());
+        let actual_crc = crc32c(&owned[pos + 21..pos + 12 + batch_length]);
+        if actual_crc != expected_crc {
+            return Err(ERR_CORRUPT_MESSAGE);
+        }
+        let records_count = i32::from_be_bytes(owned[pos + 57..pos + 61].try_into().unwrap());
+        if records_count <= 0 {
+            return Err(ERR_CORRUPT_MESSAGE);
+        }
+        // Patch `base_offset` at `[pos..pos+8]` in-place (not covered by CRC32C!).
+        owned[pos..pos + 8].copy_from_slice(&(cur_offset as i64).to_be_bytes());
+        cur_offset += records_count as u64;
+        total_records += records_count as u32;
+        pos += 12 + batch_length;
+    }
+
+    Ok((total_records, Bytes::from(owned)))
+}
+
+// ---------------------------------------------------------------------------
+// Per-partition raw log (hot RAM tail + sealed NVMe/S3 raw segments)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct RawBatchEntry {
+    pub first_offset: u64,
+    pub record_count: u32,
+    pub raw_bytes: Bytes,
+}
+
+#[derive(Debug, Clone)]
+pub struct SealedRawSegment {
+    pub first_offset: u64,
+    pub record_count: u64,
+    pub byte_len: usize,
+    pub ptr: TieredPointer,
+    pub s3_key: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct KafkaPartitionLog {
+    pub hot_batches: VecDeque<RawBatchEntry>,
+    pub hot_bytes: usize,
+    pub sealed_segments: Vec<SealedRawSegment>,
+    pub next_offset: u64,
+    pub log_start_offset: u64,
+}
+
+pub struct PendingRawSeal {
+    pub first_offset: u64,
+    pub record_count: u64,
+    pub payload: Vec<u8>,
+}
+
+/// Appends a raw Kafka RecordBatch v2 directly to this shard's `KafkaPartitionLog`
+/// (with optional WAL persistence) and returns a `PendingRawSeal` if the hot tail
+/// exceeds `chunk_threshold`.
+pub fn produce_raw_on_shard(
+    base_port: u16,
+    shard_id: usize,
+    key: &Bytes,
+    raw_batch: &[u8],
+    has_tier: bool,
+) -> Result<(i64, i64, Option<PendingRawSeal>), i16> {
+    let wal_mode = get_kafka_wal_sync(base_port);
+    let chunk_threshold = crate::kafka::get_stream_chunk_bytes(base_port);
+
+    RAW_PARTITION_LOGS.with(|cell| {
+        let mut logs = cell.borrow_mut();
+        let log = logs.entry((base_port, key.clone())).or_default();
+        let base_offset = log.next_offset;
+
+        let (rec_count, patched) = validate_and_patch_raw_batches(raw_batch, base_offset)?;
+
+        if wal_mode != KafkaWalSync::None {
+            append_shard_wal(base_port, shard_id, key, base_offset, &patched, wal_mode)
+                .map_err(|_| ERR_INVALID_REQUEST)?;
+        }
+
+        let batch_len = patched.len();
+        log.hot_batches.push_back(RawBatchEntry {
+            first_offset: base_offset,
+            record_count: rec_count,
+            raw_bytes: patched,
+        });
+        log.hot_bytes += batch_len;
+        log.next_offset += rec_count as u64;
+
+        // For large batches (>= 64 KB), coalesce up to 1 MiB before sealing an
+        // O_DIRECT NVMe segment so we don't stall on every single large Produce.
+        let effective_threshold = if batch_len >= 64 * 1024 {
+            chunk_threshold.max(1024 * 1024)
+        } else {
+            chunk_threshold
+        };
+        let pending = if has_tier
+            && chunk_threshold > 0
+            && log.hot_bytes >= effective_threshold
+            && log.hot_batches.len() > 1
+        {
+            let keep = (log.hot_batches.len() / 4).clamp(1, 4);
+            let drain_n = log.hot_batches.len() - keep;
+            let mut first_off = 0u64;
+            let mut total_recs = 0u64;
+            let mut payload = Vec::with_capacity(log.hot_bytes);
+            for i in 0..drain_n {
+                if let Some(b) = log.hot_batches.pop_front() {
+                    if i == 0 {
+                        first_off = b.first_offset;
+                    }
+                    total_recs += b.record_count as u64;
+                    log.hot_bytes = log.hot_bytes.saturating_sub(b.raw_bytes.len());
+                    payload.extend_from_slice(&b.raw_bytes);
+                }
+            }
+            if !payload.is_empty() {
+                Some(PendingRawSeal {
+                    first_offset: first_off,
+                    record_count: total_recs,
+                    payload,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok((base_offset as i64, log.log_start_offset as i64, pending))
+    })
+}
+
+/// Completes async `O_DIRECT` NVMe offload + optional S3 upload for a sealed raw segment.
+pub async fn finish_raw_seal_async(
+    base_port: u16,
+    key: &Bytes,
+    pending: PendingRawSeal,
+    tm: &Rc<ShardTierManager>,
+) {
+    let seg_key = Bytes::from(format!(
+        "{}:rawseg:{}",
+        String::from_utf8_lossy(key),
+        pending.first_offset
+    ));
+    let byte_len = pending.payload.len();
+    match tm
+        .stash_record(&seg_key, &pending.payload, TIER_TYPE_STREAM_CHUNK)
+        .await
+    {
+        Ok(ptr) => {
+            let s3_key = crate::s3::enqueue_chunk_upload(
+                base_port,
+                &String::from_utf8_lossy(key),
+                pending.first_offset,
+                pending.payload,
+            );
+            RAW_PARTITION_LOGS.with(|cell| {
+                let mut logs = cell.borrow_mut();
+                if let Some(log) = logs.get_mut(&(base_port, key.clone())) {
+                    log.sealed_segments.push(SealedRawSegment {
+                        first_offset: pending.first_offset,
+                        record_count: pending.record_count,
+                        byte_len,
+                        ptr,
+                        s3_key,
+                    });
+                    // Enforce retention_bytes GC across NVMe + S3.
+                    let retention = crate::kafka::get_stream_retention_bytes(base_port);
+                    if retention > 0 {
+                        let mut total_sealed: usize =
+                            log.sealed_segments.iter().map(|s| s.byte_len).sum();
+                        while total_sealed > retention && log.sealed_segments.len() > 1 {
+                            let old = log.sealed_segments.remove(0);
+                            total_sealed = total_sealed.saturating_sub(old.byte_len);
+                            log.log_start_offset = old.first_offset + old.record_count;
+                            tm.on_key_deleted(old.ptr);
+                            if let Some(s3k) = old.s3_key {
+                                crate::s3::enqueue_chunk_delete(base_port, s3k);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        Err(e) => {
+            // Keep bytes in RAM if NVMe stash fails transiently.
+            RAW_PARTITION_LOGS.with(|cell| {
+                let mut logs = cell.borrow_mut();
+                if let Some(log) = logs.get_mut(&(base_port, key.clone())) {
+                    log.hot_bytes += byte_len;
+                    log.hot_batches.push_front(RawBatchEntry {
+                        first_offset: pending.first_offset,
+                        record_count: pending.record_count as u32,
+                        raw_bytes: Bytes::from(pending.payload),
+                    });
+                }
+            });
+            crate::log_warning!("Raw Kafka segment NVMe seal failed (kept in RAM): {}", e);
+        }
+    }
+}
+
+fn load_raw_segment_cached(
+    tm: Option<&Rc<ShardTierManager>>,
+    port: u16,
+    seg: &SealedRawSegment,
+) -> Option<Bytes> {
+    if let Some(hit) = RAW_SEG_CACHE.with(|c| c.borrow_mut().get(seg.ptr)) {
+        return Some(hit);
+    }
+    let bytes = tm
+        .and_then(|t| t.read_ptr_sync(seg.ptr).ok().map(|(_, p)| Bytes::from(p)))
+        .or_else(|| {
+            seg.s3_key
+                .as_deref()
+                .and_then(|k| crate::s3::get_chunk_from_s3(port, k).ok().flatten())
+                .map(Bytes::from)
+        })?;
+    RAW_SEG_CACHE.with(|c| c.borrow_mut().insert(seg.ptr, bytes.clone()));
+    Some(bytes)
+}
+
+/// Zero-deserialization Fetch directly from `KafkaPartitionLog`: returns
+/// `(raw_record_batches_bytes, high_watermark, log_start_offset)`.
+pub fn fetch_raw_on_shard(
+    base_port: u16,
+    key: &Bytes,
+    fetch_offset: u64,
+    max_bytes: usize,
+    tm: Option<&Rc<ShardTierManager>>,
+) -> Option<(Vec<u8>, i64, i64)> {
+    RAW_PARTITION_LOGS.with(|cell| {
+        let logs = cell.borrow();
+        let log = logs.get(&(base_port, key.clone()))?;
+        let hwm = log.next_offset as i64;
+        let start_off = log.log_start_offset as i64;
+        if fetch_offset >= log.next_offset {
+            return Some((Vec::new(), hwm, start_off));
+        }
+
+        let budget = max_bytes.max(1024);
+        let mut out = Vec::with_capacity(budget.min(512 * 1024));
+        let mut hit_budget = false;
+
+        // 1. Serve overlapping sealed NVMe/S3 raw segments (zero deserialization!).
+        if !log.sealed_segments.is_empty() {
+            let idx = log
+                .sealed_segments
+                .partition_point(|s| s.first_offset + s.record_count <= fetch_offset);
+            for seg in &log.sealed_segments[idx..] {
+                if let Some(raw_seg) = load_raw_segment_cached(tm, base_port, seg) {
+                    // Walk concatenated RecordBatch v2 frames inside the segment and copy matching batches.
+                    let mut pos = 0usize;
+                    while pos + 12 <= raw_seg.len() {
+                        let b_off =
+                            i64::from_be_bytes(raw_seg[pos..pos + 8].try_into().unwrap()) as u64;
+                        let b_len =
+                            i32::from_be_bytes(raw_seg[pos + 8..pos + 12].try_into().unwrap())
+                                as usize;
+                        let frame_end = pos + 12 + b_len;
+                        if frame_end > raw_seg.len() || b_len < 49 {
+                            break;
+                        }
+                        let recs =
+                            i32::from_be_bytes(raw_seg[pos + 57..pos + 61].try_into().unwrap())
+                                .max(0) as u64;
+                        if b_off + recs > fetch_offset {
+                            if !out.is_empty() && out.len() + (frame_end - pos) > budget {
+                                hit_budget = true;
+                                break;
+                            }
+                            out.extend_from_slice(&raw_seg[pos..frame_end]);
+                        }
+                        pos = frame_end;
+                    }
+                }
+                if hit_budget {
+                    break;
+                }
+            }
+        }
+
+        // 2. Serve hot in-memory raw batches (zero deserialization!).
+        if !hit_budget {
+            let start_idx = log
+                .hot_batches
+                .partition_point(|b| b.first_offset + b.record_count as u64 <= fetch_offset);
+            for b in log.hot_batches.iter().skip(start_idx) {
+                if !out.is_empty() && out.len() + b.raw_bytes.len() > budget {
+                    break;
+                }
+                out.extend_from_slice(&b.raw_bytes);
+            }
+        }
+
+        Some((out, hwm, start_off))
+    })
+}
+
+pub fn list_raw_offsets_on_shard(base_port: u16, key: &Bytes) -> Option<(i64, i64)> {
+    RAW_PARTITION_LOGS.with(|cell| {
+        let logs = cell.borrow();
+        let log = logs.get(&(base_port, key.clone()))?;
+        Some((log.log_start_offset as i64, log.next_offset as i64))
+    })
+}
+
+pub fn delete_raw_log_on_shard(
+    base_port: u16,
+    key: &[u8],
+    tm: Option<&Rc<ShardTierManager>>,
+) -> bool {
+    RAW_PARTITION_LOGS.with(|cell| {
+        let mut logs = cell.borrow_mut();
+        let Some(log) = logs.remove(&(base_port, Bytes::copy_from_slice(key))) else {
+            return false;
+        };
+        for seg in log.sealed_segments {
+            if let Some(tm) = tm {
+                tm.on_key_deleted(seg.ptr);
+            }
+            if let Some(s3k) = seg.s3_key {
+                crate::s3::enqueue_chunk_delete(base_port, s3k);
+            }
+        }
+        true
+    })
+}
+
+/// On-demand Redis `XLEN` for raw Kafka partitions (zero hot-path cost!).
+pub fn raw_log_len_on_shard(base_port: u16, key: &[u8]) -> Option<usize> {
+    RAW_PARTITION_LOGS.with(|cell| {
+        let logs = cell.borrow();
+        let log = logs.get(&(base_port, Bytes::copy_from_slice(key)))?;
+        Some((log.next_offset.saturating_sub(log.log_start_offset)) as usize)
+    })
+}
+
+/// On-demand Redis `XRANGE` decoding for raw Kafka partitions (zero hot-path cost!).
+pub fn raw_log_xrange_on_shard(
+    base_port: u16,
+    key: &[u8],
+    start: &str,
+    end: &str,
+    count: Option<usize>,
+    tm: Option<&Rc<ShardTierManager>>,
+) -> Option<Vec<(StreamId, Vec<(Bytes, Bytes)>)>> {
+    let key_bytes = Bytes::copy_from_slice(key);
+    let (raw_bytes, _, _) = fetch_raw_on_shard(base_port, &key_bytes, 0, 16 * 1024 * 1024, tm)?;
+    let records: Vec<KafkaRecord> = decode_record_batches(&raw_bytes).ok()?;
+    let mut out = Vec::with_capacity(records.len());
+    for rec in records {
+        let id = StreamId {
+            ms: 0,
+            seq: (rec.offset as u64).saturating_add(1),
+        };
+        if start != "-"
+            && let Ok(sid) = StreamId::parse_exact(start)
+            && id < sid
+        {
+            continue;
+        }
+        if end != "+"
+            && let Ok(eid) = StreamId::parse_exact(end)
+            && id > eid
+        {
+            continue;
+        }
+        let mut fields = Vec::with_capacity(3);
+        if let Some(k) = rec.key {
+            fields.push((Bytes::from_static(b"key"), k));
+        }
+        if let Some(v) = rec.value {
+            fields.push((Bytes::from_static(b"value"), v));
+        }
+        fields.push((
+            Bytes::from_static(b"ts"),
+            Bytes::from(rec.timestamp_ms.to_string()),
+        ));
+        out.push((id, fields));
+        if let Some(lim) = count
+            && out.len() >= lim
+        {
+            break;
+        }
+    }
+    Some(out)
+}

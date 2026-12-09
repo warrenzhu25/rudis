@@ -727,3 +727,126 @@ fn test_durable_pubsub_replay_and_kafka_interop() {
     assert_eq!(decoded[0].value.as_deref(), Some(b"hello-1".as_slice()));
     assert_eq!(decoded[1].value.as_deref(), Some(b"hello-2".as_slice()));
 }
+
+#[test]
+fn test_kafka_raw_passthrough_wal_durability_and_xrange() {
+    let redis_port = 16905;
+    let kafka_port = 19096;
+    let tmp_dir = std::env::temp_dir().join(format!("rudis_kafka_wal_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    rudis::config::set_data_dir(redis_port, tmp_dir.clone());
+    rudis::kafka::set_kafka_port(redis_port, Some(kafka_port));
+    rudis::kafka::log::set_kafka_wal_sync(redis_port, rudis::kafka::log::KafkaWalSync::Fsync);
+    start_test_server(redis_port, 2);
+
+    let mut kstream = None;
+    for _ in 0..40 {
+        if let Ok(s) = TcpStream::connect(format!("127.0.0.1:{}", kafka_port)) {
+            kstream = Some(s);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let mut kstream = kstream.expect("failed to connect to Kafka port");
+    kstream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // Produce two batches -> verify sequential base_offset patching (0, then 2)
+    let recs1 = [
+        KafkaRecord {
+            offset: 0,
+            timestamp_ms: 1700000001,
+            key: Some(Bytes::from_static(b"k0")),
+            value: Some(Bytes::from_static(b"wal-msg-0")),
+        },
+        KafkaRecord {
+            offset: 1,
+            timestamp_ms: 1700000002,
+            key: Some(Bytes::from_static(b"k1")),
+            value: Some(Bytes::from_static(b"wal-msg-1")),
+        },
+    ];
+    let resp1 = kafka_roundtrip(&mut kstream, build_produce_v9(1, 1, "wal-topic", 0, &recs1));
+    let mut r1 = KafkaReader::new(&resp1);
+    assert_eq!(r1.read_i32().unwrap(), 1);
+    r1.skip_tagged_fields().unwrap();
+    assert_eq!(r1.read_array_len(true).unwrap().unwrap(), 1);
+    assert_eq!(r1.read_string(true).unwrap(), "wal-topic");
+    assert_eq!(r1.read_array_len(true).unwrap().unwrap(), 1);
+    assert_eq!(r1.read_i32().unwrap(), 0);
+    assert_eq!(r1.read_i16().unwrap(), ERR_NONE);
+    assert_eq!(r1.read_i64().unwrap(), 0);
+
+    let recs2 = [KafkaRecord {
+        offset: 0,
+        timestamp_ms: 1700000003,
+        key: Some(Bytes::from_static(b"k2")),
+        value: Some(Bytes::from_static(b"wal-msg-2")),
+    }];
+    let resp2 = kafka_roundtrip(&mut kstream, build_produce_v9(2, 1, "wal-topic", 0, &recs2));
+    let mut r2 = KafkaReader::new(&resp2);
+    assert_eq!(r2.read_i32().unwrap(), 2);
+    r2.skip_tagged_fields().unwrap();
+    assert_eq!(r2.read_array_len(true).unwrap().unwrap(), 1);
+    assert_eq!(r2.read_string(true).unwrap(), "wal-topic");
+    assert_eq!(r2.read_array_len(true).unwrap().unwrap(), 1);
+    assert_eq!(r2.read_i32().unwrap(), 0);
+    assert_eq!(r2.read_i16().unwrap(), ERR_NONE);
+    assert_eq!(r2.read_i64().unwrap(), 2);
+
+    // 1. Verify per-shard WAL file exists on disk with KWAL magic header
+    let wal_files: Vec<_> = std::fs::read_dir(&tmp_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(&format!("rudis_kafka_wal_{}_s", redis_port))
+        })
+        .collect();
+    assert_eq!(wal_files.len(), 1, "expected 1 per-shard WAL file");
+    let wal_bytes = std::fs::read(wal_files[0].path()).unwrap();
+    assert!(wal_bytes.starts_with(b"KWAL"));
+    assert!(wal_bytes.len() > 120);
+
+    // 2. Zero-deserialization Fetch returns all 3 records with patched offsets 0, 1, 2
+    let fresp = kafka_roundtrip(&mut kstream, build_fetch_v12(3, 0, "wal-topic", 0, 0));
+    let mut fr = KafkaReader::new(&fresp);
+    assert_eq!(fr.read_i32().unwrap(), 3);
+    fr.skip_tagged_fields().unwrap();
+    let _throttle = fr.read_i32().unwrap();
+    assert_eq!(fr.read_i16().unwrap(), ERR_NONE);
+    let _session = fr.read_i32().unwrap();
+    assert_eq!(fr.read_array_len(true).unwrap().unwrap(), 1);
+    let _t = fr.read_string(true).unwrap();
+    assert_eq!(fr.read_array_len(true).unwrap().unwrap(), 1);
+    let _p = fr.read_i32().unwrap();
+    assert_eq!(fr.read_i16().unwrap(), ERR_NONE);
+    assert_eq!(fr.read_i64().unwrap(), 3);
+    let _lso = fr.read_i64().unwrap();
+    let _ls = fr.read_i64().unwrap();
+    let _ab = fr.read_array_len(true).unwrap().unwrap();
+    let _pr = fr.read_i32().unwrap();
+    let raw = fr.read_nullable_bytes(true).unwrap().unwrap();
+    let decoded = decode_record_batches(raw).unwrap();
+    assert_eq!(decoded.len(), 3);
+    assert_eq!(decoded[0].offset, 0);
+    assert_eq!(decoded[1].offset, 1);
+    assert_eq!(decoded[2].offset, 2);
+    assert_eq!(decoded[2].value.as_deref(), Some(b"wal-msg-2".as_slice()));
+
+    // 3. Verify Redis XLEN + XRANGE on-demand interop
+    let mut rstream = TcpStream::connect(format!("127.0.0.1:{}", redis_port)).unwrap();
+    assert_eq!(
+        send_and_read(&mut rstream, b"XLEN __kafka:wal-topic:0\r\n"),
+        ":3\r\n"
+    );
+    let xr = send_and_read(&mut rstream, b"XRANGE __kafka:wal-topic:0 - +\r\n");
+    assert!(xr.contains("wal-msg-0"));
+    assert!(xr.contains("wal-msg-2"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

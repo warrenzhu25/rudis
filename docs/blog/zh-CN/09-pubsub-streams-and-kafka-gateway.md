@@ -105,8 +105,9 @@ flowchart LR
 | **3. 硬件 SSE4.2 CRC32C + `Bytes::slice_ref` 零拷贝解码 + 原地组帧**（`protocol.rs`, `kafka/mod.rs`）— Produce / Fetch | `966K` / `956K msgs/s` | **`1.33M`** / **`1.55M msgs/s`** | **Produce `+37.6%` / Fetch `+61.9%`** |
 | **4. 持久化 Pub/Sub 并行跨核扇出**（`squash.rs`）— Durable `PUBLISH` | `435K ops/s`（p99 `8.38 ms`） | **`645K ops/s`**（p99 **`4.51 ms`**） | **`+48.2%` / p99 `−46.2%`** |
 | **5. 4 Worker 并行 S3 上传池**（`s3.rs`）— NVMe + S3（424 块 / `62.4 MB`） | `ΔRSS 26.3 MB`（p99 `2.92 ms`） | **`ΔRSS 8.91 MB`**（p99 **`2.27 ms`**） | **内存 `−66.1%` / p99 `−22.4%`** |
+| **6. Raw RecordBatch v2 直通 + 每分片 `writev()` WAL + 16 MiB 原始段缓存**（`src/kafka/log.rs`）— 同口径 WAL Produce / Fetch | `1.33M` / `1.55M msgs/s`（`wal=none`） | **`1.79M`** / **`2.45M msgs/s`**（`wal=write`） | **Produce `+34.6%` / Fetch `+58.1%`（且开启 WAL 落盘！）** |
 
-消除逐条取系统时钟、用 per-shard `pread` fd 缓存 + 4 槽 LRU 替代反复 `open()`/`close()`、把 RecordBatch v2 校验切到硬件 SSE4.2 `_mm_crc32_u64`、用 `Bytes::slice_ref` 零拷贝解码并用 `KafkaWriter::finish_framed` 原地回填长度前缀后，Rudis 全面超越了 Apache Iggy `v0.10.0`。
+消除逐条取系统时钟、用 per-shard `pread` fd 缓存替代反复 `open()`/`close()`、把 RecordBatch v2 校验切到硬件 SSE4.2 `_mm_crc32_u64`，并最终重构为 **零反序列化 Raw RecordBatch v2 直通存储**（`src/kafka/log.rs`：`Produce` 时仅做一次 SSE4.2 CRC32C 校验，原地回填不参与 CRC 的 `[0..8]` `base_offset`，通过单次 `writev()` 写入每分片 WAL；`Fetch` 直接透传原始字节到 socket，Redis `XLEN`/`XRANGE` 按需解码），使 Rudis 在开启同口径 WAL 持久性后依然全面跑赢 Apache Iggy `v0.10.0`。
 
 ---
 
@@ -114,7 +115,7 @@ flowchart LR
 
 1. **分段存在位图以极低误报换取零锁。** 两个不相关频道偶尔可能哈希到同一位，最多多做一次空操作检查，**绝不丢消息**（零漏报）。
 2. **批合并永远胜过单条微调。** 无论是 Pub/Sub 流水线合并（`3.48×` 扇出）还是 Kafka 原地组帧（`+61.9%` Fetch），最大收益都来自跨批次摊薄系统调用、跨核唤醒与内存分配。
-3. **Kafka 网关的适用边界：** Rudis 原生 Kafka `9092` 网关面向单节点及主从复制的 Redis+Kafka 融合场景，不追求替代数百 TB 级别的多节点 Raft/KRaft 分布式集群；但对于服务级或边缘侧事件总线，它能把两套集群直接收敛为一个二进制。
+3. **Kafka 网关的适用边界与大包写放大取舍：** Rudis 原生 Kafka `9092` 网关面向单节点及主从复制的 Redis+Kafka 融合场景，不追求替代数百 TB 级别的多节点 Raft/KRaft 分布式集群。在 4 KB 大包（约 245 MB）开启 WAL 持久写时，Apache Iggy 仍保持领先（`288K` vs. `196K msgs/s`），因为 Iggy 直接顺序写入单一的 append-only 段文件（零双写），而 Rudis 目前大包持久写会写盘两次（一次进每分片 WAL，一次封段进 `O_DIRECT` NVMe 分层文件）；后续将 WAL 直接统一为冷段文件即可彻底消除双写放大。对于服务级或边缘侧事件总线，Rudis 已能将两套集群直接收敛为一个二进制。
 4. **跨分片 `XREAD BLOCK` 的取舍：** 阻塞监听跨 shard 的多条 Stream 时，会在涉及的 shard 上各挂一个轻量等待句柄并在首次唤醒时取消其余句柄——以极小的登记开销换取独立 Stream 的全核并行吞吐。
 
 ---
@@ -123,15 +124,28 @@ flowchart LR
 
 全部 4 核 Kafka、Pub/Sub 与 Streams 数据来自 `docs/benchmarks/results/kafka_pubsub_iggy_s3_results.json`（32 物理核 Linux VM，服务端绑定 4 物理核，客户端绑定独立核）；8 核扇出数据来自 `docs/benchmarks/pubsub.md`。
 
-### 5.1 Rudis Kafka（`9092`）vs. 官方 Apache Iggy `v0.10.0`（4 核，4 分区，200K × 256 B，100 条/批）
+### 5.1 Rudis Kafka（`9092`）vs. 官方 Apache Iggy `v0.10.0`（同口径持久性对测，4 核，4 分区）
 
-| 指标 | **Rudis 0.1.0**（Kafka `9092` + 分块 NVMe） | **Apache Iggy `v0.10.0`**（原生 Rust SDK） | 优势 |
+**场景 A — 小消息（`200K × 256 B`，100 条/批，同口径 WAL 持久性对比）：**
+
+| 引擎与持久性模式 | Produce 吞吐 | Fetch / Consume 吞吐 | 服务端 RSS |
 |---|---:|---:|---:|
-| **Produce 吞吐** | **1.33M msgs/s**（`325 MB/s`） | 1.17M msgs/s（`299 MB/s`） | **1.14×** |
-| **Produce P50 / P99** | **`0.14 ms`** / **`0.59 ms`** | `0.26 ms` / `0.75 ms` | **P50 −45.4% / P99 −21.1%** |
-| **Fetch / Consume 吞吐** | **1.55M msgs/s**（`378 MB/s`） | 949K msgs/s（`243 MB/s`） | **1.63×** |
-| **Fetch / Consume P50 / P99** | **`0.17 ms`** / **`0.88 ms`** | `0.39 ms` / `0.92 ms` | **P50 −57.4% / P99 −4.5%** |
-| **服务端 RSS（空闲 → 活跃）** | **`22.0 → 29.5 MB`**（`ΔRSS 6.49 MB`） | `138 → 150 MB`（消费后 `247 MB`） | **内存低 5.1×–8.4×** |
+| **Rudis 0.1.0（`--kafka-wal-sync none`）** | **1.59M msgs/s**（`389 MB/s`，p50 `0.086 ms`） | **2.28M msgs/s**（`556 MB/s`，p50 `0.084 ms`） | **`57.7 MB`** |
+| **Rudis 0.1.0（`--kafka-wal-sync write`，对齐 Iggy 默认 WAL）** | **1.79M msgs/s**（`438 MB/s`，p50 `0.124 ms`） | **2.45M msgs/s**（`599 MB/s`，p50 `0.090 ms`） | **`57.7 MB`** |
+| **Rudis 0.1.0（`--kafka-wal-sync fsync`，每批 `fdatasync`）** | **1.66M msgs/s**（`405 MB/s`，p50 `0.117 ms`） | **2.55M msgs/s**（`622 MB/s`，p50 `0.086 ms`） | **`57.9 MB`** |
+| **Apache Iggy `v0.10.0`（默认 OS 缓存 WAL）** | 1.21M msgs/s（`310 MB/s`） | 941K msgs/s（`241 MB/s`） | `223 MB` |
+
+在对齐 OS 缓存 WAL 持久性（`--kafka-wal-sync write`）后，Rudis 仍领先 Apache Iggy `v0.10.0` **Produce `1.48×`**、**Fetch `2.61×`**，且总 RSS 低 **`3.87×`**。即便开启最严苛的每批 `fdatasync()`（`--kafka-wal-sync fsync`），Rudis 依然全面跑赢 Iggy 的默认 WAL 模式。
+
+**场景 B — 大消息与冷盘 NVMe 回放（`60K × 4 KB` ≈ `245 MB` 原始载荷，50 条/批）：**
+
+| 引擎与持久性模式 | Produce 吞吐 | 冷盘 Fetch 吞吐 | 服务端 RSS |
+|---|---:|---:|---:|
+| **Rudis 0.1.0（`--kafka-wal-sync none`）** | 254K msgs/s（`994 MB/s`，p50 `0.266 ms`） | **439K msgs/s**（**`1.72 GB/s`**，p50 `0.230 ms`） | **`65.4 MB`** |
+| **Rudis 0.1.0（`--kafka-wal-sync write`，对齐 Iggy 默认 WAL）** | 196K msgs/s（`765 MB/s`，p50 `0.502 ms`） | **407K msgs/s**（**`1.59 GB/s`**，p50 `0.253 ms`） | **`65.9 MB`** |
+| **Apache Iggy `v0.10.0`（默认 OS 缓存 WAL）** | **288K msgs/s**（**`1.18 GB/s`**） | 299K msgs/s（`1.22 GB/s`） | `256 MB` |
+
+在 245 MB 冷盘 NVMe 回放中，Rudis 仅用 **`65.9 MB` RSS**（比 Iggy 低 **`3.89×`**）承载全量数据，冷盘 Fetch 领先 **`1.36×`（`1.59` vs. `1.22 GB/s`）**；而 Apache Iggy 凭借单一追加段文件（无 WAL+分层双写）在 4 KB 持久写 Produce 上保持 **`1.47×`** 领先。
 
 开启 S3 归档（`nvme_plus_s3_4_workers`）后，Rudis 仍维持 **`439K msgs/s`**（p50 `0.66 ms`、p99 `2.27 ms`），并发上传 424 个分块（`62.4 MB`）且 `ΔRSS` 仅 **`8.91 MB`**。
 
@@ -159,10 +173,12 @@ flowchart LR
 
 ```bash
 cargo build --release --example kafka_bench
-# 启动 Rudis：Redis (6379) + Kafka (9092) + NVMe 分块分层
-./target/release/rudis --threads 4 --kafka-port 9092 --tier-path /mnt/nvme/rudis
+# 启动 Rudis：Redis (6379) + Kafka (9092) + 同口径 WAL 持久性 + NVMe 分块分层
+./target/release/rudis --threads 4 --kafka-port 9092 --kafka-wal-sync write --dir /mnt/nvme/rudis --aof false
 # 运行原生 Rust Kafka Produce + Fetch 压测（4 分区 x 500 批 x 100 条 x 256 B）
-./target/release/examples/kafka_bench --addr 127.0.0.1:9092 --partitions 4 --batches 500 --batch-size 100 --msg-size 256
+./target/release/examples/kafka_bench 127.0.0.1:9092 4 500 100 256
+# 运行 4 KB 冷盘 NVMe 回放压测（约 245 MB 原始载荷）
+./target/release/examples/kafka_bench 127.0.0.1:9092 4 300 50 4096
 # 运行 Pub/Sub 扇出压测
 python3 scripts/benchmark_pubsub.py
 ```

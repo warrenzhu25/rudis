@@ -498,11 +498,22 @@ pub enum ShardMessage {
         records: Vec<crate::kafka::protocol::KafkaRecord>,
         responder: flume::Sender<Result<crate::kafka::KafkaProduceOutcome, String>>,
     },
+    KafkaProduceRaw {
+        key: Bytes,
+        raw_batch: Bytes,
+        responder: flume::Sender<Result<crate::kafka::KafkaProduceOutcome, i16>>,
+    },
     KafkaFetch {
         key: Bytes,
         fetch_offset: u64,
         max_bytes: usize,
         responder: flume::Sender<Result<crate::kafka::KafkaFetchOutcome, String>>,
+    },
+    KafkaFetchRaw {
+        key: Bytes,
+        fetch_offset: u64,
+        max_bytes: usize,
+        responder: flume::Sender<Result<crate::kafka::KafkaRawFetchOutcome, String>>,
     },
     KafkaListOffsets {
         key: Bytes,
@@ -1631,7 +1642,9 @@ impl ShardDb {
             }
         }
         let deleted = self.table.del(key);
-        if deleted {
+        let raw_deleted =
+            crate::kafka::log::delete_raw_log_on_shard(self.port, key, self.tier_manager.as_ref());
+        if deleted || raw_deleted {
             self.sticky_keys.remove(key);
             self.drain_dropped_tier();
             return true;
@@ -3475,6 +3488,9 @@ impl ShardDb {
 
     #[inline]
     pub fn xlen(&mut self, key: &[u8]) -> Result<usize, &'static str> {
+        if let Some(len) = crate::kafka::log::raw_log_len_on_shard(self.port, key) {
+            return Ok(len);
+        }
         self.table.xlen(key)
     }
 
@@ -3486,6 +3502,16 @@ impl ShardDb {
         end: &str,
         count: Option<usize>,
     ) -> Result<Vec<(crate::table::StreamId, Vec<(Bytes, Bytes)>)>, &'static str> {
+        if let Some(entries) = crate::kafka::log::raw_log_xrange_on_shard(
+            self.port,
+            key,
+            start,
+            end,
+            count,
+            self.tier_manager.as_ref(),
+        ) {
+            return Ok(entries);
+        }
         let has_sealed =
             matches!(self.table.get_stream(key), Ok(Some(s)) if !s.sealed_chunks.is_empty());
         if !has_sealed {
