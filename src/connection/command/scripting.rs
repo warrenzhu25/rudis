@@ -104,6 +104,9 @@ pub(super) async fn exec_eval(
         out.extend_from_slice(&res);
         return false;
     }
+    if keys.len() > 1 {
+        crate::router::note_slot_multikey_op(crate::router::key_slot(&keys[0]), keys.len() as u64);
+    }
     let _xshard_guard = if shards.len() > 1 {
         let g = router.lock_shards_for_script(&shards).await;
         crate::scripting::set_cross_shard_remotes(router.clone(), g.remote_shards());
@@ -195,6 +198,12 @@ pub(super) async fn exec_evalsha(
     }
     let sha_str = String::from_utf8_lossy(&sha);
     if let Some(script) = crate::scripting::get_script(&sha_str) {
+        if keys.len() > 1 {
+            crate::router::note_slot_multikey_op(
+                crate::router::key_slot(&keys[0]),
+                keys.len() as u64,
+            );
+        }
         let _xshard_guard = if shards.len() > 1 {
             let g = router.lock_shards_for_script(&shards).await;
             crate::scripting::set_cross_shard_remotes(router.clone(), g.remote_shards());
@@ -321,6 +330,9 @@ pub(super) async fn exec_fcall(
             .await;
         out.extend_from_slice(&res);
         return false;
+    }
+    if keys.len() > 1 {
+        crate::router::note_slot_multikey_op(crate::router::key_slot(&keys[0]), keys.len() as u64);
     }
     let _xshard_guard = if shards.len() > 1 {
         let g = router.lock_shards_for_script(&shards).await;

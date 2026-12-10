@@ -16,6 +16,7 @@ use super::{Aggregation, LabelFilter, ingest_labeled_sample, query_matching_seri
 // ---------------------------------------------------------------------------
 
 const MAX_SNAPPY_UNCOMPRESSED: usize = 32 * 1024 * 1024;
+const MAX_PROMQL_DEPTH: usize = 64;
 
 pub fn snappy_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
     let mut pos = 0usize;
@@ -54,7 +55,7 @@ pub fn snappy_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
                     len_minus_1 + 1
                 } else {
                     let extra = len_minus_1 - 59; // 1..=4
-                    if pos + extra > input.len() {
+                    if pos.checked_add(extra).is_none_or(|e| e > input.len()) {
                         return Err("truncated snappy literal length".to_string());
                     }
                     let mut n = 0usize;
@@ -62,13 +63,15 @@ pub fn snappy_decompress(input: &[u8]) -> Result<Vec<u8>, String> {
                         n |= (input[pos + i] as usize) << (8 * i);
                     }
                     pos += extra;
-                    n + 1
+                    n.checked_add(1)
+                        .ok_or_else(|| "snappy literal length overflow".to_string())?
                 };
-                if pos + lit_len > input.len() {
-                    return Err("truncated snappy literal".to_string());
-                }
-                out.extend_from_slice(&input[pos..pos + lit_len]);
-                pos += lit_len;
+                let end = pos
+                    .checked_add(lit_len)
+                    .filter(|&e| e <= input.len())
+                    .ok_or_else(|| "truncated snappy literal".to_string())?;
+                out.extend_from_slice(&input[pos..end]);
+                pos = end;
             }
             1 => {
                 // Copy with 1-byte offset
@@ -196,12 +199,15 @@ impl<'a> PbReader<'a> {
     }
 
     fn read_bytes(&mut self) -> Result<&'a [u8], String> {
-        let len = self.read_varint()? as usize;
-        if self.pos + len > self.buf.len() {
-            return Err("truncated protobuf bytes".to_string());
-        }
-        let s = &self.buf[self.pos..self.pos + len];
-        self.pos += len;
+        let len = usize::try_from(self.read_varint()?)
+            .map_err(|_| "truncated protobuf bytes".to_string())?;
+        let end = self
+            .pos
+            .checked_add(len)
+            .filter(|&e| e <= self.buf.len())
+            .ok_or_else(|| "truncated protobuf bytes".to_string())?;
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
         Ok(s)
     }
 
@@ -945,7 +951,10 @@ fn parse_selector_filters(cur: &str) -> Result<Vec<LabelFilter>, String> {
     Ok(filters)
 }
 
-fn parse_promql_expr(expr: &str) -> Result<PromExpr, String> {
+fn parse_promql_expr(expr: &str, depth: usize) -> Result<PromExpr, String> {
+    if depth > MAX_PROMQL_DEPTH {
+        return Err("PromQL expression exceeds max nesting depth".to_string());
+    }
     let cur = strip_outer_parens(expr);
     if cur.is_empty() {
         return Err("empty PromQL expression".to_string());
@@ -954,8 +963,8 @@ fn parse_promql_expr(expr: &str) -> Result<PromExpr, String> {
     // 1. Binary arithmetic operators: lowest precedence (+/-), then higher (*/).
     if let Some((pos, op_b)) = find_top_level_binop(cur, b"+-") {
         let op = if op_b == b'+' { BinOp::Add } else { BinOp::Sub };
-        let lhs = parse_promql_expr(&cur[..pos])?;
-        let rhs = parse_promql_expr(&cur[pos + 1..])?;
+        let lhs = parse_promql_expr(&cur[..pos], depth + 1)?;
+        let rhs = parse_promql_expr(&cur[pos + 1..], depth + 1)?;
         return Ok(PromExpr::Binary {
             op,
             lhs: Box::new(lhs),
@@ -964,8 +973,8 @@ fn parse_promql_expr(expr: &str) -> Result<PromExpr, String> {
     }
     if let Some((pos, op_b)) = find_top_level_binop(cur, b"*/") {
         let op = if op_b == b'*' { BinOp::Mul } else { BinOp::Div };
-        let lhs = parse_promql_expr(&cur[..pos])?;
-        let rhs = parse_promql_expr(&cur[pos + 1..])?;
+        let lhs = parse_promql_expr(&cur[..pos], depth + 1)?;
+        let rhs = parse_promql_expr(&cur[pos + 1..], depth + 1)?;
         return Ok(PromExpr::Binary {
             op,
             lhs: Box::new(lhs),
@@ -984,7 +993,7 @@ fn parse_promql_expr(expr: &str) -> Result<PromExpr, String> {
         {
             return Ok(PromExpr::Scalar(-v));
         }
-        let inner = parse_promql_expr(rest_t)?;
+        let inner = parse_promql_expr(rest_t, depth + 1)?;
         return Ok(PromExpr::Binary {
             op: BinOp::Mul,
             lhs: Box::new(PromExpr::Scalar(-1.0)),
@@ -992,7 +1001,7 @@ fn parse_promql_expr(expr: &str) -> Result<PromExpr, String> {
         });
     }
     if let Some(rest) = cur.strip_prefix('+') {
-        return parse_promql_expr(rest);
+        return parse_promql_expr(rest, depth + 1);
     }
 
     // 3. Optional trailing `offset <duration>`
@@ -1014,7 +1023,7 @@ fn parse_promql_expr(expr: &str) -> Result<PromExpr, String> {
                 parse_duration_ms(step_str)
                     .ok_or_else(|| format!("invalid subquery step '{}'", step_str))?
             };
-            let inner_expr = parse_promql_expr(before)?;
+            let inner_expr = parse_promql_expr(before, depth + 1)?;
             return Ok(PromExpr::Subquery {
                 expr: Box::new(inner_expr),
                 range_ms,
@@ -1087,7 +1096,7 @@ fn parse_promql_expr(expr: &str) -> Result<PromExpr, String> {
             if !k_val.is_finite() || k_val < 0.0 {
                 return Err(format!("invalid k '{}' for {}", args[0], ident_lower));
             }
-            let inner = parse_promql_expr(args[1])?;
+            let inner = parse_promql_expr(args[1], depth + 1)?;
             return Ok(PromExpr::TopBottomK {
                 is_top: ident_lower == "topk",
                 k: k_val as usize,
@@ -1123,7 +1132,7 @@ fn parse_promql_expr(expr: &str) -> Result<PromExpr, String> {
             } else {
                 GroupModifier::None
             };
-            let inner = parse_promql_expr(inner_str)?;
+            let inner = parse_promql_expr(inner_str, depth + 1)?;
             return Ok(PromExpr::Aggregate {
                 agg: agg_kind,
                 modifier,
@@ -1141,8 +1150,8 @@ fn parse_promql_expr(expr: &str) -> Result<PromExpr, String> {
         if args.len() != 2 {
             return Err("histogram_quantile expects 2 arguments (phi, expr)".to_string());
         }
-        let phi = parse_promql_expr(args[0])?;
-        let inner = parse_promql_expr(args[1])?;
+        let phi = parse_promql_expr(args[0], depth + 1)?;
+        let inner = parse_promql_expr(args[1], depth + 1)?;
         return Ok(PromExpr::HistogramQuantile {
             phi: Box::new(phi),
             expr: Box::new(inner),
@@ -1166,7 +1175,7 @@ fn parse_promql_expr(expr: &str) -> Result<PromExpr, String> {
         && find_matching_delim(after_ident, 0, b'(', b')') == Some(after_ident.len() - 1)
     {
         let inner_str = &after_ident[1..after_ident.len() - 1];
-        let inner = parse_promql_expr(inner_str)?;
+        let inner = parse_promql_expr(inner_str, depth + 1)?;
         return Ok(PromExpr::RangeCall {
             kind,
             arg: Box::new(inner),
@@ -1221,6 +1230,17 @@ fn eval_range_fn(samples: &[super::Sample], kind: RangeFn) -> Option<super::Samp
             let dt_sec = ((last.ts_ms.saturating_sub(first.ts_ms)) as f64) / 1000.0;
             if dt_sec <= 0.0 {
                 return None;
+            }
+            let has_nan = if matches!(kind, RangeFn::Irate) {
+                first.value.is_nan() || last.value.is_nan()
+            } else {
+                samples.iter().any(|s| s.value.is_nan())
+            };
+            if has_nan {
+                return Some(super::Sample {
+                    ts_ms: last.ts_ms,
+                    value: f64::NAN,
+                });
             }
             // Counter reset handling: if value dropped, accumulate positive deltas.
             let mut delta = 0.0f64;
@@ -1345,7 +1365,7 @@ fn compute_histogram_quantile(phi: f64, buckets: &mut [(f64, f64)]) -> f64 {
         }
     }
     let total = buckets[buckets.len() - 1].1;
-    if total == 0.0 || total.is_nan() {
+    if total <= 0.0 || total.is_nan() {
         return f64::NAN;
     }
     let rank = phi * total;
@@ -1367,6 +1387,9 @@ fn compute_histogram_quantile(phi: f64, buckets: &mut [(f64, f64)]) -> f64 {
         bucket_start = buckets[b - 1].0;
         count -= buckets[b - 1].1;
         adj_rank -= buckets[b - 1].1;
+    }
+    if !bucket_start.is_finite() {
+        return f64::NAN;
     }
     if count <= 0.0 {
         return bucket_start;
@@ -1390,70 +1413,64 @@ enum EvalValue {
     Matrix(Vec<(BTreeMap<String, String>, Vec<super::Sample>)>),
 }
 
-fn infer_latest_ts(expr: &PromExpr) -> Option<u64> {
+fn infer_latest_ts(expr: &PromExpr, depth: usize) -> Result<Option<u64>, String> {
+    if depth > MAX_PROMQL_DEPTH {
+        return Err("PromQL expression exceeds max nesting depth".to_string());
+    }
     match expr {
-        PromExpr::Scalar(_) => None,
+        PromExpr::Scalar(_) => Ok(None),
         PromExpr::VectorSelector { filters, .. } | PromExpr::MatrixSelector { filters, .. } => {
-            let rows = query_matching_series(filters, 0, u64::MAX, None);
-            rows.into_iter()
-                .filter_map(|(_, _, smps)| smps.last().map(|s| s.ts_ms))
-                .max()
+            Ok(super::latest_ts_matching(filters))
         }
         PromExpr::Subquery { expr, .. }
         | PromExpr::RangeCall { arg: expr, .. }
         | PromExpr::Aggregate { expr, .. }
         | PromExpr::TopBottomK { expr, .. }
-        | PromExpr::HistogramQuantile { expr, .. } => infer_latest_ts(expr),
-        PromExpr::Binary { lhs, rhs, .. } => match (infer_latest_ts(lhs), infer_latest_ts(rhs)) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        },
+        | PromExpr::HistogramQuantile { expr, .. } => infer_latest_ts(expr, depth + 1),
+        PromExpr::Binary { lhs, rhs, .. } => {
+            match (
+                infer_latest_ts(lhs, depth + 1)?,
+                infer_latest_ts(rhs, depth + 1)?,
+            ) {
+                (Some(a), Some(b)) => Ok(Some(a.max(b))),
+                (Some(a), None) | (None, Some(a)) => Ok(Some(a)),
+                (None, None) => Ok(None),
+            }
+        }
     }
 }
 
-fn eval_instant(expr: &PromExpr, eval_ts: Option<u64>) -> Result<EvalValue, String> {
+fn eval_instant(expr: &PromExpr, eval_ts: Option<u64>, depth: usize) -> Result<EvalValue, String> {
+    if depth > MAX_PROMQL_DEPTH {
+        return Err("PromQL expression exceeds max nesting depth".to_string());
+    }
     match expr {
         PromExpr::Scalar(v) => Ok(EvalValue::Scalar(*v)),
         PromExpr::VectorSelector { filters, offset_ms } => {
-            let mut points = Vec::new();
-            if let Some(ts) = eval_ts {
+            let points = if let Some(ts) = eval_ts {
                 let target_ts = ts.saturating_sub(*offset_ms);
-                let results = query_matching_series(filters, 0, target_ts, None);
-                for (_, labels, samples) in results {
-                    if let Some(last) = samples.last() {
-                        points.push((
+                super::query_matching_sample_at_or_before(filters, target_ts)
+                    .into_iter()
+                    .map(|(labels, last)| {
+                        (
                             labels,
                             super::Sample {
                                 ts_ms: ts,
                                 value: last.value,
                             },
-                        ));
-                    }
-                }
+                        )
+                    })
+                    .collect()
             } else {
-                let results = query_matching_series(filters, 0, u64::MAX, None);
-                if *offset_ms > 0 {
-                    let ref_ts = results
-                        .iter()
-                        .filter_map(|(_, _, smps)| smps.last().map(|s| s.ts_ms))
-                        .max()
-                        .unwrap_or(0);
-                    let target_ts = ref_ts.saturating_sub(*offset_ms);
-                    for (_, labels, samples) in results {
-                        if let Some(smp) = samples.into_iter().rev().find(|s| s.ts_ms <= target_ts)
-                        {
-                            points.push((labels, smp));
-                        }
-                    }
+                let target_ts = if *offset_ms > 0 {
+                    super::latest_ts_matching(filters)
+                        .unwrap_or(0)
+                        .saturating_sub(*offset_ms)
                 } else {
-                    for (_, labels, samples) in results {
-                        if let Some(smp) = samples.last().copied() {
-                            points.push((labels, smp));
-                        }
-                    }
-                }
-            }
+                    u64::MAX
+                };
+                super::query_matching_sample_at_or_before(filters, target_ts)
+            };
             Ok(EvalValue::Vector(points))
         }
         PromExpr::MatrixSelector {
@@ -1513,7 +1530,7 @@ fn eval_instant(expr: &PromExpr, eval_ts: Option<u64>) -> Result<EvalValue, Stri
         } => {
             let base_ts = match eval_ts {
                 Some(ts) => ts,
-                None => infer_latest_ts(expr).unwrap_or_else(super::unix_now_ms),
+                None => infer_latest_ts(expr, depth + 1)?.unwrap_or_else(super::unix_now_ms),
             };
             let end_ts = base_ts.saturating_sub(*offset_ms);
             let start_ts = end_ts.saturating_sub(*range_ms);
@@ -1522,7 +1539,7 @@ fn eval_instant(expr: &PromExpr, eval_ts: Option<u64>) -> Result<EvalValue, Stri
             let mut t = start_ts;
             let mut steps = 0usize;
             while t <= end_ts && steps < 10_000 {
-                match eval_instant(expr, Some(t))? {
+                match eval_instant(expr, Some(t), depth + 1)? {
                     EvalValue::Vector(pts) => {
                         for (labels, smp) in pts {
                             acc.entry(labels).or_default().push(super::Sample {
@@ -1557,8 +1574,9 @@ fn eval_instant(expr: &PromExpr, eval_ts: Option<u64>) -> Result<EvalValue, Stri
                         offset_ms: *offset_ms,
                     },
                     eval_ts,
+                    depth + 1,
                 )?,
-                _ => eval_instant(arg, eval_ts)?,
+                _ => eval_instant(arg, eval_ts, depth + 1)?,
             };
             let EvalValue::Matrix(rows) = matrix_val else {
                 return Err("range function requires a range vector or subquery".to_string());
@@ -1579,7 +1597,7 @@ fn eval_instant(expr: &PromExpr, eval_ts: Option<u64>) -> Result<EvalValue, Stri
             modifier,
             expr,
         } => {
-            let rows = match eval_instant(expr, eval_ts)? {
+            let rows = match eval_instant(expr, eval_ts, depth + 1)? {
                 EvalValue::Vector(v) => v,
                 EvalValue::Scalar(v) => vec![(
                     BTreeMap::new(),
@@ -1600,7 +1618,7 @@ fn eval_instant(expr: &PromExpr, eval_ts: Option<u64>) -> Result<EvalValue, Stri
             modifier,
             expr,
         } => {
-            let EvalValue::Vector(rows) = eval_instant(expr, eval_ts)? else {
+            let EvalValue::Vector(rows) = eval_instant(expr, eval_ts, depth + 1)? else {
                 return Err("topk/bottomk requires an instant vector".to_string());
             };
             if *k == 0 {
@@ -1638,11 +1656,11 @@ fn eval_instant(expr: &PromExpr, eval_ts: Option<u64>) -> Result<EvalValue, Stri
             Ok(EvalValue::Vector(out))
         }
         PromExpr::HistogramQuantile { phi, expr } => {
-            let phi_val = match eval_instant(phi, eval_ts)? {
+            let phi_val = match eval_instant(phi, eval_ts, depth + 1)? {
                 EvalValue::Scalar(v) => v,
                 _ => return Err("histogram_quantile first argument must be a scalar".to_string()),
             };
-            let EvalValue::Vector(rows) = eval_instant(expr, eval_ts)? else {
+            let EvalValue::Vector(rows) = eval_instant(expr, eval_ts, depth + 1)? else {
                 return Err(
                     "histogram_quantile second argument must be an instant vector".to_string(),
                 );
@@ -1673,8 +1691,8 @@ fn eval_instant(expr: &PromExpr, eval_ts: Option<u64>) -> Result<EvalValue, Stri
             Ok(EvalValue::Vector(out))
         }
         PromExpr::Binary { op, lhs, rhs } => {
-            let lv = eval_instant(lhs, eval_ts)?;
-            let rv = eval_instant(rhs, eval_ts)?;
+            let lv = eval_instant(lhs, eval_ts, depth + 1)?;
+            let rv = eval_instant(rhs, eval_ts, depth + 1)?;
             match (lv, rv) {
                 (EvalValue::Scalar(a), EvalValue::Scalar(b)) => {
                     Ok(EvalValue::Scalar(apply_binop(*op, a, b)))
@@ -1763,6 +1781,9 @@ fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
             c => out.push(c),
         }
     }
@@ -1818,14 +1839,14 @@ pub fn handle_prom_query_http(path_and_query: &str, is_range: bool) -> Result<St
     let expr = params
         .get("query")
         .ok_or_else(|| "missing 'query' parameter".to_string())?;
-    let ast = parse_promql_expr(expr)?;
+    let ast = parse_promql_expr(expr, 0)?;
 
     if !is_range {
         let eval_ts = params
             .get("time")
             .and_then(|s| s.parse::<f64>().ok())
             .map(|s| (s * 1000.0) as u64);
-        match eval_instant(&ast, eval_ts)? {
+        match eval_instant(&ast, eval_ts, 0)? {
             EvalValue::Scalar(v) => {
                 let ts_sec = (eval_ts.unwrap_or_else(super::unix_now_ms) as f64) / 1000.0;
                 return Ok(format!(
@@ -1878,7 +1899,7 @@ pub fn handle_prom_query_http(path_and_query: &str, is_range: bool) -> Result<St
         let mut t = start_ms;
         let mut steps = 0usize;
         while t <= end_ms && steps < 10_000 {
-            match eval_instant(&ast, Some(t))? {
+            match eval_instant(&ast, Some(t), 0)? {
                 EvalValue::Vector(pts) => {
                     for (labels, smp) in pts {
                         acc.entry(labels).or_default().push(super::Sample {
@@ -1999,10 +2020,10 @@ pub fn try_handle_ts_http(
                 .get("match[]")
                 .and_then(|m| parse_selector_filters(m).ok())
                 .unwrap_or_default();
-            let rows = query_matching_series(&filters, 0, u64::MAX, None);
+            let rows = super::query_matching_labels(&filters);
             let arr = rows
                 .iter()
-                .map(|(_, l, _)| format_labels_json(l))
+                .map(format_labels_json)
                 .collect::<Vec<_>>()
                 .join(",");
             let json = format!("{{\"status\":\"success\",\"data\":[{}]}}", arr);

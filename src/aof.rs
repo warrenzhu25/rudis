@@ -8,8 +8,10 @@ use crate::shard::ShardDb;
 static MAX_AOF_FSYNC_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static NO_APPENDFSYNC_ON_REWRITE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static AOF_REWRITE_IN_PROGRESS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
-fn record_aof_fsync_us(us: u64) {
+pub(crate) fn record_aof_fsync_us(us: u64) {
     MAX_AOF_FSYNC_US.fetch_max(us, Ordering::Relaxed);
 }
 
@@ -25,6 +27,35 @@ pub fn no_appendfsync_on_rewrite() -> bool {
 
 pub fn set_no_appendfsync_on_rewrite(enabled: bool) {
     NO_APPENDFSYNC_ON_REWRITE.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns `true` if any shard currently has an AOF rewrite in progress.
+#[inline]
+pub fn aof_rewrite_in_progress() -> bool {
+    AOF_REWRITE_IN_PROGRESS.load(Ordering::Relaxed) > 0
+}
+
+/// Returns `true` when `no-appendfsync-on-rewrite` is enabled and an AOF
+/// rewrite is currently in progress, meaning background `fsync` should be
+/// skipped to avoid disk I/O contention.
+#[inline]
+pub fn should_skip_fsync_for_rewrite() -> bool {
+    no_appendfsync_on_rewrite() && aof_rewrite_in_progress()
+}
+
+struct RewriteInProgressGuard;
+
+impl RewriteInProgressGuard {
+    fn enter() -> Self {
+        AOF_REWRITE_IN_PROGRESS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for RewriteInProgressGuard {
+    fn drop(&mut self) {
+        AOF_REWRITE_IN_PROGRESS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Absolute unix-ms deadline `d` from now. Expiries are written to the AOF as
@@ -570,6 +601,9 @@ impl AofWriter {
             }
             monoio::time::sleep(std::time::Duration::from_micros(20)).await;
         }
+        if should_skip_fsync_for_rewrite() {
+            return Ok(());
+        }
         let file = aof.borrow().get_file();
         if let Some(file) = &file {
             let t0 = std::time::Instant::now();
@@ -686,7 +720,9 @@ impl AofWriter {
 
     pub async fn sync(&mut self) -> std::io::Result<()> {
         self.flush().await?;
-        if let Some(file) = &self.file {
+        if !should_skip_fsync_for_rewrite()
+            && let Some(file) = &self.file
+        {
             let t0 = std::time::Instant::now();
             file.sync_data().await?;
             record_aof_fsync_us(t0.elapsed().as_micros() as u64);
@@ -822,6 +858,7 @@ pub fn rewrite_and_swap_shard_aof(
     shard_id: usize,
     aof: Option<&std::rc::Rc<std::cell::RefCell<AofWriter>>>,
 ) -> std::io::Result<usize> {
+    let _rewrite_guard = RewriteInProgressGuard::enter();
     let (count, path) = rewrite_shard_aof(db, dir, shard_id)?;
     if let Some(aof) = aof {
         let mut w = aof.borrow_mut();
@@ -884,6 +921,7 @@ pub async fn rewrite_shard_aof_live(
     aof: Option<&std::rc::Rc<std::cell::RefCell<AofWriter>>>,
     fsync_always: bool,
 ) -> std::io::Result<usize> {
+    let _rewrite_guard = RewriteInProgressGuard::enter();
     let tmp_path = rewrite_tmp_path(dir, shard_id);
     let res = rewrite_live_inner(db, &tmp_path, dir, shard_id, aof, fsync_always).await;
     if res.is_err() {

@@ -14,7 +14,7 @@
 //!   invalidation compile down to a single relaxed `AtomicBool` load (~0.3 ns).
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use parking_lot::RwLock;
@@ -69,7 +69,7 @@ struct HotEntry {
 struct HotBucket {
     epoch: AtomicU64,
     occupied: AtomicBool,
-    promoting: AtomicBool,
+    promoting: AtomicU32,
     /// Unix epoch ms until which promotion is suppressed after write-heavy demotion.
     cooldown_until_ms: AtomicU64,
     entry: RwLock<Option<HotEntry>>,
@@ -80,7 +80,7 @@ impl HotBucket {
         Self {
             epoch: AtomicU64::new(0),
             occupied: AtomicBool::new(false),
-            promoting: AtomicBool::new(false),
+            promoting: AtomicU32::new(0),
             cooldown_until_ms: AtomicU64::new(0),
             entry: RwLock::new(None),
         }
@@ -288,9 +288,16 @@ pub fn sample_remote_get(key_hash: u64) -> bool {
 pub fn begin_promote(key_hash: u64) -> u64 {
     let idx = (key_hash as usize) & BUCKET_MASK;
     let bucket = &BUCKETS[idx];
-    bucket.promoting.store(true, Ordering::Release);
+    bucket.promoting.fetch_add(1, Ordering::AcqRel);
     HOT_KEY_CACHE_ANY.store(true, Ordering::Release);
     bucket.epoch.load(Ordering::Acquire)
+}
+
+/// Aborts an in-flight promotion without installing an entry (e.g. key missed or errored).
+#[inline]
+pub fn abort_promote(key_hash: u64) {
+    let idx = (key_hash as usize) & BUCKET_MASK;
+    BUCKETS[idx].promoting.fetch_sub(1, Ordering::AcqRel);
 }
 
 /// Completes a linearizable promotion if no write invalidated the bucket since [`begin_promote`].
@@ -307,13 +314,13 @@ pub fn finish_promote(
     if !HOT_KEY_CACHE_ENABLED.load(Ordering::Relaxed)
         || bucket.epoch.load(Ordering::Acquire) != before_epoch
     {
-        bucket.promoting.store(false, Ordering::Release);
+        bucket.promoting.fetch_sub(1, Ordering::AcqRel);
         return;
     }
     let encoded = match resp {
         crate::shard::CompactResp::Bulk(val) => {
             if val.len() > MAX_CACHED_VALUE_LEN {
-                bucket.promoting.store(false, Ordering::Release);
+                bucket.promoting.fetch_sub(1, Ordering::AcqRel);
                 return;
             }
             encode_bulk(val)
@@ -321,7 +328,7 @@ pub fn finish_promote(
         crate::shard::CompactResp::Small { len, data } => {
             let slice = &data[..*len as usize];
             if !slice.starts_with(b"$") || slice.starts_with(b"$-1") {
-                bucket.promoting.store(false, Ordering::Release);
+                bucket.promoting.fetch_sub(1, Ordering::AcqRel);
                 return;
             }
             Bytes::copy_from_slice(slice)
@@ -331,7 +338,7 @@ pub fn finish_promote(
                 || !vec.starts_with(b"$")
                 || vec.starts_with(b"$-1")
             {
-                bucket.promoting.store(false, Ordering::Release);
+                bucket.promoting.fetch_sub(1, Ordering::AcqRel);
                 return;
             }
             Bytes::copy_from_slice(vec)
@@ -339,19 +346,19 @@ pub fn finish_promote(
         crate::shard::CompactResp::RawBytes(b) => {
             if b.len() > MAX_CACHED_VALUE_LEN + 32 || !b.starts_with(b"$") || b.starts_with(b"$-1")
             {
-                bucket.promoting.store(false, Ordering::Release);
+                bucket.promoting.fetch_sub(1, Ordering::AcqRel);
                 return;
             }
             b.clone()
         }
         crate::shard::CompactResp::Array1Bulk(_) => {
-            bucket.promoting.store(false, Ordering::Release);
+            bucket.promoting.fetch_sub(1, Ordering::AcqRel);
             return;
         }
     };
     let mut guard = bucket.entry.write();
     if bucket.epoch.load(Ordering::Acquire) != before_epoch {
-        bucket.promoting.store(false, Ordering::Release);
+        bucket.promoting.fetch_sub(1, Ordering::AcqRel);
         return;
     }
     *guard = Some(HotEntry {
@@ -366,7 +373,7 @@ pub fn finish_promote(
     });
     let new_epoch = bucket.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     bucket.occupied.store(true, Ordering::Release);
-    bucket.promoting.store(false, Ordering::Release);
+    bucket.promoting.fetch_sub(1, Ordering::AcqRel);
     HOT_KEY_CACHE_ANY.store(true, Ordering::Release);
     drop(guard);
     // Keep TLS_CACHE's `Bytes` strictly thread-private (never sharing refcount with HotEntry).
@@ -394,7 +401,7 @@ pub fn update_or_invalidate_set(key: &[u8], key_hash: u64, value: &[u8]) {
     }
     let idx = (key_hash as usize) & BUCKET_MASK;
     let bucket = &BUCKETS[idx];
-    if !bucket.occupied.load(Ordering::Acquire) && !bucket.promoting.load(Ordering::Acquire) {
+    if !bucket.occupied.load(Ordering::Acquire) && bucket.promoting.load(Ordering::Acquire) == 0 {
         return;
     }
     if value.len() <= MAX_CACHED_VALUE_LEN {
@@ -405,6 +412,7 @@ pub fn update_or_invalidate_set(key: &[u8], key_hash: u64, value: &[u8]) {
         if let Some(ref mut e) = *guard
             && e.key_hash == key_hash
             && e.key.as_ref() == key
+            && e.db == crate::connection::CURRENT_DB.get()
         {
             if now.saturating_sub(e.write_window_ms) >= 1_000 {
                 e.write_window_ms = now;
@@ -441,7 +449,7 @@ pub fn invalidate_hash(key_hash: u64) {
     }
     let idx = (key_hash as usize) & BUCKET_MASK;
     let bucket = &BUCKETS[idx];
-    if !bucket.occupied.load(Ordering::Acquire) && !bucket.promoting.load(Ordering::Acquire) {
+    if !bucket.occupied.load(Ordering::Acquire) && bucket.promoting.load(Ordering::Acquire) == 0 {
         return;
     }
     let mut guard = bucket.entry.write();
@@ -468,7 +476,7 @@ pub fn invalidate_all() {
     for bucket in &BUCKETS {
         bucket.cooldown_until_ms.store(0, Ordering::Relaxed);
         if bucket.occupied.swap(false, Ordering::AcqRel)
-            || bucket.promoting.swap(false, Ordering::AcqRel)
+            || bucket.promoting.load(Ordering::Acquire) > 0
         {
             let mut guard = bucket.entry.write();
             *guard = None;

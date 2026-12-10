@@ -28,6 +28,7 @@ const DEFAULT_OBS_RETENTION_SECS: u64 = 86_400; // 24 hours
 const OBS_WAL_SPAN_MAGIC: &[u8; 4] = b"OBSS";
 const OBS_WAL_LOG_MAGIC: &[u8; 4] = b"OBSL";
 const OBS_BUNDLE_MAGIC: &[u8; 4] = b"OBSB";
+pub(crate) const MAX_OBS_DECOMPRESSED: usize = 32 * 1024 * 1024;
 
 pub static OBS_SPANS_INGESTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static OBS_LOGS_INGESTED_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -63,11 +64,14 @@ fn max_traces_per_shard() -> usize {
     if v > 0 {
         return v;
     }
-    std::env::var("RUDIS_OBS_MAX_TRACES_PER_SHARD")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_MAX_TRACES_PER_SHARD)
+    static ENV_DEFAULT: OnceLock<usize> = OnceLock::new();
+    *ENV_DEFAULT.get_or_init(|| {
+        std::env::var("RUDIS_OBS_MAX_TRACES_PER_SHARD")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_TRACES_PER_SHARD)
+    })
 }
 
 pub fn set_obs_max_traces_per_shard(n: usize) {
@@ -79,11 +83,14 @@ fn max_logs_per_shard() -> usize {
     if v > 0 {
         return v;
     }
-    std::env::var("RUDIS_OBS_MAX_LOGS_PER_SHARD")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_MAX_LOGS_PER_SHARD)
+    static ENV_DEFAULT: OnceLock<usize> = OnceLock::new();
+    *ENV_DEFAULT.get_or_init(|| {
+        std::env::var("RUDIS_OBS_MAX_LOGS_PER_SHARD")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_LOGS_PER_SHARD)
+    })
 }
 
 pub fn set_obs_max_logs_per_shard(n: usize) {
@@ -127,14 +134,24 @@ struct ObsShard {
     trace_order: VecDeque<String>,
     /// `trace_id -> Vec<LogRecord>` (colocated on the exact same shard as `traces`!)
     trace_logs: HashMap<String, Vec<LogRecord>>,
+    trace_logs_order: VecDeque<String>,
     /// Bounded recent log ring for Loki / keyword queries: `(seq, LogRecord)`.
     recent_logs: VecDeque<(u64, LogRecord)>,
     next_log_seq: u64,
+    log_evictions_since_prune: usize,
     /// Full-text token inverted index (`lowercase_token -> posting list of log seqs`).
     token_index: HashMap<String, VecDeque<u64>>,
     /// Cold-archived traces stored in S3: `trace_id -> full S3 object key`.
     cold_trace_index: HashMap<String, String>,
     cold_trace_order: VecDeque<String>,
+}
+
+fn is_safe_trace_id(tid: &str) -> bool {
+    !tid.is_empty()
+        && tid.len() <= 128
+        && tid
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'_' || b == b'-')
 }
 
 fn extract_log_tokens(body: &str) -> Vec<String> {
@@ -156,11 +173,26 @@ impl ObsShard {
             traces: HashMap::new(),
             trace_order: VecDeque::new(),
             trace_logs: HashMap::new(),
+            trace_logs_order: VecDeque::new(),
             recent_logs: VecDeque::new(),
             next_log_seq: 1,
+            log_evictions_since_prune: 0,
             token_index: HashMap::new(),
             cold_trace_index: HashMap::new(),
             cold_trace_order: VecDeque::new(),
+        }
+    }
+
+    fn prune_token_index(&mut self) {
+        if let Some(&(min_seq, _)) = self.recent_logs.front() {
+            self.token_index.retain(|_, list| {
+                while list.front().is_some_and(|&s| s < min_seq) {
+                    list.pop_front();
+                }
+                !list.is_empty()
+            });
+        } else {
+            self.token_index.clear();
         }
     }
 
@@ -183,7 +215,10 @@ impl ObsShard {
             return;
         }
         OBS_EVICTED_TRACES_TOTAL.fetch_add(1, Ordering::Relaxed);
-        if base_port > 0 && crate::s3::get_s3_config(base_port).is_some() {
+        if base_port > 0
+            && is_safe_trace_id(&old_tid)
+            && crate::s3::get_s3_config(base_port).is_some()
+        {
             let payload = encode_trace_bundle(&spans, &logs);
             let rel_key = format!("obs/traces/{}.bin", old_tid);
             if let Some(full_key) = crate::s3::enqueue_obs_upload(base_port, &rel_key, payload) {
@@ -193,7 +228,7 @@ impl ObsShard {
         }
     }
 
-    fn insert_span(&mut self, base_port: u16, span: SpanRecord) -> Option<String> {
+    fn insert_span(&mut self, base_port: u16, span: SpanRecord) -> Vec<(String, String)> {
         let tid = span.trace_id.clone();
         let max_traces = max_traces_per_shard();
         if !self.traces.contains_key(&tid) {
@@ -204,27 +239,48 @@ impl ObsShard {
                 }
             }
         }
-        // Check if parent span already exists on this shard for Service Graph edge detection.
-        let parent_service = if !span.parent_span_id.is_empty() {
-            self.traces.get(&tid).and_then(|existing| {
-                existing
+        // Check existing spans on this shard for Service Graph edge detection
+        // (both parent-arrived-first and child-arrived-before-parent orders).
+        let mut sg_edges = Vec::new();
+        if let Some(existing) = self.traces.get(&tid) {
+            if !span.parent_span_id.is_empty()
+                && let Some(p) = existing
                     .iter()
                     .find(|p| p.span_id == span.parent_span_id && p.service != span.service)
-                    .map(|p| p.service.clone())
-            })
-        } else {
-            None
-        };
+            {
+                sg_edges.push((p.service.clone(), span.service.clone()));
+            }
+            if !span.span_id.is_empty() {
+                for c in existing {
+                    if c.parent_span_id == span.span_id && c.service != span.service {
+                        sg_edges.push((span.service.clone(), c.service.clone()));
+                    }
+                }
+            }
+        }
         self.traces.entry(tid).or_default().push(span);
-        parent_service
+        sg_edges
     }
 
     fn insert_log(&mut self, log: LogRecord) {
         if !log.trace_id.is_empty() {
-            self.trace_logs
-                .entry(log.trace_id.clone())
-                .or_default()
-                .push(log.clone());
+            let is_new = !self.trace_logs.contains_key(&log.trace_id);
+            let entry = self.trace_logs.entry(log.trace_id.clone()).or_default();
+            if entry.len() < 4096 {
+                entry.push(log.clone());
+            }
+            if is_new {
+                self.trace_logs_order.push_back(log.trace_id.clone());
+                let max_trace_logs = max_traces_per_shard().saturating_mul(2).max(16);
+                while self.trace_logs.len() > max_trace_logs {
+                    let Some(old_tid) = self.trace_logs_order.pop_front() else {
+                        break;
+                    };
+                    if !self.traces.contains_key(&old_tid) {
+                        self.trace_logs.remove(&old_tid);
+                    }
+                }
+            }
         }
         let seq = self.next_log_seq;
         self.next_log_seq = self.next_log_seq.wrapping_add(1).max(1);
@@ -240,6 +296,11 @@ impl ObsShard {
         while self.recent_logs.len() > max_logs {
             self.recent_logs.pop_front();
             OBS_EVICTED_LOGS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            self.log_evictions_since_prune += 1;
+        }
+        if self.log_evictions_since_prune >= 1024 {
+            self.log_evictions_since_prune = 0;
+            self.prune_token_index();
         }
     }
 
@@ -265,23 +326,31 @@ impl ObsShard {
             }
         }
 
+        // Prune orphan trace_logs (not in self.traces and older than cutoff_ns).
+        let traces = &self.traces;
+        self.trace_logs.retain(|tid, logs| {
+            if traces.contains_key(tid) {
+                return true;
+            }
+            if logs.is_empty() {
+                return false;
+            }
+            let latest = logs.iter().map(|l| l.ts_ns).max().unwrap_or(0);
+            latest == 0 || latest >= cutoff_ns
+        });
+        let trace_logs = &self.trace_logs;
+        self.trace_logs_order
+            .retain(|tid| trace_logs.contains_key(tid));
+
         let before_logs = self.recent_logs.len();
         self.recent_logs
             .retain(|(_, l)| l.ts_ns == 0 || l.ts_ns >= cutoff_ns);
         let evicted_logs = before_logs.saturating_sub(self.recent_logs.len());
         if evicted_logs > 0 {
             OBS_EVICTED_LOGS_TOTAL.fetch_add(evicted_logs as u64, Ordering::Relaxed);
-            if let Some(&(min_seq, _)) = self.recent_logs.front() {
-                self.token_index.retain(|_, list| {
-                    while list.front().is_some_and(|&s| s < min_seq) {
-                        list.pop_front();
-                    }
-                    !list.is_empty()
-                });
-            } else {
-                self.token_index.clear();
-            }
         }
+        self.log_evictions_since_prune = 0;
+        self.prune_token_index();
         (evicted_traces, evicted_logs)
     }
 }
@@ -590,9 +659,10 @@ pub fn recover_obs_wal(base_port: u16) -> (usize, usize) {
             };
             let mut attrs = BTreeMap::new();
             for _ in 0..acnt {
-                if let (Some(k), Some(v)) = (read_str(slice, &mut p), read_str(slice, &mut p)) {
-                    attrs.insert(k, v);
-                }
+                let (Some(k), Some(v)) = (read_str(slice, &mut p), read_str(slice, &mut p)) else {
+                    break;
+                };
+                attrs.insert(k, v);
             }
             ingest_span_inner(
                 0,
@@ -632,9 +702,10 @@ pub fn recover_obs_wal(base_port: u16) -> (usize, usize) {
             };
             let mut attrs = BTreeMap::new();
             for _ in 0..acnt {
-                if let (Some(k), Some(v)) = (read_str(slice, &mut p), read_str(slice, &mut p)) {
-                    attrs.insert(k, v);
-                }
+                let (Some(k), Some(v)) = (read_str(slice, &mut p), read_str(slice, &mut p)) else {
+                    break;
+                };
+                attrs.insert(k, v);
             }
             ingest_log_inner(
                 0,
@@ -675,7 +746,7 @@ fn inc_red_counter(key: &str) -> u64 {
     *e
 }
 
-fn record_span_red_metrics(base_port: u16, span: &SpanRecord, parent_service: Option<&str>) {
+fn record_span_red_metrics(base_port: u16, span: &SpanRecord, sg_edges: &[(String, String)]) {
     const BUCKETS_MS: &[f64] = &[5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 5000.0];
     let ts_ms = (span.end_ns.max(span.start_ns) / 1_000_000).max(1);
     let dur_ms = (span.duration_ns() as f64) / 1_000_000.0;
@@ -754,16 +825,26 @@ fn record_span_red_metrics(base_port: u16, span: &SpanRecord, parent_service: Op
     crate::timeseries::ingest_labeled_sample(base_port, &inf_key, ts_ms, inf_val, 0, &inf_labels);
 
     // 3. Service Graph edge metric: traces_service_graph_request_total{client, server}
-    if let Some(client_svc) = parent_service {
-        let sg_key = format!("traces_service_graph_request_total|{}|{}", client_svc, svc);
+    for (client_svc, server_svc) in sg_edges {
+        let c_svc = if client_svc.is_empty() {
+            "unknown"
+        } else {
+            client_svc.as_str()
+        };
+        let s_svc = if server_svc.is_empty() {
+            "unknown"
+        } else {
+            server_svc.as_str()
+        };
+        let sg_key = format!("traces_service_graph_request_total|{}|{}", c_svc, s_svc);
         let sg_val = inc_red_counter(&sg_key) as f64;
         let mut sg_labels = BTreeMap::new();
         sg_labels.insert(
             "__name__".to_string(),
             "traces_service_graph_request_total".to_string(),
         );
-        sg_labels.insert("client".to_string(), client_svc.to_string());
-        sg_labels.insert("server".to_string(), svc.to_string());
+        sg_labels.insert("client".to_string(), c_svc.to_string());
+        sg_labels.insert("server".to_string(), s_svc.to_string());
         crate::timeseries::ingest_labeled_sample(base_port, &sg_key, ts_ms, sg_val, 0, &sg_labels);
     }
 }
@@ -782,11 +863,11 @@ fn ingest_span_inner(base_port: u16, span: SpanRecord) {
     } else {
         None
     };
-    let parent_svc = obs_engine().shards[idx]
+    let sg_edges = obs_engine().shards[idx]
         .write()
         .insert_span(base_port, span);
     if let Some(s) = span_for_red {
-        record_span_red_metrics(base_port, &s, parent_svc.as_deref());
+        record_span_red_metrics(base_port, &s, &sg_edges);
     }
 }
 
@@ -840,7 +921,7 @@ fn fetch_cold_trace_from_s3(
     trace_id: &str,
     indexed_key: Option<String>,
 ) -> Option<(Vec<SpanRecord>, Vec<LogRecord>)> {
-    if base_port == 0 {
+    if base_port == 0 || !is_safe_trace_id(trace_id) {
         return None;
     }
     let s3_key = match indexed_key {
@@ -912,6 +993,9 @@ pub struct TraceQlFilter {
     pub service: Option<String>,
     pub operation: Option<String>,
     pub status: Option<String>,
+    pub neq_service: Vec<String>,
+    pub neq_operation: Vec<String>,
+    pub neq_status: Vec<String>,
     pub min_duration_ns: u64,
     pub max_duration_ns: Option<u64>,
     pub attrs: Vec<(String, String, bool)>, // (key, value, is_neq)
@@ -942,6 +1026,27 @@ pub fn search_traces_traceql(
             }
             if let Some(ref st) = filter.status
                 && !spans.iter().any(|s| s.status.eq_ignore_ascii_case(st))
+            {
+                continue;
+            }
+            if filter
+                .neq_service
+                .iter()
+                .any(|svc| spans.iter().any(|s| s.service == *svc))
+            {
+                continue;
+            }
+            if filter
+                .neq_operation
+                .iter()
+                .any(|op| spans.iter().any(|s| s.operation == *op))
+            {
+                continue;
+            }
+            if filter
+                .neq_status
+                .iter()
+                .any(|st| spans.iter().any(|s| s.status.eq_ignore_ascii_case(st)))
             {
                 continue;
             }
@@ -1035,8 +1140,10 @@ pub fn query_logs(
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     });
 
+    let per_shard_limit = limit.max(1);
     for shard in &eng.shards {
         let sh = shard.read();
+        let mut shard_hits = 0usize;
         if let Some(tok) = index_tok {
             let Some(postings) = sh.token_index.get(tok) else {
                 continue;
@@ -1048,13 +1155,13 @@ pub fn query_logs(
                 if seq < first_seq {
                     break;
                 }
-                let offset = (seq - first_seq) as usize;
-                if let Some((s, l)) = sh.recent_logs.get(offset)
-                    && *s == seq
+                if let Ok(idx) = sh.recent_logs.binary_search_by_key(&seq, |&(s, _)| s)
+                    && let Some((_, l)) = sh.recent_logs.get(idx)
                     && log_matches(l, filters, needle.as_deref(), start_ns, end_ns)
                 {
                     out.push(l.clone());
-                    if out.len() >= limit.max(1) {
+                    shard_hits += 1;
+                    if shard_hits >= per_shard_limit {
                         break;
                     }
                 }
@@ -1064,7 +1171,8 @@ pub fn query_logs(
         for (_, l) in sh.recent_logs.iter().rev() {
             if log_matches(l, filters, needle.as_deref(), start_ns, end_ns) {
                 out.push(l.clone());
-                if out.len() >= limit.max(1) {
+                shard_hits += 1;
+                if shard_hits >= per_shard_limit {
                     break;
                 }
             }
@@ -1143,15 +1251,17 @@ pub fn correlate_by_trace_id_for_port(
         if !s.service.is_empty() {
             services_set.insert(s.service.clone());
         }
-        min_ns = min_ns.min(s.start_ns);
+        if s.start_ns > 0 {
+            min_ns = min_ns.min(s.start_ns);
+        }
         max_ns = max_ns.max(s.end_ns);
     }
     for l in &logs {
         if !l.service.is_empty() {
             services_set.insert(l.service.clone());
         }
-        if min_ns == u64::MAX {
-            min_ns = l.ts_ns;
+        if l.ts_ns > 0 {
+            min_ns = min_ns.min(l.ts_ns);
         }
         max_ns = max_ns.max(l.ts_ns);
     }

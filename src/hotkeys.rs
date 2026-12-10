@@ -352,7 +352,7 @@ fn parse_start(port: u16, cluster_enabled: bool, args: &[Bytes]) -> Result<Sessi
         tracking: true,
         start_ms: now,
         end_ms: 0,
-        deadline_ms: duration.map(|d| now + d * 1000),
+        deadline_ms: duration.map(|d| now.saturating_add(d.saturating_mul(1000))),
         rusage_start: rusage(),
         rusage_end: None,
         all_ns: 0,
@@ -426,16 +426,19 @@ fn write_get(s: &Session, out: &mut Vec<u8>) {
     let (u1, s1) = s.rusage_end.unwrap_or_else(rusage);
     let (u0, s0) = s.rusage_start;
     let top = |m: &HashMap<Bytes, (u64, u64)>, scale: u64| {
-        let mut v: Vec<(&Bytes, u64, u64)> = m
-            .iter()
-            .map(|(k, &(x, seen))| (k, x / scale, seen))
-            .collect();
-        v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-        v.truncate(s.count);
+        let mut v: Vec<(&Bytes, u64, u64)> = m.iter().map(|(k, &(x, seen))| (k, x, seen)).collect();
+        let cmp = |a: &(&Bytes, u64, u64), b: &(&Bytes, u64, u64)| {
+            b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2))
+        };
+        if v.len() > s.count {
+            v.select_nth_unstable_by(s.count, cmp);
+            v.truncate(s.count);
+        }
+        v.sort_unstable_by(cmp);
         let mut b = format!("*{}\r\n", v.len() * 2).into_bytes();
         for (k, x, _) in v {
             write_resp_bulk(&mut b, k);
-            write_resp_integer(&mut b, x as i64);
+            write_resp_integer(&mut b, (x / scale) as i64);
         }
         b
     };

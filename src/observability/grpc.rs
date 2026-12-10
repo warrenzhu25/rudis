@@ -15,6 +15,9 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::{Mutex, OnceLock};
 
 const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const MAX_H2_FRAME_SIZE: usize = 1024 * 1024;
+const MAX_H2_CONCURRENT_STREAMS: usize = 128;
+const MAX_H2_STREAM_DATA: usize = 16 * 1024 * 1024;
 
 static OTLP_GRPC_LISTENERS: OnceLock<Mutex<HashMap<u16, TcpListener>>> = OnceLock::new();
 
@@ -145,7 +148,7 @@ async fn handle_h2_connection(base_port: u16, mut stream: monoio::net::TcpStream
         let flags = hdr_buf[4];
         let stream_id =
             u32::from_be_bytes([hdr_buf[5], hdr_buf[6], hdr_buf[7], hdr_buf[8]]) & 0x7fff_ffff;
-        if len > 16 * 1024 * 1024 {
+        if len > MAX_H2_FRAME_SIZE {
             break;
         }
         if len > 0 && read_exact_h2(&mut stream, len, &mut payload).await.is_err() {
@@ -174,6 +177,10 @@ async fn handle_h2_connection(base_port: u16, mut stream: monoio::net::TcpStream
                     }
                 }
             }
+            // RST_STREAM
+            0x03 if stream_id > 0 => {
+                streams.remove(&stream_id);
+            }
             // GOAWAY
             0x07 => break,
             // HEADERS
@@ -193,6 +200,13 @@ async fn handle_h2_connection(base_port: u16, mut stream: monoio::net::TcpStream
                     slice = &slice[..slice.len() - pad_len];
                 }
                 let headers = decode_hpack_headers(slice, &mut dyn_table);
+                if !streams.contains_key(&stream_id) && streams.len() >= MAX_H2_CONCURRENT_STREAMS {
+                    let rst = build_h2_frame(0x03, 0x00, stream_id, &7u32.to_be_bytes());
+                    if stream.write_all(rst).await.0.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let entry = streams.entry(stream_id).or_insert_with(|| H2Stream {
                     path: String::new(),
                     data: Vec::new(),
@@ -225,12 +239,22 @@ async fn handle_h2_connection(base_port: u16, mut stream: monoio::net::TcpStream
                     slice = &slice[..slice.len() - pad_len];
                 }
                 if let Some(st) = streams.get_mut(&stream_id) {
+                    if st.data.len().saturating_add(slice.len()) > MAX_H2_STREAM_DATA {
+                        streams.remove(&stream_id);
+                        let rst = build_h2_frame(0x03, 0x00, stream_id, &0x0b_u32.to_be_bytes());
+                        if stream.write_all(rst).await.0.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     st.data.extend_from_slice(slice);
                 }
                 if !payload.is_empty() {
                     let inc = (payload.len() as u32).to_be_bytes();
                     let mut wus = build_h2_frame(0x08, 0x00, 0, &inc);
-                    wus.extend_from_slice(&build_h2_frame(0x08, 0x00, stream_id, &inc));
+                    if (flags & 0x01) == 0 {
+                        wus.extend_from_slice(&build_h2_frame(0x08, 0x00, stream_id, &inc));
+                    }
                     if stream.write_all(wus).await.0.is_err() {
                         break;
                     }
@@ -252,49 +276,70 @@ async fn handle_h2_connection(base_port: u16, mut stream: monoio::net::TcpStream
 fn dispatch_grpc_request(base_port: u16, stream_id: u32, path: &str, data: &[u8]) -> Vec<u8> {
     let mut grpc_status = "0";
     let mut pos = 0usize;
-    while pos + 5 <= data.len() {
-        let compressed = data[pos];
-        let msg_len =
-            u32::from_be_bytes([data[pos + 1], data[pos + 2], data[pos + 3], data[pos + 4]])
-                as usize;
-        pos += 5;
-        if pos + msg_len > data.len() {
-            grpc_status = "3";
-            break;
-        }
-        let raw_msg = &data[pos..pos + msg_len];
-        pos += msg_len;
-
-        let decompressed;
-        let msg: &[u8] = if compressed == 1 {
-            let mut dec = flate2::read::GzDecoder::new(raw_msg);
-            let mut out = Vec::with_capacity(raw_msg.len() * 4);
-            if dec.read_to_end(&mut out).is_err() {
+    if data.len() < 5 {
+        grpc_status = "3";
+    } else {
+        while pos + 5 <= data.len() {
+            let compressed = data[pos];
+            if compressed > 1 {
                 grpc_status = "3";
                 break;
             }
-            decompressed = out;
-            &decompressed
-        } else {
-            raw_msg
-        };
-
-        let res = if path.contains("TraceService/Export") {
-            super::http::ingest_otlp_traces_pb(msg, base_port)
-        } else if path.contains("LogsService/Export") {
-            super::http::ingest_otlp_logs_pb(msg, base_port)
-        } else if path.contains("MetricsService/Export") {
-            super::http::ingest_otlp_metrics_pb(msg, base_port)
-        } else {
-            Err("unimplemented gRPC service".to_string())
-        };
-        if res.is_err() {
-            grpc_status = if path.contains("Service/Export") {
-                "3"
-            } else {
-                "12"
+            let msg_len =
+                u32::from_be_bytes([data[pos + 1], data[pos + 2], data[pos + 3], data[pos + 4]])
+                    as usize;
+            pos += 5;
+            let Some(end) = pos.checked_add(msg_len).filter(|&e| e <= data.len()) else {
+                grpc_status = "3";
+                break;
             };
-            break;
+            let raw_msg = &data[pos..end];
+            pos = end;
+
+            let decompressed;
+            let msg: &[u8] = if compressed == 1 {
+                let mut dec = flate2::read::GzDecoder::new(raw_msg)
+                    .take((super::MAX_OBS_DECOMPRESSED + 1) as u64);
+                let mut out = Vec::with_capacity(
+                    raw_msg
+                        .len()
+                        .saturating_mul(4)
+                        .min(super::MAX_OBS_DECOMPRESSED),
+                );
+                if dec.read_to_end(&mut out).is_err() {
+                    grpc_status = "3";
+                    break;
+                }
+                if out.len() > super::MAX_OBS_DECOMPRESSED {
+                    grpc_status = "8";
+                    break;
+                }
+                decompressed = out;
+                &decompressed
+            } else {
+                raw_msg
+            };
+
+            let res = if path.contains("TraceService/Export") {
+                super::http::ingest_otlp_traces_pb(msg, base_port)
+            } else if path.contains("LogsService/Export") {
+                super::http::ingest_otlp_logs_pb(msg, base_port)
+            } else if path.contains("MetricsService/Export") {
+                super::http::ingest_otlp_metrics_pb(msg, base_port)
+            } else {
+                Err("unimplemented gRPC service".to_string())
+            };
+            if res.is_err() {
+                grpc_status = if path.contains("Service/Export") {
+                    "3"
+                } else {
+                    "12"
+                };
+                break;
+            }
+        }
+        if grpc_status == "0" && pos < data.len() {
+            grpc_status = "3";
         }
     }
 

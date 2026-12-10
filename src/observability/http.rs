@@ -67,11 +67,13 @@ impl<'a> OtlpPb<'a> {
     }
     fn bytes(&mut self) -> Result<&'a [u8], String> {
         let len = self.varint()? as usize;
-        if self.pos + len > self.buf.len() {
-            return Err("truncated otlp bytes".to_string());
-        }
-        let s = &self.buf[self.pos..self.pos + len];
-        self.pos += len;
+        let end = self
+            .pos
+            .checked_add(len)
+            .filter(|&e| e <= self.buf.len())
+            .ok_or_else(|| "truncated otlp bytes".to_string())?;
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
         Ok(s)
     }
     fn skip(&mut self, wire: u64) -> Result<(), String> {
@@ -715,6 +717,11 @@ pub fn ingest_loki_push_json(body: &[u8], base_port: u16) -> Result<usize, Strin
                 continue;
             }
             let ts_ns = parse_u64_field(arr.first());
+            let ts_ns = if ts_ns > 0 {
+                ts_ns
+            } else {
+                crate::timeseries::unix_now_ms().saturating_mul(1_000_000)
+            };
             let line = arr[1].as_str().unwrap_or("").to_string();
             ingest_log_for_port(
                 base_port,
@@ -810,6 +817,11 @@ pub fn ingest_loki_push_pb(body: &[u8], base_port: u16) -> Result<usize, String>
             let trace_id = attrs.get("trace_id").cloned().unwrap_or_default();
             let span_id = attrs.get("span_id").cloned().unwrap_or_default();
             for (ts_ns, line) in entries {
+                let ts_ns = if ts_ns > 0 {
+                    ts_ns
+                } else {
+                    crate::timeseries::unix_now_ms().saturating_mul(1_000_000)
+                };
                 ingest_log_for_port(
                     base_port,
                     LogRecord {
@@ -921,24 +933,26 @@ fn handle_loki_query_range(path_and_query: &str) -> Result<String, String> {
     let limit = params
         .get("limit")
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(100);
+        .unwrap_or(100)
+        .clamp(1, 10_000);
 
     // Detect metric wrapper: `count_over_time(<inner> [<window>])` or `rate(<inner> [<window>])`.
-    let (metric_fn, inner_expr, window_secs) = if let Some(rest) = raw_expr
+    let (metric_fn, inner_expr, window_ns) = if let Some(rest) = raw_expr
         .strip_prefix("count_over_time(")
         .and_then(|s| s.strip_suffix(')'))
     {
-        let (inner, win_s) = strip_logql_range_bracket(rest);
-        (Some("count_over_time"), inner, win_s)
+        let (inner, win_ns) = strip_logql_range_bracket(rest);
+        (Some("count_over_time"), inner, win_ns)
     } else if let Some(rest) = raw_expr
         .strip_prefix("rate(")
         .and_then(|s| s.strip_suffix(')'))
     {
-        let (inner, win_s) = strip_logql_range_bracket(rest);
-        (Some("rate"), inner, win_s)
+        let (inner, win_ns) = strip_logql_range_bracket(rest);
+        (Some("rate"), inner, win_ns)
     } else {
-        (None, raw_expr, 60.0)
+        (None, raw_expr, 60_000_000_000)
     };
+    let window_secs = (window_ns as f64) / 1_000_000_000.0;
 
     let mut filters = Vec::new();
     let mut includes: Vec<String> = Vec::new();
@@ -1038,7 +1052,18 @@ fn handle_loki_query_range(path_and_query: &str) -> Result<String, String> {
         } else {
             limit
         };
-    let mut logs = query_logs(&filters, primary_contains, start_ns, end_ns, fetch_limit);
+    let effective_start_ns = if metric_fn.is_some() && end_ns != u64::MAX {
+        start_ns.max(end_ns.saturating_sub(window_ns))
+    } else {
+        start_ns
+    };
+    let mut logs = query_logs(
+        &filters,
+        primary_contains,
+        effective_start_ns,
+        end_ns,
+        fetch_limit,
+    );
 
     // Apply remaining pipeline filters (additional `|=`, `!=`, `| json`, `| logfmt`, `| k="v"`).
     if includes.len() > 1
@@ -1087,8 +1112,17 @@ fn handle_loki_query_range(path_and_query: &str) -> Result<String, String> {
 
     if let Some(mfn) = metric_fn {
         let mut by_service: BTreeMap<String, usize> = BTreeMap::new();
+        let max_ts_ns = logs.iter().map(|l| l.ts_ns).max().unwrap_or(0);
+        let win_cutoff_ns = if end_ns == u64::MAX && max_ts_ns > 0 {
+            start_ns.max(max_ts_ns.saturating_sub(window_ns))
+        } else {
+            effective_start_ns
+        };
         let mut max_ts_sec = 0u64;
         for l in &logs {
+            if l.ts_ns < win_cutoff_ns {
+                continue;
+            }
             *by_service.entry(l.service.clone()).or_insert(0) += 1;
             max_ts_sec = max_ts_sec.max(l.ts_ns / 1_000_000_000);
         }
@@ -1141,18 +1175,16 @@ fn handle_loki_query_range(path_and_query: &str) -> Result<String, String> {
     Ok(json)
 }
 
-fn strip_logql_range_bracket(s: &str) -> (&str, f64) {
+fn strip_logql_range_bracket(s: &str) -> (&str, u64) {
     let s = s.trim();
     if let Some(lb) = s.rfind('[')
         && s.ends_with(']')
     {
         let dur_str = &s[lb + 1..s.len() - 1];
-        let secs = parse_duration_ns(dur_str)
-            .map(|ns| (ns as f64) / 1_000_000_000.0)
-            .unwrap_or(60.0);
-        return (s[..lb].trim(), secs);
+        let ns = parse_duration_ns(dur_str).unwrap_or(60_000_000_000);
+        return (s[..lb].trim(), ns);
     }
-    (s, 60.0)
+    (s, 60_000_000_000)
 }
 
 fn take_quoted_or_token(s: &str) -> (String, &str) {
@@ -1214,11 +1246,18 @@ fn parse_traceql(q: &str) -> TraceQlFilter {
         } else if let Some((k, v)) = c.split_once("!=") {
             let kk = k.trim();
             let vv = v.trim().trim_matches('"').to_string();
-            let attr_key = kk
-                .strip_prefix("span.")
-                .or_else(|| kk.strip_prefix("resource."))
-                .unwrap_or(kk);
-            f.attrs.push((attr_key.to_string(), vv, true));
+            match kk {
+                "resource.service.name" | "service.name" | "service" => f.neq_service.push(vv),
+                "name" | "span.name" => f.neq_operation.push(vv),
+                "status" => f.neq_status.push(vv),
+                other => {
+                    let attr_key = other
+                        .strip_prefix("span.")
+                        .or_else(|| other.strip_prefix("resource."))
+                        .unwrap_or(other);
+                    f.attrs.push((attr_key.to_string(), vv, true));
+                }
+            }
         } else if let Some((k, v)) = c.split_once('=') {
             let kk = k.trim();
             let vv = v.trim().trim_matches('"').to_string();
@@ -1343,6 +1382,40 @@ fn handle_correlate(path_and_query: &str, base_port: u16) -> Result<String, Stri
     ))
 }
 
+fn maybe_gunzip_obs_body<'a>(
+    body: &'a [u8],
+    is_gzip: bool,
+) -> Result<std::borrow::Cow<'a, [u8]>, Vec<u8>> {
+    if !is_gzip || body.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(body));
+    }
+    use std::io::Read;
+    let mut decoder =
+        flate2::read::GzDecoder::new(body).take((super::MAX_OBS_DECOMPRESSED + 1) as u64);
+    let mut buf = Vec::with_capacity(
+        body.len()
+            .saturating_mul(4)
+            .min(super::MAX_OBS_DECOMPRESSED),
+    );
+    if decoder.read_to_end(&mut buf).is_err() {
+        return Err(http_resp(
+            400,
+            "Bad Request",
+            "text/plain",
+            "invalid gzip body",
+        ));
+    }
+    if buf.len() > super::MAX_OBS_DECOMPRESSED {
+        return Err(http_resp(
+            413,
+            "Payload Too Large",
+            "text/plain",
+            "decompressed body exceeds limit",
+        ));
+    }
+    Ok(std::borrow::Cow::Owned(buf))
+}
+
 /// Dispatches OTLP (JSON + Protobuf, raw or `Content-Encoding: gzip`) / Loki / Tempo / Unified Correlation HTTP routes.
 pub fn try_handle_obs_http(
     method: &str,
@@ -1352,29 +1425,6 @@ pub fn try_handle_obs_http(
     base_port: u16,
 ) -> Option<Vec<u8>> {
     let path = path_and_query.split('?').next().unwrap_or(path_and_query);
-    let headers_lower = headers.to_ascii_lowercase();
-    let is_pb = headers_lower.contains("application/x-protobuf");
-    let is_gzip = headers_lower
-        .lines()
-        .any(|l| l.starts_with("content-encoding:") && l.contains("gzip"));
-    let decompressed;
-    let body: &[u8] = if is_gzip && !body.is_empty() {
-        use std::io::Read;
-        let mut decoder = flate2::read::GzDecoder::new(body);
-        let mut buf = Vec::with_capacity(body.len().saturating_mul(4));
-        if decoder.read_to_end(&mut buf).is_err() {
-            return Some(http_resp(
-                400,
-                "Bad Request",
-                "text/plain",
-                "invalid gzip body",
-            ));
-        }
-        decompressed = buf;
-        &decompressed
-    } else {
-        body
-    };
     if method == "GET"
         && let Some(tid) = path.strip_prefix("/api/traces/")
     {
@@ -1396,53 +1446,68 @@ pub fn try_handle_obs_http(
     }
 
     match (method, path) {
-        ("POST", "/v1/metrics") => {
-            let res = if is_pb {
-                ingest_otlp_metrics_pb(body, base_port)
-            } else {
-                ingest_otlp_metrics_json(body, base_port)
+        ("POST", "/v1/metrics" | "/v1/traces" | "/v1/logs" | "/loki/api/v1/push") => {
+            let headers_lower = headers.to_ascii_lowercase();
+            let is_pb = headers_lower.contains("application/x-protobuf");
+            let is_gzip = headers_lower
+                .lines()
+                .any(|l| l.starts_with("content-encoding:") && l.contains("gzip"));
+            let body = match maybe_gunzip_obs_body(body, is_gzip) {
+                Ok(b) => b,
+                Err(resp) => return Some(resp),
             };
-            match res {
-                Ok(_) => Some(http_resp(200, "OK", "application/json", "{}")),
-                Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
-            }
-        }
-        ("POST", "/v1/traces") => {
-            let res = if is_pb {
-                ingest_otlp_traces_pb(body, base_port)
-            } else {
-                ingest_otlp_traces_json(body, base_port)
-            };
-            match res {
-                Ok(_) => Some(http_resp(200, "OK", "application/json", "{}")),
-                Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
-            }
-        }
-        ("POST", "/v1/logs") => {
-            let res = if is_pb {
-                ingest_otlp_logs_pb(body, base_port)
-            } else {
-                ingest_otlp_logs_json(body, base_port)
-            };
-            match res {
-                Ok(_) => Some(http_resp(200, "OK", "application/json", "{}")),
-                Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
-            }
-        }
-        ("POST", "/loki/api/v1/push") => {
-            let looks_json = !is_pb
-                && body
-                    .iter()
-                    .find(|b| !b.is_ascii_whitespace())
-                    .is_some_and(|&b| b == b'{');
-            let res = if looks_json {
-                ingest_loki_push_json(body, base_port)
-            } else {
-                ingest_loki_push_pb(body, base_port)
-            };
-            match res {
-                Ok(_) => Some(http_resp(204, "No Content", "text/plain", "")),
-                Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
+            let body = body.as_ref();
+            match path {
+                "/v1/metrics" => {
+                    let res = if is_pb {
+                        ingest_otlp_metrics_pb(body, base_port)
+                    } else {
+                        ingest_otlp_metrics_json(body, base_port)
+                    };
+                    match res {
+                        Ok(_) => Some(http_resp(200, "OK", "application/json", "{}")),
+                        Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
+                    }
+                }
+                "/v1/traces" => {
+                    let res = if is_pb {
+                        ingest_otlp_traces_pb(body, base_port)
+                    } else {
+                        ingest_otlp_traces_json(body, base_port)
+                    };
+                    match res {
+                        Ok(_) => Some(http_resp(200, "OK", "application/json", "{}")),
+                        Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
+                    }
+                }
+                "/v1/logs" => {
+                    let res = if is_pb {
+                        ingest_otlp_logs_pb(body, base_port)
+                    } else {
+                        ingest_otlp_logs_json(body, base_port)
+                    };
+                    match res {
+                        Ok(_) => Some(http_resp(200, "OK", "application/json", "{}")),
+                        Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
+                    }
+                }
+                "/loki/api/v1/push" => {
+                    let looks_json = !is_pb
+                        && body
+                            .iter()
+                            .find(|b| !b.is_ascii_whitespace())
+                            .is_some_and(|&b| b == b'{');
+                    let res = if looks_json {
+                        ingest_loki_push_json(body, base_port)
+                    } else {
+                        ingest_loki_push_pb(body, base_port)
+                    };
+                    match res {
+                        Ok(_) => Some(http_resp(204, "No Content", "text/plain", "")),
+                        Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
+                    }
+                }
+                _ => None,
             }
         }
         ("GET", "/loki/api/v1/query_range") => match handle_loki_query_range(path_and_query) {
@@ -1470,7 +1535,8 @@ pub fn try_handle_obs_http(
             let limit = params
                 .get("limit")
                 .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(20);
+                .unwrap_or(20)
+                .clamp(1, 10_000);
             let traces = search_traces_traceql(&filter, limit);
             let mut out = String::from("{\"traces\":[");
             for (i, (tid, spans)) in traces.iter().enumerate() {

@@ -36,6 +36,7 @@ impl RudisTable {
                             let old_bit = (old_byte >> bit_idx) & 1;
                             let changed = grew || (old_bit != value);
                             if changed {
+                                crate::hot_cache::invalidate_hash(h);
                                 if value == 1 {
                                     vec[byte_idx] |= 1 << bit_idx;
                                 } else {
@@ -57,6 +58,7 @@ impl RudisTable {
                             let old_bit = (old_byte >> bit_idx) & 1;
                             let changed = grew || (old_bit != value);
                             if changed {
+                                crate::hot_cache::invalidate_hash(h);
                                 if value == 1 {
                                     vec[byte_idx] |= 1 << bit_idx;
                                 } else {
@@ -87,6 +89,7 @@ impl RudisTable {
             RudisValue::String(val),
             Expiry::from(None),
         );
+        crate::hot_cache::invalidate_hash(h);
         self.table.insert(entry);
         self.data_bytes += added_mem;
         Ok((0, true))
@@ -495,6 +498,7 @@ impl RudisTable {
         }
 
         let total_dirty = if changes > 0 || str_grow_size > 0 {
+            crate::hot_cache::invalidate_hash(h);
             if key_exists {
                 if let Some(idx) = self.table.find(&key, h)
                     && let Some(entry) = self.table.get_slot_mut(idx)
