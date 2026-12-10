@@ -915,8 +915,13 @@ pub enum Command {
         cmd: &'static str,
         args: Vec<Bytes>,
     },
-    /// Native PostgreSQL CDC `CDC.*` commands (see `crate::cdc`).
+    /// Native PostgreSQL/MySQL CDC `CDC.*` commands (see `crate::cdc`).
     Cdc {
+        cmd: &'static str,
+        args: Vec<Bytes>,
+    },
+    /// Lightweight Lakehouse (Delta Lake / Iceberg) `LH.*` commands (see `crate::lakehouse`).
+    Lakehouse {
         cmd: &'static str,
         args: Vec<Bytes>,
     },
@@ -3709,6 +3714,38 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         })),
         "CDC.WAIT" => Ok(Some(Command::Cdc {
             cmd: "CDC.WAIT",
+            args: args[1..].to_vec(),
+        })),
+        "LH.ATTACH" => Ok(Some(Command::Lakehouse {
+            cmd: "LH.ATTACH",
+            args: args[1..].to_vec(),
+        })),
+        "LH.QUERY" => Ok(Some(Command::Lakehouse {
+            cmd: "LH.QUERY",
+            args: args[1..].to_vec(),
+        })),
+        "LH.EXPLAIN" => Ok(Some(Command::Lakehouse {
+            cmd: "LH.EXPLAIN",
+            args: args[1..].to_vec(),
+        })),
+        "LH.MATERIALIZE" => Ok(Some(Command::Lakehouse {
+            cmd: "LH.MATERIALIZE",
+            args: args[1..].to_vec(),
+        })),
+        "LH.REFRESH" => Ok(Some(Command::Lakehouse {
+            cmd: "LH.REFRESH",
+            args: args[1..].to_vec(),
+        })),
+        "LH.LIST" => Ok(Some(Command::Lakehouse {
+            cmd: "LH.LIST",
+            args: args[1..].to_vec(),
+        })),
+        "LH.STATS" => Ok(Some(Command::Lakehouse {
+            cmd: "LH.STATS",
+            args: args[1..].to_vec(),
+        })),
+        "LH.DROP" => Ok(Some(Command::Lakehouse {
+            cmd: "LH.DROP",
             args: args[1..].to_vec(),
         })),
         "KAFKA.REPLICATE" => {

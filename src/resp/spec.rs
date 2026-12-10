@@ -326,6 +326,7 @@ impl Command {
             Command::Autotune(_) => &const { S::n("AUTOTUNE") },
             Command::TimeSeries { .. } => &const { S::n("TS") },
             Command::Cdc { .. } => &const { S::n("CDC") },
+            Command::Lakehouse { .. } => &const { S::n("LH") },
             Command::KafkaReplicate { .. } => &const { S::n("KAFKA.REPLICATE") },
             Command::Replconf(_) => &const { S::n("REPLCONF") },
             Command::Role => &const { S::n("ROLE") },

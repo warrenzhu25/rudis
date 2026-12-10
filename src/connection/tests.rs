@@ -3337,6 +3337,7 @@ const EXTRA_SAMPLES: &[&[&str]] = &[
     &["AUTOTUNE", "STATUS"],
     &["TS.QUERYINDEX", "source=rudis"],
     &["CDC.LIST"],
+    &["LH.LIST"],
     &["SETBIT", "1", "7", "1"],
     &["BITPOS", "1", "1"],
     &["BITOP", "AND", "3", "1", "2"],
@@ -3890,6 +3891,7 @@ command_variants!(
     MemcachedVersion,
     MemcachedQuit,
     Memory(..),
+    Lakehouse { .. },
     Unknown(..),
 );
 

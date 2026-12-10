@@ -39,6 +39,7 @@ pub mod hot_cache;
 pub mod hotkeys;
 pub mod json;
 pub mod kafka;
+pub mod lakehouse;
 pub mod log;
 pub mod mailbox;
 #[cfg(feature = "mcp")]

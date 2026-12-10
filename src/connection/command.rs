@@ -1040,6 +1040,10 @@ pub(super) async fn execute_command_inner(
             crate::cdc::run_for_port(router.base_port, cmd, &args, out).await;
             false
         }
+        Command::Lakehouse { cmd, args } => {
+            crate::lakehouse::run_for_port(router.base_port, cmd, &args, out).await;
+            false
+        }
         Command::KafkaReplicate {
             key,
             base_offset,

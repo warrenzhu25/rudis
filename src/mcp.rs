@@ -937,6 +937,7 @@ pub fn try_execute_ops_tool(base_port: u16, tool: &str, args: &Value) -> Option<
                         "observability": observability,
                         "replication": replication,
                         "cdc": [],
+                        "lakehouse": crate::lakehouse::stats_json_for_port(base_port),
                         "hot_cache_enabled": hot_cache_enabled,
                         "hot_slot_rebalance_enabled": hot_slot_rebalance_enabled,
                     }

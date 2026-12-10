@@ -16,7 +16,10 @@ use crate::observability::{LogRecord, SpanRecord};
 const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 
 // Parquet physical `Type` enum values (parquet.thrift)
+const PARQUET_TYPE_BOOLEAN: i32 = 0;
+const PARQUET_TYPE_INT32: i32 = 1;
 const PARQUET_TYPE_INT64: i32 = 2;
+const PARQUET_TYPE_FLOAT: i32 = 4;
 const PARQUET_TYPE_DOUBLE: i32 = 5;
 const PARQUET_TYPE_BYTE_ARRAY: i32 = 6;
 
@@ -1219,6 +1222,232 @@ pub fn read_logs_from_parquet(raw: &[u8]) -> Result<Vec<LogRecord>, String> {
     }
 
     Ok(out)
+}
+
+/// Summary of a single Parquet column chunk inside a row group (used by L2 footer cache).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParquetColumnChunkSummary {
+    pub name: String,
+    pub physical_type: i32,
+    pub codec: i32,
+    pub num_values: i64,
+    pub compressed_size: i64,
+    pub data_page_offset: i64,
+}
+
+/// Summary of a single Parquet row group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParquetRowGroupSummary {
+    pub num_rows: i64,
+    pub total_byte_size: i64,
+    pub columns: Vec<ParquetColumnChunkSummary>,
+}
+
+/// Cached Parquet file footer summary (schema + row-group offsets/sizes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParquetFooterSummary {
+    pub version: i32,
+    pub num_rows: i64,
+    pub schema: Vec<(String, i32)>,
+    pub row_groups: Vec<ParquetRowGroupSummary>,
+}
+
+/// Columnar table decoded from a Parquet v1 file with optional column projection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParquetTable {
+    pub schema: Vec<String>,
+    pub columns: BTreeMap<String, ColumnData>,
+    pub num_rows: usize,
+}
+
+fn decode_plain_i32_as_i64_checked(payload: &[u8], n: usize) -> Result<Vec<i64>, String> {
+    if payload.len() != n.saturating_mul(4) {
+        return Err(format!(
+            "INT32 PLAIN payload size {} != {} * 4",
+            payload.len(),
+            n
+        ));
+    }
+    let mut out = Vec::with_capacity(n);
+    for chunk in payload.as_chunks::<4>().0 {
+        out.push(i32::from_le_bytes(*chunk) as i64);
+    }
+    Ok(out)
+}
+
+fn decode_plain_f32_as_f64_checked(payload: &[u8], n: usize) -> Result<Vec<f64>, String> {
+    if payload.len() != n.saturating_mul(4) {
+        return Err(format!(
+            "FLOAT PLAIN payload size {} != {} * 4",
+            payload.len(),
+            n
+        ));
+    }
+    let mut out = Vec::with_capacity(n);
+    for chunk in payload.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(*chunk) as f64);
+    }
+    Ok(out)
+}
+
+fn decode_plain_f64_checked(payload: &[u8], n: usize) -> Result<Vec<f64>, String> {
+    if payload.len() != n.saturating_mul(8) {
+        return Err(format!(
+            "DOUBLE PLAIN payload size {} != {} * 8",
+            payload.len(),
+            n
+        ));
+    }
+    let mut out = Vec::with_capacity(n);
+    for chunk in payload.as_chunks::<8>().0 {
+        out.push(f64::from_le_bytes(*chunk));
+    }
+    Ok(out)
+}
+
+fn decode_plain_bool_as_i64_checked(payload: &[u8], n: usize) -> Result<Vec<i64>, String> {
+    let expected_bytes = n.div_ceil(8);
+    if payload.len() < expected_bytes {
+        return Err(format!(
+            "BOOLEAN PLAIN payload size {} < {}",
+            payload.len(),
+            expected_bytes
+        ));
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let bit = (payload[i / 8] >> (i % 8)) & 1;
+        out.push(bit as i64);
+    }
+    Ok(out)
+}
+
+/// Parses and returns a lightweight footer summary of a Parquet file for L2 metadata caching.
+pub fn read_parquet_footer_summary(raw: &[u8]) -> Result<ParquetFooterSummary, String> {
+    let meta = parse_parquet_footer(raw)?;
+    let schema = meta
+        .schema
+        .iter()
+        .filter_map(|e| e.physical_type.map(|pt| (e.name.clone(), pt)))
+        .collect();
+    let row_groups = meta
+        .row_groups
+        .iter()
+        .map(|rg| ParquetRowGroupSummary {
+            num_rows: rg.num_rows,
+            total_byte_size: rg.total_byte_size,
+            columns: rg
+                .columns
+                .iter()
+                .map(|c| ParquetColumnChunkSummary {
+                    name: c.path_in_schema.last().cloned().unwrap_or_default(),
+                    physical_type: c.physical_type,
+                    codec: c.codec,
+                    num_values: c.num_values,
+                    compressed_size: c.total_compressed_size,
+                    data_page_offset: c.data_page_offset,
+                })
+                .collect(),
+        })
+        .collect();
+    Ok(ParquetFooterSummary {
+        version: meta.version,
+        num_rows: meta.num_rows,
+        schema,
+        row_groups,
+    })
+}
+
+/// Decodes a Parquet v1 file into typed columns, optionally decoding only `needed_cols`
+/// (true column projection: unprojected columns are never decompressed or parsed).
+pub fn read_parquet_columns_projected(
+    raw: &[u8],
+    needed_cols: Option<&[String]>,
+) -> Result<ParquetTable, String> {
+    let meta = parse_parquet_footer(raw)?;
+    let schema: Vec<String> = meta
+        .schema
+        .iter()
+        .filter(|e| e.physical_type.is_some())
+        .map(|e| e.name.clone())
+        .collect();
+    if meta.num_rows <= 0 || meta.row_groups.is_empty() {
+        return Ok(ParquetTable {
+            schema,
+            columns: BTreeMap::new(),
+            num_rows: 0,
+        });
+    }
+
+    let mut columns: BTreeMap<String, ColumnData> = BTreeMap::new();
+    let mut total_rows = 0usize;
+
+    for rg in &meta.row_groups {
+        let n =
+            usize::try_from(rg.num_rows).map_err(|_| "negative row_group num_rows".to_string())?;
+        if n == 0 {
+            continue;
+        }
+        total_rows += n;
+        for col in &rg.columns {
+            let Some(col_name) = col.path_in_schema.last() else {
+                continue;
+            };
+            if let Some(proj) = needed_cols
+                && !proj.iter().any(|p| p.eq_ignore_ascii_case(col_name))
+            {
+                continue;
+            }
+            let (ph, payload) = read_column_page_decoded(raw, col)?;
+            if ph.num_values as usize != n {
+                return Err(format!("{} page num_values mismatch", col_name));
+            }
+            let decoded = match col.physical_type {
+                PARQUET_TYPE_BOOLEAN => {
+                    ColumnData::Int64(decode_plain_bool_as_i64_checked(&payload, n)?)
+                }
+                PARQUET_TYPE_INT32 => {
+                    ColumnData::Int64(decode_plain_i32_as_i64_checked(&payload, n)?)
+                }
+                PARQUET_TYPE_INT64 => ColumnData::Int64(decode_plain_i64_checked(&payload, n)?),
+                PARQUET_TYPE_FLOAT => {
+                    ColumnData::Double(decode_plain_f32_as_f64_checked(&payload, n)?)
+                }
+                PARQUET_TYPE_DOUBLE => ColumnData::Double(decode_plain_f64_checked(&payload, n)?),
+                PARQUET_TYPE_BYTE_ARRAY => {
+                    ColumnData::Utf8(decode_plain_utf8_checked(&payload, n)?)
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported physical type {} for column {}",
+                        other, col_name
+                    ));
+                }
+            };
+            match columns.get_mut(col_name) {
+                Some(existing) => match (existing, decoded) {
+                    (ColumnData::Int64(a), ColumnData::Int64(mut b)) => a.append(&mut b),
+                    (ColumnData::Double(a), ColumnData::Double(mut b)) => a.append(&mut b),
+                    (ColumnData::Utf8(a), ColumnData::Utf8(mut b)) => a.append(&mut b),
+                    _ => {
+                        return Err(format!(
+                            "column type mismatch across row groups: {}",
+                            col_name
+                        ));
+                    }
+                },
+                None => {
+                    columns.insert(col_name.clone(), decoded);
+                }
+            }
+        }
+    }
+
+    Ok(ParquetTable {
+        schema,
+        columns,
+        num_rows: total_rows,
+    })
 }
 
 #[cfg(test)]
