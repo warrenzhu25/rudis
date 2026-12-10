@@ -319,14 +319,35 @@ impl<'a> KafkaReader<'a> {
     /// Reads an array length (`None` for null array).
     pub fn read_array_len(&mut self, flexible: bool) -> Result<Option<usize>, String> {
         if flexible {
-            let n = self.read_uvarint()? as usize;
-            if n == 0 { Ok(None) } else { Ok(Some(n - 1)) }
+            let n = self.read_uvarint()?;
+            if n == 0 {
+                Ok(None)
+            } else {
+                let len =
+                    usize::try_from(n - 1).map_err(|_| "array length overflow".to_string())?;
+                if len > self.remaining() {
+                    return Err(format!(
+                        "array length {} exceeds remaining {} bytes",
+                        len,
+                        self.remaining()
+                    ));
+                }
+                Ok(Some(len))
+            }
         } else {
             let n = self.read_i32()?;
             if n < 0 {
                 Ok(None)
             } else {
-                Ok(Some(n as usize))
+                let len = n as usize;
+                if len > self.remaining() {
+                    return Err(format!(
+                        "array length {} exceeds remaining {} bytes",
+                        len,
+                        self.remaining()
+                    ));
+                }
+                Ok(Some(len))
             }
         }
     }
@@ -579,7 +600,7 @@ pub fn decode_record_batches_zero_copy(
         };
         let mut rec_stream = KafkaReader::new(records_slice);
 
-        out.reserve(records_count as usize);
+        out.reserve((records_count as usize).min(rec_stream.remaining()));
         for _ in 0..records_count {
             let rec_len = rec_stream.read_varint().map_err(|_| ERR_CORRUPT_MESSAGE)?;
             if rec_len < 0 || (rec_len as usize) > rec_stream.remaining() {
@@ -637,9 +658,15 @@ pub fn decode_record_batches_zero_copy(
                 }
             }
 
+            let offset = base_offset
+                .checked_add(off_delta)
+                .ok_or(ERR_CORRUPT_MESSAGE)?;
+            let timestamp_ms = base_timestamp
+                .checked_add(ts_delta)
+                .ok_or(ERR_CORRUPT_MESSAGE)?;
             out.push(KafkaRecord {
-                offset: base_offset + off_delta,
-                timestamp_ms: base_timestamp + ts_delta,
+                offset,
+                timestamp_ms,
                 key,
                 value,
             });
@@ -736,6 +763,8 @@ pub fn encode_record_batch_with_options(
 // ---------------------------------------------------------------------------
 
 const LZ4F_MAGIC: u32 = 0x184D_2204;
+/// Hard cap on decompressed LZ4 payload size (64 MiB) to prevent zip-bomb OOM DoS.
+const MAX_LZ4_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Decompresses an LZ4 Frame payload (Kafka RecordBatch v2 `compression = 3`).
 pub fn lz4_frame_decompress(src: &[u8]) -> Result<Vec<u8>, String> {
@@ -782,18 +811,30 @@ pub fn lz4_frame_decompress(src: &[u8]) -> Result<Vec<u8>, String> {
         }
         let uncompressed = (block_hdr & 0x8000_0000) != 0;
         let block_len = (block_hdr & 0x7FFF_FFFF) as usize;
-        if pos + block_len > src.len() {
+        let block_end = pos
+            .checked_add(block_len)
+            .ok_or_else(|| "lz4 block length overflow".to_string())?;
+        if block_end > src.len() {
             return Err("truncated lz4 block".to_string());
         }
-        let block = &src[pos..pos + block_len];
-        pos += block_len;
+        let block = &src[pos..block_end];
+        pos = block_end;
         if has_block_checksum {
-            pos += 4;
+            pos = pos
+                .checked_add(4)
+                .ok_or_else(|| "truncated lz4 block checksum".to_string())?;
             if pos > src.len() {
                 return Err("truncated lz4 block checksum".to_string());
             }
         }
         if uncompressed {
+            if out
+                .len()
+                .checked_add(block.len())
+                .is_none_or(|n| n > MAX_LZ4_DECOMPRESSED_BYTES)
+            {
+                return Err("lz4 decompressed size exceeds limit".to_string());
+            }
             out.extend_from_slice(block);
         } else {
             lz4_block_decompress_into(block, &mut out)?;
@@ -815,21 +856,33 @@ fn lz4_block_decompress_into(src: &[u8], out: &mut Vec<u8>) -> Result<(), String
                 }
                 let b = src[i] as usize;
                 i += 1;
-                lit_len += b;
+                lit_len = lit_len
+                    .checked_add(b)
+                    .ok_or_else(|| "lz4 literal length overflow".to_string())?;
                 if b != 255 {
                     break;
                 }
             }
         }
-        if i + lit_len > src.len() {
+        let lit_end = i
+            .checked_add(lit_len)
+            .ok_or_else(|| "lz4 literal length overflow".to_string())?;
+        if lit_end > src.len() {
             return Err("truncated lz4 literals".to_string());
         }
-        out.extend_from_slice(&src[i..i + lit_len]);
-        i += lit_len;
+        if out
+            .len()
+            .checked_add(lit_len)
+            .is_none_or(|n| n > MAX_LZ4_DECOMPRESSED_BYTES)
+        {
+            return Err("lz4 decompressed size exceeds limit".to_string());
+        }
+        out.extend_from_slice(&src[i..lit_end]);
+        i = lit_end;
         if i >= src.len() {
             break;
         }
-        if i + 2 > src.len() {
+        if i.checked_add(2).is_none_or(|end| end > src.len()) {
             return Err("truncated lz4 match offset".to_string());
         }
         let offset = u16::from_le_bytes([src[i], src[i + 1]]) as usize;
@@ -845,11 +898,20 @@ fn lz4_block_decompress_into(src: &[u8], out: &mut Vec<u8>) -> Result<(), String
                 }
                 let b = src[i] as usize;
                 i += 1;
-                match_len += b;
+                match_len = match_len
+                    .checked_add(b)
+                    .ok_or_else(|| "lz4 match length overflow".to_string())?;
                 if b != 255 {
                     break;
                 }
             }
+        }
+        if out
+            .len()
+            .checked_add(match_len)
+            .is_none_or(|n| n > MAX_LZ4_DECOMPRESSED_BYTES)
+        {
+            return Err("lz4 decompressed size exceeds limit".to_string());
         }
         let start = out.len() - offset;
         for k in 0..match_len {

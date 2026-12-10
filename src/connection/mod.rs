@@ -3346,7 +3346,9 @@ async fn cluster_redirects(
                     if owns_slot {
                         if router.cluster_enabled {
                             let target_shard = router.target_shard_for_slot(slot);
-                            if target_shard != router.shard_id {
+                            if target_shard != crate::router::SUBSHARDED_SLOT
+                                && target_shard != router.shard_id
+                            {
                                 let target_port = hub.my_port() + target_shard as u16;
                                 out.extend_from_slice(
                                     format!(

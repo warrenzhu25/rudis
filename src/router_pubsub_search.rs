@@ -162,7 +162,12 @@ impl Router {
 
     pub async fn spublish(&self, channel: Bytes, message: Bytes) -> usize {
         let slot = key_slot(&channel);
-        let target = self.target_shard_for_slot(slot);
+        let raw_target = self.target_shard_for_slot(slot);
+        let target = if raw_target == SUBSHARDED_SLOT {
+            subshard_for_key(&channel, self.num_shards)
+        } else {
+            raw_target
+        };
         if target == self.shard_id {
             self.pubsub.borrow().spublish(&channel, &message)
         } else {
@@ -190,7 +195,12 @@ impl Router {
         is_resp3: bool,
     ) -> usize {
         let slot = key_slot(&channel);
-        let target = self.target_shard_for_slot(slot);
+        let raw_target = self.target_shard_for_slot(slot);
+        let target = if raw_target == SUBSHARDED_SLOT {
+            subshard_for_key(&channel, self.num_shards)
+        } else {
+            raw_target
+        };
         if target == self.shard_id {
             self.pubsub
                 .borrow_mut()
@@ -219,7 +229,12 @@ impl Router {
 
     pub async fn sunsubscribe(&self, client_id: u64, channel: Bytes) -> usize {
         let slot = key_slot(&channel);
-        let target = self.target_shard_for_slot(slot);
+        let raw_target = self.target_shard_for_slot(slot);
+        let target = if raw_target == SUBSHARDED_SLOT {
+            subshard_for_key(&channel, self.num_shards)
+        } else {
+            raw_target
+        };
         if target == self.shard_id {
             self.pubsub.borrow_mut().sunsubscribe(client_id, &channel)
         } else {
@@ -295,7 +310,12 @@ impl Router {
         let mut shard_channels: hashbrown::HashMap<usize, Vec<Bytes>> = hashbrown::HashMap::new();
         for ch in &channels {
             let slot = key_slot(ch);
-            let target = self.target_shard_for_slot(slot);
+            let raw_target = self.target_shard_for_slot(slot);
+            let target = if raw_target == SUBSHARDED_SLOT {
+                subshard_for_key(ch, self.num_shards)
+            } else {
+                raw_target
+            };
             if target == self.shard_id {
                 counts.insert(ch.clone(), self.pubsub.borrow().shard_numsub(ch));
             } else {

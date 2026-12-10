@@ -19,8 +19,11 @@ fn http_call(port: u16, method: &str, path: &str, body: Option<&str>) -> String 
     http_call_json(port, method, path, body)
 }
 
+static OBS_E2E_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn test_unified_observability_otlp_loki_tempo_promql_and_correlate() {
+    let _obs_guard = OBS_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let port = 16941;
     let http_port = 19941;
     rudis::telemetry::bind_metrics_listener(
@@ -229,6 +232,7 @@ fn test_unified_observability_otlp_loki_tempo_promql_and_correlate() {
 
 #[test]
 fn test_otlp_protobuf_ingestion_and_obs_wal_crash_recovery() {
+    let _obs_guard = OBS_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     fn pb_kv_str(k: &str, v: &str) -> Vec<u8> {
         let mut av = Vec::new();
         pb_bytes(&mut av, 1, v.as_bytes());
@@ -349,6 +353,7 @@ fn test_otlp_protobuf_ingestion_and_obs_wal_crash_recovery() {
 
 #[test]
 fn test_observability_ttl_eviction_and_s3_cold_archive_read() {
+    let _obs_guard = OBS_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::collections::HashMap;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
@@ -568,6 +573,7 @@ fn test_observability_ttl_eviction_and_s3_cold_archive_read() {
 
 #[test]
 fn test_observability_p0_p1_loki_pb_logql_traceql_red_and_grpc() {
+    let _obs_guard = OBS_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let port = 16946;
     let http_port = 19946;
     let grpc_port = 19947;

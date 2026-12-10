@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Operating mode for the self-monitoring & auto-tuning engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +71,12 @@ pub fn autotune_mode() -> AutotuneMode {
 }
 
 pub fn set_autotune_mode(mode: AutotuneMode) {
-    AUTOTUNE_MODE.store(mode as u8, Ordering::Release);
+    let prev = AutotuneMode::from_u8(AUTOTUNE_MODE.swap(mode as u8, Ordering::AcqRel));
+    if prev != mode && (prev == AutotuneMode::Off || mode == AutotuneMode::Off) {
+        let mut st = state().lock();
+        st.reset_transient_counters();
+        let _ = crate::aof::take_max_aof_fsync_ms();
+    }
 }
 
 /// One 1-second (or 1-minute downsampled) internal metric sample.
@@ -176,6 +181,7 @@ struct AutotuneState {
     prev_rejected: u64,
     has_prev: bool,
     high_mem_streak: u32,
+    compress_mem_streak: u32,
     eviction_streak: u32,
     high_ops_streak: u32,
     low_ops_streak: u32,
@@ -184,7 +190,11 @@ struct AutotuneState {
     low_hit_streak: u32,
     slow_replica_streak: u32,
     slow_replica_protect_streak: u32,
+    last_worst_replica_id: Option<u64>,
     slow_disk_streak: u32,
+    slow_disk_quiet_ticks: u32,
+    healthy_disk_ticks: u32,
+    autotune_enabled_no_fsync_on_rewrite: bool,
     prev_cpu_jiffies: hashbrown::HashMap<usize, (u64, u64)>,
     steal_streak: hashbrown::HashMap<usize, u32>,
     last_migrate_ts: hashbrown::HashMap<usize, u64>,
@@ -209,6 +219,7 @@ impl AutotuneState {
             prev_rejected: 0,
             has_prev: false,
             high_mem_streak: 0,
+            compress_mem_streak: 0,
             eviction_streak: 0,
             high_ops_streak: 0,
             low_ops_streak: 0,
@@ -217,7 +228,11 @@ impl AutotuneState {
             low_hit_streak: 0,
             slow_replica_streak: 0,
             slow_replica_protect_streak: 0,
+            last_worst_replica_id: None,
             slow_disk_streak: 0,
+            slow_disk_quiet_ticks: 0,
+            healthy_disk_ticks: 0,
+            autotune_enabled_no_fsync_on_rewrite: false,
             prev_cpu_jiffies: hashbrown::HashMap::new(),
             steal_streak: hashbrown::HashMap::new(),
             last_migrate_ts: hashbrown::HashMap::new(),
@@ -226,13 +241,40 @@ impl AutotuneState {
         }
     }
 
-    fn push_alert(&mut self, ts: u64, severity: AlertSeverity, code: &str, message: String) {
+    fn reset_transient_counters(&mut self) {
+        self.has_prev = false;
+        self.prev_cpu_jiffies.clear();
+        self.high_mem_streak = 0;
+        self.compress_mem_streak = 0;
+        self.eviction_streak = 0;
+        self.high_ops_streak = 0;
+        self.low_ops_streak = 0;
+        self.slowlog_streak = 0;
+        self.client_util_streak = 0;
+        self.low_hit_streak = 0;
+        self.slow_replica_streak = 0;
+        self.slow_replica_protect_streak = 0;
+        self.last_worst_replica_id = None;
+        self.slow_disk_streak = 0;
+        self.slow_disk_quiet_ticks = 0;
+        self.healthy_disk_ticks = 0;
+        self.steal_streak.clear();
+    }
+
+    fn push_alert(
+        &mut self,
+        ts_unix: u64,
+        mono_secs: u64,
+        severity: AlertSeverity,
+        code: &str,
+        message: String,
+    ) {
         if let Some(&last) = self.last_alert_ts.get(code)
-            && ts.saturating_sub(last) < COOLDOWN_SECS
+            && mono_secs.saturating_sub(last) < COOLDOWN_SECS
         {
             return;
         }
-        self.last_alert_ts.insert(code.to_string(), ts);
+        self.last_alert_ts.insert(code.to_string(), mono_secs);
         let id = NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed);
         if self.alerts.len() >= MAX_ALERTS {
             self.alerts.pop_front();
@@ -245,28 +287,33 @@ impl AutotuneState {
         );
         self.alerts.push_back(AlertEvent {
             id,
-            ts_unix: ts,
+            ts_unix,
             severity,
             code: code.to_string(),
             message,
         });
     }
 
+    fn action_cooled(&self, mono_secs: u64, parameter: &str) -> bool {
+        self.last_action_ts
+            .get(parameter)
+            .is_none_or(|&last| mono_secs.saturating_sub(last) >= COOLDOWN_SECS)
+    }
+
     fn record_action(
         &mut self,
-        ts: u64,
+        ts_unix: u64,
+        mono_secs: u64,
         applied: bool,
         parameter: &str,
         old_value: String,
         new_value: String,
         reason: String,
     ) -> bool {
-        if let Some(&last) = self.last_action_ts.get(parameter)
-            && ts.saturating_sub(last) < COOLDOWN_SECS
-        {
+        if !self.action_cooled(mono_secs, parameter) {
             return false;
         }
-        self.last_action_ts.insert(parameter.to_string(), ts);
+        self.last_action_ts.insert(parameter.to_string(), mono_secs);
         let id = NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed);
         if self.actions.len() >= MAX_ACTIONS {
             self.actions.pop_front();
@@ -281,7 +328,7 @@ impl AutotuneState {
         );
         self.actions.push_back(TuningAction {
             id,
-            ts_unix: ts,
+            ts_unix,
             applied,
             parameter: parameter.to_string(),
             old_value,
@@ -306,6 +353,11 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn monotonic_now_secs() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs()
+}
+
 /// Called once per second on shard 0's background maintenance tick.
 /// Collects a lock-free snapshot into the internal ring buffer, evaluates anomaly
 /// alerts, and (in `suggest` / `auto` mode) applies safe closed-loop tuning rules.
@@ -314,7 +366,20 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
     if mode == AutotuneMode::Off {
         return;
     }
+    #[cfg(not(test))]
+    {
+        static LAST_TICK: Mutex<Option<Instant>> = Mutex::new(None);
+        let now = Instant::now();
+        let mut last = LAST_TICK.lock();
+        if let Some(prev) = *last
+            && now.duration_since(prev) < std::time::Duration::from_millis(900)
+        {
+            return;
+        }
+        *last = Some(now);
+    }
     let ts = unix_now_secs();
+    let mono_secs = monotonic_now_secs();
     let (ops_per_sec, _, _) = crate::server_stats::instantaneous();
     let tier = crate::tiering::get_tier_stats(base_port);
     let used_memory_bytes = tier.real_used_total(None).max(0) as u64;
@@ -399,21 +464,27 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
     let disconnect_slow_id = ingest_and_evaluate(
         &mut st,
         sample,
+        mono_secs,
         &repl_health,
         mode,
         base_port,
         num_shards,
         tier_enabled,
     );
-    let migrate_shard =
-        evaluate_cpu_steal(&mut st, ts, mode, &shard_pins, &spare_cpus, &per_cpu_steal);
+    let _ = evaluate_cpu_steal(
+        &mut st,
+        ts,
+        mono_secs,
+        mode,
+        &shard_pins,
+        &spare_cpus,
+        &per_cpu_steal,
+        crate::autoconfig::migrate_shard_to_cpu,
+    );
     drop(st);
 
     if let Some(replica_id) = disconnect_slow_id {
         let _ = crate::replication::get_replication_hub(base_port).disconnect_replica(replica_id);
-    }
-    if let Some((shard_id, _old_cpu, new_cpu)) = migrate_shard {
-        let _ = crate::autoconfig::migrate_shard_to_cpu(shard_id, new_cpu);
     }
 
     // Feed Rudis self-monitoring metrics into built-in RedisTimeSeries (`TS.*`) keys.
@@ -426,6 +497,7 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
 fn ingest_and_evaluate(
     st: &mut AutotuneState,
     sample: MetricSample,
+    mono_secs: u64,
     repl_health: &crate::replication::ReplicaHealthSnapshot,
     mode: AutotuneMode,
     base_port: u16,
@@ -527,6 +599,11 @@ fn ingest_and_evaluate(
     }
 
     // 1. Memory pressure anomaly detection (3-second hysteresis)
+    if sample.maxmemory_bytes > 0 && sample.mem_pressure_permille >= 800 {
+        st.compress_mem_streak += 1;
+    } else {
+        st.compress_mem_streak = 0;
+    }
     if sample.maxmemory_bytes > 0 && sample.mem_pressure_permille >= 850 {
         st.high_mem_streak += 1;
         if st.high_mem_streak >= 3 {
@@ -537,6 +614,7 @@ fn ingest_and_evaluate(
             };
             st.push_alert(
                 sample.ts_unix,
+                mono_secs,
                 sev,
                 "HIGH_MEMORY_PRESSURE",
                 format!(
@@ -557,6 +635,7 @@ fn ingest_and_evaluate(
         if st.eviction_streak >= 3 {
             st.push_alert(
                 sample.ts_unix,
+                mono_secs,
                 AlertSeverity::Warn,
                 "EVICTION_STORM",
                 format!(
@@ -575,6 +654,7 @@ fn ingest_and_evaluate(
         if st.slowlog_streak >= 3 {
             st.push_alert(
                 sample.ts_unix,
+                mono_secs,
                 AlertSeverity::Warn,
                 "SLOWLOG_SPIKE",
                 format!(
@@ -595,6 +675,7 @@ fn ingest_and_evaluate(
         if st.client_util_streak >= 3 {
             st.push_alert(
                 sample.ts_unix,
+                mono_secs,
                 AlertSeverity::Warn,
                 "HIGH_CLIENT_UTILIZATION",
                 format!(
@@ -611,6 +692,7 @@ fn ingest_and_evaluate(
     if sample.rejected_connections_delta > 0 {
         st.push_alert(
             sample.ts_unix,
+            mono_secs,
             AlertSeverity::Warn,
             "REJECTED_CONNECTIONS",
             format!(
@@ -632,6 +714,7 @@ fn ingest_and_evaluate(
             let pct = (sample.keyspace_hits_delta as f64) * 100.0 / (total_lookups as f64);
             st.push_alert(
                 sample.ts_unix,
+                mono_secs,
                 AlertSeverity::Warn,
                 "LOW_CACHE_HIT_RATIO",
                 format!(
@@ -655,6 +738,7 @@ fn ingest_and_evaluate(
             if st.slow_replica_streak >= 5 {
                 st.push_alert(
                     sample.ts_unix,
+                    mono_secs,
                     AlertSeverity::Warn,
                     "SLOW_REPLICA",
                     format!(
@@ -672,7 +756,12 @@ fn ingest_and_evaluate(
             && (worst.obuf_pct >= 70
                 || (worst.obuf_bytes >= 16 * 1024 * 1024 && worst.ack_lag_secs >= 5));
         if threatens_master {
-            st.slow_replica_protect_streak += 1;
+            if st.last_worst_replica_id == Some(worst.id) {
+                st.slow_replica_protect_streak += 1;
+            } else {
+                st.last_worst_replica_id = Some(worst.id);
+                st.slow_replica_protect_streak = 1;
+            }
             if st.slow_replica_protect_streak >= 3 {
                 let apply_guard = mode == AutotuneMode::Auto;
                 let reason = format!(
@@ -685,6 +774,7 @@ fn ingest_and_evaluate(
                 );
                 if st.record_action(
                     sample.ts_unix,
+                    mono_secs,
                     apply_guard,
                     "slow-replica-disconnect",
                     worst.peer.clone(),
@@ -694,24 +784,30 @@ fn ingest_and_evaluate(
                 {
                     crate::log_warning!("AUTOTUNE PROTECT-MASTER: {}", reason);
                     st.slow_replica_protect_streak = 0;
+                    st.last_worst_replica_id = None;
                     disconnect_slow_replica = Some(worst.id);
                 }
             }
         } else {
             st.slow_replica_protect_streak = 0;
+            st.last_worst_replica_id = None;
         }
     } else {
         st.slow_replica_streak = 0;
         st.slow_replica_protect_streak = 0;
+        st.last_worst_replica_id = None;
     }
 
     // 6c. Slow disk / AOF fsync jitter detection (3s hysteresis) + automatic
     //     no-appendfsync-on-rewrite protection to shield foreground latency.
     if sample.aof_fsync_ms >= 100 || sample.io_psi_permille >= 200 {
         st.slow_disk_streak += 1;
+        st.slow_disk_quiet_ticks = 0;
+        st.healthy_disk_ticks = 0;
         if st.slow_disk_streak >= 3 {
             st.push_alert(
                 sample.ts_unix,
+                mono_secs,
                 AlertSeverity::Warn,
                 "SLOW_DISK_IO",
                 format!(
@@ -729,6 +825,7 @@ fn ingest_and_evaluate(
                 );
                 if st.record_action(
                     sample.ts_unix,
+                    mono_secs,
                     apply_guard,
                     "no-appendfsync-on-rewrite",
                     "no".to_string(),
@@ -738,11 +835,50 @@ fn ingest_and_evaluate(
                 {
                     crate::log_warning!("AUTOTUNE SLOW-DISK: {}", reason);
                     crate::aof::set_no_appendfsync_on_rewrite(true);
+                    st.autotune_enabled_no_fsync_on_rewrite = true;
+                }
+            }
+        }
+    } else if sample.aof_fsync_ms > 0 {
+        st.slow_disk_streak = 0;
+        st.slow_disk_quiet_ticks = 0;
+    } else {
+        st.slow_disk_quiet_ticks += 1;
+        if st.slow_disk_quiet_ticks >= 5 {
+            st.slow_disk_streak = 0;
+        }
+    }
+
+    if st.slow_disk_streak == 0 {
+        if st.autotune_enabled_no_fsync_on_rewrite {
+            st.healthy_disk_ticks += 1;
+            if st.healthy_disk_ticks >= 60 {
+                if !crate::aof::no_appendfsync_on_rewrite() {
+                    st.autotune_enabled_no_fsync_on_rewrite = false;
+                    st.healthy_disk_ticks = 0;
+                } else if mode == AutotuneMode::Auto {
+                    let reason =
+                        "Disk I/O healthy for 60s; reverting auto-enabled no-appendfsync-on-rewrite"
+                            .to_string();
+                    if st.record_action(
+                        sample.ts_unix,
+                        mono_secs,
+                        true,
+                        "no-appendfsync-on-rewrite",
+                        "yes".to_string(),
+                        "no".to_string(),
+                        reason.clone(),
+                    ) {
+                        crate::log_notice!("AUTOTUNE SLOW-DISK REVERT: {}", reason);
+                        crate::aof::set_no_appendfsync_on_rewrite(false);
+                        st.autotune_enabled_no_fsync_on_rewrite = false;
+                        st.healthy_disk_ticks = 0;
+                    }
                 }
             }
         }
     } else {
-        st.slow_disk_streak = 0;
+        st.healthy_disk_ticks = 0;
     }
 
     // 7. Closed-loop auto-tuning rules (suggest / auto modes)
@@ -758,6 +894,7 @@ fn ingest_and_evaluate(
                 && sample.keyspace_hits_delta > sample.keyspace_misses_delta
                 && st.record_action(
                     sample.ts_unix,
+                    mono_secs,
                     apply,
                     "hot-key-cache",
                     "no".to_string(),
@@ -774,6 +911,7 @@ fn ingest_and_evaluate(
             if !crate::router::hot_slot_rebalance_enabled()
                 && st.record_action(
                     sample.ts_unix,
+                    mono_secs,
                     apply,
                     "hot-slot-rebalance",
                     "no".to_string(),
@@ -792,6 +930,7 @@ fn ingest_and_evaluate(
                 if cur_spin < 200
                     && st.record_action(
                         sample.ts_unix,
+                        mono_secs,
                         apply,
                         "cross-shard-spin",
                         cur_spin.to_string(),
@@ -816,6 +955,7 @@ fn ingest_and_evaluate(
                 if cur_spin > 50
                     && st.record_action(
                         sample.ts_unix,
+                        mono_secs,
                         apply,
                         "cross-shard-spin",
                         cur_spin.to_string(),
@@ -844,12 +984,12 @@ fn ingest_and_evaluate(
     let policy_is_allkeys = crate::connection::get_max_memory_policy().starts_with("allkeys-");
     if sample.maxmemory_bytes > 0
         && !policy_is_allkeys
-        && sample.mem_pressure_permille >= 800
-        && st.high_mem_streak >= 3
+        && st.compress_mem_streak >= 3
         && can_tune
         && !crate::compact::string_compression_enabled()
         && st.record_action(
             sample.ts_unix,
+            mono_secs,
             apply,
             "string-compression",
             "no".to_string(),
@@ -875,6 +1015,7 @@ fn ingest_and_evaluate(
             let next_pct = cur_pct.saturating_sub(5).max(40);
             if st.record_action(
                 sample.ts_unix,
+                mono_secs,
                 apply,
                 "tiered-offload-threshold",
                 cur_pct.to_string(),
@@ -1001,18 +1142,23 @@ const MIGRATE_COOLDOWN_SECS: u64 = 60;
 
 /// Evaluates per-shard CPU steal for noisy-neighbor detection (5s hysteresis)
 /// and optional zero-config dynamic migration to an unallocated healthy spare CPU.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_cpu_steal(
     st: &mut AutotuneState,
-    ts: u64,
+    ts_unix: u64,
+    mono_secs: u64,
     mode: AutotuneMode,
     shard_pins: &[crate::autoconfig::ShardPinInfo],
     spare_cpus: &[usize],
     per_cpu_steal: &hashbrown::HashMap<usize, u16>,
+    mut migrate_fn: impl FnMut(usize, usize) -> bool,
 ) -> Option<(usize, usize, usize)> {
     let apply_guard = mode == AutotuneMode::Auto;
     let mut migration: Option<(usize, usize, usize)> = None;
     for pin in shard_pins {
-        let steal_pct = per_cpu_steal.get(&pin.current_cpu).copied().unwrap_or(0);
+        let Some(&steal_pct) = per_cpu_steal.get(&pin.current_cpu) else {
+            continue;
+        };
         if steal_pct >= 15 {
             let streak = {
                 let s = st.steal_streak.entry(pin.shard_id).or_insert(0);
@@ -1021,7 +1167,8 @@ fn evaluate_cpu_steal(
             };
             if streak >= 5 {
                 st.push_alert(
-                    ts,
+                    ts_unix,
+                    mono_secs,
                     AlertSeverity::Warn,
                     "NOISY_NEIGHBOR_CORE",
                     format!(
@@ -1034,13 +1181,14 @@ fn evaluate_cpu_steal(
                 let cooled = st
                     .last_migrate_ts
                     .get(&pin.shard_id)
-                    .is_none_or(|&last| ts.saturating_sub(last) >= MIGRATE_COOLDOWN_SECS);
+                    .is_none_or(|&last| mono_secs.saturating_sub(last) >= MIGRATE_COOLDOWN_SECS);
                 if cooled {
                     // Pick the cleanest unallocated spare core (steal <= 5% and at least 10% cleaner).
+                    // Ignore spare CPUs missing from /proc/stat instead of assuming 0% steal.
                     let best_spare = spare_cpus
                         .iter()
                         .copied()
-                        .map(|cpu| (cpu, per_cpu_steal.get(&cpu).copied().unwrap_or(0)))
+                        .filter_map(|cpu| per_cpu_steal.get(&cpu).map(|&s| (cpu, s)))
                         .filter(|&(_, s_steal)| s_steal <= 5 && steal_pct >= s_steal + 10)
                         .min_by_key(|&(_, s_steal)| s_steal);
                     if let Some((target_cpu, target_steal)) = best_spare {
@@ -1048,19 +1196,34 @@ fn evaluate_cpu_steal(
                             "Shard {} on CPU {} had sustained {}% CPU steal; migrating to spare CPU {} ({}% steal)",
                             pin.shard_id, pin.current_cpu, steal_pct, target_cpu, target_steal
                         );
-                        if st.record_action(
-                            ts,
-                            apply_guard,
-                            "shard-cpu-avoidance",
-                            format!("shard{}:cpu{}", pin.shard_id, pin.current_cpu),
-                            format!("shard{}:cpu{}", pin.shard_id, target_cpu),
-                            reason.clone(),
-                        ) && apply_guard
-                        {
-                            crate::log_warning!("AUTOTUNE CPU-AVOIDANCE: {}", reason);
-                            st.last_migrate_ts.insert(pin.shard_id, ts);
-                            st.steal_streak.insert(pin.shard_id, 0);
-                            migration = Some((pin.shard_id, pin.current_cpu, target_cpu));
+                        if apply_guard {
+                            if st.action_cooled(mono_secs, "shard-cpu-avoidance")
+                                && migrate_fn(pin.shard_id, target_cpu)
+                            {
+                                st.record_action(
+                                    ts_unix,
+                                    mono_secs,
+                                    true,
+                                    "shard-cpu-avoidance",
+                                    format!("shard{}:cpu{}", pin.shard_id, pin.current_cpu),
+                                    format!("shard{}:cpu{}", pin.shard_id, target_cpu),
+                                    reason.clone(),
+                                );
+                                crate::log_warning!("AUTOTUNE CPU-AVOIDANCE: {}", reason);
+                                st.last_migrate_ts.insert(pin.shard_id, mono_secs);
+                                st.steal_streak.insert(pin.shard_id, 0);
+                                migration = Some((pin.shard_id, pin.current_cpu, target_cpu));
+                            }
+                        } else {
+                            st.record_action(
+                                ts_unix,
+                                mono_secs,
+                                false,
+                                "shard-cpu-avoidance",
+                                format!("shard{}:cpu{}", pin.shard_id, pin.current_cpu),
+                                format!("shard{}:cpu{}", pin.shard_id, target_cpu),
+                                reason,
+                            );
                         }
                     }
                 }
@@ -1752,6 +1915,7 @@ mod tests {
             ingest_and_evaluate(
                 &mut st,
                 s,
+                s.ts_unix,
                 &crate::replication::ReplicaHealthSnapshot::default(),
                 AutotuneMode::Observe,
                 6379,
@@ -1834,6 +1998,7 @@ mod tests {
             let kicked = ingest_and_evaluate(
                 &mut st,
                 s,
+                s.ts_unix,
                 &slow_snap,
                 AutotuneMode::Observe,
                 6379,
@@ -1865,6 +2030,7 @@ mod tests {
             kicked_obs = ingest_and_evaluate(
                 &mut st,
                 s,
+                s.ts_unix,
                 &slow_snap,
                 AutotuneMode::Observe,
                 6379,
@@ -1899,6 +2065,7 @@ mod tests {
             kicked_id = ingest_and_evaluate(
                 &mut st_auto,
                 s,
+                s.ts_unix,
                 &slow_snap,
                 AutotuneMode::Auto,
                 6379,
@@ -1952,8 +2119,16 @@ intr 12345
 
         // 1. No spare cores -> emits NOISY_NEIGHBOR_CORE after 5s, never steals shard 1's core!
         for i in 0..5u64 {
-            let mig =
-                evaluate_cpu_steal(&mut st, 10_000 + i, AutotuneMode::Auto, &pins, &[], &steal);
+            let mig = evaluate_cpu_steal(
+                &mut st,
+                10_000 + i,
+                10_000 + i,
+                AutotuneMode::Auto,
+                &pins,
+                &[],
+                &steal,
+                |_, _| true,
+            );
             assert_eq!(mig, None, "must not migrate when no spare core exists");
         }
         assert!(
@@ -1962,7 +2137,16 @@ intr 12345
         );
 
         // 2. Spare cores available -> migrates shard 0 to cleanest spare core (CPU 6).
-        let mig = evaluate_cpu_steal(&mut st, 10_005, AutotuneMode::Auto, &pins, &[5, 6], &steal);
+        let mig = evaluate_cpu_steal(
+            &mut st,
+            10_005,
+            10_005,
+            AutotuneMode::Auto,
+            &pins,
+            &[5, 6],
+            &steal,
+            |_, _| true,
+        );
         assert_eq!(mig, Some((0, 1, 6)));
         assert!(
             st.actions
@@ -1975,10 +2159,12 @@ intr 12345
             let mig2 = evaluate_cpu_steal(
                 &mut st,
                 10_010 + i,
+                10_010 + i,
                 AutotuneMode::Auto,
                 &pins,
                 &[5, 6],
                 &steal,
+                |_, _| true,
             );
             assert_eq!(mig2, None, "must respect 60s anti-ping-pong cooldown");
         }
@@ -2018,6 +2204,7 @@ full avg10=12.34 avg60=5.00 avg300=2.00 total=65432
             ingest_and_evaluate(
                 &mut st,
                 s,
+                s.ts_unix,
                 &empty_repl,
                 AutotuneMode::Observe,
                 6379,
@@ -2046,6 +2233,7 @@ full avg10=12.34 avg60=5.00 avg300=2.00 total=65432
             ingest_and_evaluate(
                 &mut st_auto,
                 s,
+                s.ts_unix,
                 &empty_repl,
                 AutotuneMode::Auto,
                 6379,
@@ -2063,5 +2251,317 @@ full avg10=12.34 avg60=5.00 avg300=2.00 total=65432
                 .iter()
                 .any(|a| a.parameter == "no-appendfsync-on-rewrite" && a.applied)
         );
+    }
+
+    #[test]
+    fn test_slow_disk_quiet_ticks_and_auto_revert() {
+        struct ResetFlag;
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                crate::aof::set_no_appendfsync_on_rewrite(false);
+            }
+        }
+        let _guard = ResetFlag;
+        crate::aof::set_no_appendfsync_on_rewrite(false);
+
+        let mut st = AutotuneState::new();
+        let empty_repl = crate::replication::ReplicaHealthSnapshot::default();
+
+        // Interleave slow fsync ticks (>=100ms) with quiet ticks (0ms, no fsync completed).
+        // Quiet ticks (<5 consecutive) must NOT reset slow_disk_streak.
+        let pattern = [150u64, 0, 120, 0, 0, 130];
+        for (idx, &fsync_ms) in pattern.iter().enumerate() {
+            let ts = 30_000 + idx as u64;
+            let s = MetricSample {
+                ts_unix: ts,
+                aof_fsync_ms: fsync_ms,
+                ..Default::default()
+            };
+            ingest_and_evaluate(
+                &mut st,
+                s,
+                ts,
+                &empty_repl,
+                AutotuneMode::Auto,
+                6379,
+                4,
+                false,
+            );
+        }
+        assert!(
+            crate::aof::no_appendfsync_on_rewrite(),
+            "slow_disk_streak should survive <5 quiet ticks and enable no-appendfsync-on-rewrite"
+        );
+        assert!(st.autotune_enabled_no_fsync_on_rewrite);
+
+        // 1 healthy fsync tick (<100ms, >0) resets slow_disk_streak immediately, then
+        // 59 more healthy ticks (60 total) must auto-revert no-appendfsync-on-rewrite.
+        for i in 0..60u64 {
+            let ts = 30_100 + i;
+            let s = MetricSample {
+                ts_unix: ts,
+                aof_fsync_ms: 5,
+                ..Default::default()
+            };
+            ingest_and_evaluate(
+                &mut st,
+                s,
+                ts,
+                &empty_repl,
+                AutotuneMode::Auto,
+                6379,
+                4,
+                false,
+            );
+        }
+        assert!(
+            !crate::aof::no_appendfsync_on_rewrite(),
+            "expected no-appendfsync-on-rewrite auto-reverted after 60 healthy ticks"
+        );
+        assert!(!st.autotune_enabled_no_fsync_on_rewrite);
+    }
+
+    #[test]
+    fn test_cpu_steal_ignores_missing_cpus_and_handles_failed_migration() {
+        let mut st = AutotuneState::new();
+        let pins = vec![crate::autoconfig::ShardPinInfo {
+            shard_id: 0,
+            tid: 100,
+            current_cpu: 1,
+        }];
+        let mut steal = hashbrown::HashMap::new();
+        steal.insert(1, 25); // dirty core for shard 0
+        // CPU 9 is in spare_cpus but MISSING from /proc/stat -> must be ignored, NOT treated as 0% steal.
+        steal.insert(5, 3); // present healthy spare
+
+        for i in 0..4u64 {
+            let mig = evaluate_cpu_steal(
+                &mut st,
+                10_000 + i,
+                10_000 + i,
+                AutotuneMode::Auto,
+                &pins,
+                &[9],
+                &steal,
+                |_, _| true,
+            );
+            assert_eq!(mig, None);
+        }
+        // Tick 5: only missing spare CPU 9 is offered -> must NOT migrate.
+        let mig_missing = evaluate_cpu_steal(
+            &mut st,
+            10_004,
+            10_004,
+            AutotuneMode::Auto,
+            &pins,
+            &[9],
+            &steal,
+            |_, _| true,
+        );
+        assert_eq!(mig_missing, None);
+
+        // Tick 6: valid spare CPU 5 offered, but migrate_shard_to_cpu FAILS (returns false).
+        let mig_fail = evaluate_cpu_steal(
+            &mut st,
+            10_005,
+            10_005,
+            AutotuneMode::Auto,
+            &pins,
+            &[9, 5],
+            &steal,
+            |_, _| false,
+        );
+        assert_eq!(mig_fail, None);
+        assert!(
+            st.actions.is_empty(),
+            "failed migration must not record an applied action"
+        );
+        assert!(
+            !st.last_migrate_ts.contains_key(&0),
+            "failed migration must not set last_migrate_ts"
+        );
+        assert!(
+            st.steal_streak.get(&0).copied().unwrap_or(0) >= 5,
+            "failed migration must not reset steal_streak"
+        );
+
+        // Tick 7: migrate_shard_to_cpu SUCCEEDS -> picks CPU 5 (ignoring missing CPU 9).
+        let mig_ok = evaluate_cpu_steal(
+            &mut st,
+            10_006,
+            10_006,
+            AutotuneMode::Auto,
+            &pins,
+            &[9, 5],
+            &steal,
+            |_, _| true,
+        );
+        assert_eq!(mig_ok, Some((0, 1, 5)));
+        assert!(
+            st.actions
+                .iter()
+                .any(|a| a.parameter == "shard-cpu-avoidance" && a.applied)
+        );
+    }
+
+    #[test]
+    fn test_replica_protect_streak_resets_when_worst_replica_changes() {
+        let mut st = AutotuneState::new();
+        st.last_action_ts
+            .insert("string-compression".to_string(), 50_000);
+        let mk_snap = |id: u64| crate::replication::ReplicaHealthSnapshot {
+            online_replicas: 2,
+            max_ack_lag_secs: 12,
+            max_obuf_bytes: 20 * 1024 * 1024,
+            max_obuf_pct: 80,
+            worst: Some(crate::replication::SlowReplicaInfo {
+                id,
+                peer: format!("10.0.0.{}:6379", id),
+                ack_lag_secs: 12,
+                obuf_bytes: 20 * 1024 * 1024,
+                obuf_pct: 80,
+            }),
+        };
+        let mk_sample = |ts: u64| MetricSample {
+            ts_unix: ts,
+            used_memory_bytes: 900_000_000,
+            maxmemory_bytes: 1_000_000_000,
+            mem_pressure_permille: 900,
+            ..Default::default()
+        };
+
+        // 2 ticks for replica 1, then switch to replica 2 -> must NOT disconnect on tick 3.
+        assert_eq!(
+            ingest_and_evaluate(
+                &mut st,
+                mk_sample(50_000),
+                50_000,
+                &mk_snap(1),
+                AutotuneMode::Auto,
+                6379,
+                4,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            ingest_and_evaluate(
+                &mut st,
+                mk_sample(50_001),
+                50_001,
+                &mk_snap(1),
+                AutotuneMode::Auto,
+                6379,
+                4,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            ingest_and_evaluate(
+                &mut st,
+                mk_sample(50_002),
+                50_002,
+                &mk_snap(2),
+                AutotuneMode::Auto,
+                6379,
+                4,
+                false,
+            ),
+            None
+        );
+        assert_eq!(st.slow_replica_protect_streak, 1);
+        assert_eq!(st.last_worst_replica_id, Some(2));
+    }
+
+    #[test]
+    fn test_string_compression_reachable_at_80_to_84_pct_and_monotonic_cooldown() {
+        let mut st = AutotuneState::new();
+        let empty_repl = crate::replication::ReplicaHealthSnapshot::default();
+        // 82% memory pressure (820 permille) in Suggest mode -> should suggest string-compression
+        // after 3 ticks even though high_mem_streak (>=850) is 0.
+        for i in 0..3u64 {
+            let s = MetricSample {
+                ts_unix: 60_000 + i,
+                used_memory_bytes: 820_000_000,
+                maxmemory_bytes: 1_000_000_000,
+                mem_pressure_permille: 820,
+                ..Default::default()
+            };
+            ingest_and_evaluate(
+                &mut st,
+                s,
+                100 + i,
+                &empty_repl,
+                AutotuneMode::Suggest,
+                6379,
+                4,
+                false,
+            );
+        }
+        assert_eq!(st.high_mem_streak, 0);
+        assert!(
+            st.actions
+                .iter()
+                .any(|a| a.parameter == "string-compression" && !a.applied),
+            "expected string-compression suggestion at 82% memory pressure"
+        );
+
+        // Simulate backward NTP wall-clock jump (ts_unix drops from 60_002 to 10_000),
+        // while monotonic seconds advance past COOLDOWN_SECS (102 -> 140).
+        let s_after_ntp = MetricSample {
+            ts_unix: 10_000,
+            used_memory_bytes: 820_000_000,
+            maxmemory_bytes: 1_000_000_000,
+            mem_pressure_permille: 820,
+            ..Default::default()
+        };
+        let before = st.actions.len();
+        ingest_and_evaluate(
+            &mut st,
+            s_after_ntp,
+            140,
+            &empty_repl,
+            AutotuneMode::Suggest,
+            6379,
+            4,
+            false,
+        );
+        assert_eq!(
+            st.actions.len(),
+            before + 1,
+            "monotonic cooldown must not freeze on backward wall-clock jump"
+        );
+    }
+
+    #[test]
+    fn test_mode_toggle_resets_transient_counters() {
+        let prev_mode = autotune_mode();
+        struct RestoreMode(AutotuneMode);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                set_autotune_mode(self.0);
+            }
+        }
+        let _guard = RestoreMode(prev_mode);
+
+        set_autotune_mode(AutotuneMode::Observe);
+        {
+            let mut st = state().lock();
+            st.has_prev = true;
+            st.high_mem_streak = 5;
+            st.slow_disk_streak = 4;
+            st.prev_cpu_jiffies.insert(0, (100, 10));
+            st.steal_streak.insert(0, 3);
+        }
+        set_autotune_mode(AutotuneMode::Off);
+        {
+            let st = state().lock();
+            assert!(!st.has_prev);
+            assert_eq!(st.high_mem_streak, 0);
+            assert_eq!(st.slow_disk_streak, 0);
+            assert!(st.prev_cpu_jiffies.is_empty());
+            assert!(st.steal_streak.is_empty());
+        }
     }
 }

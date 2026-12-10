@@ -233,7 +233,7 @@ pub(crate) async fn execute_commands_squashed_inner(
                             first_slot = Some(slot);
                         }
                         if has_dynamic_owners {
-                            let shard = router.target_shard_for_slot(slot);
+                            let shard = router.target_shard(k);
                             if let Some(fsh) = first_shard {
                                 if fsh != shard
                                     && !matches!(
@@ -1101,7 +1101,12 @@ pub(crate) async fn execute_commands_squashed_inner(
             stat_run.note("SPUBLISH");
             propagate_publish(b"SPUBLISH", &channel, &message);
             let slot = crate::router::key_slot(&channel);
-            let target = router.target_shard_for_slot(slot);
+            let raw_target = router.target_shard_for_slot(slot);
+            let target = if raw_target == crate::router::SUBSHARDED_SLOT {
+                crate::router::subshard_for_key(&channel, router.num_shards)
+            } else {
+                raw_target
+            };
             if target == router.shard_id {
                 let count = router.pubsub.borrow().spublish(&channel, &message);
                 responses[idx] = CompactResp::from_integer(count as i64);

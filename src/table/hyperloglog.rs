@@ -20,6 +20,7 @@ impl RudisTable {
                         let mut bytes = s.to_vec();
                         let updated = crate::hll::hll_add(&mut bytes, elements)?;
                         if updated {
+                            crate::hot_cache::invalidate_hash(h);
                             *s = CompactStr::from(bytes);
                         }
                         Ok(updated)
@@ -35,6 +36,9 @@ impl RudisTable {
                                 regs[index] = count;
                                 updated = true;
                             }
+                        }
+                        if updated {
+                            crate::hot_cache::invalidate_hash(h);
                         }
                         Ok(updated)
                     }

@@ -72,6 +72,10 @@ static HAS_TXN_BATCHES: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 static TXN_LEDGER: std::sync::OnceLock<RwLock<HashMap<(u16, Bytes), Vec<TxnBatchEntry>>>> =
     std::sync::OnceLock::new();
 
+/// Maximum number of `Aborted` transaction batch entries retained per partition
+/// in `TXN_LEDGER` to bound memory growth.
+const MAX_ABORTED_TXN_ENTRIES_PER_PARTITION: usize = 4096;
+
 /// Records a newly produced transactional batch (`attributes & 0x0010 != 0`) as `Pending`.
 pub fn record_txn_batch(
     base_port: u16,
@@ -81,8 +85,8 @@ pub fn record_txn_batch(
     producer_epoch: i16,
 ) {
     let map = TXN_LEDGER.get_or_init(|| RwLock::new(HashMap::new()));
-    map.write()
-        .entry((base_port, stream_key.clone()))
+    let mut g = map.write();
+    g.entry((base_port, stream_key.clone()))
         .or_default()
         .push(TxnBatchEntry {
             base_offset,
@@ -94,38 +98,82 @@ pub fn record_txn_batch(
 }
 
 /// Transitions all `Pending` transactional batches for `(base_port, producer_id, producer_epoch)`
-/// to `Committed` (`committed == true`) or `Aborted` (`committed == false`).
+/// to finalized state:
+/// - `committed == true`: prunes finalized `Committed` entries from `TXN_LEDGER` so committed
+///   history does not grow unboundedly.
+/// - `committed == false`: marks them `Aborted` and bounds retained `Aborted` entries per partition.
+///
+/// Returns the stream keys whose pending batches were finalized so callers can wake waiters.
 pub fn finalize_txn_batches(
     base_port: u16,
     producer_id: i64,
     producer_epoch: i16,
     committed: bool,
-) {
+) -> Vec<Bytes> {
     if !HAS_TXN_BATCHES.load(Ordering::Acquire) {
-        return;
+        return Vec::new();
     }
     let Some(map_lock) = TXN_LEDGER.get() else {
-        return;
-    };
-    let target = if committed {
-        TxnBatchStatus::Committed
-    } else {
-        TxnBatchStatus::Aborted
+        return Vec::new();
     };
     let mut map = map_lock.write();
-    for ((port, _), entries) in map.iter_mut() {
+    let mut affected_keys = Vec::new();
+    let mut empty_keys = Vec::new();
+    for ((port, key), entries) in map.iter_mut() {
         if *port != base_port {
             continue;
         }
-        for entry in entries.iter_mut() {
-            if entry.producer_id == producer_id
-                && entry.producer_epoch == producer_epoch
-                && entry.status == TxnBatchStatus::Pending
-            {
-                entry.status = target;
+        let mut touched = false;
+        if committed {
+            let before = entries.len();
+            entries.retain(|entry| {
+                !(entry.producer_id == producer_id
+                    && entry.producer_epoch == producer_epoch
+                    && entry.status == TxnBatchStatus::Pending)
+            });
+            if entries.len() != before {
+                touched = true;
+            }
+        } else {
+            for entry in entries.iter_mut() {
+                if entry.producer_id == producer_id
+                    && entry.producer_epoch == producer_epoch
+                    && entry.status == TxnBatchStatus::Pending
+                {
+                    entry.status = TxnBatchStatus::Aborted;
+                    touched = true;
+                }
+            }
+            let aborted_count = entries
+                .iter()
+                .filter(|e| e.status == TxnBatchStatus::Aborted)
+                .count();
+            if aborted_count > MAX_ABORTED_TXN_ENTRIES_PER_PARTITION {
+                let mut to_drop = aborted_count - MAX_ABORTED_TXN_ENTRIES_PER_PARTITION;
+                entries.retain(|e| {
+                    if to_drop > 0 && e.status == TxnBatchStatus::Aborted {
+                        to_drop -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
         }
+        if touched {
+            affected_keys.push(key.clone());
+        }
+        if entries.is_empty() {
+            empty_keys.push((*port, key.clone()));
+        }
     }
+    for k in empty_keys {
+        map.remove(&k);
+    }
+    if map.is_empty() {
+        HAS_TXN_BATCHES.store(false, Ordering::Release);
+    }
+    affected_keys
 }
 
 /// Filters concatenated RecordBatch v2 frames for `isolation_level == 1` (`READ_COMMITTED`):
@@ -164,9 +212,11 @@ pub fn filter_read_committed_batches(
             true
         } else {
             let base_off = i64::from_be_bytes(raw_batches[pos..pos + 8].try_into().unwrap()) as u64;
-            entries.is_some_and(|list| {
-                list.iter()
-                    .any(|e| e.base_offset == base_off && e.status == TxnBatchStatus::Committed)
+            !entries.is_some_and(|list| {
+                list.iter().any(|e| {
+                    e.base_offset == base_off
+                        && matches!(e.status, TxnBatchStatus::Pending | TxnBatchStatus::Aborted)
+                })
             })
         };
         if include {
@@ -179,8 +229,11 @@ pub fn filter_read_committed_batches(
 
 fn clear_txn_ledger_for_key(base_port: u16, key: &[u8]) {
     if let Some(map) = TXN_LEDGER.get() {
-        map.write()
-            .remove(&(base_port, Bytes::copy_from_slice(key)));
+        let mut g = map.write();
+        g.remove(&(base_port, Bytes::copy_from_slice(key)));
+        if g.is_empty() {
+            HAS_TXN_BATCHES.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -1329,6 +1382,8 @@ pub struct KafkaPartitionLog {
     pub dirty_batches: usize,
     /// Idempotent producer deduplication table: `producer_id -> ProducerSeqState`.
     pub producer_states: HashMap<i64, ProducerSeqState>,
+    /// Last active WAL segment ID published to `COLD_WAL_SNAPSHOTS`.
+    pub last_published_wal_seg: u64,
 }
 
 pub struct PendingRawSeal {
@@ -1410,7 +1465,9 @@ pub fn produce_raw_on_shard(
             Err(e) => return (Err(e), false),
         };
 
-        // Record any transactional batches (`attributes & 0x0010 != 0`) as Pending in the EOS ledger.
+        // Validate transactional batches (`attributes & 0x0010 != 0`) against TXN_COORDINATOR
+        // for zombie producer fencing BEFORE recording in the EOS ledger or appending to WAL.
+        let mut pending_txn_frames: Vec<(u64, i64, i16)> = Vec::new();
         if patched.len() >= 61 {
             let mut pos = 0usize;
             while pos + 61 <= patched.len() {
@@ -1428,10 +1485,18 @@ pub fn produce_raw_on_shard(
                         i64::from_be_bytes(patched[pos..pos + 8].try_into().unwrap()) as u64;
                     let pid = i64::from_be_bytes(patched[pos + 43..pos + 51].try_into().unwrap());
                     let epoch = i16::from_be_bytes(patched[pos + 51..pos + 53].try_into().unwrap());
-                    record_txn_batch(base_port, key, frame_base_off, pid, epoch);
+                    if let Err(code) =
+                        crate::kafka::validate_txn_producer_epoch(base_port, None, pid, epoch)
+                    {
+                        return (Err(code), false);
+                    }
+                    pending_txn_frames.push((frame_base_off, pid, epoch));
                 }
                 pos = frame_end;
             }
+        }
+        for (frame_base_off, pid, epoch) in pending_txn_frames {
+            record_txn_batch(base_port, key, frame_base_off, pid, epoch);
         }
 
         let wal_loc = if wal_mode != KafkaWalSync::None {
@@ -1490,6 +1555,7 @@ pub fn produce_raw_on_shard(
         // lightweight `WalBatchRef` pointers with ZERO second disk write, and enforce
         // `retention_bytes` GC to unlink fully expired rolled WAL segments!
         if wal_mode != KafkaWalSync::None {
+            let mut drained_any = false;
             let hot_cap = chunk_threshold.max(1024 * 1024);
             if log.hot_bytes >= hot_cap && log.hot_batches.len() > 1 {
                 let keep = (log.hot_batches.len() / 4).clamp(1, 4);
@@ -1506,6 +1572,7 @@ pub fn produce_raw_on_shard(
                                 file_offset: foff,
                                 byte_len: b.raw_bytes.len() as u32,
                             });
+                            drained_any = true;
                         }
                     }
                 }
@@ -1526,8 +1593,10 @@ pub fn produce_raw_on_shard(
             if let Some((active_seg, _)) = wal_loc
                 && active_seg > 0
                 && !log.wal_batches.is_empty()
+                && (active_seg != log.last_published_wal_seg || drained_any || evicted_any)
             {
                 publish_cold_wal_snapshot(base_port, shard_id, key, active_seg, log);
+                log.last_published_wal_seg = active_seg;
             }
             if evicted_any {
                 let mut live_segs = HashSet::new();
@@ -1963,10 +2032,14 @@ pub fn fetch_raw_on_shard(
                         if frame_end > raw_seg.len() {
                             break;
                         }
+                        let last_off_delta =
+                            i32::from_be_bytes(raw_seg[pos + 23..pos + 27].try_into().unwrap())
+                                .max(0) as u64;
                         let recs =
                             i32::from_be_bytes(raw_seg[pos + 57..pos + 61].try_into().unwrap())
                                 .max(0) as u64;
-                        if b_off + recs > fetch_offset {
+                        let span = (last_off_delta + 1).max(recs);
+                        if b_off + span > fetch_offset {
                             if !out.is_empty() && out.len() + (frame_end - pos) > budget {
                                 hit_budget = true;
                                 break;

@@ -292,6 +292,7 @@ impl RudisTable {
             if let Some(entry) = self.get_slot_mut_warm(idx) {
                 match &mut entry.val {
                     RudisValue::String(old) => {
+                        crate::hot_cache::invalidate_hash(h);
                         let prev = old.to_bytes();
                         let old_val = old.heap_bytes();
                         *old = value.into();
@@ -307,6 +308,7 @@ impl RudisTable {
                         Ok(Some(prev))
                     }
                     RudisValue::Int(n) => {
+                        crate::hot_cache::invalidate_hash(h);
                         let prev = Self::format_i64(*n);
                         if let Some(int_val) = Self::parse_i64_bytes(&value) {
                             entry.val = RudisValue::Int(int_val);

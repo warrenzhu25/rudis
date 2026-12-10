@@ -162,12 +162,38 @@ impl Series {
             .or_else(|| self.active.first().map(|s| s.ts_ms))
     }
 
+    pub fn last_ts(&self) -> Option<u64> {
+        self.active
+            .last()
+            .map(|s| s.ts_ms)
+            .or_else(|| self.sealed_chunks.back().map(|c| c.max_ts))
+    }
+
     pub fn last_sample(&self) -> Option<Sample> {
         if let Some(&last) = self.active.last() {
             return Some(last);
         }
         let chunk = self.sealed_chunks.back()?;
         gorilla::decode_chunk(&chunk.bytes)?.into_iter().last()
+    }
+
+    /// Returns the latest sample with `ts_ms <= target_ts`, scanning in reverse from
+    /// `active` then `sealed_chunks` so at most one Gorilla chunk is decoded.
+    pub fn sample_at_or_before(&self, target_ts: u64) -> Option<Sample> {
+        if let Some(&s) = self.active.iter().rev().find(|s| s.ts_ms <= target_ts) {
+            return Some(s);
+        }
+        for chunk in self.sealed_chunks.iter().rev() {
+            if chunk.min_ts > target_ts {
+                continue;
+            }
+            if let Some(decoded) = gorilla::decode_chunk(&chunk.bytes)
+                && let Some(s) = decoded.into_iter().rev().find(|s| s.ts_ms <= target_ts)
+            {
+                return Some(s);
+            }
+        }
+        None
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -184,12 +210,17 @@ impl Series {
         value: f64,
     ) -> (Option<SealedTsChunk>, Vec<(String, u64, f64)>) {
         // Insert into active buffer (or update if duplicate timestamp).
+        let mut is_duplicate = false;
         if let Some(last) = self.active.last_mut() {
             if ts_ms == last.ts_ms {
                 last.value = value;
+                is_duplicate = true;
             } else if ts_ms < last.ts_ms {
                 match self.active.binary_search_by_key(&ts_ms, |s| s.ts_ms) {
-                    Ok(idx) => self.active[idx].value = value,
+                    Ok(idx) => {
+                        self.active[idx].value = value;
+                        is_duplicate = true;
+                    }
                     Err(idx) => {
                         self.active.insert(idx, Sample { ts_ms, value });
                         self.total_samples += 1;
@@ -204,11 +235,13 @@ impl Series {
             self.total_samples += 1;
         }
 
-        // Evaluate streaming compaction rules.
+        // Evaluate streaming compaction rules (skip when overwriting a duplicate timestamp).
         let mut rollups = Vec::new();
-        for rule in &mut self.rules {
-            if let Some((b_ts, b_val)) = rule.observe(ts_ms, value) {
-                rollups.push((rule.dest_key.clone(), b_ts, b_val));
+        if !is_duplicate {
+            for rule in &mut self.rules {
+                if let Some((b_ts, b_val)) = rule.observe(ts_ms, value) {
+                    rollups.push((rule.dest_key.clone(), b_ts, b_val));
+                }
             }
         }
 
@@ -478,11 +511,18 @@ impl InvertedLabelIndex {
         new_labels: &BTreeMap<String, String>,
     ) {
         for (k, v) in old_labels {
-            if let Some(set) = self.by_pair.get_mut(&(k.clone(), v.clone())) {
+            let pair = (k.clone(), v.clone());
+            if let Some(set) = self.by_pair.get_mut(&pair) {
                 set.remove(key);
+                if set.is_empty() {
+                    self.by_pair.remove(&pair);
+                }
             }
             if let Some(set) = self.by_key.get_mut(k) {
                 set.remove(key);
+                if set.is_empty() {
+                    self.by_key.remove(k);
+                }
             }
         }
         self.index_series(key, new_labels);
@@ -596,7 +636,7 @@ impl TsEngine {
     ) {
         TS_SAMPLES_INGESTED_TOTAL.fetch_add(1, Ordering::Relaxed);
         let idx = Self::shard_idx(key);
-        let (is_new, newly_sealed, rollups, series_labels, series_ret) = {
+        let (newly_sealed, rollups, series_labels, series_ret) = {
             let mut sh = self.shards[idx].write();
             let is_new = !sh.series.contains_key(key);
             let s = sh
@@ -609,12 +649,12 @@ impl TsEngine {
             } else {
                 None
             };
-            (is_new, sealed, rollups, sl, s.retention_ms)
+            let ret = s.retention_ms;
+            if is_new {
+                self.label_index.write().index_series(key, labels);
+            }
+            (sealed, rollups, sl, ret)
         };
-
-        if is_new {
-            self.label_index.write().index_series(key, labels);
-        }
 
         if let Some(chunk) = newly_sealed
             && base_port > 0
@@ -897,6 +937,53 @@ pub fn list_label_values(name: &str) -> Vec<String> {
     engine().label_index.read().label_values(name)
 }
 
+pub fn query_matching_labels(filters: &[LabelFilter]) -> Vec<BTreeMap<String, String>> {
+    let eng = engine();
+    let keys = eng.label_index.read().query(filters);
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        let idx = TsEngine::shard_idx(&key);
+        let sh = eng.shards[idx].read();
+        if let Some(s) = sh.series.get(&key) {
+            out.push(s.labels.clone());
+        }
+    }
+    out
+}
+
+pub fn latest_ts_matching(filters: &[LabelFilter]) -> Option<u64> {
+    let eng = engine();
+    let keys = eng.label_index.read().query(filters);
+    let mut max_ts: Option<u64> = None;
+    for key in keys {
+        let idx = TsEngine::shard_idx(&key);
+        let sh = eng.shards[idx].read();
+        if let Some(ts) = sh.series.get(&key).and_then(Series::last_ts) {
+            max_ts = Some(max_ts.map_or(ts, |m| m.max(ts)));
+        }
+    }
+    max_ts
+}
+
+pub fn query_matching_sample_at_or_before(
+    filters: &[LabelFilter],
+    target_ts: u64,
+) -> Vec<(BTreeMap<String, String>, Sample)> {
+    let eng = engine();
+    let keys = eng.label_index.read().query(filters);
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        let idx = TsEngine::shard_idx(&key);
+        let sh = eng.shards[idx].read();
+        if let Some(s) = sh.series.get(&key)
+            && let Some(smp) = s.sample_at_or_before(target_ts)
+        {
+            out.push((s.labels.clone(), smp));
+        }
+    }
+    out
+}
+
 pub fn query_matching_series(
     filters: &[LabelFilter],
     from_ms: u64,
@@ -1032,27 +1119,57 @@ pub fn query_range_samples(
         && bucket_ms > 0
         && !raw.is_empty()
     {
-        let mut buckets: BTreeMap<u64, Vec<f64>> = BTreeMap::new();
+        struct BucketAcc {
+            sum: f64,
+            min: f64,
+            max: f64,
+            first: f64,
+            last: f64,
+            count: u64,
+        }
+        impl BucketAcc {
+            fn new(v: f64) -> Self {
+                Self {
+                    sum: v,
+                    min: v,
+                    max: v,
+                    first: v,
+                    last: v,
+                    count: 1,
+                }
+            }
+            fn push(&mut self, v: f64) {
+                self.sum += v;
+                self.min = self.min.min(v);
+                self.max = self.max.max(v);
+                self.last = v;
+                self.count += 1;
+            }
+            fn finalize(&self, agg: Aggregation) -> f64 {
+                match agg {
+                    Aggregation::Avg => self.sum / (self.count as f64),
+                    Aggregation::Sum => self.sum,
+                    Aggregation::Min => self.min,
+                    Aggregation::Max => self.max,
+                    Aggregation::First => self.first,
+                    Aggregation::Last => self.last,
+                    Aggregation::Count => self.count as f64,
+                }
+            }
+        }
+        let mut buckets: BTreeMap<u64, BucketAcc> = BTreeMap::new();
         for s in raw {
             let bucket_ts = (s.ts_ms / bucket_ms) * bucket_ms;
-            buckets.entry(bucket_ts).or_default().push(s.value);
+            buckets
+                .entry(bucket_ts)
+                .and_modify(|acc| acc.push(s.value))
+                .or_insert_with(|| BucketAcc::new(s.value));
         }
         raw = buckets
             .into_iter()
-            .filter_map(|(ts_ms, vals)| {
-                if vals.is_empty() {
-                    return None;
-                }
-                let value = match agg_kind {
-                    Aggregation::Avg => vals.iter().sum::<f64>() / vals.len() as f64,
-                    Aggregation::Sum => vals.iter().sum(),
-                    Aggregation::Min => vals.iter().copied().fold(f64::INFINITY, f64::min),
-                    Aggregation::Max => vals.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                    Aggregation::First => vals[0],
-                    Aggregation::Last => *vals.last().unwrap(),
-                    Aggregation::Count => vals.len() as f64,
-                };
-                Some(Sample { ts_ms, value })
+            .map(|(ts_ms, acc)| Sample {
+                ts_ms,
+                value: acc.finalize(agg_kind),
             })
             .collect();
     }
@@ -1087,6 +1204,8 @@ fn write_bulk_str(out: &mut Vec<u8>, s: &str) {
 pub fn format_f64(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{}", v as i64)
+    } else if v.abs() < 1e-4 && v != 0.0 {
+        format!("{}", v)
     } else {
         format!("{:.6}", v)
             .trim_end_matches('0')
@@ -1222,7 +1341,7 @@ fn exec_alter(args: &[Bytes], out: &mut Vec<u8>) {
     };
     let eng = engine();
     let idx = TsEngine::shard_idx(&key);
-    let old_labels = {
+    {
         let mut sh = eng.shards[idx].write();
         let Some(s) = sh.series.get_mut(&key) else {
             out.extend_from_slice(b"-ERR TSDB: the key does not exist\r\n");
@@ -1233,13 +1352,8 @@ fn exec_alter(args: &[Bytes], out: &mut Vec<u8>) {
         }
         if !labels.is_empty() {
             let old = std::mem::replace(&mut s.labels, labels.clone());
-            Some(old)
-        } else {
-            None
+            eng.label_index.write().update_labels(&key, &old, &labels);
         }
-    };
-    if let Some(old) = old_labels {
-        eng.label_index.write().update_labels(&key, &old, &labels);
     }
     out.extend_from_slice(b"+OK\r\n");
 }

@@ -822,8 +822,10 @@ pub fn run_shard_worker(
                 crate::router::flush_hot_slot_stats(&mem_router);
                 if shard_id == 0 {
                     crate::router::hot_slot_rebalance_tick(&mem_router);
-                    crate::autotune::tick_1s(base_port, num_shards);
                     obs_gc_ticks = obs_gc_ticks.wrapping_add(1);
+                    if obs_gc_ticks.is_multiple_of(10) {
+                        crate::autotune::tick_1s(base_port, num_shards);
+                    }
                     if obs_gc_ticks.is_multiple_of(600) {
                         let now_ns = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
@@ -1493,19 +1495,25 @@ fn purge_lost_slots(
 /// The `appendfsync everysec` fsync: makes what is written so far durable
 /// and records it, for WAITAOF.
 async fn everysec_fsync(aof: &Rc<RefCell<crate::aof::AofWriter>>) {
+    if crate::aof::should_skip_fsync_for_rewrite() {
+        return;
+    }
     let (file, upto) = {
         let w = aof.borrow();
         (w.get_file(), w.written_total())
     };
-    if let Some(file) = file
-        && file.sync_data().await.is_ok()
-    {
-        let w = aof.borrow();
-        // Not if a rewrite swapped in another file meanwhile: this fsync
-        // covered the old one, and the new one's last bytes may not be
-        // synced yet (the next fsync covers them).
-        if w.is_current_file(&file) {
-            w.mark_fsynced(upto);
+    if let Some(file) = file {
+        let t0 = std::time::Instant::now();
+        let ok = file.sync_data().await.is_ok();
+        crate::aof::record_aof_fsync_us(t0.elapsed().as_micros() as u64);
+        if ok {
+            let w = aof.borrow();
+            // Not if a rewrite swapped in another file meanwhile: this fsync
+            // covered the old one, and the new one's last bytes may not be
+            // synced yet (the next fsync covers them).
+            if w.is_current_file(&file) {
+                w.mark_fsynced(upto);
+            }
         }
     }
 }

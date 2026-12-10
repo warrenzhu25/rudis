@@ -214,7 +214,10 @@ pub fn hot_slot_rebalance_tick(router: &Rc<Router>) {
         return;
     }
     let now = std::time::Instant::now();
-    let cooldown = agg.cooldown.lock();
+    let mut cooldown = agg.cooldown.lock();
+    if cooldown.len() > 256 {
+        cooldown.retain(|_, t| now.duration_since(*t).as_secs() < 5);
+    }
     let is_cooling = |s: u16| {
         cooldown
             .get(&s)
@@ -312,7 +315,7 @@ pub fn hot_slot_rebalance_tick(router: &Rc<Router>) {
                         crate::log_notice!(
                             "[HotSlot] Rebalanced slot {} ({} ops/s, {} keys) shard {} -> {}",
                             victim_slot,
-                            v_ops,
+                            v_ops * 10,
                             moved,
                             max_shard,
                             min_shard
@@ -2018,6 +2021,7 @@ impl Router {
         if cur_owner == dst_owner {
             return Ok(0);
         }
+        let initial_owner = cur_owner;
         // Never race with an active CLIENT PAUSE or CLUSTER FAILOVER pause.
         if crate::connection::is_client_paused().is_some() {
             return Ok(0);
@@ -2036,7 +2040,7 @@ impl Router {
 
         // Re-check under lock in case another rebalance already switched this slot.
         let cur_owner = self.target_shard_for_slot(slot);
-        if cur_owner == dst_owner {
+        if cur_owner != initial_owner || cur_owner == dst_owner {
             return Ok(0);
         }
 
@@ -3739,83 +3743,85 @@ impl Router {
     pub async fn count_keys_in_slot(&self, slot: u16) -> usize {
         if self.cluster_enabled || crate::cluster::has_active_cluster(self.base_port) {
             let target = self.target_shard_for_slot(slot);
-            if target == self.shard_id {
-                self.local_db.borrow_mut().count_keys_in_slot(slot)
-            } else {
-                let (tx, rx) = self.acquire_pubsub_responder();
-                let msg = ShardMessage::CountKeysInSlot {
-                    slot,
-                    responder: tx.clone(),
-                };
-                let res = if self.senders[target].send(msg).is_ok() {
-                    rx.recv_async().await.unwrap_or(0)
+            if target != SUBSHARDED_SLOT {
+                if target == self.shard_id {
+                    return self.local_db.borrow_mut().count_keys_in_slot(slot);
                 } else {
-                    0
-                };
-                self.release_pubsub_responder(tx, rx);
-                res
-            }
-        } else {
-            let mut total = self.local_db.borrow_mut().count_keys_in_slot(slot);
-            for s in 0..self.num_shards {
-                if s == self.shard_id {
-                    continue;
+                    let (tx, rx) = self.acquire_pubsub_responder();
+                    let msg = ShardMessage::CountKeysInSlot {
+                        slot,
+                        responder: tx.clone(),
+                    };
+                    let res = if self.senders[target].send(msg).is_ok() {
+                        rx.recv_async().await.unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    self.release_pubsub_responder(tx, rx);
+                    return res;
                 }
-                let (tx, rx) = self.acquire_pubsub_responder();
-                let msg = ShardMessage::CountKeysInSlot {
-                    slot,
-                    responder: tx.clone(),
-                };
-                if self.senders[s].send(msg).is_ok() {
-                    total += rx.recv_async().await.unwrap_or(0);
-                }
-                self.release_pubsub_responder(tx, rx);
             }
-            total
         }
+        let mut total = self.local_db.borrow_mut().count_keys_in_slot(slot);
+        for s in 0..self.num_shards {
+            if s == self.shard_id {
+                continue;
+            }
+            let (tx, rx) = self.acquire_pubsub_responder();
+            let msg = ShardMessage::CountKeysInSlot {
+                slot,
+                responder: tx.clone(),
+            };
+            if self.senders[s].send(msg).is_ok() {
+                total += rx.recv_async().await.unwrap_or(0);
+            }
+            self.release_pubsub_responder(tx, rx);
+        }
+        total
     }
 
     pub async fn get_keys_in_slot(&self, slot: u16, count: usize) -> Vec<Bytes> {
         if self.cluster_enabled || crate::cluster::has_active_cluster(self.base_port) {
             let target = self.target_shard_for_slot(slot);
-            if target == self.shard_id {
-                self.local_db.borrow_mut().get_keys_in_slot(slot, count)
-            } else {
-                let (tx, rx) = flume::bounded(1);
-                let msg = ShardMessage::GetKeysInSlot {
-                    slot,
-                    count,
-                    responder: tx,
-                };
-                if self.senders[target].send(msg).is_ok() {
-                    rx.recv_async().await.unwrap_or_default()
+            if target != SUBSHARDED_SLOT {
+                if target == self.shard_id {
+                    return self.local_db.borrow_mut().get_keys_in_slot(slot, count);
                 } else {
-                    Vec::new()
+                    let (tx, rx) = flume::bounded(1);
+                    let msg = ShardMessage::GetKeysInSlot {
+                        slot,
+                        count,
+                        responder: tx,
+                    };
+                    return if self.senders[target].send(msg).is_ok() {
+                        rx.recv_async().await.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                 }
             }
-        } else {
-            let mut results = self.local_db.borrow_mut().get_keys_in_slot(slot, count);
-            for s in 0..self.num_shards {
-                if results.len() >= count {
-                    break;
-                }
-                if s == self.shard_id {
-                    continue;
-                }
-                let (tx, rx) = flume::bounded(1);
-                let msg = ShardMessage::GetKeysInSlot {
-                    slot,
-                    count: count - results.len(),
-                    responder: tx,
-                };
-                if self.senders[s].send(msg).is_ok()
-                    && let Ok(batch) = rx.recv_async().await
-                {
-                    results.extend(batch);
-                }
-            }
-            results
         }
+        let mut results = self.local_db.borrow_mut().get_keys_in_slot(slot, count);
+        for s in 0..self.num_shards {
+            if results.len() >= count {
+                break;
+            }
+            if s == self.shard_id {
+                continue;
+            }
+            let (tx, rx) = flume::bounded(1);
+            let msg = ShardMessage::GetKeysInSlot {
+                slot,
+                count: count - results.len(),
+                responder: tx,
+            };
+            if self.senders[s].send(msg).is_ok()
+                && let Ok(batch) = rx.recv_async().await
+            {
+                results.extend(batch);
+            }
+        }
+        results
     }
 
     pub async fn flush_slots(&self, ranges: &[(u16, u16)]) -> usize {

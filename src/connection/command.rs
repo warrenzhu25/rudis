@@ -460,9 +460,17 @@ pub(super) async fn execute_command_inner(
                     write_resp_bulk(out, &v);
                 }
                 Ok(None) => {
+                    if promote_epoch.is_some() {
+                        crate::hot_cache::abort_promote(key_hash);
+                    }
                     write_resp_null(out);
                 }
-                Err(err) => write_resp_err(out, err),
+                Err(err) => {
+                    if promote_epoch.is_some() {
+                        crate::hot_cache::abort_promote(key_hash);
+                    }
+                    write_resp_err(out, err);
+                }
             }
             false
         }

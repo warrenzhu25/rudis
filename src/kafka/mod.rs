@@ -1288,6 +1288,77 @@ fn txn_coordinator() -> &'static RwLock<HashMap<(u16, String), TxnState>> {
     TXN_COORDINATOR.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+/// Validates a transactional batch's `(producer_id, producer_epoch)` against `TXN_COORDINATOR`.
+/// Rejects with `ERR_INVALID_PRODUCER_EPOCH` if `transactional_id` does not match the registered
+/// `(producer_id, producer_epoch)` or if `producer_id` is registered with a higher epoch (zombie fencing).
+pub(crate) fn validate_txn_producer_epoch(
+    base_port: u16,
+    transactional_id: Option<&str>,
+    producer_id: i64,
+    producer_epoch: i16,
+) -> Result<(), i16> {
+    let Some(map_lock) = TXN_COORDINATOR.get() else {
+        return if transactional_id.is_some() {
+            Err(ERR_INVALID_PRODUCER_EPOCH)
+        } else {
+            Ok(())
+        };
+    };
+    let map = map_lock.read();
+    if let Some(tid) = transactional_id {
+        match map.get(&(base_port, tid.to_string())) {
+            Some(entry)
+                if entry.producer_id == producer_id && entry.producer_epoch == producer_epoch =>
+            {
+                return Ok(());
+            }
+            _ => return Err(ERR_INVALID_PRODUCER_EPOCH),
+        }
+    }
+    for ((port, _), entry) in map.iter() {
+        if *port == base_port
+            && entry.producer_id == producer_id
+            && entry.producer_epoch > producer_epoch
+        {
+            return Err(ERR_INVALID_PRODUCER_EPOCH);
+        }
+    }
+    Ok(())
+}
+
+/// Scans concatenated RecordBatch v2 frames and validates any transactional batch
+/// (`attributes & 0x0010 != 0`) against `TXN_COORDINATOR`.
+fn validate_txn_batch_frames(
+    base_port: u16,
+    transactional_id: Option<&str>,
+    raw_batch: &[u8],
+) -> Result<(), i16> {
+    let mut pos = 0usize;
+    while pos + 61 <= raw_batch.len() {
+        let blen_i32 = i32::from_be_bytes(raw_batch[pos + 8..pos + 12].try_into().unwrap());
+        if blen_i32 < 49 {
+            break;
+        }
+        let Some(frame_end) = pos
+            .checked_add(12)
+            .and_then(|v| v.checked_add(blen_i32 as usize))
+        else {
+            break;
+        };
+        if frame_end > raw_batch.len() {
+            break;
+        }
+        let attrs = i16::from_be_bytes(raw_batch[pos + 21..pos + 23].try_into().unwrap());
+        if (attrs & 0x0010) != 0 {
+            let pid = i64::from_be_bytes(raw_batch[pos + 43..pos + 51].try_into().unwrap());
+            let epoch = i16::from_be_bytes(raw_batch[pos + 51..pos + 53].try_into().unwrap());
+            validate_txn_producer_epoch(base_port, transactional_id, pid, epoch)?;
+        }
+        pos = frame_end;
+    }
+    Ok(())
+}
+
 fn handle_init_producer_id(
     hdr: &RequestHeader,
     r: &mut KafkaReader<'_>,
@@ -1319,7 +1390,12 @@ fn handle_init_producer_id(
                 let old_pid = entry.producer_id;
                 let old_epoch = entry.producer_epoch;
                 let had_ongoing = entry.state == TxnStatus::Ongoing;
-                entry.producer_epoch = entry.producer_epoch.wrapping_add(1);
+                if entry.producer_epoch == i16::MAX {
+                    entry.producer_id = NEXT_PRODUCER_ID.fetch_add(1, Ordering::Relaxed);
+                    entry.producer_epoch = 0;
+                } else {
+                    entry.producer_epoch += 1;
+                }
                 entry.partitions.clear();
                 entry.pending_offsets.clear();
                 entry.state = TxnStatus::Empty;
@@ -1557,7 +1633,7 @@ async fn handle_end_txn(
         r.skip_tagged_fields()?;
     }
 
-    let outcome: Result<Vec<(String, String, i32, i64)>, i16> = {
+    let outcome: Result<(BTreeSet<(String, i32)>, Vec<(String, String, i32, i64)>), i16> = {
         let mut map = txn_coordinator().write();
         match map.get_mut(&(base_port, transactional_id)) {
             Some(entry)
@@ -1566,14 +1642,14 @@ async fn handle_end_txn(
                 if entry.state != TxnStatus::Ongoing && entry.state != TxnStatus::Empty {
                     Err(ERR_INVALID_TXN_STATE)
                 } else {
-                    entry.partitions.clear();
+                    let partitions = std::mem::take(&mut entry.partitions);
                     let pending = std::mem::take(&mut entry.pending_offsets);
                     entry.state = if committed {
                         TxnStatus::Committed
                     } else {
                         TxnStatus::Aborted
                     };
-                    Ok(pending)
+                    Ok((partitions, pending))
                 }
             }
             _ => Err(ERR_INVALID_PRODUCER_EPOCH),
@@ -1581,12 +1657,24 @@ async fn handle_end_txn(
     };
 
     let err_code = match outcome {
-        Ok(pending_offsets) => {
-            log::finalize_txn_batches(base_port, producer_id, producer_epoch, committed);
+        Ok((partitions, pending_offsets)) => {
+            let finalized_keys =
+                log::finalize_txn_batches(base_port, producer_id, producer_epoch, committed);
             if committed {
                 for (group_id, topic, partition, offset) in pending_offsets {
                     let key = kafka_offset_key(&group_id, &topic, partition);
                     router.set(key, Bytes::from(offset.to_string()), None).await;
+                }
+            }
+            // Wake any READ_COMMITTED long-poll Fetch waiters on the affected topic-partitions.
+            let mut wake_keys: BTreeSet<Bytes> = finalized_keys.into_iter().collect();
+            for (topic, partition) in partitions {
+                wake_keys.insert(kafka_stream_key(&topic, partition));
+            }
+            if !wake_keys.is_empty() {
+                let mut db = router.local_db.borrow_mut();
+                for key in &wake_keys {
+                    crate::connection::notify_stream_or_defer(&mut db, key);
                 }
             }
             ERR_NONE
@@ -1791,11 +1879,13 @@ async fn handle_produce(
     // single-partition Produce holds refcount == 1 and patches `base_offset`
     // in-place via `Bytes::try_into_mut()` with zero allocation/memcpy!
     let base_ptr = frame.as_ptr() as usize;
-    let (acks, timeout_ms, parsed_topics) = {
+    let (transactional_id, acks, timeout_ms, parsed_topics) = {
         let mut r = KafkaReader::new(&frame[body_offset..]);
-        if v >= 3 {
-            let _transactional_id = r.read_nullable_string(flex)?;
-        }
+        let transactional_id = if v >= 3 {
+            r.read_nullable_string(flex)?
+        } else {
+            None
+        };
         let acks = r.read_i16()?;
         let timeout_ms = r.read_i32()?;
 
@@ -1824,7 +1914,7 @@ async fn handle_produce(
         if flex && r.remaining() > 0 {
             r.skip_tagged_fields()?;
         }
-        (acks, timeout_ms, topics)
+        (transactional_id, acks, timeout_ms, topics)
     };
 
     let total_non_empty: usize = parsed_topics
@@ -1850,6 +1940,14 @@ async fn handle_produce(
                     continue;
                 };
                 let raw_slice = frame_opt.take().unwrap().slice(start..end);
+                if let Err(code) = validate_txn_batch_frames(
+                    router.base_port(),
+                    transactional_id.as_deref(),
+                    &raw_slice,
+                ) {
+                    part_responses.push((partition, code, -1, -1, -1));
+                    continue;
+                }
                 let key = kafka_stream_key(&topic_name, partition);
                 match router.kafka_produce_raw(key, raw_slice).await {
                     Ok(outcome) => part_responses.push((
@@ -1893,6 +1991,14 @@ async fn handle_produce(
                     continue;
                 };
                 let raw_slice = frame_ref.slice(start..end);
+                if let Err(code) = validate_txn_batch_frames(
+                    router.base_port(),
+                    transactional_id.as_deref(),
+                    &raw_slice,
+                ) {
+                    p_items.push(PendingProduce::Ready(partition, code, -1, -1, -1));
+                    continue;
+                }
                 let key = kafka_stream_key(&topic_name, partition);
                 match router.try_dispatch_kafka_produce_raw_remote(key.clone(), raw_slice.clone()) {
                     Ok(Some(rx)) => p_items.push(PendingProduce::Remote(partition, rx)),
@@ -2908,16 +3014,18 @@ fn handle_consumer_group_heartbeat(
             format!("k848-{}", NEXT_MEMBER_SEQ.fetch_add(1, Ordering::Relaxed))
         };
 
-        // `member_epoch == -1` leaves the group cleanly and frees all owned partitions immediately.
-        if req_member_epoch == -1 {
+        // `member_epoch == -1` or `-2` leaves the group cleanly and frees all owned partitions immediately.
+        if req_member_epoch == -1 || req_member_epoch == -2 {
             if grp.kip848_members.remove(&mid).is_some() {
                 grp.kip848_epoch += 1;
                 recompute_kip848_targets(grp, base_port);
             }
-            (ERR_NONE, mid, -1, None)
+            (ERR_NONE, mid, req_member_epoch, None)
         } else if req_member_epoch > 0
-            && grp.kip848_epoch > 0
-            && req_member_epoch > grp.kip848_epoch
+            && !grp
+                .kip848_members
+                .get(&mid)
+                .is_some_and(|st| st.member_epoch == req_member_epoch)
         {
             (ERR_FENCED_MEMBER_EPOCH, mid, grp.kip848_epoch, None)
         } else {

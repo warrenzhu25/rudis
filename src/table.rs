@@ -1707,6 +1707,11 @@ impl RudisTable {
         value: &Bytes,
         expire_in: Option<Duration>,
     ) -> Option<(TieredPointer, bool)> {
+        if expire_in.is_none() {
+            crate::hot_cache::update_or_invalidate_set(key, h, value);
+        } else {
+            crate::hot_cache::invalidate_hash(h);
+        }
         let (existing, candidate_idx) = self.table.find_or_prepare_insert(key, h);
         if let Some(idx) = existing
             && let Some(entry) = self.table.get_slot_mut(idx)
