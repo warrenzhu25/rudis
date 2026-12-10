@@ -1009,3 +1009,7 @@ cargo test --lib observability::
 cargo test --test e2e_timeseries
 cargo test --test e2e_observability
 ```
+
+---
+
+下一章：[第 12 章：跨核事务、Pub/Sub、零自旋阻塞与安全治理](12-transactions-pubsub-blocking-and-security.md)
