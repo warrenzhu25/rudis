@@ -237,6 +237,15 @@ fn kafka_partition_shard(key: &[u8], num_shards: usize) -> Option<usize> {
 | **Rudis 8 核（`--kafka-per-shard-ports`，`wal=write`）** | **7.05** | **11.06** | **1.49×（相对旧单端口）** |
 | **Rudis 8 核（`--kafka-per-shard-ports`，`wal=none`）** | **9.03** | **12.34** | **1.80×（相对旧单端口）** |
 
+**官方 Go 客户端 `franz-go v1.18.1` 实测（8 核，8 并发协程，256 B，200,000 条消息，消除 `publish_cold_wal_snapshot` 全量克隆后）：**
+
+| WAL 模式 | Produce 吞吐 | Produce 带宽 | Fetch 吞吐 | Fetch 带宽 |
+|---|---:|---:|---:|---:|
+| `wal=none`（纯内存） | **881K msg/s** | 215 MB/s | **1.84M msg/s** | 450 MB/s |
+| **`wal=os-cache`（写穿 WAL 落盘）** | **917K msg/s** | **224 MB/s** | **2.00M msg/s** | **489 MB/s** |
+
+*注：移除每次 `Produce` 的 O(N) 全量 WAL 历史克隆与全局写锁后，开启 `wal=os-cache` 持久化与纯内存模式吞吐完全持平，零性能回退；同套 `franz-go` 客户端同步验证了 EOS `Commit`/`Abort` 与 `ReadCommitted` 精准过滤。*
+
 ### 5.4 Pub/Sub、持久化 Pub/Sub 与 Redis Streams 对比
 
 **4 核（64 频道/流，128 B，`memtier -t 4 -c 16 -P 16`）：**

@@ -160,6 +160,16 @@ fn encode_xor_value(
 | 多标签交集查询（命中 100 条） | 10,000 条序列中筛选 | **71.8 µs/次** | — |
 | 8 线程并发写入 + 实时 Gorilla 封块 | 800 条序列 × 2,000 点（160 万点） | **14.58M 样本/秒** | 0.11 秒完成 |
 
+**端到端 HTTP API 实测（8 物理核，500 序列 × 200 点 = 100,000 样本，两层 `by_pair` 倒排索引 + 单块逆序查找）：**
+
+| HTTP 压测项 | 实测吞吐 / P50 延迟 | P99 延迟 |
+|---|---:|---:|
+| InfluxDB Line Protocol 写入（`POST /api/v2/write`） | **388K 样本/秒**（0.26 s） | — |
+| PromQL `sum(rate(http_req_total{env="prod"}[1m]))` | **0.34 ms** | **0.54 ms** |
+| PromQL 正则匹配 `{service=~"svc_1.*"}` | **0.31 ms** | **0.50 ms** |
+| 两层索引 `GET /api/v1/label/service/values` | **0.30 ms** | **0.44 ms** |
+| 零解压元数据 `GET /api/v1/series` | **0.29 ms** | **0.49 ms** |
+
 ### 4.2 坦诚权衡：Rudis TSDB 的适用边界
 
 1. **它非常擅长的场景**：高吞吐实时指标写入、亚毫秒热窗监控查询、单进程零运维内嵌监控、以及 RedisTimeSeries / 轻量 VictoriaMetrics 替代场景（配合 WAL + S3 归档）。

@@ -2433,8 +2433,11 @@ full avg10=12.34 avg60=5.00 avg300=2.00 total=65432
         assert_eq!(parse_io_psi_avg10_permille(""), 0);
     }
 
+    static AUTOTUNE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_slow_disk_io_alert_and_auto_degradation() {
+        let _test_lock = AUTOTUNE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct ResetFlag;
         impl Drop for ResetFlag {
             fn drop(&mut self) {
@@ -2508,6 +2511,7 @@ full avg10=12.34 avg60=5.00 avg300=2.00 total=65432
 
     #[test]
     fn test_slow_disk_quiet_ticks_and_auto_revert() {
+        let _test_lock = AUTOTUNE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct ResetFlag;
         impl Drop for ResetFlag {
             fn drop(&mut self) {
@@ -2820,6 +2824,7 @@ full avg10=12.34 avg60=5.00 avg300=2.00 total=65432
 
     #[test]
     fn test_user_override_prevents_auto_mode_clobbering() {
+        let _test_lock = AUTOTUNE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_hot_cache = crate::hot_cache::enabled();
         let prev_rebalance = crate::router::hot_slot_rebalance_enabled();
         struct Restore {
@@ -2881,6 +2886,7 @@ full avg10=12.34 avg60=5.00 avg300=2.00 total=65432
 
     #[test]
     fn test_tiered_offload_threshold_symmetric_recovery() {
+        let _test_lock = AUTOTUNE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let test_port: u16 = 19_679;
         crate::tiering::set_offload_threshold_pct(test_port, 60);
 
@@ -2954,6 +2960,7 @@ full avg10=12.34 avg60=5.00 avg300=2.00 total=65432
 
     #[test]
     fn test_cross_shard_spin_low_load_recovers_to_zero() {
+        let _test_lock = AUTOTUNE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_spin = crate::mailbox::cross_shard_spin();
         struct RestoreSpin(usize);
         impl Drop for RestoreSpin {

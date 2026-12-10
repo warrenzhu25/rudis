@@ -161,6 +161,15 @@ With zero-copy `Bytes::try_into_mut()` in-place offset patching + WAL-as-Segment
 
 With S3 archival enabled (`nvme_plus_s3_4_workers`), Rudis sustains **`439K msgs/s`** (p50 `0.66 ms`, p99 `2.27 ms`) while uploading 424 chunks (`62.4 MB`) at **`8.91 MB` ΔRSS**.
 
+**Official Go `franz-go v1.18.1` verification (8 cores, 8 workers, 256 B, 200K messages, after eliminating per-Produce `publish_cold_wal_snapshot` cloning):**
+
+| WAL Mode | Produce Throughput | Produce Bandwidth | Fetch Throughput | Fetch Bandwidth |
+|---|---:|---:|---:|---:|
+| `wal=none` (in-memory) | **881K msg/s** | 215 MB/s | **1.84M msg/s** | 450 MB/s |
+| **`wal=os-cache` (write-through WAL)** | **917K msg/s** | **224 MB/s** | **2.00M msg/s** | **489 MB/s** |
+
+*The same `franz-go` client also passed live EOS `BeginTransaction`/`EndTransaction` (`Commit` + `Abort`) and `ReadCommitted` filtering verification.*
+
 ### 5.2 In-Memory Pub/Sub, Durable Pub/Sub & Streams (4 Cores, 64 Channels/Streams, 128 B)
 
 | Workload & Metric (`memtier` `-t 4 -c 16 -P 16`) | Rudis 0.1.0 | Valkey 9.2 | Dragonfly v2.1 | Gain (vs. Valkey) |

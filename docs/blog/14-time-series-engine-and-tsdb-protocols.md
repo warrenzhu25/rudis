@@ -105,6 +105,16 @@ Measured on a 32-physical-core Linux VM (`taskset -c 0-15`, release build, `exam
 | Multi-label intersection (100 hits) | Across 10,000 series | **71.8 µs/query** | — |
 | 8-thread ingest + live Gorilla seal | 800 series × 2,000 pts (1.6M pts) | **14.58M samples/s** | 0.11 s total |
 
+**End-to-end HTTP API benchmark (8 cores, 500 series × 200 samples = 100K samples, 2-level `by_pair` index + reverse single-chunk lookup):**
+
+| HTTP Workload | Throughput / P50 | P99 |
+|---|---:|---:|
+| InfluxDB Line Protocol ingest (`POST /api/v2/write`) | **388K samples/s** (0.26 s) | — |
+| PromQL `sum(rate(http_req_total{env="prod"}[1m]))` | **0.34 ms** | **0.54 ms** |
+| PromQL regex matcher `{service=~"svc_1.*"}` | **0.31 ms** | **0.50 ms** |
+| 2-level `GET /api/v1/label/service/values` | **0.30 ms** | **0.44 ms** |
+| Zero-decode `GET /api/v1/series` | **0.29 ms** | **0.49 ms** |
+
 **Honest scope:** Rudis TSDB v2 is designed for high-throughput real-time ingestion, sub-millisecond hot-window queries, and single-binary operational simplicity. For multi-year petabyte-scale ad-hoc SQL/Parquet scans across billions of rows, a dedicated columnar OLAP store (ClickHouse, GreptimeDB, or QuestDB) remains the right tool.
 
 ```bash
