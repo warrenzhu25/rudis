@@ -35,6 +35,38 @@ const WRITE_DEMOTE_THRESHOLD: u32 = 16;
 const WRITE_DEMOTE_COOLDOWN_MS: u64 = 5_000;
 
 static HOT_KEY_CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Set once any database other than 0 is selected or written on any shard.
+/// The write path does not know which database it is writing to, so after
+/// that an in-place `SET` update could land in the cache entry of the same
+/// key name in another database; `SET` then invalidates instead.
+static NONZERO_DB_SEEN: AtomicBool = AtomicBool::new(false);
+/// First server port that promoted a key, and whether a second port (several
+/// servers in one process, as in tests) has promoted one too. Same reason:
+/// the write path does not know its port either.
+static PROMOTE_PORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MULTI_PORT_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Called when a shard selects or writes a database other than 0.
+#[inline(always)]
+pub fn note_nonzero_db(db: usize) {
+    if db != 0 && !NONZERO_DB_SEEN.load(Ordering::Relaxed) {
+        NONZERO_DB_SEEN.store(true, Ordering::Release);
+    }
+}
+
+/// Whether a `SET` may rewrite a matching cache entry in place: only when
+/// every cached entry is known to be db 0 of the one server port.
+#[inline(always)]
+fn in_place_set_allowed(entry_db: usize, entry_port: u16) -> bool {
+    #[cfg(test)]
+    if let Some(forced) = tests::FORCE_IN_PLACE.with(|c| c.get()) {
+        return forced && entry_db == 0;
+    }
+    entry_db == 0
+        && !NONZERO_DB_SEEN.load(Ordering::Acquire)
+        && !MULTI_PORT_SEEN.load(Ordering::Acquire)
+        && PROMOTE_PORT.load(Ordering::Acquire) == u32::from(entry_port)
+}
 /// Fast global gate: false until at least one hot key is promoted.
 static HOT_KEY_CACHE_ANY: AtomicBool = AtomicBool::new(false);
 
@@ -296,6 +328,12 @@ pub fn finish_promote(
             return;
         }
     };
+    if let Err(prev) =
+        PROMOTE_PORT.compare_exchange(0, u32::from(port), Ordering::AcqRel, Ordering::Acquire)
+        && prev != u32::from(port)
+    {
+        MULTI_PORT_SEEN.store(true, Ordering::Release);
+    }
     let mut guard = bucket.entry.write();
     if bucket.epoch.load(Ordering::Acquire) != before_epoch {
         bucket.promoting.store(false, Ordering::Release);
@@ -330,7 +368,9 @@ pub fn finish_promote(
 }
 
 /// Updates a cached hot key's value in-place on `SET` (if it is already promoted),
-/// or bumps `epoch` if a promotion is in flight.
+/// or bumps `epoch` if a promotion is in flight. The in-place update is only
+/// taken while every cached entry is known to be in db 0 of the single server
+/// port (see [`in_place_set_allowed`]); otherwise a matching entry is dropped.
 #[inline(always)]
 pub fn update_or_invalidate_set(key: &[u8], key_hash: u64, value: &[u8]) {
     if !HOT_KEY_CACHE_ANY.load(Ordering::Relaxed) {
@@ -358,6 +398,12 @@ pub fn update_or_invalidate_set(key: &[u8], key_hash: u64, value: &[u8]) {
             }
             if e.writes_in_window >= WRITE_DEMOTE_THRESHOLD {
                 demote = true;
+            } else if !in_place_set_allowed(e.db, e.port) {
+                // The writer's database may not be the cached entry's: drop
+                // the entry rather than give it a value from another db.
+                *guard = None;
+                bucket.occupied.store(false, Ordering::Release);
+                return;
             } else {
                 e.resp = encode_bulk(value);
                 e.expire_at_ms = 0;
@@ -426,8 +472,15 @@ mod tests {
     use super::*;
     use crate::shard::CompactResp;
 
+    thread_local! {
+        /// Lets a test pin the in-place SET policy for its own thread, since
+        /// the real policy reads process-wide flags other tests may set.
+        pub(super) static FORCE_IN_PLACE: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
     #[test]
     fn hot_cache_promote_update_invalidate_and_stale_guard() {
+        FORCE_IN_PLACE.with(|c| c.set(Some(true)));
         let port = 61999;
         let key = Bytes::from_static(b"hot_unit_key_1");
         let h = crate::table::hash_key(&key);
@@ -473,6 +526,7 @@ mod tests {
 
     #[test]
     fn test_write_heavy_hot_key_auto_demotes_and_cools_down() {
+        FORCE_IN_PLACE.with(|c| c.set(Some(true)));
         let port = 61998;
         let key = Bytes::from_static(b"hot_write_heavy_key");
         let h = crate::table::hash_key(&key);
@@ -560,6 +614,35 @@ mod tests {
         }
 
         // Clean up cooldown
+        BUCKETS[idx].cooldown_until_ms.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn test_set_in_other_db_never_rewrites_cached_entry() {
+        let port = 61996;
+        let key = Bytes::from_static(b"hot_cross_db_key");
+        let h = crate::table::hash_key(&key);
+        let idx = (h as usize) & BUCKET_MASK;
+        BUCKETS[idx].cooldown_until_ms.store(0, Ordering::Relaxed);
+        invalidate_hash(h);
+        BUCKETS[idx].cooldown_until_ms.store(0, Ordering::Relaxed);
+
+        let ep = begin_promote(h);
+        finish_promote(
+            port,
+            0,
+            key.clone(),
+            h,
+            &CompactResp::Bulk(Bytes::from_static(b"db0")),
+            ep,
+        );
+        assert!(lookup_resp(port, 0, &key, h).is_some());
+
+        // Once a non-zero db is in use, a SET of the same key name (which may
+        // be in db 1) must drop the db-0 entry, never overwrite it.
+        note_nonzero_db(1);
+        update_or_invalidate_set(&key, h, b"db1");
+        assert!(lookup_resp(port, 0, &key, h).is_none());
         BUCKETS[idx].cooldown_until_ms.store(0, Ordering::Relaxed);
     }
 }

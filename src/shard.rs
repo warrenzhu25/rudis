@@ -74,6 +74,7 @@ impl ShardDb {
 
     #[cold]
     fn switch_db_slow(&mut self, target_db: usize) {
+        crate::hot_cache::note_nonzero_db(target_db);
         let old_db = self.current_db;
         let max_idx = old_db.max(target_db);
         if self.tables.len() <= max_idx {
@@ -96,6 +97,7 @@ impl ShardDb {
 
     #[inline]
     pub fn table_for_db_mut(&mut self, db_idx: usize) -> &mut crate::table::RudisTable {
+        crate::hot_cache::note_nonzero_db(db_idx);
         if db_idx == self.current_db {
             return &mut self.table;
         }
@@ -1511,6 +1513,7 @@ impl ShardDb {
         if db1 == db2 {
             return;
         }
+        crate::hot_cache::note_nonzero_db(db1.max(db2));
         images_swap_dbs(db1, db2);
         let saved = self.current_db;
         self.select_db(0);
