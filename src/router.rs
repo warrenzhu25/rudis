@@ -754,12 +754,44 @@ fn kafka_partition_shard(key: &[u8], num_shards: usize) -> Option<usize> {
     Some((base + part) % num_shards)
 }
 
+thread_local! {
+    /// This shard thread's slot table (`Router::slot_owners`), so the free
+    /// routing functions below follow intra-node slot moves the same way
+    /// `Router::target_shard` does. Unset on threads with no router (RDB
+    /// loader threads), which keep the default placement the RDB uses.
+    static THREAD_SLOT_OWNERS: RefCell<Option<Rc<RefCell<Vec<usize>>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Registers the shard thread's slot table (see [`THREAD_SLOT_OWNERS`]).
+pub fn set_thread_slot_owners(owners: Rc<RefCell<Vec<usize>>>) {
+    THREAD_SLOT_OWNERS.with(|c| *c.borrow_mut() = Some(owners));
+}
+
+/// Shard for `key` in a cluster-routed slot: this thread's slot table when
+/// it has entries (a moved or sub-sharded slot), else the default.
+#[inline(always)]
+fn cluster_slot_shard(key: &[u8], num_shards: usize) -> usize {
+    let slot = key_slot(key);
+    let owner = THREAD_SLOT_OWNERS.with(|c| {
+        c.borrow().as_ref().and_then(|o| {
+            o.try_borrow()
+                .ok()
+                .and_then(|o| o.get(slot as usize).copied())
+        })
+    });
+    match owner {
+        Some(SUBSHARDED_SLOT) => subshard_for_key(key, num_shards),
+        Some(o) if o < num_shards => o,
+        _ => slot_to_shard(slot, num_shards),
+    }
+}
+
 pub fn target_shard(key: &[u8], num_shards: usize) -> usize {
     if num_shards <= 1 {
         0
     } else if crate::cluster::HAS_ACTIVE_CLUSTER.load(atomic::Ordering::Relaxed) {
-        let slot = key_slot(key);
-        slot_to_shard(slot, num_shards)
+        cluster_slot_shard(key, num_shards)
     } else if let Some(s) = kafka_partition_shard(key, num_shards) {
         s
     } else {
@@ -774,8 +806,7 @@ pub fn target_shard_and_hash(key: &[u8], num_shards: usize) -> (usize, u64) {
     if num_shards <= 1 {
         (0, key_hash)
     } else if crate::cluster::HAS_ACTIVE_CLUSTER.load(atomic::Ordering::Relaxed) {
-        let slot = key_slot(key);
-        (slot_to_shard(slot, num_shards), key_hash)
+        (cluster_slot_shard(key, num_shards), key_hash)
     } else if let Some(s) = kafka_partition_shard(key, num_shards) {
         (s, key_hash)
     } else {
@@ -2010,6 +2041,12 @@ impl Router {
     ) -> Result<usize, String> {
         if slot as usize >= NUM_SLOTS {
             return Err("ERR invalid slot".to_string());
+        }
+        // Only cluster mode routes keys by slot. Standalone routes by key
+        // hash, and filling the slot table there would switch every key to
+        // slot routing, away from where it is stored.
+        if !(self.cluster_enabled || crate::cluster::has_active_cluster(self.base_port)) {
+            return Err("ERR intra-node slot rebalancing needs cluster mode".to_string());
         }
         if dst_owner != SUBSHARDED_SLOT && dst_owner >= self.num_shards {
             return Err(format!(

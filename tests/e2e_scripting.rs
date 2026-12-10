@@ -1867,7 +1867,9 @@ fn test_lua_sandbox_blocks_unsafe_globals_and_bytecode_e2e() {
 }
 
 #[test]
-fn test_hot_slot_rebalance_subshard_and_hot_key_cache_e2e() {
+fn test_hot_slot_rebalance_and_subshard_e2e() {
+    // Intra-node slot moves only exist in cluster mode, where keys are
+    // placed by slot; each command goes to the shard port that owns it.
     let port = 20332u16;
     let port_s = port.to_string();
     let mut srv = KillRudisOnDrop(spawn_rudis_listening(
@@ -1875,23 +1877,25 @@ fn test_hot_slot_rebalance_subshard_and_hot_key_cache_e2e() {
             "--port",
             &port_s,
             "--threads",
-            "4",
+            "2",
             "--no-pin",
             "--save",
             "",
             "--enable-debug-command",
             "local",
+            "--cluster-enabled",
+            "yes",
         ],
         port,
     ));
-    let mut c = connect_busy(port, 5);
+    let _c = connect_busy(port, 5);
 
     assert_eq!(
-        resp_cmd(&mut c, &["CLUSTER", "ADDSLOTSRANGE", "0", "16383"]),
+        cmd_at(port, &["CLUSTER", "ADDSLOTSRANGE", "0", "16383"]),
         "+OK\r\n"
     );
     assert_eq!(
-        resp_cmd(&mut c, &["CONFIG", "SET", "hot-slot-rebalance", "no"]),
+        cmd_at(port, &["CONFIG", "SET", "hot-slot-rebalance", "no"]),
         "+OK\r\n"
     );
 
@@ -1899,14 +1903,14 @@ fn test_hot_slot_rebalance_subshard_and_hot_key_cache_e2e() {
     for i in 0..40 {
         let k = format!("{{hot}}:k{i}");
         let v = format!("val_{i}");
-        assert_eq!(resp_cmd(&mut c, &["SET", &k, &v, "PX", "60000"]), "+OK\r\n");
+        assert_eq!(cmd_at(port, &["SET", &k, &v, "PX", "60000"]), "+OK\r\n");
     }
 
     // 1. Tier 2 intra-node rebalance to shard 3: all 40 keys & TTLs preserved.
-    let cur_owner = 6093usize / (16384 / 4);
-    let dst_shard = (cur_owner + 1) % 4;
-    let moved = resp_cmd(
-        &mut c,
+    let cur_owner = 6093usize / (16384 / 2);
+    let dst_shard = (cur_owner + 1) % 2;
+    let moved = cmd_at(
+        port,
         &["DEBUG", "REBALANCE-SLOT", "6093", &dst_shard.to_string()],
     );
     assert_eq!(moved, ":40\r\n");
@@ -1914,31 +1918,31 @@ fn test_hot_slot_rebalance_subshard_and_hot_key_cache_e2e() {
         let k = format!("{{hot}}:k{i}");
         let v = format!("val_{i}");
         assert_eq!(
-            resp_cmd(&mut c, &["GET", &k]),
+            cmd_at(port, &["GET", &k]),
             format!("${}\r\n{}\r\n", v.len(), v)
         );
-        let pttl_resp = resp_cmd(&mut c, &["PTTL", &k]);
+        let pttl_resp = cmd_at(port, &["PTTL", &k]);
         let pttl: i64 = pttl_resp.trim().trim_start_matches(':').parse().unwrap();
         assert!(pttl > 10_000 && pttl <= 60_000, "bad pttl {pttl}");
     }
 
-    // 2. Tier 1 Hot-Slot Sub-Sharding across all 4 cores.
+    // 2. Tier 1 Hot-Slot Sub-Sharding across both cores.
     assert_eq!(
-        resp_cmd(&mut c, &["DEBUG", "REBALANCE-SLOT", "6093", "SUBSHARD"]),
+        cmd_at(port, &["DEBUG", "REBALANCE-SLOT", "6093", "SUBSHARD"]),
         ":40\r\n"
     );
     for i in 0..40 {
         let k = format!("{{hot}}:k{i}");
         let v = format!("val_{i}");
         assert_eq!(
-            resp_cmd(&mut c, &["GET", &k]),
+            cmd_at(port, &["GET", &k]),
             format!("${}\r\n{}\r\n", v.len(), v)
         );
     }
 
     // Same-slot 2-key atomic Lua across sub-sharded cores must succeed.
-    let lua_ok = resp_cmd(
-        &mut c,
+    let lua_ok = cmd_at(
+        port,
         &[
             "EVAL",
             "return {redis.call('GET', KEYS[1]), redis.call('GET', KEYS[2])}",
@@ -1950,7 +1954,7 @@ fn test_hot_slot_rebalance_subshard_and_hot_key_cache_e2e() {
     assert_eq!(lua_ok, "*2\r\n$5\r\nval_1\r\n$5\r\nval_2\r\n");
 
     // Different-slot 2-key Lua must still return CROSSSLOT.
-    let xslot = resp_cmd(&mut c, &["EVAL", "return 1", "2", "{hot}:k1", "{other}:k2"]);
+    let xslot = cmd_at(port, &["EVAL", "return 1", "2", "{hot}:k1", "{other}:k2"]);
     assert!(
         xslot.contains("CROSSSLOT"),
         "expected CROSSSLOT, got {xslot:?}"
@@ -1958,17 +1962,56 @@ fn test_hot_slot_rebalance_subshard_and_hot_key_cache_e2e() {
 
     // 3. Collapse back from SUBSHARD -> shard 0 losslessly.
     assert_eq!(
-        resp_cmd(&mut c, &["DEBUG", "REBALANCE-SLOT", "6093", "0"]),
+        cmd_at(port, &["DEBUG", "REBALANCE-SLOT", "6093", "0"]),
         ":40\r\n"
     );
     for i in 0..40 {
         let k = format!("{{hot}}:k{i}");
         let v = format!("val_{i}");
         assert_eq!(
-            resp_cmd(&mut c, &["GET", &k]),
+            cmd_at(port, &["GET", &k]),
             format!("${}\r\n{}\r\n", v.len(), v)
         );
     }
+
+    shutdown_and_wait(port, &mut srv.0);
+}
+
+/// Sends `args` to `port`, following `-MOVED` to another shard port of the
+/// same node (cluster mode, per-shard ports) once.
+fn cmd_at(port: u16, args: &[&str]) -> String {
+    let mut c = connect_busy(port, 5);
+    let r = resp_cmd(&mut c, args);
+    if let Some(rest) = r.strip_prefix("-MOVED ")
+        && let Some(p) = rest
+            .trim()
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+    {
+        let mut c2 = connect_busy(p, 5);
+        return resp_cmd(&mut c2, args);
+    }
+    r
+}
+
+#[test]
+fn test_hot_key_cache_coherence_e2e() {
+    let port = 20342u16;
+    let port_s = port.to_string();
+    let mut srv = KillRudisOnDrop(spawn_rudis_listening(
+        &[
+            "--port",
+            &port_s,
+            "--threads",
+            "4",
+            "--no-pin",
+            "--save",
+            "",
+        ],
+        port,
+    ));
+    let mut c = connect_busy(port, 5);
 
     // 4. Hot-Key Coherent Shadow Cache coherence check across SET / INCR / DEL.
     assert_eq!(resp_cmd(&mut c, &["SET", "{hot}:cached", "100"]), "+OK\r\n");

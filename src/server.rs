@@ -733,6 +733,7 @@ pub fn run_shard_worker(
             .store(true, Ordering::Relaxed);
         let router = Rc::new(r);
         crate::connection::set_current_router(router.clone());
+        crate::router::set_thread_slot_owners(router.slot_owners.clone());
 
         if shard_id == 0 {
             crate::tiering::register_server();
