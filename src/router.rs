@@ -187,18 +187,21 @@ pub fn hot_slot_rebalance_tick(router: &Rc<Router>) {
 
     // Tier 1: Hot-Slot Sub-Sharding (single concrete slot saturating a core;
     // cron runs every 100ms, so 5,000 ops/tick == 50,000 ops/sec).
+    // Disabled under `--cross-shard-strict` to strictly preserve `{hash_tag}` single-shard atomicity.
     let mut subshard_candidate: Option<(u16, u64)> = None;
-    for (&slot, &ops) in &slot_totals {
-        if ops < 5_000 || is_cooling(slot) {
-            continue;
-        }
-        let owner = router.target_shard_for_slot(slot);
-        if owner == SUBSHARDED_SLOT || owner >= n {
-            continue;
-        }
-        let shard_ops = total_owner_ops[owner].max(ops);
-        if ops * 2 >= shard_ops && subshard_candidate.is_none_or(|(_, best)| ops > best) {
-            subshard_candidate = Some((slot, ops));
+    if !crate::connection::cross_shard_strict() {
+        for (&slot, &ops) in &slot_totals {
+            if ops < 5_000 || is_cooling(slot) {
+                continue;
+            }
+            let owner = router.target_shard_for_slot(slot);
+            if owner == SUBSHARDED_SLOT || owner >= n {
+                continue;
+            }
+            let shard_ops = total_owner_ops[owner].max(ops);
+            if ops * 2 >= shard_ops && subshard_candidate.is_none_or(|(_, best)| ops > best) {
+                subshard_candidate = Some((slot, ops));
+            }
         }
     }
     if let Some((slot, ops)) = subshard_candidate {
@@ -208,7 +211,7 @@ pub fn hot_slot_rebalance_tick(router: &Rc<Router>) {
         let agg_c = agg.clone();
         monoio::spawn(async move {
             match r.rebalance_slot_intra_node(slot, SUBSHARDED_SLOT).await {
-                Ok(moved) => {
+                Ok(moved) if moved >= 2 => {
                     crate::log_notice!(
                         "[HotSlot] Auto-subsharded hot slot {} (~{} ops/s, {} keys) across {} cores",
                         slot,
@@ -217,6 +220,7 @@ pub fn hot_slot_rebalance_tick(router: &Rc<Router>) {
                         r.num_shards
                     );
                 }
+                Ok(_) => {}
                 Err(e) => {
                     crate::log_warning!("[HotSlot] Auto-subshard slot {} failed: {}", slot, e);
                 }
@@ -1988,6 +1992,28 @@ impl Router {
             }
         }
         let moved = all_entries.len();
+
+        // Guard: sub-sharding a slot with < 2 keys gives zero parallelism benefit
+        // (a single hot key still lands on 1 core). Put the entry back and keep `cur_owner`.
+        if dst_owner == SUBSHARDED_SLOT && moved < 2 {
+            if moved == 1 {
+                if cur_owner == self.shard_id {
+                    self.local_db.borrow_mut().import_slot_keys(all_entries);
+                } else {
+                    let (tx, rx) = flume::bounded(1);
+                    if self.senders[cur_owner]
+                        .send(ShardMessage::ImportSlotKeys {
+                            entries: all_entries,
+                            responder: tx,
+                        })
+                        .is_ok()
+                    {
+                        let _ = rx.recv_async().await;
+                    }
+                }
+            }
+            return Ok(0);
+        }
 
         // 2. Partition entries by their new shard owner and import them.
         if moved > 0 {

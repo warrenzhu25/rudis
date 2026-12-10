@@ -124,21 +124,63 @@ def pangu_space(text: str) -> str:
     return text
 
 
+def render_inline_math(expr: str) -> str:
+    s = expr.strip()
+    replacements = [
+        (r"\log", "log"),
+        (r"\approx", "≈"),
+        (r"\times", "×"),
+        (r"\cdot", "·"),
+        (r"\le", "≤"),
+        (r"\ge", "≥"),
+        (r"\neq", "≠"),
+        (r"\to", "→"),
+        (r"\infty", "∞"),
+    ]
+    for src, dst in replacements:
+        s = s.replace(src, dst)
+    s = re.sub(r"\\text\{([^}]*)\}", r"\1", s)
+    return f"<em>{html.escape(s)}</em>"
+
+
 def format_inline(text: str, add_cjk_space: bool) -> str:
-    parts = re.split(r"(`[^`]+`)", text)
-    out = []
-    for p in parts:
-        if p.startswith("`") and p.endswith("`") and len(p) >= 2:
-            out.append(f"<code>{html.escape(p[1:-1])}</code>")
-            continue
-        if add_cjk_space:
-            p = pangu_space(p)
-        s = html.escape(p)
-        s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", s)
-        s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
-        s = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", s)
-        out.append(s)
-    return "".join(out)
+    # 1. Stash inline `code` spans as placeholders so `**bold with `code` inside**`
+    #    and `[`code` link](url)` match cleanly across code spans.
+    code_slots: list[str] = []
+
+    def stash_code(m: re.Match) -> str:
+        idx = len(code_slots)
+        code_slots.append(f"<code>{html.escape(m.group(1))}</code>")
+        return f"\x00CODE{idx}\x00"
+
+    work = re.sub(r"`([^`]+)`", stash_code, text)
+
+    # 2. Stash inline LaTeX math `$...$` (excluding currency like `$10` / `$0.5`)
+    math_slots: list[str] = []
+
+    def stash_math(m: re.Match) -> str:
+        inner = m.group(1)
+        # Skip plain currency amounts like "$10" or "$5.00"
+        if re.fullmatch(r"\d+(?:[.,]\d+)?[kKmMbB]?", inner):
+            return m.group(0)
+        idx = len(math_slots)
+        math_slots.append(render_inline_math(inner))
+        return f"\x00MATH{idx}\x00"
+
+    work = re.sub(r"(?<!\\)\$([^$\n]+?)\$", stash_math, work)
+
+    if add_cjk_space:
+        work = pangu_space(work)
+    s = html.escape(work)
+    s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", s)
+    s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
+    s = re.sub(r"(?<!\*)\*([^*\n]+?)\*(?!\*)", r"<em>\1</em>", s)
+
+    for idx, rendered in enumerate(math_slots):
+        s = s.replace(f"\x00MATH{idx}\x00", rendered)
+    for idx, rendered in enumerate(code_slots):
+        s = s.replace(f"\x00CODE{idx}\x00", rendered)
+    return s
 
 
 def render_mermaid_readable(lines: list[str]) -> str:
@@ -411,6 +453,34 @@ def build_epub(lang: str, output_path: str, src_dir: str = "", title: str = ""):
         f"Built {output_path} ({len(chapters)} chapters, {len(embedded_fonts)} embedded font(s), "
         f"{os.path.getsize(output_path) / (1024 * 1024):.2f} MB)"
     )
+    verify_epub_xhtml(output_path)
+
+
+def verify_epub_xhtml(epub_path: str) -> None:
+    """Self-verifies generated EPUB XHTML prose has zero leftover raw `**` or `$...$` math."""
+    star_hits, dollar_hits = [], []
+    with zipfile.ZipFile(epub_path) as zf:
+        for name in sorted(zf.namelist()):
+            if not name.endswith(".xhtml") or name.endswith("nav.xhtml"):
+                continue
+            body = zf.read(name).decode("utf-8")
+            prose = re.sub(r"<pre[^>]*>.*?</pre>", "", body, flags=re.S)
+            prose = re.sub(r"<code[^>]*>.*?</code>", "", prose, flags=re.S)
+            prose = re.sub(r"<[^>]+>", " ", prose)
+            for m in re.finditer(r".{0,20}\*\*[^*]{0,40}", prose):
+                star_hits.append((name, m.group(0).strip()))
+            for m in re.finditer(r".{0,15}\$[^$\s]{1,30}\$.{0,15}", prose):
+                dollar_hits.append((name, m.group(0).strip()))
+    print(
+        f"Verified {epub_path}: raw_bold={len(star_hits)}, raw_math={len(dollar_hits)}"
+    )
+    if star_hits or dollar_hits:
+        for h in (star_hits + dollar_hits)[:10]:
+            print("  ARTIFACT:", h)
+        raise SystemExit(
+            f"EPUB verification failed for {epub_path}: "
+            f"{len(star_hits)} raw ** and {len(dollar_hits)} raw $...$ found!"
+        )
 
 
 def main():
