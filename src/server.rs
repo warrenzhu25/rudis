@@ -719,9 +719,14 @@ pub fn run_shard_worker(
         let router = Rc::new(r);
         crate::connection::set_current_router(router.clone());
 
-        if shard_id == 0 {
+        let _autotune_guard = if shard_id == 0 {
             crate::tiering::register_server();
-        }
+            Some(crate::autotune::start_background_thread(
+                base_port, num_shards,
+            ))
+        } else {
+            None
+        };
         router.publish_memory_state();
 
         // maxmemory-clients: every 100 ms, measure this shard's clients
@@ -808,9 +813,6 @@ pub fn run_shard_worker(
                 if shard_id == 0 {
                     crate::router::hot_slot_rebalance_tick(&mem_router);
                     obs_gc_ticks = obs_gc_ticks.wrapping_add(1);
-                    if obs_gc_ticks.is_multiple_of(10) {
-                        crate::autotune::tick_1s(base_port, num_shards);
-                    }
                     if obs_gc_ticks.is_multiple_of(600) {
                         let now_ns = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)

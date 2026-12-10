@@ -176,13 +176,175 @@ pub fn finalize_txn_batches(
     affected_keys
 }
 
+/// Transitions `Pending` transactional batches for `(base_port, key, producer_id, producer_epoch)`
+/// to finalized state (used when replaying `KTXN` WAL markers for a specific partition).
+fn finalize_txn_batches_for_key(
+    base_port: u16,
+    stream_key: &Bytes,
+    producer_id: i64,
+    producer_epoch: i16,
+    committed: bool,
+) -> bool {
+    if !HAS_TXN_BATCHES.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(map_lock) = TXN_LEDGER.get() else {
+        return false;
+    };
+    let mut map = map_lock.write();
+    let k = (base_port, stream_key.clone());
+    let mut touched = false;
+    let mut should_remove = false;
+    if let Some(entries) = map.get_mut(&k) {
+        if committed {
+            let before = entries.len();
+            entries.retain(|entry| {
+                !(entry.producer_id == producer_id
+                    && entry.producer_epoch == producer_epoch
+                    && entry.status == TxnBatchStatus::Pending)
+            });
+            if entries.len() != before {
+                touched = true;
+            }
+        } else {
+            for entry in entries.iter_mut() {
+                if entry.producer_id == producer_id
+                    && entry.producer_epoch == producer_epoch
+                    && entry.status == TxnBatchStatus::Pending
+                {
+                    entry.status = TxnBatchStatus::Aborted;
+                    touched = true;
+                }
+            }
+            let aborted_count = entries
+                .iter()
+                .filter(|e| e.status == TxnBatchStatus::Aborted)
+                .count();
+            if aborted_count > MAX_ABORTED_TXN_ENTRIES_PER_PARTITION {
+                let mut to_drop = aborted_count - MAX_ABORTED_TXN_ENTRIES_PER_PARTITION;
+                entries.retain(|e| {
+                    if to_drop > 0 && e.status == TxnBatchStatus::Aborted {
+                        to_drop -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+        if entries.is_empty() {
+            should_remove = true;
+        }
+    }
+    if should_remove {
+        map.remove(&k);
+    }
+    if map.is_empty() {
+        HAS_TXN_BATCHES.store(false, Ordering::Release);
+    }
+    touched
+}
+
+/// Returns the partition's Last Stable Offset (LSO): the minimum `base_offset`
+/// of any `Pending` transactional batch on `(base_port, key)`, or `hwm` if none.
+pub fn partition_lso(base_port: u16, key: &str, hwm: u64) -> u64 {
+    if !HAS_TXN_BATCHES.load(Ordering::Acquire) {
+        return hwm;
+    }
+    let Some(map_lock) = TXN_LEDGER.get() else {
+        return hwm;
+    };
+    let map = map_lock.read();
+    let Some(entries) = map.get(&(base_port, Bytes::copy_from_slice(key.as_bytes()))) else {
+        return hwm;
+    };
+    entries
+        .iter()
+        .filter(|e| e.status == TxnBatchStatus::Pending)
+        .map(|e| e.base_offset)
+        .min()
+        .map_or(hwm, |m| m.min(hwm))
+}
+
+/// Returns `(producer_id, first_offset)` for all `Aborted` transactional batches
+/// on `(base_port, key)` in `[fetch_offset, lso)`, sorted by `first_offset`.
+pub fn aborted_txn_ranges(
+    base_port: u16,
+    key: &str,
+    fetch_offset: u64,
+    lso: u64,
+) -> Vec<(i64, i64)> {
+    if fetch_offset >= lso || !HAS_TXN_BATCHES.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let Some(map_lock) = TXN_LEDGER.get() else {
+        return Vec::new();
+    };
+    let map = map_lock.read();
+    let Some(entries) = map.get(&(base_port, Bytes::copy_from_slice(key.as_bytes()))) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(i64, i64)> = entries
+        .iter()
+        .filter(|e| {
+            e.status == TxnBatchStatus::Aborted
+                && e.base_offset >= fetch_offset
+                && e.base_offset < lso
+        })
+        .map(|e| (e.producer_id, e.base_offset as i64))
+        .collect();
+    out.sort_by_key(|&(_, first_offset)| first_offset);
+    out
+}
+
+fn is_txn_batch_aborted(base_port: u16, stream_key: &Bytes, base_offset: u64) -> bool {
+    if !HAS_TXN_BATCHES.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(map_lock) = TXN_LEDGER.get() else {
+        return false;
+    };
+    let map = map_lock.read();
+    map.get(&(base_port, stream_key.clone()))
+        .is_some_and(|list| {
+            list.iter()
+                .any(|e| e.base_offset == base_offset && e.status == TxnBatchStatus::Aborted)
+        })
+}
+
+fn prune_aborted_txn_entries_below(base_port: u16, stream_key: &Bytes, lso: u64) {
+    if !HAS_TXN_BATCHES.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(map_lock) = TXN_LEDGER.get() else {
+        return;
+    };
+    let mut map = map_lock.write();
+    let k = (base_port, stream_key.clone());
+    let mut should_remove = false;
+    if let Some(entries) = map.get_mut(&k) {
+        entries.retain(|e| !(e.status == TxnBatchStatus::Aborted && e.base_offset < lso));
+        if entries.is_empty() {
+            should_remove = true;
+        }
+    }
+    if should_remove {
+        map.remove(&k);
+    }
+    if map.is_empty() {
+        HAS_TXN_BATCHES.store(false, Ordering::Release);
+    }
+}
+
 /// Filters concatenated RecordBatch v2 frames for `isolation_level == 1` (`READ_COMMITTED`):
-/// drops any transactional batch (`attributes & 0x0010 != 0`) that is `Pending` or `Aborted`,
-/// preserving all `Committed` transactional batches and all non-transactional batches.
-pub fn filter_read_committed_batches(
+/// enforces the real Kafka LSO barrier (stopping before any batch with `base_offset >= lso`),
+/// and drops any `Aborted` (or `Pending`) transactional batch (`attributes & 0x0010 != 0`)
+/// while preserving all `Committed` transactional batches and non-transactional batches `< lso`.
+pub fn filter_read_committed_batches_with_lso(
     base_port: u16,
     stream_key: &Bytes,
     raw_batches: Vec<u8>,
+    lso: u64,
 ) -> Vec<u8> {
     if raw_batches.is_empty() || !HAS_TXN_BATCHES.load(Ordering::Acquire) {
         return raw_batches;
@@ -207,11 +369,14 @@ pub fn filter_read_committed_batches(
         if frame_end > raw_batches.len() {
             break;
         }
+        let base_off = i64::from_be_bytes(raw_batches[pos..pos + 8].try_into().unwrap()) as u64;
+        if base_off >= lso {
+            break;
+        }
         let attrs = i16::from_be_bytes(raw_batches[pos + 21..pos + 23].try_into().unwrap());
         let include = if (attrs & 0x0010) == 0 {
             true
         } else {
-            let base_off = i64::from_be_bytes(raw_batches[pos..pos + 8].try_into().unwrap()) as u64;
             !entries.is_some_and(|list| {
                 list.iter().any(|e| {
                     e.base_offset == base_off
@@ -225,6 +390,18 @@ pub fn filter_read_committed_batches(
         pos = frame_end;
     }
     out
+}
+
+/// Filters concatenated RecordBatch v2 frames for `isolation_level == 1` (`READ_COMMITTED`),
+/// automatically computing the partition's LSO from `TXN_LEDGER`.
+pub fn filter_read_committed_batches(
+    base_port: u16,
+    stream_key: &Bytes,
+    raw_batches: Vec<u8>,
+) -> Vec<u8> {
+    let key_str = std::str::from_utf8(stream_key).unwrap_or("");
+    let lso = partition_lso(base_port, key_str, u64::MAX);
+    filter_read_committed_batches_with_lso(base_port, stream_key, raw_batches, lso)
 }
 
 fn clear_txn_ledger_for_key(base_port: u16, key: &[u8]) {
@@ -637,6 +814,72 @@ impl ShardWal {
         Ok(())
     }
 
+    /// Appends a single atomic `KCMP` compaction frame carrying
+    /// `(key, next_offset: u64, batch_count: u32, [batch_len: u32, batch_bytes]...)` + CRC32C footer.
+    /// Returns `(active_seg_id, batch_file_offsets)` so callers can index each compacted batch directly.
+    fn append_compaction(
+        &mut self,
+        key: &[u8],
+        next_offset: u64,
+        batches: &[(u64, u32, i64, Bytes)],
+        fsync: bool,
+    ) -> std::io::Result<(u64, Vec<u64>)> {
+        let total_batch_bytes: usize = batches.iter().map(|(_, _, _, b)| 4 + b.len()).sum();
+        let total_len = 20 + key.len() + total_batch_bytes + 4;
+        let mut buf = Vec::with_capacity(total_len);
+        buf.extend_from_slice(b"KCMP");
+        buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&next_offset.to_le_bytes());
+        buf.extend_from_slice(&(batches.len() as u32).to_le_bytes());
+        buf.extend_from_slice(key);
+
+        let frame_start = self.write_pos;
+        let mut batch_file_offsets = Vec::with_capacity(batches.len());
+        for (_, _, _, raw) in batches {
+            buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            let batch_file_offset = frame_start + buf.len() as u64;
+            batch_file_offsets.push(batch_file_offset);
+            buf.extend_from_slice(raw);
+        }
+        let crc = crc32c(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+
+        self.file.write_all(&buf)?;
+        self.write_pos += buf.len() as u64;
+        if fsync {
+            self.file.sync_data()?;
+        }
+        Ok((self.active_seg_id, batch_file_offsets))
+    }
+
+    /// Appends a `KTXN` transactional commit/abort marker frame carrying
+    /// `(key, producer_id: i64, producer_epoch: i16, committed: u8)` + CRC32C footer.
+    fn append_txn_marker(
+        &mut self,
+        key: &[u8],
+        producer_id: i64,
+        producer_epoch: i16,
+        committed: bool,
+        fsync: bool,
+    ) -> std::io::Result<()> {
+        let mut buf = Vec::with_capacity(23 + key.len());
+        buf.extend_from_slice(b"KTXN");
+        buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&producer_id.to_le_bytes());
+        buf.extend_from_slice(&producer_epoch.to_le_bytes());
+        buf.push(if committed { 1 } else { 0 });
+        buf.extend_from_slice(key);
+        let crc = crc32c(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+
+        self.file.write_all(&buf)?;
+        self.write_pos += buf.len() as u64;
+        if fsync {
+            self.file.sync_data()?;
+        }
+        Ok(())
+    }
+
     /// Unlinks any rolled immutable segment (`seg_id < active_seg_id`) with zero live
     /// references across all partitions on this shard, reclaiming disk & S3 space cleanly.
     fn gc_unreferenced_segments(&mut self, live_seg_ids: &HashSet<u64>) -> usize {
@@ -872,8 +1115,44 @@ pub fn try_fetch_cold_direct(
     }
 }
 
+type SharedShardWal = Arc<parking_lot::Mutex<ShardWal>>;
+
+static GLOBAL_SHARD_WALS: std::sync::OnceLock<RwLock<HashMap<(u16, usize), SharedShardWal>>> =
+    std::sync::OnceLock::new();
+
+fn global_shard_wals() -> &'static RwLock<HashMap<(u16, usize), SharedShardWal>> {
+    GLOBAL_SHARD_WALS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
 thread_local! {
-    static SHARD_WALS: RefCell<HashMap<(u16, usize), ShardWal>> = RefCell::new(HashMap::new());
+    static SHARD_WALS: RefCell<HashMap<(u16, usize), SharedShardWal>> = RefCell::new(HashMap::new());
+}
+
+fn get_or_open_shard_wal_global(port: u16, shard_id: usize) -> std::io::Result<SharedShardWal> {
+    if let Some(w) = global_shard_wals().read().get(&(port, shard_id)).cloned() {
+        return Ok(w);
+    }
+    let mut g = global_shard_wals().write();
+    if let Some(w) = g.get(&(port, shard_id)).cloned() {
+        return Ok(w);
+    }
+    let dir = crate::config::data_dir(port);
+    let wal = Arc::new(parking_lot::Mutex::new(ShardWal::open(
+        &dir, port, shard_id,
+    )?));
+    g.insert((port, shard_id), wal.clone());
+    Ok(wal)
+}
+
+fn get_or_open_shard_wal(port: u16, shard_id: usize) -> std::io::Result<SharedShardWal> {
+    if let Some(w) = SHARD_WALS.with(|cell| cell.borrow().get(&(port, shard_id)).cloned()) {
+        return Ok(w);
+    }
+    let w = get_or_open_shard_wal_global(port, shard_id)?;
+    SHARD_WALS.with(|cell| {
+        cell.borrow_mut().insert((port, shard_id), w.clone());
+    });
+    Ok(w)
 }
 
 fn append_shard_wal(
@@ -887,46 +1166,55 @@ fn append_shard_wal(
     if mode == KafkaWalSync::None {
         return Ok(None);
     }
-    SHARD_WALS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if let std::collections::hash_map::Entry::Vacant(e) = map.entry((port, shard_id)) {
-            let dir = crate::config::data_dir(port);
-            let wal = ShardWal::open(&dir, port, shard_id)
-                .map_err(|err| format!("open kafka wal: {}", err))?;
-            e.insert(wal);
-        }
-        let wal = map.get_mut(&(port, shard_id)).unwrap();
-        let loc = wal
-            .append(key, base_offset, raw_batch, mode == KafkaWalSync::Fsync)
-            .map_err(|e| format!("write kafka wal: {}", e))?;
-        Ok(Some(loc))
-    })
+    let wal =
+        get_or_open_shard_wal(port, shard_id).map_err(|err| format!("open kafka wal: {}", err))?;
+    let mut g = wal.lock();
+    let loc = g
+        .append(key, base_offset, raw_batch, mode == KafkaWalSync::Fsync)
+        .map_err(|e| format!("write kafka wal: {}", e))?;
+    Ok(Some(loc))
 }
 
 fn append_shard_wal_tombstone(port: u16, shard_id: usize, key: &[u8], mode: KafkaWalSync) {
     if mode == KafkaWalSync::None {
         return;
     }
-    SHARD_WALS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if let std::collections::hash_map::Entry::Vacant(e) = map.entry((port, shard_id)) {
-            let dir = crate::config::data_dir(port);
-            if let Ok(wal) = ShardWal::open(&dir, port, shard_id) {
-                e.insert(wal);
-            }
-        }
-        if let Some(wal) = map.get_mut(&(port, shard_id)) {
-            let _ = wal.append_tombstone(key, mode == KafkaWalSync::Fsync);
-        }
-    });
+    if let Ok(wal) = get_or_open_shard_wal(port, shard_id) {
+        let mut g = wal.lock();
+        let _ = g.append_tombstone(key, mode == KafkaWalSync::Fsync);
+    }
+}
+
+/// Persists a `KTXN` commit/abort marker frame into `shard_id`'s WAL (when WAL is active)
+/// so committed vs aborted transactional visibility survives broker restarts.
+pub fn append_shard_wal_txn_marker(
+    port: u16,
+    shard_id: usize,
+    key: &[u8],
+    producer_id: i64,
+    producer_epoch: i16,
+    committed: bool,
+) {
+    let mode = get_kafka_wal_sync(port);
+    if mode == KafkaWalSync::None {
+        return;
+    }
+    if let Ok(wal) = get_or_open_shard_wal_global(port, shard_id) {
+        let mut g = wal.lock();
+        let _ = g.append_txn_marker(
+            key,
+            producer_id,
+            producer_epoch,
+            committed,
+            mode == KafkaWalSync::Fsync,
+        );
+    }
 }
 
 fn gc_shard_wal_segments(port: u16, shard_id: usize, live_seg_ids: &HashSet<u64>) {
-    SHARD_WALS.with(|cell| {
-        if let Some(wal) = cell.borrow_mut().get_mut(&(port, shard_id)) {
-            wal.gc_unreferenced_segments(live_seg_ids);
-        }
-    });
+    if let Some(wal) = SHARD_WALS.with(|cell| cell.borrow().get(&(port, shard_id)).cloned()) {
+        wal.lock().gc_unreferenced_segments(live_seg_ids);
+    }
 }
 
 fn read_wal_batch_into(
@@ -936,20 +1224,19 @@ fn read_wal_batch_into(
     file_offset: u64,
     dst: &mut [u8],
 ) -> bool {
-    SHARD_WALS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if let std::collections::hash_map::Entry::Vacant(e) = map.entry((port, shard_id)) {
-            let dir = crate::config::data_dir(port);
-            let Ok(wal) = ShardWal::open(&dir, port, shard_id) else {
-                return false;
-            };
-            e.insert(wal);
-        }
-        let Some(wal) = map.get_mut(&(port, shard_id)) else {
-            return false;
-        };
-        wal.pread_into(seg_id, file_offset, dst).is_ok()
-    })
+    let Ok(wal) = get_or_open_shard_wal(port, shard_id) else {
+        return false;
+    };
+    let g = wal.lock();
+    #[cfg(unix)]
+    {
+        g.pread_into(seg_id, file_offset, dst).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let mut g = g;
+        g.pread_into(seg_id, file_offset, dst).is_ok()
+    }
 }
 
 /// Startup crash recovery: discovers all rolling WAL segments (`rudis_kafka_wal_{port}_s{shard_id}_seg*.log`
@@ -1016,10 +1303,215 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
                 if file.read_exact(&mut key_buf).is_err() {
                     break;
                 }
+                clear_txn_ledger_for_key(base_port, &key_buf);
                 RAW_PARTITION_LOGS.with(|cell| {
                     cell.borrow_mut().remove(&(base_port, Bytes::from(key_buf)));
                 });
                 pos = next_pos;
+                continue;
+            }
+            if &magic4 == b"KTXN" {
+                if pos + 19 > file_len {
+                    break;
+                }
+                let mut rest_hdr = [0u8; 15];
+                if file.read_exact(&mut rest_hdr).is_err() {
+                    break;
+                }
+                let key_len = u32::from_le_bytes(rest_hdr[0..4].try_into().unwrap()) as usize;
+                let producer_id = i64::from_le_bytes(rest_hdr[4..12].try_into().unwrap());
+                let producer_epoch = i16::from_le_bytes(rest_hdr[12..14].try_into().unwrap());
+                let committed_byte = rest_hdr[14];
+                let next_pos = pos + 23 + key_len as u64;
+                if key_len == 0 || committed_byte > 1 || next_pos > file_len {
+                    break;
+                }
+                let mut key_buf = vec![0u8; key_len];
+                let mut crc_buf = [0u8; 4];
+                if file.read_exact(&mut key_buf).is_err() || file.read_exact(&mut crc_buf).is_err()
+                {
+                    break;
+                }
+                let mut crc_data = Vec::with_capacity(19 + key_len);
+                crc_data.extend_from_slice(&magic4);
+                crc_data.extend_from_slice(&rest_hdr);
+                crc_data.extend_from_slice(&key_buf);
+                let expected_crc = u32::from_le_bytes(crc_buf);
+                if crc32c(&crc_data) != expected_crc {
+                    break;
+                }
+                let key_bytes = Bytes::from(key_buf);
+                finalize_txn_batches_for_key(
+                    base_port,
+                    &key_bytes,
+                    producer_id,
+                    producer_epoch,
+                    committed_byte != 0,
+                );
+                pos = next_pos;
+                continue;
+            }
+            if &magic4 == b"KCMP" {
+                if pos + 20 > file_len {
+                    break;
+                }
+                let mut rest_hdr = [0u8; 16];
+                if file.read_exact(&mut rest_hdr).is_err() {
+                    break;
+                }
+                let key_len = u32::from_le_bytes(rest_hdr[0..4].try_into().unwrap()) as usize;
+                let kcmp_next_offset = u64::from_le_bytes(rest_hdr[4..12].try_into().unwrap());
+                let batch_count = u32::from_le_bytes(rest_hdr[12..16].try_into().unwrap()) as usize;
+                if key_len == 0 || pos + 20 + key_len as u64 + 4 > file_len {
+                    break;
+                }
+                let mut key_buf = vec![0u8; key_len];
+                if file.read_exact(&mut key_buf).is_err() {
+                    break;
+                }
+                let mut crc_data = Vec::with_capacity(20 + key_len);
+                crc_data.extend_from_slice(&magic4);
+                crc_data.extend_from_slice(&rest_hdr);
+                crc_data.extend_from_slice(&key_buf);
+
+                let mut cur_pos = pos + 20 + key_len as u64;
+                let mut new_wal_refs = Vec::with_capacity(batch_count.min(1024));
+                let mut frame_valid = true;
+
+                for _ in 0..batch_count {
+                    if cur_pos + 8 > file_len {
+                        frame_valid = false;
+                        break;
+                    }
+                    let mut blen_buf = [0u8; 4];
+                    if file.read_exact(&mut blen_buf).is_err() {
+                        frame_valid = false;
+                        break;
+                    }
+                    let batch_len = u32::from_le_bytes(blen_buf) as usize;
+                    if batch_len < 61 || cur_pos + 4 + batch_len as u64 + 4 > file_len {
+                        frame_valid = false;
+                        break;
+                    }
+                    let mut batch_buf = vec![0u8; batch_len];
+                    if file.read_exact(&mut batch_buf).is_err() {
+                        frame_valid = false;
+                        break;
+                    }
+                    let batch_file_offset = cur_pos + 4;
+                    crc_data.extend_from_slice(&blen_buf);
+                    crc_data.extend_from_slice(&batch_buf);
+
+                    let mut bpos = 0usize;
+                    let mut total_records = 0u32;
+                    let mut total_offset_span = 0u32;
+                    let mut first_batch_offset = None;
+                    let mut max_ts = -1i64;
+                    while bpos < batch_buf.len() {
+                        if batch_buf.len() - bpos < 61 {
+                            frame_valid = false;
+                            break;
+                        }
+                        let blen_i32 =
+                            i32::from_be_bytes(batch_buf[bpos + 8..bpos + 12].try_into().unwrap());
+                        if blen_i32 < 49 {
+                            frame_valid = false;
+                            break;
+                        }
+                        let blen = blen_i32 as usize;
+                        let Some(frame_end) =
+                            bpos.checked_add(12).and_then(|v| v.checked_add(blen))
+                        else {
+                            frame_valid = false;
+                            break;
+                        };
+                        if frame_end > batch_buf.len() {
+                            frame_valid = false;
+                            break;
+                        }
+                        let magic = batch_buf[bpos + 16] as i8;
+                        let expected_crc =
+                            u32::from_be_bytes(batch_buf[bpos + 17..bpos + 21].try_into().unwrap());
+                        let actual_crc = crc32c(&batch_buf[bpos + 21..frame_end]);
+                        if magic != 2 || actual_crc != expected_crc {
+                            frame_valid = false;
+                            break;
+                        }
+                        let b_off =
+                            i64::from_be_bytes(batch_buf[bpos..bpos + 8].try_into().unwrap())
+                                as u64;
+                        if first_batch_offset.is_none() {
+                            first_batch_offset = Some(b_off);
+                        }
+                        let last_off_delta =
+                            i32::from_be_bytes(batch_buf[bpos + 23..bpos + 27].try_into().unwrap());
+                        let b_max_ts =
+                            i64::from_be_bytes(batch_buf[bpos + 35..bpos + 43].try_into().unwrap());
+                        if b_max_ts > max_ts {
+                            max_ts = b_max_ts;
+                        }
+                        let recs =
+                            i32::from_be_bytes(batch_buf[bpos + 57..bpos + 61].try_into().unwrap());
+                        if recs <= 0 {
+                            frame_valid = false;
+                            break;
+                        }
+                        let span = if last_off_delta >= 0 {
+                            (last_off_delta as u32).saturating_add(1).max(recs as u32)
+                        } else {
+                            recs as u32
+                        };
+                        total_records += recs as u32;
+                        total_offset_span += span;
+                        bpos = frame_end;
+                    }
+                    if !frame_valid || total_records == 0 {
+                        frame_valid = false;
+                        break;
+                    }
+                    new_wal_refs.push(WalBatchRef {
+                        seg_id: *seg_id,
+                        first_offset: first_batch_offset.unwrap_or(0),
+                        record_count: total_offset_span,
+                        max_timestamp: max_ts,
+                        file_offset: batch_file_offset,
+                        byte_len: batch_len as u32,
+                    });
+                    cur_pos += 4 + batch_len as u64;
+                }
+                if !frame_valid || cur_pos + 4 > file_len {
+                    break;
+                }
+                let mut crc_buf = [0u8; 4];
+                if file.read_exact(&mut crc_buf).is_err() {
+                    break;
+                }
+                if crc32c(&crc_data) != u32::from_le_bytes(crc_buf) {
+                    break;
+                }
+
+                let key_bytes = Bytes::from(key_buf);
+                clear_txn_ledger_for_key(base_port, &key_bytes);
+                RAW_PARTITION_LOGS.with(|cell| {
+                    let mut logs = cell.borrow_mut();
+                    let log = logs.entry((base_port, key_bytes)).or_default();
+                    log.wal_batches = new_wal_refs;
+                    log.hot_batches.clear();
+                    log.hot_bytes = 0;
+                    let max_end = log
+                        .wal_batches
+                        .last()
+                        .map(|w| w.first_offset + w.record_count as u64)
+                        .unwrap_or(0);
+                    log.next_offset = log.next_offset.max(kcmp_next_offset).max(max_end);
+                    log.log_start_offset = log
+                        .wal_batches
+                        .first()
+                        .map(|w| w.first_offset)
+                        .unwrap_or(log.next_offset);
+                });
+                pos = cur_pos + 4;
+                recovered_batches += batch_count.max(1);
                 continue;
             }
             if &magic4 != b"KWAL" || pos + 20 > file_len {
@@ -1049,6 +1541,7 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
             let mut total_records = 0u32;
             let mut total_offset_span = 0u32;
             let mut frame_valid = true;
+            let mut recovered_txn_frames: Vec<(u64, i64, i16)> = Vec::new();
             while bpos < batch_buf.len() {
                 if batch_buf.len() - bpos < 61 {
                     frame_valid = false;
@@ -1077,6 +1570,16 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
                     frame_valid = false;
                     break;
                 }
+                let attrs = i16::from_be_bytes(batch_buf[bpos + 21..bpos + 23].try_into().unwrap());
+                if (attrs & 0x0010) != 0 {
+                    let frame_base_off =
+                        i64::from_be_bytes(batch_buf[bpos..bpos + 8].try_into().unwrap()) as u64;
+                    let pid =
+                        i64::from_be_bytes(batch_buf[bpos + 43..bpos + 51].try_into().unwrap());
+                    let epoch =
+                        i16::from_be_bytes(batch_buf[bpos + 51..bpos + 53].try_into().unwrap());
+                    recovered_txn_frames.push((frame_base_off, pid, epoch));
+                }
                 let last_off_delta =
                     i32::from_be_bytes(batch_buf[bpos + 23..bpos + 27].try_into().unwrap());
                 let recs = i32::from_be_bytes(batch_buf[bpos + 57..bpos + 61].try_into().unwrap());
@@ -1098,6 +1601,9 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
             }
 
             let key_bytes = Bytes::from(key_buf);
+            for (frame_base_off, pid, epoch) in recovered_txn_frames {
+                record_txn_batch(base_port, &key_bytes, frame_base_off, pid, epoch);
+            }
             let recovered_max_ts = if batch_buf.len() >= 43 {
                 i64::from_be_bytes(batch_buf[35..43].try_into().unwrap())
             } else {
@@ -1182,20 +1688,21 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
         .read(true)
         .open(active_path)
     {
+        let shared = Arc::new(parking_lot::Mutex::new(ShardWal {
+            dir,
+            port: base_port,
+            shard_id,
+            active_seg_id,
+            file: append_file,
+            write_pos: active_write_pos,
+            sealed_files,
+            sealed_s3_keys: HashMap::new(),
+        }));
+        global_shard_wals()
+            .write()
+            .insert((base_port, shard_id), shared.clone());
         SHARD_WALS.with(|cell| {
-            cell.borrow_mut().insert(
-                (base_port, shard_id),
-                ShardWal {
-                    dir,
-                    port: base_port,
-                    shard_id,
-                    active_seg_id,
-                    file: append_file,
-                    write_pos: active_write_pos,
-                    sealed_files,
-                    sealed_s3_keys: HashMap::new(),
-                },
-            );
+            cell.borrow_mut().insert((base_port, shard_id), shared);
         });
     }
 
@@ -1684,8 +2191,11 @@ pub fn compact_partition_on_shard(
     shard_id: usize,
     stream_key: &str,
 ) -> Result<(usize, usize), String> {
+    const MAX_COMPACTED_BATCH_BYTES: usize = 1024 * 1024;
+    const MAX_OFFSET_DELTA: i64 = i32::MAX as i64;
+
     let key_bytes = Bytes::copy_from_slice(stream_key.as_bytes());
-    let (wal_refs, hot_raws, has_wal_locs) = RAW_PARTITION_LOGS.with(|cell| {
+    let (wal_refs, hot_raws, has_wal_locs, hwm) = RAW_PARTITION_LOGS.with(|cell| {
         let logs = cell.borrow();
         let Some(log) = logs.get(&(base_port, key_bytes.clone())) else {
             return Err(format!(
@@ -1701,10 +2211,67 @@ pub fn compact_partition_on_shard(
             .collect();
         let has_wal_locs =
             !wal_refs.is_empty() || log.hot_batches.iter().any(|b| b.wal_loc.is_some());
-        Ok((wal_refs, hot_raws, has_wal_locs))
+        Ok((wal_refs, hot_raws, has_wal_locs, log.next_offset))
     })?;
 
+    // Stop compaction strictly before LSO so `Pending` transactional batches (and any
+    // batches at or beyond LSO) are preserved raw and never compacted into committed records!
+    let lso = partition_lso(base_port, stream_key, hwm);
+    if lso == 0 {
+        return Ok((0, 0));
+    }
+
     let mut all_records: Vec<KafkaRecord> = Vec::new();
+    let mut tail_raw_batches: Vec<(u64, u32, i64, Bytes)> = Vec::new();
+
+    let mut process_raw_blob = |raw: &[u8]| -> Result<(), String> {
+        let mut pos = 0usize;
+        while pos + 61 <= raw.len() {
+            let blen_i32 = i32::from_be_bytes(raw[pos + 8..pos + 12].try_into().unwrap());
+            if blen_i32 < 49 {
+                return Err("corrupt RecordBatch v2 length during compaction".to_string());
+            }
+            let blen = blen_i32 as usize;
+            let Some(frame_end) = pos.checked_add(12).and_then(|v| v.checked_add(blen)) else {
+                return Err("RecordBatch v2 frame overflow during compaction".to_string());
+            };
+            if frame_end > raw.len() {
+                return Err("truncated RecordBatch v2 during compaction".to_string());
+            }
+            let frame_slice = &raw[pos..frame_end];
+            let frame_base_off = i64::from_be_bytes(frame_slice[0..8].try_into().unwrap()) as u64;
+            let attrs = i16::from_be_bytes(frame_slice[21..23].try_into().unwrap());
+            if frame_base_off >= lso {
+                let last_off_delta =
+                    i32::from_be_bytes(frame_slice[23..27].try_into().unwrap()).max(0) as u32;
+                let max_ts = i64::from_be_bytes(frame_slice[35..43].try_into().unwrap());
+                let recs =
+                    i32::from_be_bytes(frame_slice[57..61].try_into().unwrap()).max(1) as u32;
+                let span = last_off_delta.saturating_add(1).max(recs);
+                tail_raw_batches.push((
+                    frame_base_off,
+                    span,
+                    max_ts,
+                    Bytes::copy_from_slice(frame_slice),
+                ));
+            } else if (attrs & 0x0010) != 0
+                && is_txn_batch_aborted(base_port, &key_bytes, frame_base_off)
+            {
+                // Skip Aborted transactional batches during compaction!
+            } else {
+                let recs = decode_record_batches(frame_slice).map_err(|code| {
+                    format!(
+                        "failed to decode RecordBatch v2 during compaction (err={})",
+                        code
+                    )
+                })?;
+                all_records.extend(recs);
+            }
+            pos = frame_end;
+        }
+        Ok(())
+    };
+
     for wref in &wal_refs {
         let mut buf = vec![0u8; wref.byte_len as usize];
         if !read_wal_batch_into(base_port, shard_id, wref.seg_id, wref.file_offset, &mut buf) {
@@ -1713,14 +2280,10 @@ pub fn compact_partition_on_shard(
                 wref.seg_id, wref.file_offset, stream_key
             ));
         }
-        let recs = decode_record_batches(&buf)
-            .map_err(|code| format!("failed to decode WAL RecordBatch v2 (err={})", code))?;
-        all_records.extend(recs);
+        process_raw_blob(&buf)?;
     }
     for raw in &hot_raws {
-        let recs = decode_record_batches(raw)
-            .map_err(|code| format!("failed to decode hot RecordBatch v2 (err={})", code))?;
-        all_records.extend(recs);
+        process_raw_blob(raw)?;
     }
 
     let records_before = all_records.len();
@@ -1762,54 +2325,81 @@ pub fn compact_partition_on_shard(
     }
     let records_after = surviving.len();
 
-    let compacted_batch: Option<(u64, u32, i64, Bytes)> = if surviving.is_empty() {
-        None
-    } else {
-        let first_offset = surviving[0].offset as u64;
-        let last_offset = surviving[surviving.len() - 1].offset as u64;
+    // Chunk surviving records into bounded RecordBatch v2 frames (<= 1 MiB and
+    // `last_offset - first_offset <= i32::MAX`) instead of one monolithic batch.
+    let mut compacted_batches: Vec<(u64, u32, i64, Bytes)> = Vec::new();
+    let mut chunk_start = 0usize;
+    while chunk_start < surviving.len() {
+        let first_off = surviving[chunk_start].offset;
+        let mut chunk_end = chunk_start;
+        let mut approx_bytes = 64usize;
+        while chunk_end < surviving.len() {
+            let rec = &surviving[chunk_end];
+            let rec_bytes = 32
+                + rec.key.as_ref().map_or(0, |k| k.len())
+                + rec.value.as_ref().map_or(0, |v| v.len());
+            if chunk_end > chunk_start
+                && (rec.offset.saturating_sub(first_off) > MAX_OFFSET_DELTA
+                    || approx_bytes + rec_bytes > MAX_COMPACTED_BATCH_BYTES)
+            {
+                break;
+            }
+            approx_bytes += rec_bytes;
+            chunk_end += 1;
+        }
+        let slice = &surviving[chunk_start..chunk_end];
+        let first_offset = slice[0].offset as u64;
+        let last_offset = slice[slice.len() - 1].offset as u64;
         let offset_span = (last_offset.saturating_sub(first_offset) + 1) as u32;
-        let max_ts = surviving.iter().map(|r| r.timestamp_ms).max().unwrap_or(-1);
-        let encoded = Bytes::from(encode_record_batch(&surviving));
-        Some((first_offset, offset_span, max_ts, encoded))
-    };
+        let max_ts = slice.iter().map(|r| r.timestamp_ms).max().unwrap_or(-1);
+        let encoded = Bytes::from(encode_record_batch(slice));
+        compacted_batches.push((first_offset, offset_span, max_ts, encoded));
+        chunk_start = chunk_end;
+    }
 
     let wal_mode = get_kafka_wal_sync(base_port);
     let use_wal = wal_mode != KafkaWalSync::None || has_wal_locs;
     let fsync = wal_mode == KafkaWalSync::Fsync;
-    let mut new_wal_ref: Option<WalBatchRef> = None;
+    let mut new_wal_refs: Vec<WalBatchRef> = Vec::new();
 
     if use_wal {
-        SHARD_WALS.with(|cell| -> Result<(), String> {
-            let mut map = cell.borrow_mut();
-            if let std::collections::hash_map::Entry::Vacant(e) = map.entry((base_port, shard_id)) {
-                let dir = crate::config::data_dir(base_port);
-                let wal = ShardWal::open(&dir, base_port, shard_id)
-                    .map_err(|err| format!("open kafka wal for compaction: {}", err))?;
-                e.insert(wal);
-            }
-            let wal = map.get_mut(&(base_port, shard_id)).unwrap();
-            if wal.write_pos > 0 {
-                wal.roll_segment()
-                    .map_err(|e| format!("roll wal segment for compaction: {}", e))?;
-            }
-            // Write KDEL tombstone so crash recovery discards pre-compaction frames for this key.
-            wal.append_tombstone(&key_bytes, fsync)
-                .map_err(|e| format!("write compaction tombstone: {}", e))?;
-            if let Some((first_offset, offset_span, max_ts, ref encoded)) = compacted_batch {
-                let (seg_id, file_offset) = wal
-                    .append(&key_bytes, first_offset, encoded, fsync)
-                    .map_err(|e| format!("write compacted batch to wal: {}", e))?;
-                new_wal_ref = Some(WalBatchRef {
-                    seg_id,
-                    first_offset,
-                    record_count: offset_span,
-                    max_timestamp: max_ts,
-                    file_offset,
-                    byte_len: encoded.len() as u32,
-                });
-            }
-            Ok(())
-        })?;
+        let wal_arc = get_or_open_shard_wal(base_port, shard_id)
+            .map_err(|err| format!("open kafka wal for compaction: {}", err))?;
+        let mut wal = wal_arc.lock();
+        if wal.write_pos > 0 {
+            wal.roll_segment()
+                .map_err(|e| format!("roll wal segment for compaction: {}", e))?;
+        }
+        // Single atomic KCMP frame replacing prior WAL entries while preserving `next_offset`!
+        let (seg_id, batch_file_offsets) = wal
+            .append_compaction(&key_bytes, hwm, &compacted_batches, fsync)
+            .map_err(|e| format!("write atomic KCMP compaction frame: {}", e))?;
+        for ((first_offset, offset_span, max_ts, encoded), file_offset) in
+            compacted_batches.iter().zip(batch_file_offsets)
+        {
+            new_wal_refs.push(WalBatchRef {
+                seg_id,
+                first_offset: *first_offset,
+                record_count: *offset_span,
+                max_timestamp: *max_ts,
+                file_offset,
+                byte_len: encoded.len() as u32,
+            });
+        }
+        // Preserve any untouched post-LSO tail batches raw in the new segment after KCMP.
+        for (first_offset, offset_span, max_ts, raw_bytes) in &tail_raw_batches {
+            let (tail_seg_id, file_offset) = wal
+                .append(&key_bytes, *first_offset, raw_bytes, fsync)
+                .map_err(|e| format!("write post-LSO tail batch to wal: {}", e))?;
+            new_wal_refs.push(WalBatchRef {
+                seg_id: tail_seg_id,
+                first_offset: *first_offset,
+                record_count: *offset_span,
+                max_timestamp: *max_ts,
+                file_offset,
+                byte_len: raw_bytes.len() as u32,
+            });
+        }
     }
 
     RAW_PARTITION_LOGS.with(|cell| {
@@ -1820,24 +2410,37 @@ pub fn compact_partition_on_shard(
             log.hot_bytes = 0;
             log.dirty_batches = 0;
             if use_wal {
-                if let Some(wref) = new_wal_ref {
-                    log.log_start_offset = wref.first_offset;
-                    log.wal_batches.push(wref);
-                } else {
-                    log.log_start_offset = log.next_offset;
-                }
-            } else if let Some((first_offset, offset_span, max_ts, encoded)) = compacted_batch {
-                log.log_start_offset = first_offset;
-                log.hot_bytes = encoded.len();
-                log.hot_batches.push_back(RawBatchEntry {
-                    first_offset,
-                    record_count: offset_span,
-                    max_timestamp: max_ts,
-                    raw_bytes: encoded,
-                    wal_loc: None,
-                });
+                log.log_start_offset = new_wal_refs
+                    .first()
+                    .map(|w| w.first_offset)
+                    .unwrap_or(log.next_offset);
+                log.wal_batches = new_wal_refs;
             } else {
-                log.log_start_offset = log.next_offset;
+                for (first_offset, offset_span, max_ts, encoded) in compacted_batches {
+                    log.hot_bytes += encoded.len();
+                    log.hot_batches.push_back(RawBatchEntry {
+                        first_offset,
+                        record_count: offset_span,
+                        max_timestamp: max_ts,
+                        raw_bytes: encoded,
+                        wal_loc: None,
+                    });
+                }
+                for (first_offset, offset_span, max_ts, raw_bytes) in tail_raw_batches {
+                    log.hot_bytes += raw_bytes.len();
+                    log.hot_batches.push_back(RawBatchEntry {
+                        first_offset,
+                        record_count: offset_span,
+                        max_timestamp: max_ts,
+                        raw_bytes,
+                        wal_loc: None,
+                    });
+                }
+                log.log_start_offset = log
+                    .hot_batches
+                    .front()
+                    .map(|b| b.first_offset)
+                    .unwrap_or(log.next_offset);
             }
         }
 
@@ -1859,6 +2462,8 @@ pub fn compact_partition_on_shard(
             gc_shard_wal_segments(base_port, shard_id, &live_segs);
         }
     });
+
+    prune_aborted_txn_entries_below(base_port, &key_bytes, lso);
 
     KAFKA_COMPACTIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
     record_last_compaction_stats(base_port, stream_key, records_before, records_after);
@@ -2133,9 +2738,9 @@ pub fn reclaim_archived_wal_segments_on_shard(
     keep_local: usize,
 ) -> usize {
     SHARD_WALS.with(|cell| {
-        cell.borrow_mut()
-            .get_mut(&(base_port, shard_id))
-            .map(|w| w.reclaim_local_archived_segments(keep_local))
+        cell.borrow()
+            .get(&(base_port, shard_id))
+            .map(|w| w.lock().reclaim_local_archived_segments(keep_local))
             .unwrap_or(0)
     })
 }

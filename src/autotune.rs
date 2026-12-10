@@ -14,8 +14,8 @@
 
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Operating mode for the self-monitoring & auto-tuning engine.
@@ -64,6 +64,46 @@ impl AutotuneMode {
 }
 
 static AUTOTUNE_MODE: AtomicU8 = AtomicU8::new(AutotuneMode::Observe as u8);
+
+/// Bitmask of parameters explicitly overridden by the user via `CONFIG SET` or CLI flags.
+/// AutoTune in `Auto` mode will never clobber a user-pinned parameter; it only emits
+/// `AUTOTUNE SUGGEST` entries explaining the parameter is pinned.
+pub const PARAM_HOT_KEY_CACHE: u32 = 1 << 0;
+pub const PARAM_HOT_SLOT_REBALANCE: u32 = 1 << 1;
+pub const PARAM_CROSS_SHARD_SPIN: u32 = 1 << 2;
+pub const PARAM_STRING_COMPRESSION: u32 = 1 << 3;
+pub const PARAM_TIERED_OFFLOAD_THRESHOLD: u32 = 1 << 4;
+pub const PARAM_NO_APPENDFSYNC_ON_REWRITE: u32 = 1 << 5;
+
+static USER_OVERRIDDEN_PARAMS: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+pub fn mark_user_override(bit: u32) {
+    USER_OVERRIDDEN_PARAMS.fetch_or(bit, Ordering::Release);
+}
+
+#[inline]
+pub fn is_user_overridden(bit: u32) -> bool {
+    (USER_OVERRIDDEN_PARAMS.load(Ordering::Acquire) & bit) != 0
+}
+
+#[cfg(test)]
+fn clear_user_override(bit: u32) {
+    USER_OVERRIDDEN_PARAMS.fetch_and(!bit, Ordering::Release);
+}
+
+/// Maps a lowercase config parameter name to its user-override bit, if AutoTune manages it.
+pub fn param_override_bit(name: &str) -> Option<u32> {
+    match name {
+        "hot-key-cache" => Some(PARAM_HOT_KEY_CACHE),
+        "hot-slot-rebalance" => Some(PARAM_HOT_SLOT_REBALANCE),
+        "cross-shard-spin" => Some(PARAM_CROSS_SHARD_SPIN),
+        "string-compression" => Some(PARAM_STRING_COMPRESSION),
+        "tiered-offload-threshold" => Some(PARAM_TIERED_OFFLOAD_THRESHOLD),
+        "no-appendfsync-on-rewrite" => Some(PARAM_NO_APPENDFSYNC_ON_REWRITE),
+        _ => None,
+    }
+}
 
 #[inline]
 pub fn autotune_mode() -> AutotuneMode {
@@ -195,6 +235,8 @@ struct AutotuneState {
     slow_disk_quiet_ticks: u32,
     healthy_disk_ticks: u32,
     autotune_enabled_no_fsync_on_rewrite: bool,
+    autotune_lowered_tier_threshold: Option<u64>,
+    low_mem_healthy_ticks: u32,
     prev_cpu_jiffies: hashbrown::HashMap<usize, (u64, u64)>,
     steal_streak: hashbrown::HashMap<usize, u32>,
     last_migrate_ts: hashbrown::HashMap<usize, u64>,
@@ -233,6 +275,8 @@ impl AutotuneState {
             slow_disk_quiet_ticks: 0,
             healthy_disk_ticks: 0,
             autotune_enabled_no_fsync_on_rewrite: false,
+            autotune_lowered_tier_threshold: None,
+            low_mem_healthy_ticks: 0,
             prev_cpu_jiffies: hashbrown::HashMap::new(),
             steal_streak: hashbrown::HashMap::new(),
             last_migrate_ts: hashbrown::HashMap::new(),
@@ -258,6 +302,7 @@ impl AutotuneState {
         self.slow_disk_streak = 0;
         self.slow_disk_quiet_ticks = 0;
         self.healthy_disk_ticks = 0;
+        self.low_mem_healthy_ticks = 0;
         self.steal_streak.clear();
     }
 
@@ -358,7 +403,111 @@ fn monotonic_now_secs() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_secs()
 }
 
-/// Called once per second on shard 0's background maintenance tick.
+static ACTIVE_BG_THREADS: OnceLock<Mutex<hashbrown::HashMap<u16, Arc<AtomicBool>>>> =
+    OnceLock::new();
+
+fn active_bg_threads() -> &'static Mutex<hashbrown::HashMap<u16, Arc<AtomicBool>>> {
+    ACTIVE_BG_THREADS.get_or_init(|| Mutex::new(hashbrown::HashMap::new()))
+}
+
+/// Guard returned by [`start_background_thread`]. Dropping it signals the
+/// dedicated `rudis-autotune` OS thread for `base_port` to exit promptly.
+#[must_use = "dropping AutotuneThreadGuard stops the autotune background thread"]
+pub struct AutotuneThreadGuard {
+    base_port: u16,
+    stop: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for AutotuneThreadGuard {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.store(true, Ordering::Release);
+            let mut active = active_bg_threads().lock();
+            if active
+                .get(&self.base_port)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &stop))
+            {
+                active.remove(&self.base_port);
+            }
+        }
+    }
+}
+
+/// Spawns a dedicated low-priority background OS thread (`rudis-autotune`) that
+/// runs [`tick_1s`] every second without ever blocking Shard 0's `monoio` event loop.
+///
+/// Guarded per `base_port` so at most one thread runs per server instance. Exits
+/// cleanly when `crate::shutdown::is_shutting_down()` is set or the returned
+/// [`AutotuneThreadGuard`] is dropped.
+pub fn start_background_thread(base_port: u16, num_shards: usize) -> AutotuneThreadGuard {
+    let stop = {
+        let mut active = active_bg_threads().lock();
+        if active.contains_key(&base_port) {
+            return AutotuneThreadGuard {
+                base_port,
+                stop: None,
+            };
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        active.insert(base_port, flag.clone());
+        flag
+    };
+
+    let stop_clone = stop.clone();
+    let spawn_res = std::thread::Builder::new()
+        .name("rudis-autotune".to_string())
+        .spawn(move || {
+            #[cfg(target_os = "linux")]
+            // SAFETY: `setpriority(PRIO_PROCESS, 0, 5)` lowers only this Linux
+            // thread's scheduling priority (nice +5) and accesses no memory.
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+            }
+
+            'outer: loop {
+                for _ in 0..10 {
+                    if stop_clone.load(Ordering::Acquire) || crate::shutdown::is_shutting_down() {
+                        break 'outer;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if stop_clone.load(Ordering::Acquire) || crate::shutdown::is_shutting_down() {
+                    break;
+                }
+                tick_1s(base_port, num_shards);
+            }
+
+            let mut active = active_bg_threads().lock();
+            if active
+                .get(&base_port)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &stop_clone))
+            {
+                active.remove(&base_port);
+            }
+        });
+
+    if let Err(e) = spawn_res {
+        crate::log_warning!("Failed to spawn rudis-autotune background thread: {}", e);
+        let mut active = active_bg_threads().lock();
+        if active
+            .get(&base_port)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &stop))
+        {
+            active.remove(&base_port);
+        }
+        return AutotuneThreadGuard {
+            base_port,
+            stop: None,
+        };
+    }
+
+    AutotuneThreadGuard {
+        base_port,
+        stop: Some(stop),
+    }
+}
+
+/// Called once per second on the dedicated `rudis-autotune` background OS thread.
 /// Collects a lock-free snapshot into the internal ring buffer, evaluates anomaly
 /// alerts, and (in `suggest` / `auto` mode) applies safe closed-loop tuning rules.
 pub fn tick_1s(base_port: u16, num_shards: usize) {
@@ -817,12 +966,16 @@ fn ingest_and_evaluate(
                 ),
             );
             if !crate::aof::no_appendfsync_on_rewrite() {
-                let apply_guard = mode == AutotuneMode::Auto;
-                let reason = format!(
+                let pinned = is_user_overridden(PARAM_NO_APPENDFSYNC_ON_REWRITE);
+                let apply_guard = mode == AutotuneMode::Auto && !pinned;
+                let mut reason = format!(
                     "Sustained slow disk I/O (aof_fsync={}ms, io_psi={:.1}%); enabling no-appendfsync-on-rewrite to protect foreground latency",
                     sample.aof_fsync_ms,
                     sample.io_psi_permille as f64 / 10.0
                 );
+                if pinned && mode == AutotuneMode::Auto {
+                    reason.push_str(" (not applied: pinned by user config)");
+                }
                 if st.record_action(
                     sample.ts_unix,
                     mono_secs,
@@ -857,10 +1010,24 @@ fn ingest_and_evaluate(
                     st.autotune_enabled_no_fsync_on_rewrite = false;
                     st.healthy_disk_ticks = 0;
                 } else if mode == AutotuneMode::Auto {
-                    let reason =
+                    let pinned = is_user_overridden(PARAM_NO_APPENDFSYNC_ON_REWRITE);
+                    let mut reason =
                         "Disk I/O healthy for 60s; reverting auto-enabled no-appendfsync-on-rewrite"
                             .to_string();
-                    if st.record_action(
+                    if pinned {
+                        reason.push_str(" (not applied: pinned by user config)");
+                        let _ = st.record_action(
+                            sample.ts_unix,
+                            mono_secs,
+                            false,
+                            "no-appendfsync-on-rewrite",
+                            "yes".to_string(),
+                            "no".to_string(),
+                            reason,
+                        );
+                        st.autotune_enabled_no_fsync_on_rewrite = false;
+                        st.healthy_disk_ticks = 0;
+                    } else if st.record_action(
                         sample.ts_unix,
                         mono_secs,
                         true,
@@ -892,57 +1059,76 @@ fn ingest_and_evaluate(
         if st.high_ops_streak >= 5 && can_tune {
             if !crate::hot_cache::enabled()
                 && sample.keyspace_hits_delta > sample.keyspace_misses_delta
-                && st.record_action(
+            {
+                let pinned = is_user_overridden(PARAM_HOT_KEY_CACHE);
+                let apply_param = apply && !pinned;
+                let mut reason = format!(
+                    "High read-heavy traffic ({} ops/s across {} shards)",
+                    sample.ops_per_sec, num_shards
+                );
+                if pinned && apply {
+                    reason.push_str(" (not applied: pinned by user config)");
+                }
+                if st.record_action(
                     sample.ts_unix,
                     mono_secs,
-                    apply,
+                    apply_param,
                     "hot-key-cache",
                     "no".to_string(),
                     "yes".to_string(),
-                    format!(
-                        "High read-heavy traffic ({} ops/s across {} shards)",
-                        sample.ops_per_sec, num_shards
-                    ),
-                )
-                && apply
-            {
-                crate::hot_cache::set_enabled(true);
+                    reason,
+                ) && apply_param
+                {
+                    crate::hot_cache::set_enabled(true);
+                }
             }
-            if !crate::router::hot_slot_rebalance_enabled()
-                && st.record_action(
+            if !crate::router::hot_slot_rebalance_enabled() {
+                let pinned = is_user_overridden(PARAM_HOT_SLOT_REBALANCE);
+                let apply_param = apply && !pinned;
+                let mut reason = format!(
+                    "High multi-shard load ({} ops/s across {} shards); enabling auto skew protection",
+                    sample.ops_per_sec, num_shards
+                );
+                if pinned && apply {
+                    reason.push_str(" (not applied: pinned by user config)");
+                }
+                if st.record_action(
                     sample.ts_unix,
                     mono_secs,
-                    apply,
+                    apply_param,
                     "hot-slot-rebalance",
                     "no".to_string(),
                     "yes".to_string(),
-                    format!(
-                        "High multi-shard load ({} ops/s across {} shards); enabling auto skew protection",
-                        sample.ops_per_sec, num_shards
-                    ),
-                )
-                && apply
-            {
-                crate::router::set_hot_slot_rebalance(true);
+                    reason,
+                ) && apply_param
+                {
+                    crate::router::set_hot_slot_rebalance(true);
+                }
             }
             if sample.ops_per_sec >= 100_000 {
                 let cur_spin = crate::mailbox::cross_shard_spin();
-                if cur_spin < 200
-                    && st.record_action(
+                if cur_spin < 200 {
+                    let pinned = is_user_overridden(PARAM_CROSS_SHARD_SPIN);
+                    let apply_param = apply && !pinned;
+                    let mut reason = format!(
+                        "High multi-shard throughput ({} ops/s); raising mailbox spin to reduce wakeup latency",
+                        sample.ops_per_sec
+                    );
+                    if pinned && apply {
+                        reason.push_str(" (not applied: pinned by user config)");
+                    }
+                    if st.record_action(
                         sample.ts_unix,
                         mono_secs,
-                        apply,
+                        apply_param,
                         "cross-shard-spin",
                         cur_spin.to_string(),
                         "200".to_string(),
-                        format!(
-                            "High multi-shard throughput ({} ops/s); raising mailbox spin to reduce wakeup latency",
-                            sample.ops_per_sec
-                        ),
-                    )
-                    && apply
-                {
-                    crate::mailbox::set_cross_shard_spin(200);
+                        reason,
+                    ) && apply_param
+                    {
+                        crate::mailbox::set_cross_shard_spin(200);
+                    }
                 }
             }
         }
@@ -952,22 +1138,29 @@ fn ingest_and_evaluate(
             st.low_ops_streak += 1;
             if st.low_ops_streak >= 30 && can_tune {
                 let cur_spin = crate::mailbox::cross_shard_spin();
-                if cur_spin > 50
-                    && st.record_action(
+                if cur_spin > 0 {
+                    let next_spin = cur_spin.saturating_sub(50);
+                    let pinned = is_user_overridden(PARAM_CROSS_SHARD_SPIN);
+                    let apply_param = apply && !pinned;
+                    let mut reason = format!(
+                        "Sustained low load ({} ops/s for 30s); lowering mailbox spin to save CPU",
+                        sample.ops_per_sec
+                    );
+                    if pinned && apply {
+                        reason.push_str(" (not applied: pinned by user config)");
+                    }
+                    if st.record_action(
                         sample.ts_unix,
                         mono_secs,
-                        apply,
+                        apply_param,
                         "cross-shard-spin",
                         cur_spin.to_string(),
-                        "50".to_string(),
-                        format!(
-                            "Sustained low load ({} ops/s for 30s); lowering mailbox spin to save CPU",
-                            sample.ops_per_sec
-                        ),
-                    )
-                    && apply
-                {
-                    crate::mailbox::set_cross_shard_spin(50);
+                        next_spin.to_string(),
+                        reason,
+                    ) && apply_param
+                    {
+                        crate::mailbox::set_cross_shard_spin(next_spin);
+                    }
                 }
             }
         } else {
@@ -987,21 +1180,28 @@ fn ingest_and_evaluate(
         && st.compress_mem_streak >= 3
         && can_tune
         && !crate::compact::string_compression_enabled()
-        && st.record_action(
+    {
+        let pinned = is_user_overridden(PARAM_STRING_COMPRESSION);
+        let apply_param = apply && !pinned;
+        let mut reason = format!(
+            "Memory pressure at {:.1}%; enabling adaptive LZF compression for large strings (>=256 B)",
+            sample.mem_pressure_permille as f64 / 10.0
+        );
+        if pinned && apply {
+            reason.push_str(" (not applied: pinned by user config)");
+        }
+        if st.record_action(
             sample.ts_unix,
             mono_secs,
-            apply,
+            apply_param,
             "string-compression",
             "no".to_string(),
             "yes".to_string(),
-            format!(
-                "Memory pressure at {:.1}%; enabling adaptive LZF compression for large strings (>=256 B)",
-                sample.mem_pressure_permille as f64 / 10.0
-            ),
-        )
-        && apply
-    {
-        crate::compact::set_string_compression(true);
+            reason,
+        ) && apply_param
+        {
+            crate::compact::set_string_compression(true);
+        }
     }
 
     if tier_enabled
@@ -1013,22 +1213,75 @@ fn ingest_and_evaluate(
         let cur_pct = crate::tiering::get_offload_threshold_pct(base_port);
         if cur_pct > 40 {
             let next_pct = cur_pct.saturating_sub(5).max(40);
+            let pinned = is_user_overridden(PARAM_TIERED_OFFLOAD_THRESHOLD);
+            let apply_param = apply && !pinned;
+            let mut reason = format!(
+                "Sustained memory pressure ({:.1}%); lowering NVMe offload threshold to prevent eviction",
+                sample.mem_pressure_permille as f64 / 10.0
+            );
+            if pinned && apply {
+                reason.push_str(" (not applied: pinned by user config)");
+            }
             if st.record_action(
                 sample.ts_unix,
                 mono_secs,
-                apply,
+                apply_param,
                 "tiered-offload-threshold",
                 cur_pct.to_string(),
                 next_pct.to_string(),
-                format!(
-                    "Sustained memory pressure ({:.1}%); lowering NVMe offload threshold to prevent eviction",
-                    sample.mem_pressure_permille as f64 / 10.0
-                ),
-            ) && apply
+                reason,
+            ) && apply_param
             {
+                st.autotune_lowered_tier_threshold.get_or_insert(cur_pct);
+                st.low_mem_healthy_ticks = 0;
                 crate::tiering::set_offload_threshold_pct(base_port, next_pct);
             }
         }
+    }
+
+    // 7c. Symmetric recovery for `tiered-offload-threshold`: when memory pressure
+    //     stays healthy (<60%) for 60 consecutive ticks and the parameter is not
+    //     pinned by user config, step it back up by +5% until restored to original.
+    if tier_enabled && sample.maxmemory_bytes > 0 && sample.mem_pressure_permille < 600 {
+        if let Some(orig_pct) = st.autotune_lowered_tier_threshold {
+            if is_user_overridden(PARAM_TIERED_OFFLOAD_THRESHOLD) {
+                st.autotune_lowered_tier_threshold = None;
+                st.low_mem_healthy_ticks = 0;
+            } else {
+                st.low_mem_healthy_ticks += 1;
+                if st.low_mem_healthy_ticks >= 60 {
+                    let cur_pct = crate::tiering::get_offload_threshold_pct(base_port);
+                    if cur_pct >= orig_pct {
+                        st.autotune_lowered_tier_threshold = None;
+                        st.low_mem_healthy_ticks = 0;
+                    } else if can_tune {
+                        let next_pct = cur_pct.saturating_add(5).min(orig_pct);
+                        if st.record_action(
+                            sample.ts_unix,
+                            mono_secs,
+                            apply,
+                            "tiered-offload-threshold",
+                            cur_pct.to_string(),
+                            next_pct.to_string(),
+                            format!(
+                                "Memory pressure healthy ({:.1}% < 60% for 60s); stepping NVMe offload threshold back up toward original {}%",
+                                sample.mem_pressure_permille as f64 / 10.0,
+                                orig_pct
+                            ),
+                        ) && apply
+                        {
+                            crate::tiering::set_offload_threshold_pct(base_port, next_pct);
+                            st.low_mem_healthy_ticks = 0;
+                            if next_pct >= orig_pct {
+                                st.autotune_lowered_tier_threshold = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        st.low_mem_healthy_ticks = 0;
     }
     disconnect_slow_replica
 }
@@ -2563,5 +2816,178 @@ full avg10=12.34 avg60=5.00 avg300=2.00 total=65432
             assert!(st.prev_cpu_jiffies.is_empty());
             assert!(st.steal_streak.is_empty());
         }
+    }
+
+    #[test]
+    fn test_user_override_prevents_auto_mode_clobbering() {
+        let prev_hot_cache = crate::hot_cache::enabled();
+        let prev_rebalance = crate::router::hot_slot_rebalance_enabled();
+        struct Restore {
+            hot_cache: bool,
+            rebalance: bool,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                clear_user_override(PARAM_HOT_KEY_CACHE);
+                crate::hot_cache::set_enabled(self.hot_cache);
+                crate::router::set_hot_slot_rebalance(self.rebalance);
+            }
+        }
+        let _guard = Restore {
+            hot_cache: prev_hot_cache,
+            rebalance: prev_rebalance,
+        };
+
+        crate::hot_cache::set_enabled(false);
+        // Pin `hot-key-cache` as user-overridden; leave `hot-slot-rebalance` unpinned.
+        mark_user_override(PARAM_HOT_KEY_CACHE);
+        assert!(is_user_overridden(PARAM_HOT_KEY_CACHE));
+
+        let mut st = AutotuneState::new();
+        let empty_repl = crate::replication::ReplicaHealthSnapshot::default();
+        for i in 0..5u64 {
+            let s = MetricSample {
+                ts_unix: 70_000 + i,
+                ops_per_sec: 60_000,
+                keyspace_hits_delta: 2_000,
+                keyspace_misses_delta: 100,
+                ..Default::default()
+            };
+            ingest_and_evaluate(
+                &mut st,
+                s,
+                70_000 + i,
+                &empty_repl,
+                AutotuneMode::Auto,
+                19_678,
+                4,
+                false,
+            );
+        }
+
+        assert!(
+            !crate::hot_cache::enabled(),
+            "Auto mode must not clobber user-pinned hot-key-cache"
+        );
+        assert!(
+            st.actions.iter().any(|a| {
+                a.parameter == "hot-key-cache"
+                    && !a.applied
+                    && a.reason.contains("pinned by user config")
+            }),
+            "expected AUTOTUNE SUGGEST entry explaining hot-key-cache is pinned by user config"
+        );
+    }
+
+    #[test]
+    fn test_tiered_offload_threshold_symmetric_recovery() {
+        let test_port: u16 = 19_679;
+        crate::tiering::set_offload_threshold_pct(test_port, 60);
+
+        let mut st = AutotuneState::new();
+        // Keep string-compression on cooldown so parallel tests don't see global changes.
+        st.last_action_ts
+            .insert("string-compression".to_string(), 80_000);
+        let empty_repl = crate::replication::ReplicaHealthSnapshot::default();
+
+        // 1. Sustained high memory pressure (>=88% for 5 ticks) -> lowers 60 -> 55.
+        for i in 0..5u64 {
+            let ts = 80_000 + i;
+            let s = MetricSample {
+                ts_unix: ts,
+                used_memory_bytes: 900_000_000,
+                maxmemory_bytes: 1_000_000_000,
+                mem_pressure_permille: 900,
+                ..Default::default()
+            };
+            ingest_and_evaluate(
+                &mut st,
+                s,
+                ts,
+                &empty_repl,
+                AutotuneMode::Auto,
+                test_port,
+                4,
+                true,
+            );
+        }
+        assert_eq!(crate::tiering::get_offload_threshold_pct(test_port), 55);
+        assert_eq!(st.autotune_lowered_tier_threshold, Some(60));
+
+        // 2. 60 consecutive healthy low-memory ticks (<60%) -> steps back up 55 -> 60.
+        for i in 0..60u64 {
+            let ts = 80_050 + i;
+            let s = MetricSample {
+                ts_unix: ts,
+                used_memory_bytes: 400_000_000,
+                maxmemory_bytes: 1_000_000_000,
+                mem_pressure_permille: 400,
+                ..Default::default()
+            };
+            ingest_and_evaluate(
+                &mut st,
+                s,
+                ts,
+                &empty_repl,
+                AutotuneMode::Auto,
+                test_port,
+                4,
+                true,
+            );
+        }
+        assert_eq!(
+            crate::tiering::get_offload_threshold_pct(test_port),
+            60,
+            "expected tiered-offload-threshold to recover +5% back to original 60"
+        );
+        assert_eq!(st.autotune_lowered_tier_threshold, None);
+        assert!(
+            st.actions.iter().any(|a| {
+                a.parameter == "tiered-offload-threshold"
+                    && a.applied
+                    && a.old_value == "55"
+                    && a.new_value == "60"
+            }),
+            "expected applied recovery action 55 -> 60"
+        );
+    }
+
+    #[test]
+    fn test_cross_shard_spin_low_load_recovers_to_zero() {
+        let prev_spin = crate::mailbox::cross_shard_spin();
+        struct RestoreSpin(usize);
+        impl Drop for RestoreSpin {
+            fn drop(&mut self) {
+                crate::mailbox::set_cross_shard_spin(self.0);
+            }
+        }
+        let _guard = RestoreSpin(prev_spin);
+
+        crate::mailbox::set_cross_shard_spin(50);
+        let mut st = AutotuneState::new();
+        let empty_repl = crate::replication::ReplicaHealthSnapshot::default();
+        for i in 0..30u64 {
+            let ts = 90_000 + i;
+            let s = MetricSample {
+                ts_unix: ts,
+                ops_per_sec: 100,
+                ..Default::default()
+            };
+            ingest_and_evaluate(
+                &mut st,
+                s,
+                ts,
+                &empty_repl,
+                AutotuneMode::Auto,
+                19_680,
+                4,
+                false,
+            );
+        }
+        assert_eq!(
+            crate::mailbox::cross_shard_spin(),
+            0,
+            "cross-shard-spin should recover all the way down to 0 under sustained low load"
+        );
     }
 }

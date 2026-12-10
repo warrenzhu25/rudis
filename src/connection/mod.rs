@@ -2130,10 +2130,39 @@ fn counts_as_running_write(cmd: &Command) -> bool {
     should_pause_command(cmd, true) && !may_block(cmd)
 }
 
+/// Whether `cmd` is `DEBUG REBALANCE-SLOT`, which itself acquires the internal
+/// rebalance barrier and therefore must not hold a `RebalanceInflightGuard`.
+#[inline]
+pub(super) fn is_rebalance_slot_cmd(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Debug(args) if args.first().is_some_and(|a| a.eq_ignore_ascii_case(b"rebalance-slot"))
+    )
+}
+
+/// Whether `cmd` should hold a `RebalanceInflightGuard` across execution.
+/// Excludes `DEBUG REBALANCE-SLOT` (self-deadlock), blocking commands that may
+/// sleep waiting for external wakeups, and nested wrapper commands (MCP) that
+/// delegate to an inner `execute_command`.
+#[inline]
+pub(super) fn should_guard_rebalance(cmd: &Command) -> bool {
+    if is_rebalance_slot_cmd(cmd) || may_block(cmd) {
+        return false;
+    }
+    #[cfg(feature = "mcp")]
+    if matches!(cmd, Command::McpCall { .. } | Command::McpRpc(_)) {
+        return false;
+    }
+    true
+}
+
 /// A squashed pipeline batch with writes, counted while it runs; None
 /// (nothing counted) if writes are paused now: then it must take the
 /// per-command path, which waits at the pause gate.
 pub fn enter_write_batch(commands: &[Command]) -> Option<WriteRunning> {
+    if crate::router::is_rebalance_paused() {
+        return None;
+    }
     let guard = WriteRunning::enter(commands.iter().any(counts_as_running_write));
     // Writes to slots being handed over wait on the per-command path.
     if guard.0.is_some() && crate::asm::any_write_pause() {

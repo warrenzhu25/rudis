@@ -1194,11 +1194,7 @@ async fn dispatch_non_produce_frame(
             router.base_port(),
         )?)),
         API_DELETE_TOPICS => Ok(Some(handle_delete_topics(&hdr, &mut r, router).await?)),
-        API_INIT_PRODUCER_ID => Ok(Some(handle_init_producer_id(
-            &hdr,
-            &mut r,
-            router.base_port(),
-        )?)),
+        API_INIT_PRODUCER_ID => Ok(Some(handle_init_producer_id(&hdr, &mut r, router)?)),
         API_ADD_PARTITIONS_TO_TXN => Ok(Some(handle_add_partitions_to_txn(
             &hdr,
             &mut r,
@@ -1362,8 +1358,9 @@ fn validate_txn_batch_frames(
 fn handle_init_producer_id(
     hdr: &RequestHeader,
     r: &mut KafkaReader<'_>,
-    base_port: u16,
+    router: &Router,
 ) -> Result<Vec<u8>, String> {
+    let base_port = router.base_port();
     let v = hdr.api_version;
     let flex = is_flexible(API_INIT_PRODUCER_ID, v);
 
@@ -1427,7 +1424,20 @@ fn handle_init_producer_id(
     };
 
     if let Some((old_pid, old_epoch)) = stale_abort {
-        log::finalize_txn_batches(base_port, old_pid, old_epoch, false);
+        let affected = log::finalize_txn_batches(base_port, old_pid, old_epoch, false);
+        if log::get_kafka_wal_sync(base_port) != log::KafkaWalSync::None {
+            for key in &affected {
+                let target_shard = router.target_shard(key);
+                log::append_shard_wal_txn_marker(
+                    base_port,
+                    target_shard,
+                    key,
+                    old_pid,
+                    old_epoch,
+                    false,
+                );
+            }
+        }
     }
 
     let (mut w, flex) = begin_kafka_response(API_INIT_PRODUCER_ID, hdr, 32, 0);
@@ -1666,12 +1676,26 @@ async fn handle_end_txn(
                     router.set(key, Bytes::from(offset.to_string()), None).await;
                 }
             }
-            // Wake any READ_COMMITTED long-poll Fetch waiters on the affected topic-partitions.
+            // Wake any READ_COMMITTED long-poll Fetch waiters on the affected topic-partitions
+            // and persist durable `KTXN` commit/abort markers into each partition's WAL.
             let mut wake_keys: BTreeSet<Bytes> = finalized_keys.into_iter().collect();
             for (topic, partition) in partitions {
                 wake_keys.insert(kafka_stream_key(&topic, partition));
             }
             if !wake_keys.is_empty() {
+                if log::get_kafka_wal_sync(base_port) != log::KafkaWalSync::None {
+                    for key in &wake_keys {
+                        let target_shard = router.target_shard(key);
+                        log::append_shard_wal_txn_marker(
+                            base_port,
+                            target_shard,
+                            key,
+                            producer_id,
+                            producer_epoch,
+                            committed,
+                        );
+                    }
+                }
                 let mut db = router.local_db.borrow_mut();
                 for key in &wake_keys {
                     crate::connection::notify_stream_or_defer(&mut db, key);
@@ -2247,7 +2271,7 @@ async fn handle_fetch(
         + results
             .iter()
             .flat_map(|(_, ps)| ps.iter())
-            .map(|(_, _, _, _, b)| b.len() + 64)
+            .map(|p| p.batch_bytes.len() + p.aborted_txns.len() * 20 + 64)
             .sum::<usize>();
     let mut w = KafkaWriter::new_framed(est_size);
     write_response_header(&mut w, API_FETCH, v, hdr.correlation_id);
@@ -2262,26 +2286,31 @@ async fn handle_fetch(
     for (topic, parts) in results {
         w.write_string(&topic, flex);
         w.write_array_len(parts.len(), flex);
-        for (partition, err_code, hwm, log_start, batch_bytes) in parts {
-            w.write_i32(partition);
-            w.write_i16(err_code);
-            w.write_i64(hwm);
+        for p in parts {
+            w.write_i32(p.partition);
+            w.write_i16(p.err_code);
+            w.write_i64(p.hwm);
             if v >= 4 {
-                w.write_i64(hwm); // last_stable_offset
+                w.write_i64(p.lso); // last_stable_offset
             }
             if v >= 5 {
-                w.write_i64(log_start);
+                w.write_i64(p.log_start);
             }
             if v >= 4 {
-                w.write_array_len(0, flex); // aborted_transactions
+                w.write_array_len(p.aborted_txns.len(), flex); // aborted_transactions
+                for (producer_id, first_offset) in p.aborted_txns {
+                    w.write_i64(producer_id);
+                    w.write_i64(first_offset);
+                    w.write_empty_tagged_fields(flex);
+                }
             }
             if v >= 11 {
                 w.write_i32(-1); // preferred_read_replica
             }
-            if batch_bytes.is_empty() {
+            if p.batch_bytes.is_empty() {
                 w.write_nullable_bytes(Some(&[]), flex);
             } else {
-                w.write_nullable_bytes(Some(&batch_bytes), flex);
+                w.write_nullable_bytes(Some(&p.batch_bytes), flex);
             }
             w.write_empty_tagged_fields(flex);
         }
@@ -2291,7 +2320,63 @@ async fn handle_fetch(
     Ok(w.finish_framed())
 }
 
-type FetchPartResult = (i32, i16, i64, i64, Vec<u8>);
+struct FetchPartResult {
+    partition: i32,
+    err_code: i16,
+    hwm: i64,
+    lso: i64,
+    log_start: i64,
+    aborted_txns: Vec<(i64, i64)>,
+    batch_bytes: Vec<u8>,
+}
+
+impl FetchPartResult {
+    fn error(partition: i32, err_code: i16) -> Self {
+        Self {
+            partition,
+            err_code,
+            hwm: 0,
+            lso: 0,
+            log_start: 0,
+            aborted_txns: Vec::new(),
+            batch_bytes: Vec::new(),
+        }
+    }
+
+    fn from_outcome(
+        base_port: u16,
+        partition: i32,
+        key: &Bytes,
+        fetch_offset: u64,
+        isolation_level: i8,
+        outcome: KafkaRawFetchOutcome,
+    ) -> Self {
+        let (lso, aborted_txns, batch_bytes) = if isolation_level == 1 {
+            let hwm_u64 = outcome.high_watermark.max(0) as u64;
+            let key_str = std::str::from_utf8(key).unwrap_or("");
+            let lso_u64 = log::partition_lso(base_port, key_str, hwm_u64);
+            let aborted = log::aborted_txn_ranges(base_port, key_str, fetch_offset, lso_u64);
+            let filtered = log::filter_read_committed_batches_with_lso(
+                base_port,
+                key,
+                outcome.raw_batches,
+                lso_u64,
+            );
+            (lso_u64 as i64, aborted, filtered)
+        } else {
+            (outcome.high_watermark, Vec::new(), outcome.raw_batches)
+        };
+        Self {
+            partition,
+            err_code: ERR_NONE,
+            hwm: outcome.high_watermark,
+            lso,
+            log_start: outcome.log_start_offset,
+            aborted_txns,
+            batch_bytes,
+        }
+    }
+}
 
 async fn execute_fetch_pass(
     router: &Router,
@@ -2309,44 +2394,35 @@ async fn execute_fetch_pass(
             let mut part_out = Vec::with_capacity(tr.partitions.len());
             for pr in &tr.partitions {
                 if pr.fetch_offset < 0 {
-                    part_out.push((
+                    part_out.push(FetchPartResult::error(
                         pr.partition,
                         protocol::ERR_OFFSET_OUT_OF_RANGE,
-                        0,
-                        0,
-                        Vec::new(),
                     ));
                     continue;
                 }
+                let fetch_off = pr.fetch_offset as u64;
                 let part_budget =
                     (pr.partition_max_bytes.max(1024) as usize).min(remaining_budget.max(1024));
                 let key = kafka_stream_key(&tr.topic, pr.partition);
                 match router
-                    .kafka_fetch_raw(key.clone(), pr.fetch_offset as u64, part_budget)
+                    .kafka_fetch_raw(key.clone(), fetch_off, part_budget)
                     .await
                 {
                     Ok(outcome) => {
-                        let batch = if isolation_level == 1 {
-                            log::filter_read_committed_batches(
-                                router.base_port(),
-                                &key,
-                                outcome.raw_batches,
-                            )
-                        } else {
-                            outcome.raw_batches
-                        };
-                        total_bytes += batch.len();
-                        remaining_budget = remaining_budget.saturating_sub(batch.len());
-                        part_out.push((
+                        let res = FetchPartResult::from_outcome(
+                            router.base_port(),
                             pr.partition,
-                            ERR_NONE,
-                            outcome.high_watermark,
-                            outcome.log_start_offset,
-                            batch,
-                        ));
+                            &key,
+                            fetch_off,
+                            isolation_level,
+                            outcome,
+                        );
+                        total_bytes += res.batch_bytes.len();
+                        remaining_budget = remaining_budget.saturating_sub(res.batch_bytes.len());
+                        part_out.push(res);
                     }
                     Err(_) => {
-                        part_out.push((pr.partition, ERR_CORRUPT_MESSAGE, 0, 0, Vec::new()));
+                        part_out.push(FetchPartResult::error(pr.partition, ERR_CORRUPT_MESSAGE));
                     }
                 }
             }
@@ -2363,6 +2439,7 @@ async fn execute_fetch_pass(
         Remote(
             i32,
             Bytes,
+            u64,
             flume::Receiver<Result<KafkaRawFetchOutcome, String>>,
         ),
     }
@@ -2372,35 +2449,28 @@ async fn execute_fetch_pass(
         let mut p_items = Vec::with_capacity(tr.partitions.len());
         for pr in &tr.partitions {
             if pr.fetch_offset < 0 {
-                p_items.push(PendingFetch::Ready((
+                p_items.push(PendingFetch::Ready(FetchPartResult::error(
                     pr.partition,
                     protocol::ERR_OFFSET_OUT_OF_RANGE,
-                    0,
-                    0,
-                    Vec::new(),
                 )));
                 continue;
             }
+            let fetch_off = pr.fetch_offset as u64;
             let part_budget = (pr.partition_max_bytes.max(1024) as usize).min(per_part_cap);
             let key = kafka_stream_key(&tr.topic, pr.partition);
-            match router.try_dispatch_kafka_fetch_raw_remote(
-                key.clone(),
-                pr.fetch_offset as u64,
-                part_budget,
-            ) {
-                Ok(Some(rx)) => p_items.push(PendingFetch::Remote(pr.partition, key, rx)),
+            match router.try_dispatch_kafka_fetch_raw_remote(key.clone(), fetch_off, part_budget) {
+                Ok(Some(rx)) => {
+                    p_items.push(PendingFetch::Remote(pr.partition, key, fetch_off, rx))
+                }
                 Ok(None) => p_items.push(PendingFetch::Local(
                     pr.partition,
                     key,
-                    pr.fetch_offset as u64,
+                    fetch_off,
                     part_budget,
                 )),
-                Err(_) => p_items.push(PendingFetch::Ready((
+                Err(_) => p_items.push(PendingFetch::Ready(FetchPartResult::error(
                     pr.partition,
                     ERR_CORRUPT_MESSAGE,
-                    0,
-                    0,
-                    Vec::new(),
                 ))),
             }
         }
@@ -2415,42 +2485,34 @@ async fn execute_fetch_pass(
                 PendingFetch::Local(p, key, off, budget) => {
                     match router.kafka_fetch_raw(key.clone(), off, budget).await {
                         Ok(o) => {
-                            let batch = if isolation_level == 1 {
-                                log::filter_read_committed_batches(
-                                    router.base_port(),
-                                    &key,
-                                    o.raw_batches,
-                                )
-                            } else {
-                                o.raw_batches
-                            };
-                            total_bytes += batch.len();
-                            part_out.push((
+                            let res = FetchPartResult::from_outcome(
+                                router.base_port(),
                                 p,
-                                ERR_NONE,
-                                o.high_watermark,
-                                o.log_start_offset,
-                                batch,
-                            ));
+                                &key,
+                                off,
+                                isolation_level,
+                                o,
+                            );
+                            total_bytes += res.batch_bytes.len();
+                            part_out.push(res);
                         }
-                        Err(_) => part_out.push((p, ERR_CORRUPT_MESSAGE, 0, 0, Vec::new())),
+                        Err(_) => part_out.push(FetchPartResult::error(p, ERR_CORRUPT_MESSAGE)),
                     }
                 }
-                PendingFetch::Remote(p, key, rx) => match rx.recv_async().await {
+                PendingFetch::Remote(p, key, off, rx) => match rx.recv_async().await {
                     Ok(Ok(o)) => {
-                        let batch = if isolation_level == 1 {
-                            log::filter_read_committed_batches(
-                                router.base_port(),
-                                &key,
-                                o.raw_batches,
-                            )
-                        } else {
-                            o.raw_batches
-                        };
-                        total_bytes += batch.len();
-                        part_out.push((p, ERR_NONE, o.high_watermark, o.log_start_offset, batch));
+                        let res = FetchPartResult::from_outcome(
+                            router.base_port(),
+                            p,
+                            &key,
+                            off,
+                            isolation_level,
+                            o,
+                        );
+                        total_bytes += res.batch_bytes.len();
+                        part_out.push(res);
                     }
-                    _ => part_out.push((p, ERR_CORRUPT_MESSAGE, 0, 0, Vec::new())),
+                    _ => part_out.push(FetchPartResult::error(p, ERR_CORRUPT_MESSAGE)),
                 },
             }
         }

@@ -725,22 +725,26 @@ async fn serve_metrics_conn(router: &crate::router::Router, mut stream: monoio::
             body.truncate(content_len);
             body
         };
-        if let Some(resp) = crate::timeseries::http::try_handle_ts_http(
+        let resp = match crate::timeseries::http::try_handle_ts_http(
             method,
             path_and_query,
             &headers_str,
             &body,
             router.base_port,
-        )
-        .or_else(|| {
-            crate::observability::http::try_handle_obs_http(
-                method,
-                path_and_query,
-                &headers_str,
-                &body,
-                router.base_port,
-            )
-        }) {
+        ) {
+            Some(r) => Some(r),
+            None => {
+                crate::observability::http::try_handle_obs_http(
+                    method,
+                    path_and_query,
+                    &headers_str,
+                    &body,
+                    router.base_port,
+                )
+                .await
+            }
+        };
+        if let Some(resp) = resp {
             let _ = stream.write_all(resp).await;
             return;
         }

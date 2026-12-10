@@ -17,8 +17,9 @@ use serde_json::Value;
 use crate::timeseries::http::{http_resp, parse_query_params, snappy_decompress};
 
 use super::{
-    LogRecord, SpanRecord, TraceQlFilter, correlate_by_trace_id_for_port, get_trace_spans_for_port,
-    ingest_log_for_port, ingest_span_for_port, query_logs, search_traces_traceql,
+    LogRecord, SpanRecord, TraceQlFilter, correlate_by_trace_id_for_port_async,
+    get_trace_spans_for_port_async, ingest_log_for_port, ingest_span_for_port, query_logs,
+    search_traces_traceql,
 };
 
 // ---------------------------------------------------------------------------
@@ -1322,7 +1323,7 @@ fn format_logs_json(logs: &[LogRecord]) -> String {
 }
 
 /// `GET /api/v1/correlate?trace_id=...` — Unified 3-in-1 Trace + Logs + Metrics correlation!
-fn handle_correlate(path_and_query: &str, base_port: u16) -> Result<String, String> {
+async fn handle_correlate(path_and_query: &str, base_port: u16) -> Result<String, String> {
     let qs = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
     let params = parse_query_params(qs);
     let trace_id = params
@@ -1332,7 +1333,7 @@ fn handle_correlate(path_and_query: &str, base_port: u16) -> Result<String, Stri
         .get("window_pad_ms")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(30_000);
-    let corr = correlate_by_trace_id_for_port(base_port, trace_id, pad_ms);
+    let corr = correlate_by_trace_id_for_port_async(base_port, trace_id, pad_ms).await;
 
     let mut metrics_json = String::from("[");
     for (i, (key, labels, samples)) in corr.metrics.iter().enumerate() {
@@ -1417,7 +1418,7 @@ fn maybe_gunzip_obs_body<'a>(
 }
 
 /// Dispatches OTLP (JSON + Protobuf, raw or `Content-Encoding: gzip`) / Loki / Tempo / Unified Correlation HTTP routes.
-pub fn try_handle_obs_http(
+pub async fn try_handle_obs_http(
     method: &str,
     path_and_query: &str,
     headers: &str,
@@ -1428,7 +1429,7 @@ pub fn try_handle_obs_http(
     if method == "GET"
         && let Some(tid) = path.strip_prefix("/api/traces/")
     {
-        let spans = get_trace_spans_for_port(base_port, tid);
+        let spans = get_trace_spans_for_port_async(base_port, tid).await;
         if spans.is_empty() {
             return Some(http_resp(
                 404,
@@ -1559,7 +1560,7 @@ pub fn try_handle_obs_http(
             out.push_str("]}");
             Some(http_resp(200, "OK", "application/json", &out))
         }
-        ("GET", "/api/v1/correlate") => match handle_correlate(path_and_query, base_port) {
+        ("GET", "/api/v1/correlate") => match handle_correlate(path_and_query, base_port).await {
             Ok(json) => Some(http_resp(200, "OK", "application/json", &json)),
             Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
         },

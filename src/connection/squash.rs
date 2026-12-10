@@ -143,6 +143,7 @@ pub(crate) async fn execute_commands_squashed_inner(
             c.last_cmd = get_cmd_name(last_cmd);
         }
     }
+    let mut _rb_guard = Some(crate::router::acquire_rebalance_inflight(router.shard_id).await);
     let mut can_squash = *authenticated;
     // During a full-sync load, `execute_command` answers -LOADING.
     if can_squash && crate::replication::is_loading(router.base_port) {
@@ -312,6 +313,7 @@ pub(crate) async fn execute_commands_squashed_inner(
     }
 
     if !can_squash {
+        drop(_rb_guard.take());
         let mut should_close = false;
         for cmd in commands.drain(..) {
             *fallbacks += 1;
@@ -1508,6 +1510,7 @@ pub(crate) async fn execute_commands_squashed_inner(
             }
             folded_mset_guards.clear();
             local_buf.clear();
+            drop(_rb_guard.take());
             *fallbacks += 1;
             if execute_command(
                 cmd,
@@ -1523,6 +1526,7 @@ pub(crate) async fn execute_commands_squashed_inner(
             {
                 should_close = true;
             }
+            _rb_guard = Some(crate::router::acquire_rebalance_inflight(router.shard_id).await);
             responses[idx] = CompactResp::from_vec(std::mem::take(&mut local_buf));
             local_db = router.local_db.borrow_mut();
             local_db.select_db(CURRENT_DB.get());

@@ -33,6 +33,112 @@ pub fn set_hot_slot_rebalance(enabled: bool) {
     HOT_SLOT_REBALANCE.store(enabled, Ordering::Relaxed);
 }
 
+/// Dedicated internal barrier for intra-node hot-slot rebalancing.
+/// Completely decoupled from user `CLIENT PAUSE` / `CLIENT UNPAUSE` and `CLUSTER FAILOVER`.
+static REBALANCE_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per-shard count of commands / squashed pipeline batches currently executing past the
+/// rebalance barrier. Indexed by `shard_id & 63` on cache-padded slots to avoid false sharing.
+static REBALANCE_INFLIGHT: [crate::mailbox::CachePadded<std::sync::atomic::AtomicUsize>; 64] =
+    [const { crate::mailbox::CachePadded(std::sync::atomic::AtomicUsize::new(0)) }; 64];
+
+const REBALANCE_BARRIER_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[inline(always)]
+pub fn is_rebalance_paused() -> bool {
+    REBALANCE_PAUSED.load(Ordering::Relaxed)
+}
+
+pub async fn wait_if_rebalance_paused() {
+    if !is_rebalance_paused() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + REBALANCE_BARRIER_TIMEOUT;
+    while is_rebalance_paused() && std::time::Instant::now() < deadline {
+        monoio::time::sleep(Duration::from_micros(50)).await;
+    }
+}
+
+/// RAII guard marking one in-flight command or squashed batch on `shard_id & 63`.
+pub struct RebalanceInflightGuard(usize);
+
+#[inline(always)]
+pub fn enter_rebalance_inflight(shard_id: usize) -> RebalanceInflightGuard {
+    let slot = shard_id & 63;
+    REBALANCE_INFLIGHT[slot].fetch_add(1, Ordering::SeqCst);
+    RebalanceInflightGuard(slot)
+}
+
+impl Drop for RebalanceInflightGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        REBALANCE_INFLIGHT[self.0].fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Dekker-synchronized entry into command/batch execution: waits if a hot-slot
+/// rebalance barrier is active, increments `REBALANCE_INFLIGHT[shard_id & 63]` (SeqCst),
+/// and re-checks `REBALANCE_PAUSED` (SeqCst) so no dispatch can slip past the barrier.
+#[inline]
+pub async fn acquire_rebalance_inflight(shard_id: usize) -> RebalanceInflightGuard {
+    if !is_rebalance_paused() {
+        let guard = enter_rebalance_inflight(shard_id);
+        if !REBALANCE_PAUSED.load(Ordering::SeqCst) {
+            return guard;
+        }
+        drop(guard);
+    }
+    acquire_rebalance_inflight_slow(shard_id).await
+}
+
+#[cold]
+async fn acquire_rebalance_inflight_slow(shard_id: usize) -> RebalanceInflightGuard {
+    let deadline = std::time::Instant::now() + REBALANCE_BARRIER_TIMEOUT;
+    loop {
+        wait_if_rebalance_paused().await;
+        let guard = enter_rebalance_inflight(shard_id);
+        if !REBALANCE_PAUSED.load(Ordering::SeqCst) || std::time::Instant::now() >= deadline {
+            return guard;
+        }
+        drop(guard);
+        monoio::time::sleep(Duration::from_micros(50)).await;
+    }
+}
+
+#[inline]
+fn total_rebalance_inflight(num_shards: usize) -> usize {
+    let n = num_shards.min(64);
+    let mut sum = 0usize;
+    for slot in &REBALANCE_INFLIGHT[..n] {
+        sum += slot.0.load(Ordering::SeqCst);
+    }
+    sum
+}
+
+/// RAII guard for the internal hot-slot rebalance barrier.
+/// Sets `REBALANCE_PAUSED = true` (SeqCst) on creation and clears it on `Drop`.
+struct InternalRebalanceBarrierGuard;
+
+impl InternalRebalanceBarrierGuard {
+    fn enter() -> Self {
+        REBALANCE_PAUSED.store(true, Ordering::SeqCst);
+        Self
+    }
+
+    async fn wait_inflight_drain(&self, num_shards: usize) {
+        let deadline = std::time::Instant::now() + REBALANCE_BARRIER_TIMEOUT;
+        while total_rebalance_inflight(num_shards) > 0 && std::time::Instant::now() < deadline {
+            monoio::time::sleep(Duration::from_micros(50)).await;
+        }
+    }
+}
+
+impl Drop for InternalRebalanceBarrierGuard {
+    fn drop(&mut self) {
+        REBALANCE_PAUSED.store(false, Ordering::SeqCst);
+    }
+}
+
 thread_local! {
     /// Per-shard zero-contention slot op counter (16,384 slots, flushed every 1s).
     static TLS_SLOT_OPS: RefCell<Box<[u64; NUM_SLOTS]>> = RefCell::new(Box::new([0u64; NUM_SLOTS]));
@@ -1993,25 +2099,24 @@ impl Router {
             };
         let _guard = self.lock_shards_for_script(&lock_shards).await;
 
-        // Re-check under lock in case another rebalance already switched this slot.
+        // Re-check under lock in case another rebalance already switched this slot,
+        // or a user CLIENT PAUSE / CLUSTER FAILOVER started while waiting for locks.
         let cur_owner = self.target_shard_for_slot(slot);
-        if cur_owner != initial_owner || cur_owner == dst_owner {
+        if cur_owner != initial_owner
+            || cur_owner == dst_owner
+            || crate::connection::is_client_paused().is_some()
+        {
             return Ok(0);
         }
 
-        // Briefly pause client commands across all shards while draining keys,
-        // importing them into the destination shard, and syncing `slot_owners`.
-        // Without this barrier, a single-key command on `src` shard between
-        // `DrainSlotKeys` and `SetSlotOwner` would execute against an empty table.
-        struct RebalancePauseGuard;
-        impl Drop for RebalancePauseGuard {
-            fn drop(&mut self) {
-                let _ = crate::connection::unpause_clients();
-            }
-        }
-        crate::connection::set_client_pause(5_000, false);
-        let _pause_guard = RebalancePauseGuard;
+        // Engage the dedicated internal rebalance barrier (decoupled from
+        // CLIENT PAUSE / CLIENT UNPAUSE) while draining keys, importing them
+        // into the destination shard, and syncing `slot_owners`.
+        // Wait for all in-flight dispatches across shards to drain before
+        // calling `DrainSlotKeys` so no command can see a half-migrated slot.
+        let barrier = InternalRebalanceBarrierGuard::enter();
         self.sync_slot_tables().await;
+        barrier.wait_inflight_drain(self.num_shards).await;
 
         // 1. Drain all entries for `slot` from every source shard currently holding it.
         let src_shards: SmallVec<[usize; 8]> = if cur_owner == SUBSHARDED_SLOT {
@@ -4956,3 +5061,75 @@ impl Router {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_rebalance_barrier {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn test_rebalance_barrier_waits_for_inflight_and_decoupled_from_client_pause() {
+        let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Ensure clean initial state.
+            let _ = crate::connection::unpause_clients();
+            assert!(crate::connection::is_client_paused().is_none());
+            assert!(!is_rebalance_paused());
+
+            // Simulate an active in-flight command on shard 1 before the barrier engages.
+            let inflight = enter_rebalance_inflight(1);
+            assert!(total_rebalance_inflight(4) >= 1);
+
+            let barrier = InternalRebalanceBarrierGuard::enter();
+            assert!(is_rebalance_paused());
+            // Barrier MUST NOT touch CLIENT PAUSE state.
+            assert!(crate::connection::is_client_paused().is_none());
+
+            // CLIENT UNPAUSE MUST NOT clear the internal rebalance barrier.
+            let _ = crate::connection::unpause_clients();
+            assert!(is_rebalance_paused());
+
+            // Spawn a waiter that tries to acquire an inflight guard while paused;
+            // it must remain blocked until `barrier` is dropped.
+            let waiter_entered = Arc::new(AtomicBool::new(false));
+            let waiter_entered_c = waiter_entered.clone();
+            let waiter = monoio::spawn(async move {
+                let _g = acquire_rebalance_inflight(2).await;
+                waiter_entered_c.store(true, Ordering::SeqCst);
+            });
+
+            // Drop the pre-existing inflight guard asynchronously after 5ms.
+            let dropped = Arc::new(AtomicBool::new(false));
+            let dropped_c = dropped.clone();
+            let releaser = monoio::spawn(async move {
+                monoio::time::sleep(Duration::from_millis(5)).await;
+                dropped_c.store(true, Ordering::SeqCst);
+                drop(inflight);
+            });
+
+            // Barrier must wait until `inflight` drops before proceeding.
+            barrier.wait_inflight_drain(4).await;
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "wait_inflight_drain returned before active RebalanceInflightGuard dropped"
+            );
+            assert_eq!(total_rebalance_inflight(4), 0);
+            assert!(
+                !waiter_entered.load(Ordering::SeqCst),
+                "new command slipped past active REBALANCE_BARRIER"
+            );
+            releaser.await;
+
+            // Dropping the barrier clears REBALANCE_PAUSED without touching CLIENT PAUSE
+            // and unblocks the waiting command.
+            drop(barrier);
+            assert!(!is_rebalance_paused());
+            assert!(crate::connection::is_client_paused().is_none());
+            waiter.await;
+            assert!(waiter_entered.load(Ordering::SeqCst));
+        });
+    }
+}

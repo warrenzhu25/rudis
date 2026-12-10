@@ -2279,7 +2279,12 @@ fn test_kafka_eos_transactions_commit_abort_and_read_committed() {
         let _hwm = r.read_i64().unwrap();
         let _lso = r.read_i64().unwrap();
         let _log_start = r.read_i64().unwrap();
-        let _aborted = r.read_array_len(true).unwrap().unwrap();
+        let aborted_n = r.read_array_len(true).unwrap().unwrap();
+        for _ in 0..aborted_n {
+            let _aborted_pid = r.read_i64().unwrap();
+            let _aborted_first_off = r.read_i64().unwrap();
+            r.skip_tagged_fields().unwrap();
+        }
         let _pref_replica = r.read_i32().unwrap();
         let raw_batch = r.read_nullable_bytes(true).unwrap().unwrap_or(&[]);
         if raw_batch.is_empty() {
@@ -2440,4 +2445,449 @@ fn test_kafka_eos_transactions_commit_abort_and_read_committed() {
     assert_eq!(fenced_err, ERR_INVALID_PRODUCER_EPOCH);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_kafka_read_committed_lso_barrier_aborted_txns_and_ktxn_wal_recovery() {
+    use rudis::kafka::protocol::{
+        API_ADD_PARTITIONS_TO_TXN, API_END_TXN, API_INIT_PRODUCER_ID,
+        encode_record_batch_with_options,
+    };
+
+    let redis_port = 16936;
+    let kafka_port = 19936;
+    let tmp_dir = std::env::temp_dir().join(format!("rudis_lso_ktxn_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    rudis::config::set_data_dir(redis_port, tmp_dir.clone());
+    rudis::kafka::set_kafka_port(redis_port, Some(kafka_port));
+    rudis::kafka::log::set_kafka_wal_sync(redis_port, rudis::kafka::log::KafkaWalSync::Fsync);
+    rudis::kafka::create_topic(redis_port, "lso-barrier", 1).unwrap();
+    start_test_server(redis_port, 2);
+
+    let mut ks = loop {
+        if let Ok(s) = TcpStream::connect(format!("127.0.0.1:{}", kafka_port)) {
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            break s;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let send_init_producer_id = |s: &mut TcpStream, corr: i32, tid: &str| -> (i16, i64, i16) {
+        let mut w = KafkaWriter::new_framed(64);
+        write_req_header(&mut w, API_INIT_PRODUCER_ID, 4, corr, true);
+        w.write_nullable_string(Some(tid), true);
+        w.write_i32(60_000);
+        w.write_i64(-1);
+        w.write_i16(-1);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(s, w.finish_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), corr);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        let err = r.read_i16().unwrap();
+        let pid = r.read_i64().unwrap();
+        let epoch = r.read_i16().unwrap();
+        (err, pid, epoch)
+    };
+
+    let send_add_partitions = |s: &mut TcpStream,
+                               corr: i32,
+                               tid: &str,
+                               pid: i64,
+                               epoch: i16,
+                               topic: &str,
+                               partition: i32|
+     -> i16 {
+        let mut w = KafkaWriter::new_framed(128);
+        write_req_header(&mut w, API_ADD_PARTITIONS_TO_TXN, 3, corr, true);
+        w.write_string(tid, true);
+        w.write_i64(pid);
+        w.write_i16(epoch);
+        w.write_array_len(1, true);
+        w.write_string(topic, true);
+        w.write_array_len(1, true);
+        w.write_i32(partition);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(s, w.finish_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), corr);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        let _t = r.read_string(true).unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        let _p = r.read_i32().unwrap();
+        r.read_i16().unwrap()
+    };
+
+    let send_end_txn =
+        |s: &mut TcpStream, corr: i32, tid: &str, pid: i64, epoch: i16, committed: bool| -> i16 {
+            let mut w = KafkaWriter::new_framed(64);
+            write_req_header(&mut w, API_END_TXN, 3, corr, true);
+            w.write_string(tid, true);
+            w.write_i64(pid);
+            w.write_i16(epoch);
+            w.write_bool(committed);
+            w.write_empty_tagged_fields(true);
+            let resp = kafka_roundtrip(s, w.finish_framed());
+            let mut r = KafkaReader::new(&resp);
+            assert_eq!(r.read_i32().unwrap(), corr);
+            r.skip_tagged_fields().unwrap();
+            let _throttle = r.read_i32().unwrap();
+            r.read_i16().unwrap()
+        };
+
+    let produce_txn_record = |s: &mut TcpStream,
+                              corr: i32,
+                              tid: &str,
+                              pid: i64,
+                              epoch: i16,
+                              seq: i32,
+                              topic: &str,
+                              partition: i32,
+                              val: &'static [u8]|
+     -> i64 {
+        let recs = vec![KafkaRecord {
+            offset: 0,
+            timestamp_ms: 1_700_000_000_000,
+            key: None,
+            value: Some(Bytes::from_static(val)),
+        }];
+        let batch = encode_record_batch_with_options(&recs, 0x0010, pid, epoch, seq);
+        let mut w = KafkaWriter::with_capacity(256);
+        write_req_header(&mut w, API_PRODUCE, 9, corr, true);
+        w.write_nullable_string(Some(tid), true);
+        w.write_i16(1);
+        w.write_i32(5000);
+        w.write_array_len(1, true);
+        w.write_string(topic, true);
+        w.write_array_len(1, true);
+        w.write_i32(partition);
+        w.write_nullable_bytes(Some(&batch), true);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(s, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), corr);
+        r.skip_tagged_fields().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        let _t = r.read_string(true).unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        let _p = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        r.read_i64().unwrap()
+    };
+
+    let fetch_detailed = |s: &mut TcpStream,
+                          corr: i32,
+                          topic: &str,
+                          partition: i32,
+                          offset: i64,
+                          isolation_level: i8|
+     -> (i64, i64, Vec<(i64, i64)>, Vec<KafkaRecord>) {
+        let mut w = KafkaWriter::with_capacity(256);
+        write_req_header(&mut w, API_FETCH, 12, corr, true);
+        w.write_i32(-1);
+        w.write_i32(0);
+        w.write_i32(1);
+        w.write_i32(1024 * 1024);
+        w.write_i8(isolation_level);
+        w.write_i32(0);
+        w.write_i32(-1);
+        w.write_array_len(1, true);
+        w.write_string(topic, true);
+        w.write_array_len(1, true);
+        w.write_i32(partition);
+        w.write_i32(-1);
+        w.write_i64(offset);
+        w.write_i32(-1);
+        w.write_i64(-1);
+        w.write_i32(1024 * 1024);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        w.write_array_len(0, true);
+        w.write_string("", true);
+        w.write_empty_tagged_fields(true);
+        let resp = kafka_roundtrip(s, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), corr);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let _sess = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        let _t = r.read_string(true).unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        let _p = r.read_i32().unwrap();
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+        let hwm = r.read_i64().unwrap();
+        let lso = r.read_i64().unwrap();
+        let _log_start = r.read_i64().unwrap();
+        let aborted_n = r.read_array_len(true).unwrap().unwrap();
+        let mut aborted = Vec::with_capacity(aborted_n);
+        for _ in 0..aborted_n {
+            let apid = r.read_i64().unwrap();
+            let aoff = r.read_i64().unwrap();
+            r.skip_tagged_fields().unwrap();
+            aborted.push((apid, aoff));
+        }
+        let _pref_replica = r.read_i32().unwrap();
+        let raw_batch = r.read_nullable_bytes(true).unwrap().unwrap_or(&[]);
+        let recs = if raw_batch.is_empty() {
+            Vec::new()
+        } else {
+            decode_record_batches(raw_batch).unwrap()
+        };
+        (hwm, lso, aborted, recs)
+    };
+
+    // 1. Produce offset 0 as a Pending transactional batch, then offset 1 as a normal batch.
+    let (err, pid, epoch) = send_init_producer_id(&mut ks, 1, "tx-lso-1");
+    assert_eq!(err, ERR_NONE);
+    assert_eq!(
+        send_add_partitions(&mut ks, 2, "tx-lso-1", pid, epoch, "lso-barrier", 0),
+        ERR_NONE
+    );
+    let off0 = produce_txn_record(
+        &mut ks,
+        3,
+        "tx-lso-1",
+        pid,
+        epoch,
+        0,
+        "lso-barrier",
+        0,
+        b"txn-off-0",
+    );
+    assert_eq!(off0, 0);
+
+    let normal_rec = [KafkaRecord {
+        offset: 0,
+        timestamp_ms: 1_700_000_000_001,
+        key: None,
+        value: Some(Bytes::from_static(b"normal-off-1")),
+    }];
+    let _ = kafka_roundtrip(
+        &mut ks,
+        build_produce_v9(4, 1, "lso-barrier", 0, &normal_rec),
+    );
+
+    // 2. While offset 0 is Pending: READ_COMMITTED MUST block reading offset 1 too (LSO == 0)!
+    let (hwm, lso, aborted, recs) = fetch_detailed(&mut ks, 5, "lso-barrier", 0, 0, 1);
+    assert_eq!(hwm, 2);
+    assert_eq!(lso, 0, "LSO must equal minimum pending offset (0)");
+    assert!(aborted.is_empty());
+    assert!(
+        recs.is_empty(),
+        "READ_COMMITTED LSO barrier must block offset 1 while offset 0 is Pending, got {:?}",
+        recs
+    );
+
+    // 3. Commit offset 0 -> LSO advances to 2 and BOTH offset 0 and offset 1 are immediately delivered!
+    assert_eq!(
+        send_end_txn(&mut ks, 6, "tx-lso-1", pid, epoch, true),
+        ERR_NONE
+    );
+    let (hwm, lso, aborted, recs) = fetch_detailed(&mut ks, 7, "lso-barrier", 0, 0, 1);
+    assert_eq!(hwm, 2);
+    assert_eq!(lso, 2);
+    assert!(aborted.is_empty());
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].offset, 0);
+    assert_eq!(recs[0].value.as_deref(), Some(b"txn-off-0".as_slice()));
+    assert_eq!(recs[1].offset, 1);
+    assert_eq!(recs[1].value.as_deref(), Some(b"normal-off-1".as_slice()));
+
+    // 4. Produce offset 2 in a second transaction and ABORT it -> verify `aborted_transactions` + `KTXN` WAL!
+    assert_eq!(
+        send_add_partitions(&mut ks, 8, "tx-lso-1", pid, epoch, "lso-barrier", 0),
+        ERR_NONE
+    );
+    let off2 = produce_txn_record(
+        &mut ks,
+        9,
+        "tx-lso-1",
+        pid,
+        epoch,
+        1,
+        "lso-barrier",
+        0,
+        b"aborted-off-2",
+    );
+    assert_eq!(off2, 2);
+    assert_eq!(
+        send_end_txn(&mut ks, 10, "tx-lso-1", pid, epoch, false),
+        ERR_NONE
+    );
+
+    let (hwm, lso, aborted, recs) = fetch_detailed(&mut ks, 11, "lso-barrier", 0, 0, 1);
+    assert_eq!(hwm, 3);
+    assert_eq!(lso, 3);
+    assert_eq!(aborted, vec![(pid, 2)]);
+    assert_eq!(recs.len(), 2);
+
+    // 5. Crash-recovery verification: copy WAL segments to a fresh port and verify `KTXN`
+    //    preserves committed vs aborted transactional visibility across restart!
+    let recover_redis_port = 16937;
+    let recover_kafka_port = 19937;
+    let recover_dir =
+        std::env::temp_dir().join(format!("rudis_lso_ktxn_recover_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&recover_dir);
+    std::fs::create_dir_all(&recover_dir).unwrap();
+
+    let mut copied_any = false;
+    for entry in std::fs::read_dir(&tmp_dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(suffix) = name.strip_prefix(&format!("rudis_kafka_wal_{}_", redis_port)) {
+            let dst =
+                recover_dir.join(format!("rudis_kafka_wal_{}_{}", recover_redis_port, suffix));
+            std::fs::copy(entry.path(), &dst).unwrap();
+            copied_any = true;
+        }
+    }
+    assert!(copied_any, "expected WAL segment files to copy");
+
+    rudis::config::set_data_dir(recover_redis_port, recover_dir.clone());
+    rudis::kafka::set_kafka_port(recover_redis_port, Some(recover_kafka_port));
+    rudis::kafka::log::set_kafka_wal_sync(
+        recover_redis_port,
+        rudis::kafka::log::KafkaWalSync::Fsync,
+    );
+    start_test_server(recover_redis_port, 2);
+
+    let mut rks = loop {
+        if let Ok(s) = TcpStream::connect(format!("127.0.0.1:{}", recover_kafka_port)) {
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            break s;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let (rhwm, rlso, raborted, rrecs) = fetch_detailed(&mut rks, 20, "lso-barrier", 0, 0, 1);
+    assert_eq!(rhwm, 3);
+    assert_eq!(rlso, 3);
+    assert_eq!(
+        raborted,
+        vec![(pid, 2)],
+        "aborted transaction must survive WAL restart via KTXN marker"
+    );
+    assert_eq!(rrecs.len(), 2);
+    assert_eq!(rrecs[0].value.as_deref(), Some(b"txn-off-0".as_slice()));
+    assert_eq!(rrecs[1].value.as_deref(), Some(b"normal-off-1".as_slice()));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::remove_dir_all(&recover_dir);
+}
+
+#[test]
+fn test_kafka_compaction_kcmp_wal_recovery_preserves_next_offset() {
+    let orig_port = 16938;
+    let recover_port = 16939;
+    let orig_dir = std::env::temp_dir().join(format!("rudis_kcmp_orig_{}", std::process::id()));
+    let recover_dir =
+        std::env::temp_dir().join(format!("rudis_kcmp_recover_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&orig_dir);
+    let _ = std::fs::remove_dir_all(&recover_dir);
+    std::fs::create_dir_all(&orig_dir).unwrap();
+    std::fs::create_dir_all(&recover_dir).unwrap();
+
+    rudis::config::set_data_dir(orig_port, orig_dir.clone());
+    rudis::kafka::log::set_kafka_wal_sync(orig_port, rudis::kafka::log::KafkaWalSync::Fsync);
+    rudis::kafka::set_topic_compacted(orig_port, "kcmp-topic", true);
+    rudis::kafka::log::set_compaction_batch_threshold(orig_port, 0);
+
+    let stream_key = "__kafka:kcmp-topic:0";
+    let key_bytes = Bytes::from_static(b"__kafka:kcmp-topic:0");
+
+    // Produce 4 records where tail offsets 2 & 3 are tombstoned (k2=v2 then k2=None).
+    // Surviving record is ONLY k1=v1_new at offset 1, while next_offset MUST stay 4!
+    let batch = [
+        KafkaRecord {
+            offset: 0,
+            timestamp_ms: 1_700_000_300_001,
+            key: Some(Bytes::from_static(b"k1")),
+            value: Some(Bytes::from_static(b"v1_old")),
+        },
+        KafkaRecord {
+            offset: 1,
+            timestamp_ms: 1_700_000_300_002,
+            key: Some(Bytes::from_static(b"k1")),
+            value: Some(Bytes::from_static(b"v1_new")),
+        },
+        KafkaRecord {
+            offset: 2,
+            timestamp_ms: 1_700_000_300_003,
+            key: Some(Bytes::from_static(b"k2")),
+            value: Some(Bytes::from_static(b"v2")),
+        },
+        KafkaRecord {
+            offset: 3,
+            timestamp_ms: 1_700_000_300_004,
+            key: Some(Bytes::from_static(b"k2")),
+            value: None, // tail tombstone!
+        },
+    ];
+    let raw = Bytes::from(encode_record_batch(&batch));
+    rudis::kafka::log::produce_raw_on_shard(orig_port, 0, &key_bytes, raw, false).unwrap();
+
+    let (before, after) =
+        rudis::kafka::log::compact_partition_on_shard(orig_port, 0, stream_key).unwrap();
+    assert_eq!(before, 4);
+    assert_eq!(after, 1);
+
+    // Verify atomic KCMP magic header is present in the compacted WAL segment!
+    let seg1 = orig_dir.join(format!("rudis_kafka_wal_{}_s0_seg00000001.log", orig_port));
+    assert!(seg1.exists(), "compacted WAL segment 1 must exist");
+    let seg1_bytes = std::fs::read(&seg1).unwrap();
+    assert!(
+        seg1_bytes.starts_with(b"KCMP"),
+        "compacted WAL segment must start with atomic KCMP frame"
+    );
+
+    // Copy WAL segment to fresh recovery directory/port and recover!
+    let recover_seg1 = recover_dir.join(format!(
+        "rudis_kafka_wal_{}_s0_seg00000001.log",
+        recover_port
+    ));
+    std::fs::copy(&seg1, &recover_seg1).unwrap();
+
+    rudis::config::set_data_dir(recover_port, recover_dir.clone());
+    rudis::kafka::log::set_kafka_wal_sync(recover_port, rudis::kafka::log::KafkaWalSync::Fsync);
+    let recovered = rudis::kafka::log::recover_shard_wal_on_shard(recover_port, 0);
+    assert!(recovered >= 1);
+
+    // Verify next_offset (HWM) is STILL 4 (never regressed to 2 despite tail tombstones)!
+    let (fetched, hwm, log_start) =
+        rudis::kafka::log::fetch_raw_on_shard(recover_port, 0, &key_bytes, 0, 1024 * 1024, None)
+            .expect("recovered partition must be fetchable");
+    assert_eq!(
+        hwm, 4,
+        "KCMP WAL recovery must preserve next_offset=4 without regression"
+    );
+    assert_eq!(log_start, 1);
+    let recs = decode_record_batches(&fetched).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].offset, 1);
+    assert_eq!(recs[0].key.as_deref(), Some(b"k1".as_slice()));
+    assert_eq!(recs[0].value.as_deref(), Some(b"v1_new".as_slice()));
+
+    // Verify next Produce after KCMP recovery continues cleanly at offset 4!
+    let next_raw = Bytes::from(encode_record_batch(&[KafkaRecord {
+        offset: 0,
+        timestamp_ms: 1_700_000_300_005,
+        key: Some(Bytes::from_static(b"k3")),
+        value: Some(Bytes::from_static(b"v3")),
+    }]));
+    let (assigned_off, _, _) =
+        rudis::kafka::log::produce_raw_on_shard(recover_port, 0, &key_bytes, next_raw, false)
+            .unwrap();
+    assert_eq!(assigned_off, 4);
+
+    let _ = std::fs::remove_dir_all(&orig_dir);
+    let _ = std::fs::remove_dir_all(&recover_dir);
 }
