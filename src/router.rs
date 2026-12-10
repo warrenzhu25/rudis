@@ -36,6 +36,9 @@ pub fn set_hot_slot_rebalance(enabled: bool) {
 thread_local! {
     /// Per-shard zero-contention slot op counter (16,384 slots, flushed every 1s).
     static TLS_SLOT_OPS: RefCell<Box<[u64; NUM_SLOTS]>> = RefCell::new(Box::new([0u64; NUM_SLOTS]));
+    /// Per-shard counter of multi-key ops (`MGET`/`MSET`/`EVAL` with >1 key) per slot.
+    static TLS_SLOT_MULTIKEY_OPS: RefCell<Box<[u64; NUM_SLOTS]>> =
+        RefCell::new(Box::new([0u64; NUM_SLOTS]));
     static TLS_OWNER_OPS: RefCell<[u64; 64]> = const { RefCell::new([0u64; 64]) };
     static TLS_SLOT_OPS_DIRTY: Cell<bool> = const { Cell::new(false) };
 }
@@ -56,9 +59,24 @@ fn note_slot_op(slot: u16, owner: usize) {
     TLS_SLOT_OPS_DIRTY.set(true);
 }
 
+/// Records multi-key command pressure (`MGET`/`MSET`/`EVAL` with >1 key) on `slot`.
+/// Slots with >= 10% multi-key traffic are skipped by Tier 1 sub-sharding so 1-hop
+/// same-tag commands are not degraded into N-way cross-shard scatter-gather.
+#[inline(always)]
+pub fn note_slot_multikey_op(slot: u16, key_count: u64) {
+    if !HOT_SLOT_REBALANCE.load(Ordering::Relaxed) {
+        return;
+    }
+    TLS_SLOT_MULTIKEY_OPS.with(|c| {
+        c.borrow_mut()[slot as usize] += key_count;
+    });
+    TLS_SLOT_OPS_DIRTY.set(true);
+}
+
 struct HotSlotSnapshot {
     owner_ops: [u64; 64],
     top_slots: Vec<(u16, u64)>,
+    multikey_slots: Vec<(u16, u64)>,
 }
 
 struct HotSlotAggregator {
@@ -81,6 +99,7 @@ fn get_hot_slot_aggregator(base_port: u16, num_shards: usize) -> Arc<HotSlotAggr
                         .map(|_| HotSlotSnapshot {
                             owner_ops: [0u64; 64],
                             top_slots: Vec::new(),
+                            multikey_slots: Vec::new(),
                         })
                         .collect(),
                 ),
@@ -123,12 +142,24 @@ pub fn flush_hot_slot_stats(router: &Router) {
             }
         }
     });
+    let mut multikey_slots: Vec<(u16, u64)> = Vec::new();
+    TLS_SLOT_MULTIKEY_OPS.with(|c| {
+        let mut arr = c.borrow_mut();
+        for (s, cnt) in arr.iter_mut().enumerate() {
+            let v = *cnt;
+            if v > 0 {
+                *cnt = 0;
+                multikey_slots.push((s as u16, v));
+            }
+        }
+    });
     let agg = get_hot_slot_aggregator(router.base_port, router.num_shards);
     let mut ps = agg.per_shard.lock();
     if router.shard_id < ps.len() {
         ps[router.shard_id] = HotSlotSnapshot {
             owner_ops,
             top_slots,
+            multikey_slots,
         };
     }
 }
@@ -160,6 +191,7 @@ pub fn hot_slot_rebalance_tick(router: &Rc<Router>) {
     let n = router.num_shards.min(64);
     let mut total_owner_ops = [0u64; 64];
     let mut slot_totals: hashbrown::HashMap<u16, u64> = hashbrown::HashMap::new();
+    let mut slot_multikey_totals: hashbrown::HashMap<u16, u64> = hashbrown::HashMap::new();
     {
         let mut ps = agg.per_shard.lock();
         for snap in ps.iter_mut() {
@@ -171,6 +203,10 @@ pub fn hot_slot_rebalance_tick(router: &Rc<Router>) {
                 *slot_totals.entry(s).or_insert(0) += v;
             }
             snap.top_slots.clear();
+            for &(s, v) in &snap.multikey_slots {
+                *slot_multikey_totals.entry(s).or_insert(0) += v;
+            }
+            snap.multikey_slots.clear();
         }
     }
     if slot_totals.is_empty() {
@@ -185,13 +221,20 @@ pub fn hot_slot_rebalance_tick(router: &Rc<Router>) {
             .is_some_and(|t| now.duration_since(*t).as_secs() < 5)
     };
 
-    // Tier 1: Hot-Slot Sub-Sharding (single concrete slot saturating a core;
-    // cron runs every 100ms, so 5,000 ops/tick == 50,000 ops/sec).
-    // Disabled under `--cross-shard-strict` to strictly preserve `{hash_tag}` single-shard atomicity.
+    // Tier 1: Hot-Slot Sub-Sharding (single concrete slot genuinely saturating a core;
+    // cron runs every 100ms, so 25,000 ops/tick == 250,000 ops/sec).
+    // Skipped when:
+    // - `--cross-shard-strict` is enabled (preserves strict `{hash_tag}` single-shard atomicity), or
+    // - >= 10% of the slot's traffic is multi-key (`MGET`/`MSET`/`EVAL`), where sub-sharding
+    //   would degrade 1-hop same-tag ops into N-way cross-shard scatter-gather.
     let mut subshard_candidate: Option<(u16, u64)> = None;
     if !crate::connection::cross_shard_strict() {
         for (&slot, &ops) in &slot_totals {
-            if ops < 5_000 || is_cooling(slot) {
+            if ops < 25_000 || is_cooling(slot) {
+                continue;
+            }
+            let mk_ops = slot_multikey_totals.get(&slot).copied().unwrap_or(0);
+            if mk_ops.saturating_mul(10) >= ops {
                 continue;
             }
             let owner = router.target_shard_for_slot(slot);
@@ -2622,6 +2665,9 @@ impl Router {
         }
 
         let total_keys = keys.len();
+        if total_keys > 1 {
+            note_slot_multikey_op(key_slot(&keys[0]), total_keys as u64);
+        }
 
         if self.num_shards <= 1 {
             let mut results = Vec::with_capacity(total_keys);
@@ -2730,6 +2776,9 @@ impl Router {
         }
 
         let total_keys = keys.len();
+        if total_keys > 1 {
+            note_slot_multikey_op(key_slot(&keys[0]), total_keys as u64);
+        }
 
         if self.num_shards <= 1 {
             out.reserve(total_keys * 32 + 16);
@@ -2936,6 +2985,9 @@ impl Router {
         if pairs.is_empty() {
             return None;
         }
+        if pairs.len() > 1 {
+            note_slot_multikey_op(key_slot(&pairs[0].0), pairs.len() as u64);
+        }
 
         if self.num_shards <= 1 {
             {
@@ -3101,6 +3153,9 @@ impl Router {
         }
 
         let total_keys = keys.len();
+        if total_keys > 1 {
+            note_slot_multikey_op(key_slot(&keys[0]), total_keys as u64);
+        }
 
         if self.num_shards <= 1 {
             let db = self.local_db.borrow();

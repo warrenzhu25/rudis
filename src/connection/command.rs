@@ -419,18 +419,26 @@ pub(super) async fn execute_command_inner(
     match cmd {
         Command::Get(key) => {
             let (target, key_hash) = router.target_shard_and_hash(&key);
+            let cur_db = CURRENT_DB.get();
             if target != router.shard_id
-                && let Some(cached) = crate::hot_cache::lookup_resp(
+                && crate::hot_cache::lookup_resp_into(
                     router.base_port,
-                    CURRENT_DB.get(),
+                    cur_db,
                     key.as_ref(),
                     key_hash,
+                    out,
                 )
             {
                 record_client_read(router.port, client_id, key.as_ref());
-                out.extend_from_slice(&cached);
                 return false;
             }
+            let promote_epoch = if target != router.shard_id
+                && crate::hot_cache::sample_remote_get(key_hash)
+            {
+                Some(crate::hot_cache::begin_promote(key_hash))
+            } else {
+                None
+            };
             let val = if target == router.shard_id {
                 router.get_local_checked(&key).await
             } else {
@@ -439,6 +447,16 @@ pub(super) async fn execute_command_inner(
             record_client_read(router.port, client_id, key.as_ref());
             match val {
                 Ok(Some(v)) => {
+                    if let Some(ep) = promote_epoch {
+                        crate::hot_cache::finish_promote(
+                            router.base_port,
+                            cur_db,
+                            key,
+                            key_hash,
+                            &crate::shard::CompactResp::Bulk(v.clone()),
+                            ep,
+                        );
+                    }
                     write_resp_bulk(out, &v);
                 }
                 Ok(None) => {

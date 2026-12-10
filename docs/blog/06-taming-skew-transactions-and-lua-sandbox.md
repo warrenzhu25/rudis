@@ -74,16 +74,22 @@ Tier 1 (Hot Slot)     : slot_owners[s] = SUBSHARDED_SLOT ──► full-key hash
 ```
 
 - **Zero-contention sampling:** Thread-local `[u64; 16384]` counters flush top slots every 100 ms.
-- **Tier 1 (Auto Hot-Slot Sub-Sharding):** When a concrete slot exceeds `50.0K ops/s` and `≥50%` of its core's traffic, Shard 0 acquires `ShardTxLock`, drains its entries (preserving RDB encoding and millisecond TTLs), fans them across all cores by hashing the full raw key (ignoring `{...}`), and atomically marks the slot sub-sharded (`SUBSHARDED_SLOT`).
+- **Tier 1 (Auto Hot-Slot Sub-Sharding):** When a concrete slot genuinely saturates its core (`≥250K ops/s` and `≥50%` of its core's traffic), Shard 0 acquires `ShardTxLock`, drains its entries (preserving RDB encoding and millisecond TTLs), fans them across all cores by hashing the full raw key (ignoring `{...}`), and atomically marks the slot sub-sharded (`SUBSHARDED_SLOT`). Three guardrails prevent sub-sharding from hurting unfavorable workloads:
+  1. **Single-key slot guard:** Slots with fewer than 2 keys are rolled back and never sub-sharded (1 key can only live on 1 core anyway).
+  2. **Multi-key ratio guard:** Per-shard counters track `MGET`/`MSET` pressure per slot; if `≥10%` of a slot's ops are multi-key, Tier 1 skips sub-sharding so 1-hop same-tag `MGET`/`MSET` does not degrade into N-way cross-shard scatter-gather.
+  3. **Strict co-location mode:** `--cross-shard-strict` disables Tier 1 completely to strictly preserve `{hash_tag}` single-shard atomicity.
 - **Tier 2 (Noisy-Neighbor Rebalancer):** When `max_shard >= 1.5 × avg_shard` (`≥10.0K ops/s`), Shard 0 moves the hottest concrete slot off the busiest core to the least-loaded core. Controlled via `CONFIG GET/SET hot-slot-rebalance yes|no` (default `yes`).
+
+> **Does sub-sharding increase cross-shard overhead?** For **single-key commands** (`GET/SET {hot}:123`), no: under `SO_REUSEPORT`, 7/8 (87.5%) of connections already land on non-owner cores, so sub-sharding keeps the cross-shard ratio at 87.5% while turning an 8→1 bottleneck into an 8→8 balanced fan-out. For **same-tag multi-key commands** (`MGET`/`MSET`/`EVAL`), yes—which is why the 10% multi-key guard and `--cross-shard-strict` exist.
 
 ### Per-Shard Coherent Hot-Key Shadow Cache (`src/hot_cache.rs`)
 
 For single hot keys (`hotkey:1`), Rudis maintains a 64-bucket coherent shadow cache (`CONFIG GET/SET hot-key-cache yes|no`, default `yes`):
 
 - **Zero cold-path overhead:** A global atomic flag (`HOT_KEY_CACHE_ANY`) starts `false` (~0.3 ns relaxed load on cold workloads).
-- **1/64 remote-`GET` sampling:** After 16 sampled hits (~1,024 remote reads), the key is promoted with a pre-encoded RESP bulk string (`$N\r\n<val>\r\n`).
-- **Zero-lock L1 reads + linearizable coherence:** Each shard reads from a 64-slot thread-local L1 array validated against the bucket's atomic version epoch. `SET` updates the cached string in place and bumps the epoch before returning `+OK`; `DEL`/`INCR`/`EXPIRE`/`FLUSH`/eviction clear the bucket first. A stale-promotion guard aborts promotion if any write intervenes, and keys with an active TTL are never promoted.
+- **1/64 remote-`GET` sampling:** After 16 sampled hits (~1,024 remote reads) on either pipelined or non-pipelined `GET`s, the key is promoted with a pre-encoded RESP bulk string (`$N\r\n<val>\r\n`).
+- **Thread-private L1 copies + linearizable coherence:** Each shard stores a **thread-private deep copy** (`Bytes::copy_from_slice`) in its 64-slot `TLS_CACHE`—never sharing an `Arc` refcount with `HotEntry` or other cores, eliminating cross-core MESI cache-line ping-pong on reads—and validates freshness via a read-only load of the bucket's atomic epoch. `SET` updates the cached string in place and bumps the epoch before returning `+OK`; `DEL`/`INCR`/`EXPIRE`/`FLUSH`/eviction clear the bucket first.
+- **Write-heavy auto-demotion + 5s cooldown:** Heavy `SET` bursts or any non-`SET` invalidation (`INCR`/`DEL`/`APPEND`) demotes the bucket and sets a 5-second cooldown against re-promotion, eliminating promote/evict thrashing. Keys with an active TTL are never promoted.
 
 ### Striped Key Seqlocks & Pipelined VLL Transactions (`src/connection/tx.rs`)
 
@@ -171,9 +177,24 @@ Here `HOT-GET` reads keys pinned to one `{hot}` hash slot; `NOISY-NEIGHBOR` meas
 
 - **Self-improvement vs. Rudis baseline:** `HOT-LUA-1K` jumped **+4.82×** (**+13.5%** vs. Valkey), `HOT-LUA-2K` rose **+34.3%** (strictly atomic across all 8 cores), `NOISY-NEIGHBOR` P99 dropped **−40.5%** (**4.3×** lower than Valkey), and mixed 80/20 `MGET`/`MSET` jumped **+7.40×** (**1.73×** Valkey).
 
+### Adverse-Case & Saturation Crossover Benchmark (`ON` vs `OFF`, 8 Cores)
+
+To verify that skew mitigations never hurt unfavorable workloads, `scripts/benchmark_hot_adverse.py` tests write-heavy hot keys, same-tag multi-key `MGET`/`MSET`, 1-key hot slots, and the single-core saturation crossover:
+
+| Workload | Feature OFF (ops/s, P99) | Feature ON (ops/s, P99) | Delta | Takeaway |
+| :--- | ---: | ---: | ---: | :--- |
+| Single hot key `100% GET` (`64c, P=16`) | 4.14M (0.55 ms) | **4.21M** (0.56 ms) | **+1.8%** | Thread-private `Bytes` eliminated `−5.4%` `Arc` cache-line contention |
+| Single hot key `50:50 SET:GET` (`64c, P=16`) | 3.00M (1.64 ms) | **3.00M** (1.66 ms) | **+0.0%** | Auto-demotion + 5s cooldown eliminates thrashing |
+| Single hot key `50:50 INCR:GET` (`64c, P=16`) | 3.83M (0.67 ms) | **3.79M** (0.69 ms) | **−0.9%** | Non-`SET` cooldown cut regression from `−10.2%` to noise |
+| Same-tag 10-key `MGET` (`64c, P=16`) | 923K (6.46 ms) | **946K** (6.27 ms) | **+2.6%** | Multi-key guard avoids 8-way scatter-gather regression |
+| Same-tag 10-key `MSET` (`64c, P=16`) | 461K (13.4 ms) | **462K** (13.4 ms) | **+0.2%** | Zero multi-key write regression |
+| 200-key hot-slot `GET` (`64c, P=16`, unsaturated) | **2.75M** (0.94 ms) | 2.65M (1.15 ms) | −3.8% | Below core saturation, 1-hop pipeline batching is slightly tighter |
+| **200-key hot-slot `GET` (`128c, P=16`, saturated)** | 2.49M (4.08 ms) | **3.01M (2.08 ms)** | **+20.9% / −49% P99** | **Once 1 core saturates, sub-sharding lifts throughput & halves P99** |
+
 ### Honest Trade-Offs
 
 - **Single-threaded Valkey still leads on arbitrary 2-key cross-shard Lua** (`280K ops/s` vs. Rudis `89.0K ops/s` and Dragonfly `82.4K ops/s`) because a single thread pays zero inter-core lock or remote-exec coordination. Where possible, colocate related Lua keys with `{hash_tags}` to unlock Rudis's `354K–378K ops/s` single-shard fast path.
+- **Hot-slot sub-sharding has a single-core saturation crossover:** Under light concurrency where 1 core is not yet saturated, folding a `P=16` pipeline into 1 mailbox hop is slightly tighter than scattering across 8 cores; once 1 core saturates (`128c+`), sub-sharding delivers `+20.9%` throughput and cuts P99 latency in half.
 - **Hot-key shadow cache excludes TTL keys** so reads can never race past lazy expiration; hot keys with TTLs continue using the normal owner-shard path.
 
 ### Reproduce Yourself
@@ -182,6 +203,8 @@ Here `HOT-GET` reads keys pinned to one `{hot}` hash slot; `NOISY-NEIGHBOR` meas
 cargo build --release
 # Hot-slot, single hot-key, cross-shard Lua & mixed MGET/MSET suite
 python3 scripts/benchmark_hot_slot.py
+# Adverse-case ON vs OFF suite (write-heavy, same-tag MGET/MSET, saturation crossover)
+python3 scripts/benchmark_hot_adverse.py
 # Cross-shard MSET & MULTI/EXEC torn-read E2E verification
 cargo test --release --test e2e_transactions -- test_cross_shard_mget_sees_mset_and_exec_whole_e2e
 ```

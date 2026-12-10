@@ -261,7 +261,7 @@ def format_inline(text: str, add_cjk_space: bool) -> str:
     s = html.escape(work)
     s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", s)
     s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
-    s = re.sub(r"(?<![\w*])\*([^*\s][^*\n]*?)\*(?![\w*])", r"<em>\1</em>", s)
+    s = re.sub(r"(?<![\w*])\*([^*\s][^*]*?)\*(?![\w*])", r"<em>\1</em>", s)
 
     for idx, rendered in enumerate(math_slots):
         s = s.replace(f"\x00MATH{idx}\x00", rendered)
