@@ -245,25 +245,78 @@ def render_mermaid_readable(lines: list[str]) -> str:
     return '<div class="diagram-box"><strong>Diagram Flow:</strong><ul>' + "".join(items) + "</ul></div>"
 
 
-_NESTED = "\x01"
+_SUB_UL = "\x01"
+_SUB_OL = "\x02"
+_PARA = "\x03"
+_SEP = re.compile("([\x01\x02\x03])")
 
 
 def _render_item(item: str, add_cjk_space: bool) -> str:
-    head, *subs = item.split(_NESTED)
-    out = format_inline(head, add_cjk_space)
-    if subs:
-        out += "<ul>" + "".join(f"<li>{format_inline(x, add_cjk_space)}</li>" for x in subs) + "</ul>"
+    """Render one list item: head text, then nested sub-lists (ul/ol) and continuation paragraphs."""
+    parts = _SEP.split(item)
+    out = format_inline(parts[0], add_cjk_space)
+    open_tag = None
+    for k in range(1, len(parts), 2):
+        kind, text = parts[k], parts[k + 1]
+        tag = {_SUB_UL: "ul", _SUB_OL: "ol"}.get(kind)
+        if tag != open_tag:
+            if open_tag:
+                out += f"</{open_tag}>"
+            if tag:
+                out += f"<{tag}>"
+            open_tag = tag
+        if tag:
+            out += f"<li>{format_inline(text, add_cjk_space)}</li>"
+        else:
+            out += f"<p>{format_inline(text, add_cjk_space)}</p>"
+    if open_tag:
+        out += f"</{open_tag}>"
     return out
 
 
 def _gather_continuation(lines: list[str], i: int, items: list[str]) -> int:
-    """Fold indented lines after a list item into it; nested bullets become sub-lines."""
-    while i < len(lines) and lines[i][:1] in (" ", "\t") and lines[i].strip() and not lines[i].strip().startswith("```"):
-        s = lines[i].strip()
-        m = re.match(r"^(?:[-*]|\d+\.)\s+(.*)$", s)
-        items[-1] += (_NESTED + m.group(1)) if m else (" " + s)
+    """Fold indented lines after a list item into it.
+
+    Nested bullets/numbers become sub-list entries; an indented line after a
+    blank line starts a new paragraph inside the same item (CommonMark loose
+    item), instead of breaking out of the list.
+    """
+    after_blank = False
+    while i < len(lines):
+        line = lines[i]
+        if not line.strip():
+            # Blank line: continue only if the next non-blank line is indented.
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            if j < len(lines) and lines[j][:1] in (" ", "\t") and not lines[j].strip().startswith("```"):
+                after_blank = True
+                i = j
+                continue
+            return i
+        if line[:1] not in (" ", "\t") or line.strip().startswith("```"):
+            return i
+        s = line.strip()
+        m = re.match(r"^([-*]|\d+\.)\s+(.*)$", s)
+        if m:
+            items[-1] += (_SUB_OL if m.group(1)[0].isdigit() else _SUB_UL) + m.group(2)
+        elif after_blank:
+            items[-1] += _PARA + s
+        else:
+            items[-1] += " " + s
+        after_blank = False
         i += 1
     return i
+
+
+def _next_item(lines: list[str], i: int, pat: str) -> int | None:
+    """Index of the next item of the same list, allowing blank lines between items."""
+    j = i
+    while j < len(lines) and not lines[j].strip():
+        j += 1
+    if j < len(lines) and lines[j][:1] not in (" ", "\t") and re.match(pat, lines[j]):
+        return j
+    return None
 
 
 def markdown_to_xhtml(md: str, add_cjk_space: bool) -> tuple[str, str]:
@@ -341,10 +394,13 @@ def markdown_to_xhtml(md: str, add_cjk_space: bool) -> tuple[str, str]:
 
         if re.match(r"^[-*]\s+", stripped):
             items = []
-            while i < n and re.match(r"^[-*]\s+", lines[i].strip()):
+            while True:
                 items.append(re.sub(r"^[-*]\s+", "", lines[i].strip()))
-                i += 1
-                i = _gather_continuation(lines, i, items)
+                i = _gather_continuation(lines, i + 1, items)
+                nxt = _next_item(lines, i, r"^[-*]\s+")
+                if nxt is None:
+                    break
+                i = nxt
             out.append(
                 "<ul>"
                 + "".join(f"<li>{_render_item(it, add_cjk_space)}</li>" for it in items)
@@ -354,12 +410,16 @@ def markdown_to_xhtml(md: str, add_cjk_space: bool) -> tuple[str, str]:
 
         if re.match(r"^\d+\.\s+", stripped):
             items = []
-            while i < n and re.match(r"^\d+\.\s+", lines[i].strip()):
+            first_num = int(re.match(r"^(\d+)\.", stripped).group(1))
+            while True:
                 items.append(re.sub(r"^\d+\.\s+", "", lines[i].strip()))
-                i += 1
-                i = _gather_continuation(lines, i, items)
+                i = _gather_continuation(lines, i + 1, items)
+                nxt = _next_item(lines, i, r"^\d+\.\s+")
+                if nxt is None:
+                    break
+                i = nxt
             out.append(
-                "<ol>"
+                (f'<ol start="{first_num}">' if first_num != 1 else "<ol>")
                 + "".join(f"<li>{_render_item(it, add_cjk_space)}</li>" for it in items)
                 + "</ol>"
             )
