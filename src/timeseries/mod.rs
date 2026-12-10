@@ -1044,8 +1044,66 @@ pub fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TsCardinalityReport {
+    pub total_series: usize,
+    pub max_series: usize,
+    pub max_labels_per_series: usize,
+    pub top_metrics: Vec<(String, usize)>,
+    pub top_labels: Vec<(String, usize)>,
+}
+
+impl TsEngine {
+    fn cardinality_report(&self, top_k: usize) -> TsCardinalityReport {
+        let total_series = self.total_series.load(Ordering::Relaxed);
+        let idx = self.label_index.read();
+
+        let mut top_metrics: Vec<(String, usize)> = idx
+            .by_pair
+            .get("__name__")
+            .map(|val_map| {
+                val_map
+                    .iter()
+                    .map(|(metric, series_set)| (metric.clone(), series_set.len()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        top_metrics.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top_metrics.truncate(top_k);
+
+        let mut top_labels: Vec<(String, usize)> = idx
+            .by_pair
+            .iter()
+            .map(|(label, val_map)| (label.clone(), val_map.len()))
+            .collect();
+        top_labels.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top_labels.truncate(top_k);
+
+        TsCardinalityReport {
+            total_series,
+            max_series: max_series(),
+            max_labels_per_series: max_labels_per_series(),
+            top_metrics,
+            top_labels,
+        }
+    }
+}
+
 pub fn total_series() -> usize {
     engine().total_series.load(Ordering::Relaxed)
+}
+
+pub fn cardinality_report_for_port(_port: u16, top_k: usize) -> TsCardinalityReport {
+    match ENGINE.get() {
+        Some(eng) => eng.cardinality_report(top_k),
+        None => TsCardinalityReport {
+            total_series: 0,
+            max_series: max_series(),
+            max_labels_per_series: max_labels_per_series(),
+            top_metrics: Vec::new(),
+            top_labels: Vec::new(),
+        },
+    }
 }
 
 pub fn evict_expired_idle_series_for_port(_port: u16) -> usize {
@@ -2353,5 +2411,67 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, "ERR TSDB: max series limit reached");
         assert_eq!(eng.total_series.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn test_cardinality_report_top_k_culprits() {
+        let _guard = TEST_LIMIT_LOCK.read().unwrap();
+
+        // Populate a high-cardinality metric (30 series) with a high-cardinality label (30 distinct values)
+        // and a lower-cardinality metric (5 series) with a low-cardinality label (2 distinct values).
+        for i in 0..30usize {
+            let mut labels = BTreeMap::new();
+            labels.insert("__name__".to_string(), "diag_high_card_metric".to_string());
+            labels.insert("diag_high_card_user_id".to_string(), format!("user_{}", i));
+            labels.insert("diag_tier".to_string(), "prod".to_string());
+            try_ingest_labeled_sample(
+                0,
+                &format!("diag:high_card:{}", i),
+                1_700_000_000_000 + i as u64,
+                i as f64,
+                0,
+                &labels,
+            )
+            .unwrap();
+        }
+        for i in 0..5usize {
+            let mut labels = BTreeMap::new();
+            labels.insert("__name__".to_string(), "diag_low_card_metric".to_string());
+            labels.insert(
+                "diag_tier".to_string(),
+                if i % 2 == 0 { "prod" } else { "staging" }.to_string(),
+            );
+            try_ingest_labeled_sample(
+                0,
+                &format!("diag:low_card:{}", i),
+                1_700_000_001_000 + i as u64,
+                i as f64,
+                0,
+                &labels,
+            )
+            .unwrap();
+        }
+
+        let report = cardinality_report_for_port(6379, 2);
+        assert!(report.total_series >= 35);
+        assert_eq!(report.max_series, max_series());
+        assert_eq!(report.max_labels_per_series, max_labels_per_series());
+
+        assert_eq!(report.top_metrics.len(), 2);
+        assert_eq!(
+            report.top_metrics[0],
+            ("diag_high_card_metric".to_string(), 30)
+        );
+        assert_eq!(
+            report.top_metrics[1],
+            ("diag_low_card_metric".to_string(), 5)
+        );
+
+        assert_eq!(report.top_labels.len(), 2);
+        assert_eq!(
+            report.top_labels[0],
+            ("diag_high_card_user_id".to_string(), 30)
+        );
+        assert!(report.top_labels[0].1 >= report.top_labels[1].1);
     }
 }

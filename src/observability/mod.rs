@@ -13,17 +13,19 @@ pub mod grpc;
 pub mod http;
 
 use parking_lot::RwLock;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 const OBS_SHARDS: usize = 32;
 const DEFAULT_MAX_LOGS_PER_SHARD: usize = 32_768;
 const DEFAULT_MAX_TRACES_PER_SHARD: usize = 8_192;
 const MAX_COLD_TRACE_INDEX_PER_SHARD: usize = 131_072;
+const COLD_PARQUET_FLUSH_BATCH_SIZE: usize = 128;
+const MAX_COLD_PARQUET_SEGMENTS: usize = 1024;
 const DEFAULT_OBS_RETENTION_SECS: u64 = 86_400; // 24 hours
 const OBS_WAL_SPAN_MAGIC: &[u8; 4] = b"OBSS";
 const OBS_WAL_LOG_MAGIC: &[u8; 4] = b"OBSL";
@@ -37,10 +39,21 @@ pub static OBS_EVICTED_TRACES_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static OBS_EVICTED_LOGS_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static OBS_S3_ARCHIVED_TRACES_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static OBS_S3_COLD_READS_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static OBS_COLD_PARQUET_FLUSHES_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static OBS_COLD_PARQUET_READS_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static OBS_TRACES_SAMPLED_KEPT: AtomicU64 = AtomicU64::new(0);
+pub static OBS_TRACES_SAMPLED_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+const DEFAULT_OBS_TAIL_SAMPLE_RATE_PCT: u32 = 100;
+const DEFAULT_OBS_TAIL_SLOW_THRESHOLD_MS: u64 = 500;
+const UNSET_U32: u32 = u32::MAX;
+const UNSET_U64: u64 = u64::MAX;
 
 static OBS_RETENTION_SECS: AtomicU64 = AtomicU64::new(0);
 static OBS_MAX_TRACES_PER_SHARD: AtomicU64 = AtomicU64::new(0);
 static OBS_MAX_LOGS_PER_SHARD: AtomicU64 = AtomicU64::new(0);
+static OBS_TAIL_SAMPLE_RATE_PCT: AtomicU32 = AtomicU32::new(UNSET_U32);
+static OBS_TAIL_SLOW_THRESHOLD_MS: AtomicU64 = AtomicU64::new(UNSET_U64);
 
 /// Returns the active retention window in seconds (env `RUDIS_OBS_RETENTION_SECS`, default 24h).
 pub fn obs_retention_secs() -> u64 {
@@ -97,6 +110,94 @@ pub fn set_obs_max_logs_per_shard(n: usize) {
     OBS_MAX_LOGS_PER_SHARD.store(n as u64, Ordering::Relaxed);
 }
 
+/// Returns the active tail-based trace sample rate percentage `[0..=100]`
+/// (env `RUDIS_OBS_TAIL_SAMPLE_RATE_PCT`, default `100` = keep all traces).
+pub fn obs_tail_sample_rate_pct() -> u32 {
+    let v = OBS_TAIL_SAMPLE_RATE_PCT.load(Ordering::Relaxed);
+    if v != UNSET_U32 {
+        return v.min(100);
+    }
+    static ENV_DEFAULT: OnceLock<u32> = OnceLock::new();
+    *ENV_DEFAULT.get_or_init(|| {
+        std::env::var("RUDIS_OBS_TAIL_SAMPLE_RATE_PCT")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .map(|n| n.min(100))
+            .unwrap_or(DEFAULT_OBS_TAIL_SAMPLE_RATE_PCT)
+    })
+}
+
+/// Sets the runtime tail-based trace sample rate percentage (clamped to `0..=100`).
+pub fn set_obs_tail_sample_rate_pct(pct: u32) {
+    OBS_TAIL_SAMPLE_RATE_PCT.store(pct.min(100), Ordering::Relaxed);
+}
+
+/// Returns the slow-trace latency threshold in milliseconds for tail-based sampling
+/// (env `RUDIS_OBS_TAIL_SLOW_THRESHOLD_MS`, default `500` ms).
+pub fn obs_tail_slow_threshold_ms() -> u64 {
+    let v = OBS_TAIL_SLOW_THRESHOLD_MS.load(Ordering::Relaxed);
+    if v != UNSET_U64 {
+        return v;
+    }
+    static ENV_DEFAULT: OnceLock<u64> = OnceLock::new();
+    *ENV_DEFAULT.get_or_init(|| {
+        std::env::var("RUDIS_OBS_TAIL_SLOW_THRESHOLD_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_OBS_TAIL_SLOW_THRESHOLD_MS)
+    })
+}
+
+/// Sets the runtime slow-trace latency threshold in milliseconds for tail-based sampling.
+pub fn set_obs_tail_slow_threshold_ms(ms: u64) {
+    OBS_TAIL_SLOW_THRESHOLD_MS.store(ms, Ordering::Relaxed);
+}
+
+/// Returns `(rate_pct, slow_threshold_ms, kept, dropped)` for tail-based trace sampling.
+pub fn tail_sampling_stats() -> (u32, u64, u64, u64) {
+    (
+        obs_tail_sample_rate_pct(),
+        obs_tail_slow_threshold_ms(),
+        OBS_TRACES_SAMPLED_KEPT.load(Ordering::Relaxed),
+        OBS_TRACES_SAMPLED_DROPPED.load(Ordering::Relaxed),
+    )
+}
+
+/// Tail-based trace sampling decision:
+/// - If `rate_pct >= 100`, always keeps the trace.
+/// - If ANY span has `status == "ERROR"` (case-insensitive) or duration `>= slow_threshold_ms`
+///   (or the overall trace duration is `>= slow_threshold_ms`), ALWAYS keeps the trace (100% retention).
+/// - Otherwise deterministically hashes `trace_id` (`xxh3_64(trace_id) % 100 < rate_pct`)
+///   so every span of the same trace makes the exact same keep/drop decision.
+pub fn should_keep_trace_tail(trace_id: &str, spans: &[SpanRecord]) -> bool {
+    let rate_pct = obs_tail_sample_rate_pct();
+    if rate_pct >= 100 {
+        return true;
+    }
+    let slow_threshold_ns = obs_tail_slow_threshold_ms().saturating_mul(1_000_000);
+    let mut min_start = u64::MAX;
+    let mut max_end = 0u64;
+    for s in spans {
+        if s.status.eq_ignore_ascii_case("ERROR") {
+            return true;
+        }
+        if s.duration_ns() >= slow_threshold_ns {
+            return true;
+        }
+        if s.start_ns > 0 {
+            min_start = min_start.min(s.start_ns);
+        }
+        max_end = max_end.max(s.end_ns);
+    }
+    if min_start != u64::MAX && max_end.saturating_sub(min_start) >= slow_threshold_ns {
+        return true;
+    }
+    if rate_pct == 0 {
+        return false;
+    }
+    (xxhash_rust::xxh3::xxh3_64(trace_id.as_bytes()) % 100) < rate_pct as u64
+}
+
 #[derive(Debug, Clone)]
 pub struct SpanRecord {
     pub trace_id: String,
@@ -128,6 +229,48 @@ pub struct LogRecord {
     pub attrs: BTreeMap<String, String>,
 }
 
+/// Metadata manifest for a cold GZIP-compressed Parquet log segment on disk,
+/// with time bounds, service set, and a 512-bit 2-hash token bloom filter for zero-I/O pruning.
+#[derive(Debug, Clone)]
+pub struct ColdParquetLogSegment {
+    pub path: PathBuf,
+    pub min_ts_ns: u64,
+    pub max_ts_ns: u64,
+    pub row_count: usize,
+    pub services: HashSet<String>,
+    pub token_bloom: [u64; 8],
+}
+
+#[inline]
+fn bloom_bit_positions(token: &str) -> (usize, usize) {
+    let mut stack = [0u8; 64];
+    let h128 = if token.len() <= stack.len() {
+        for (dst, &b) in stack.iter_mut().zip(token.as_bytes()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        xxhash_rust::xxh3::xxh3_128(&stack[..token.len()])
+    } else {
+        let lower = token.to_ascii_lowercase();
+        xxhash_rust::xxh3::xxh3_128(lower.as_bytes())
+    };
+    let b1 = (h128 as usize) & 511;
+    let b2 = ((h128 >> 64) as usize) & 511;
+    (b1, b2)
+}
+
+/// Inserts `token` (case-insensitively) into a 512-bit 2-hash xxh3 bloom filter.
+pub fn bloom_insert(bloom: &mut [u64; 8], token: &str) {
+    let (b1, b2) = bloom_bit_positions(token);
+    bloom[b1 >> 6] |= 1u64 << (b1 & 63);
+    bloom[b2 >> 6] |= 1u64 << (b2 & 63);
+}
+
+/// Returns `true` if `token` (case-insensitively) may be present in the 512-bit bloom filter.
+pub fn bloom_may_contain(bloom: &[u64; 8], token: &str) -> bool {
+    let (b1, b2) = bloom_bit_positions(token);
+    (bloom[b1 >> 6] & (1u64 << (b1 & 63))) != 0 && (bloom[b2 >> 6] & (1u64 << (b2 & 63))) != 0
+}
+
 struct ObsShard {
     /// `trace_id -> Vec<SpanRecord>`
     traces: HashMap<String, Vec<SpanRecord>>,
@@ -144,6 +287,8 @@ struct ObsShard {
     /// Cold-archived traces stored in S3: `trace_id -> full S3 object key`.
     cold_trace_index: HashMap<String, String>,
     cold_trace_order: VecDeque<String>,
+    /// Traces already evaluated and kept by tail-based sampling (avoids double-counting).
+    sampled_kept: HashSet<String>,
 }
 
 fn is_safe_trace_id(tid: &str) -> bool {
@@ -180,6 +325,7 @@ impl ObsShard {
             token_index: HashMap::new(),
             cold_trace_index: HashMap::new(),
             cold_trace_order: VecDeque::new(),
+            sampled_kept: HashSet::new(),
         }
     }
 
@@ -209,12 +355,21 @@ impl ObsShard {
     }
 
     fn evict_trace_and_archive(&mut self, base_port: u16, old_tid: String) {
+        let was_already_kept = self.sampled_kept.remove(&old_tid);
         let spans = self.traces.remove(&old_tid).unwrap_or_default();
         let logs = self.trace_logs.remove(&old_tid).unwrap_or_default();
         if spans.is_empty() && logs.is_empty() {
             return;
         }
         OBS_EVICTED_TRACES_TOTAL.fetch_add(1, Ordering::Relaxed);
+        if !spans.is_empty() && obs_tail_sample_rate_pct() < 100 {
+            if !should_keep_trace_tail(&old_tid, &spans) {
+                OBS_TRACES_SAMPLED_DROPPED.fetch_add(1, Ordering::Relaxed);
+                return;
+            } else if !was_already_kept {
+                OBS_TRACES_SAMPLED_KEPT.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if base_port > 0
             && is_safe_trace_id(&old_tid)
             && crate::s3::get_s3_config(base_port).is_some()
@@ -226,6 +381,37 @@ impl ObsShard {
                 self.record_cold_trace(old_tid, full_key);
             }
         }
+    }
+
+    /// Applies tail-based sampling across all hot traces in this shard, keeping 100% of
+    /// `ERROR` and slow (`>= slow_threshold_ms`) traces and deterministically sampling
+    /// fast healthy traces by `xxh3_64(trace_id) % 100 < rate_pct`.
+    /// Returns `(newly_kept, dropped)`.
+    fn apply_tail_sampling(&mut self) -> (usize, usize) {
+        if obs_tail_sample_rate_pct() >= 100 {
+            return (0, 0);
+        }
+        let mut to_drop = Vec::new();
+        let mut newly_kept = 0usize;
+        for (tid, spans) in &self.traces {
+            if should_keep_trace_tail(tid, spans) {
+                if self.sampled_kept.insert(tid.clone()) {
+                    newly_kept += 1;
+                }
+            } else {
+                to_drop.push(tid.clone());
+            }
+        }
+        let dropped = to_drop.len();
+        if !to_drop.is_empty() {
+            let drop_set: HashSet<&str> = to_drop.iter().map(String::as_str).collect();
+            self.trace_order.retain(|t| !drop_set.contains(t.as_str()));
+            for tid in &to_drop {
+                self.traces.remove(tid);
+                self.sampled_kept.remove(tid);
+            }
+        }
+        (newly_kept, dropped)
     }
 
     fn insert_span(&mut self, base_port: u16, span: SpanRecord) -> Vec<(String, String)> {
@@ -262,7 +448,7 @@ impl ObsShard {
         sg_edges
     }
 
-    fn insert_log(&mut self, log: LogRecord) {
+    fn insert_log(&mut self, log: LogRecord) -> Vec<LogRecord> {
         if !log.trace_id.is_empty() {
             let is_new = !self.trace_logs.contains_key(&log.trace_id);
             let entry = self.trace_logs.entry(log.trace_id.clone()).or_default();
@@ -293,8 +479,11 @@ impl ObsShard {
         }
         let max_logs = max_logs_per_shard();
         self.recent_logs.push_back((seq, log));
+        let mut evicted = Vec::new();
         while self.recent_logs.len() > max_logs {
-            self.recent_logs.pop_front();
+            if let Some((_, old_log)) = self.recent_logs.pop_front() {
+                evicted.push(old_log);
+            }
             OBS_EVICTED_LOGS_TOTAL.fetch_add(1, Ordering::Relaxed);
             self.log_evictions_since_prune += 1;
         }
@@ -302,6 +491,7 @@ impl ObsShard {
             self.log_evictions_since_prune = 0;
             self.prune_token_index();
         }
+        evicted
     }
 
     fn evict_expired(&mut self, base_port: u16, cutoff_ns: u64) -> (usize, usize) {
@@ -357,12 +547,22 @@ impl ObsShard {
 
 struct ObsEngine {
     shards: [RwLock<ObsShard>; OBS_SHARDS],
+    cold_log_segments: RwLock<Vec<ColdParquetLogSegment>>,
+    cold_parquet_dir: RwLock<Option<PathBuf>>,
+    cold_parquet_dirs_by_port: RwLock<HashMap<u16, PathBuf>>,
+    pending_cold_logs: parking_lot::Mutex<Vec<LogRecord>>,
+    next_cold_seg_id: AtomicU64,
 }
 
 impl ObsEngine {
     fn new() -> Self {
         Self {
             shards: std::array::from_fn(|_| RwLock::new(ObsShard::new())),
+            cold_log_segments: RwLock::new(Vec::new()),
+            cold_parquet_dir: RwLock::new(None),
+            cold_parquet_dirs_by_port: RwLock::new(HashMap::new()),
+            pending_cold_logs: parking_lot::Mutex::new(Vec::new()),
+            next_cold_seg_id: AtomicU64::new(1),
         }
     }
 
@@ -376,6 +576,161 @@ static OBS_ENGINE: OnceLock<ObsEngine> = OnceLock::new();
 
 fn obs_engine() -> &'static ObsEngine {
     OBS_ENGINE.get_or_init(ObsEngine::new)
+}
+
+/// Configures the directory where evicted logs are automatically flushed as GZIP-compressed
+/// Apache Parquet v1 segments. Pass `None` to disable cold Parquet tiering for `port`.
+pub fn set_obs_parquet_dir(port: u16, dir: Option<PathBuf>) {
+    let eng = obs_engine();
+    if port > 0 {
+        let mut map = eng.cold_parquet_dirs_by_port.write();
+        match dir {
+            Some(d) => {
+                map.insert(port, d);
+            }
+            None => {
+                map.remove(&port);
+            }
+        }
+    } else {
+        *eng.cold_parquet_dir.write() = dir;
+    }
+}
+
+fn resolve_cold_parquet_dir(port: u16) -> Option<PathBuf> {
+    let eng = obs_engine();
+    if port > 0
+        && let Some(d) = eng.cold_parquet_dirs_by_port.read().get(&port).cloned()
+    {
+        return Some(d);
+    }
+    if let Some(d) = eng.cold_parquet_dir.read().clone() {
+        return Some(d);
+    }
+    if port > 0
+        && let Some(h) = obs_wals().lock().get(&port)
+        && let Some(parent) = h.path.parent()
+    {
+        return Some(parent.join("obs_parquet").join(port.to_string()));
+    }
+    None
+}
+
+fn flush_batch_to_parquet(dir: PathBuf, batch: Vec<LogRecord>) -> Option<ColdParquetLogSegment> {
+    if batch.is_empty() {
+        return None;
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    let mut min_ts_ns = u64::MAX;
+    let mut max_ts_ns = 0u64;
+    let mut services = HashSet::new();
+    let mut token_bloom = [0u64; 8];
+    for l in &batch {
+        min_ts_ns = min_ts_ns.min(l.ts_ns);
+        max_ts_ns = max_ts_ns.max(l.ts_ns);
+        if !l.service.is_empty() {
+            services.insert(l.service.clone());
+        }
+        for tok in extract_log_tokens(&l.body) {
+            bloom_insert(&mut token_bloom, &tok);
+            if tok.contains('_') || tok.contains('-') {
+                for sub in tok.split(['_', '-']) {
+                    if sub.len() >= 3 {
+                        bloom_insert(&mut token_bloom, sub);
+                    }
+                }
+            }
+        }
+    }
+    if min_ts_ns == u64::MAX {
+        min_ts_ns = 0;
+    }
+    let parquet_bytes = crate::parquet_export::export_logs_to_parquet_gzip(&batch);
+    let eng = obs_engine();
+    let seg_id = eng.next_cold_seg_id.fetch_add(1, Ordering::Relaxed);
+    let final_path = dir.join(format!("logs_{}.parquet", seg_id));
+    let tmp_path = dir.join(format!("logs_{}.parquet.tmp", seg_id));
+    if std::fs::write(&tmp_path, &parquet_bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
+    }
+    if std::fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
+    }
+    OBS_COLD_PARQUET_FLUSHES_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let seg = ColdParquetLogSegment {
+        path: final_path,
+        min_ts_ns,
+        max_ts_ns,
+        row_count: batch.len(),
+        services,
+        token_bloom,
+    };
+    let mut segs = eng.cold_log_segments.write();
+    segs.push(seg.clone());
+    while segs.len() > MAX_COLD_PARQUET_SEGMENTS {
+        let removed = segs.remove(0);
+        let _ = std::fs::remove_file(&removed.path);
+    }
+    Some(seg)
+}
+
+fn enqueue_evicted_logs_for_parquet(base_port: u16, evicted: Vec<LogRecord>) {
+    let Some(dir) = resolve_cold_parquet_dir(base_port) else {
+        return;
+    };
+    let eng = obs_engine();
+    let batch_to_flush = {
+        let mut pending = eng.pending_cold_logs.lock();
+        pending.extend(evicted);
+        if pending.len() >= COLD_PARQUET_FLUSH_BATCH_SIZE {
+            Some(std::mem::take(&mut *pending))
+        } else {
+            None
+        }
+    };
+    if let Some(batch) = batch_to_flush {
+        std::thread::spawn(move || {
+            let _ = flush_batch_to_parquet(dir, batch);
+        });
+    }
+}
+
+/// Synchronously flushes any buffered evicted logs to a GZIP-compressed Parquet segment for `port`.
+pub fn flush_cold_logs_to_parquet_for_port(port: u16) -> Option<ColdParquetLogSegment> {
+    let dir = resolve_cold_parquet_dir(port)?;
+    let batch = {
+        let mut pending = obs_engine().pending_cold_logs.lock();
+        if pending.is_empty() {
+            return None;
+        }
+        std::mem::take(&mut *pending)
+    };
+    flush_batch_to_parquet(dir, batch)
+}
+
+/// Returns a snapshot of all active cold Parquet log segments in the manifest.
+pub fn cold_log_segments_snapshot() -> Vec<ColdParquetLogSegment> {
+    obs_engine().cold_log_segments.read().clone()
+}
+
+/// Clears the cold Parquet log segment manifest and pending buffer (primarily for tests).
+pub fn clear_cold_log_segments() {
+    let eng = obs_engine();
+    eng.pending_cold_logs.lock().clear();
+    eng.cold_log_segments.write().clear();
+}
+
+/// Returns the total number of log records currently resident in hot RAM across all 32 shards.
+pub fn hot_log_count() -> usize {
+    obs_engine()
+        .shards
+        .iter()
+        .map(|s| s.read().recent_logs.len())
+        .sum()
 }
 
 struct ObsWalHandle {
@@ -894,16 +1249,78 @@ fn ingest_log_inner(base_port: u16, log: LogRecord) {
         "default"
     };
     let idx = ObsEngine::shard_idx(key);
-    obs_engine().shards[idx].write().insert_log(log);
+    let evicted = obs_engine().shards[idx].write().insert_log(log);
+    if !evicted.is_empty() {
+        enqueue_evicted_logs_for_parquet(base_port, evicted);
+    }
+}
+
+/// Applies tail-based sampling across all 32 shards, dropping non-error fast traces
+/// whose deterministic `xxh3_64(trace_id) % 100 >= rate_pct` while retaining 100% of
+/// `ERROR` and slow (`>= obs_tail_slow_threshold_ms()`) traces.
+/// Returns `(newly_kept, dropped)`.
+pub fn apply_tail_sampling_for_port(_base_port: u16) -> (usize, usize) {
+    if obs_tail_sample_rate_pct() >= 100 {
+        return (0, 0);
+    }
+    let eng = obs_engine();
+    let (mut total_kept, mut total_dropped) = (0usize, 0usize);
+    for shard in &eng.shards {
+        let (k, d) = shard.write().apply_tail_sampling();
+        total_kept += k;
+        total_dropped += d;
+    }
+    if total_kept > 0 {
+        OBS_TRACES_SAMPLED_KEPT.fetch_add(total_kept as u64, Ordering::Relaxed);
+    }
+    if total_dropped > 0 {
+        OBS_TRACES_SAMPLED_DROPPED.fetch_add(total_dropped as u64, Ordering::Relaxed);
+    }
+    (total_kept, total_dropped)
+}
+
+/// Returns a lightweight JSON health summary of the unified observability engine
+/// (used by Ops MCP `rudis_diagnose_all` and HTTP diagnostics).
+pub fn obs_health_summary_for_port(_port: u16) -> serde_json::Value {
+    let eng = obs_engine();
+    let mut traces_in_ram = 0usize;
+    let mut logs_in_ram = 0usize;
+    let mut recent_error_traces = 0usize;
+    for shard in &eng.shards {
+        let sh = shard.read();
+        traces_in_ram += sh.traces.len();
+        logs_in_ram += sh.recent_logs.len();
+        for spans in sh.traces.values() {
+            if spans.iter().any(|s| s.status.eq_ignore_ascii_case("ERROR")) {
+                recent_error_traces += 1;
+            }
+        }
+    }
+    let cold_parquet_segments = eng.cold_log_segments.read().len();
+    let cold_parquet_reads = OBS_COLD_PARQUET_READS_TOTAL.load(Ordering::Relaxed);
+    let tail_sample_rate_pct = obs_tail_sample_rate_pct();
+    let tail_sampled_dropped = OBS_TRACES_SAMPLED_DROPPED.load(Ordering::Relaxed);
+    serde_json::json!({
+        "traces_in_ram": traces_in_ram,
+        "logs_in_ram": logs_in_ram,
+        "cold_parquet_segments": cold_parquet_segments,
+        "cold_parquet_reads": cold_parquet_reads,
+        "tail_sample_rate_pct": tail_sample_rate_pct,
+        "tail_sampled_dropped": tail_sampled_dropped,
+        "recent_error_traces": recent_error_traces,
+    })
 }
 
 /// Evicts traces and logs older than `obs_retention_secs()` across all 32 shards.
 /// When S3 is configured for `base_port`, evicted trace bundles (`spans + logs`)
 /// are archived asynchronously to S3 before being dropped from hot RAM.
+/// Also applies tail-based trace sampling (when `rate_pct < 100`) and prunes expired
+/// cold Parquet log segments whose `max_ts_ns < cutoff_ns`.
 pub fn evict_expired_for_port(base_port: u16, now_ns: u64) -> (usize, usize) {
     let retention_ns = obs_retention_secs().saturating_mul(1_000_000_000);
     let cutoff_ns = now_ns.saturating_sub(retention_ns);
     if cutoff_ns == 0 {
+        let _ = apply_tail_sampling_for_port(base_port);
         return (0, 0);
     }
     let (mut total_traces, mut total_logs) = (0usize, 0usize);
@@ -912,6 +1329,18 @@ pub fn evict_expired_for_port(base_port: u16, now_ns: u64) -> (usize, usize) {
         let (t, l) = shard.write().evict_expired(base_port, cutoff_ns);
         total_traces += t;
         total_logs += l;
+    }
+    let _ = apply_tail_sampling_for_port(base_port);
+    {
+        let mut segs = eng.cold_log_segments.write();
+        segs.retain(|seg| {
+            if seg.max_ts_ns > 0 && seg.max_ts_ns < cutoff_ns {
+                let _ = std::fs::remove_file(&seg.path);
+                false
+            } else {
+                true
+            }
+        });
     }
     (total_traces, total_logs)
 }
@@ -1195,9 +1624,21 @@ pub fn search_traces(
     )
 }
 
-/// Searches logs across shards by label filters (`service`, `severity`, `trace_id`, attrs)
-/// and optional case-insensitive substring filter (`contains`) within `[start_ns, end_ns]`.
+/// Searches logs across hot RAM (32 shards) and transparently across cold GZIP-compressed
+/// Parquet segments on disk (pruned by time range, service set, and 512-bit token bloom filter).
 pub fn query_logs(
+    filters: &[(String, String, bool)], // (key, value, is_neq)
+    contains: Option<&str>,
+    start_ns: u64,
+    end_ns: u64,
+    limit: usize,
+) -> Vec<LogRecord> {
+    query_logs_for_port(0, filters, contains, start_ns, end_ns, limit)
+}
+
+/// Port-aware transparent hybrid Hot-RAM + Cold-Parquet log query.
+pub fn query_logs_for_port(
+    _base_port: u16,
     filters: &[(String, String, bool)], // (key, value, is_neq)
     contains: Option<&str>,
     start_ns: u64,
@@ -1207,6 +1648,13 @@ pub fn query_logs(
     let needle = contains.map(|s| s.to_ascii_lowercase());
     let mut out = Vec::new();
     let eng = obs_engine();
+
+    // Optional token inverted-index & bloom-filter acceleration when `contains` is a single clean token.
+    let index_tok = needle.as_deref().filter(|n| {
+        n.len() >= 3
+            && n.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    });
 
     // Fast path: if filtering by exact `trace_id`, hit ONLY its single owning shard!
     if let Some((_, tid, _)) = filters
@@ -1222,17 +1670,22 @@ pub fn query_logs(
                 }
             }
         }
+        drop(sh);
+        if out.is_empty() {
+            append_matching_cold_logs(
+                eng,
+                filters,
+                needle.as_deref(),
+                index_tok,
+                start_ns,
+                end_ns,
+                &mut out,
+            );
+        }
         out.sort_by_key(|l| l.ts_ns);
         out.truncate(limit.max(1));
         return out;
     }
-
-    // Optional token inverted-index acceleration when `contains` is a single clean token.
-    let index_tok = needle.as_deref().filter(|n| {
-        n.len() >= 3
-            && n.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    });
 
     let per_shard_limit = limit.max(1);
     for shard in &eng.shards {
@@ -1272,12 +1725,93 @@ pub fn query_logs(
             }
         }
     }
+
+    // Transparently merge any matching evicted logs (pending RAM batch + cold Parquet segments).
+    append_matching_cold_logs(
+        eng,
+        filters,
+        needle.as_deref(),
+        index_tok,
+        start_ns,
+        end_ns,
+        &mut out,
+    );
+
     out.sort_by_key(|l| l.ts_ns);
     if out.len() > limit.max(1) {
         let drop_n = out.len() - limit.max(1);
         out.drain(0..drop_n);
     }
     out
+}
+
+fn append_matching_cold_logs(
+    eng: &ObsEngine,
+    filters: &[(String, String, bool)],
+    needle_lower: Option<&str>,
+    index_tok: Option<&str>,
+    start_ns: u64,
+    end_ns: u64,
+    out: &mut Vec<LogRecord>,
+) {
+    // 1. Check any evicted logs still buffered in `pending_cold_logs` (zero visibility gap).
+    {
+        let pending = eng.pending_cold_logs.lock();
+        if !pending.is_empty() {
+            for l in pending.iter() {
+                if log_matches(l, filters, needle_lower, start_ns, end_ns) {
+                    out.push(l.clone());
+                }
+            }
+        }
+    }
+
+    // 2. Prune `cold_log_segments` by [start_ns, end_ns], service set, and 512-bit token bloom filter.
+    let req_service = filters
+        .iter()
+        .find(|(k, _, is_neq)| (k == "service" || k == "service_name") && !*is_neq)
+        .map(|(_, v, _)| v.as_str());
+
+    let matching_paths: Vec<PathBuf> = {
+        let segs = eng.cold_log_segments.read();
+        if segs.is_empty() {
+            return;
+        }
+        segs.iter()
+            .filter(|seg| {
+                if seg.max_ts_ns < start_ns || seg.min_ts_ns > end_ns {
+                    return false;
+                }
+                if let Some(svc) = req_service
+                    && !seg.services.contains(svc)
+                {
+                    return false;
+                }
+                if let Some(tok) = index_tok
+                    && !bloom_may_contain(&seg.token_bloom, tok)
+                {
+                    return false;
+                }
+                true
+            })
+            .map(|seg| seg.path.clone())
+            .collect()
+    };
+
+    for path in matching_paths {
+        let Ok(raw) = std::fs::read(&path) else {
+            continue;
+        };
+        OBS_COLD_PARQUET_READS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        let Ok(decoded) = crate::parquet_export::read_logs_from_parquet(&raw) else {
+            continue;
+        };
+        for l in decoded {
+            if log_matches(&l, filters, needle_lower, start_ns, end_ns) {
+                out.push(l);
+            }
+        }
+    }
 }
 
 fn log_matches(
@@ -1415,5 +1949,350 @@ fn build_correlated_trace(
         spans,
         logs,
         metrics,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bloom_filter_insert_and_lookup() {
+        let mut bloom = [0u64; 8];
+        bloom_insert(&mut bloom, "TimeoutException");
+        bloom_insert(&mut bloom, "payment-gateway");
+        assert!(bloom_may_contain(&bloom, "timeoutexception"));
+        assert!(bloom_may_contain(&bloom, "TIMEOUTEXCEPTION"));
+        assert!(bloom_may_contain(&bloom, "payment-gateway"));
+        // Very low false positive rate on a 512-bit bloom with only 2 entries:
+        let mut misses = 0usize;
+        for i in 0..100 {
+            if !bloom_may_contain(&bloom, &format!("unrelated-token-{}", i)) {
+                misses += 1;
+            }
+        }
+        assert!(
+            misses >= 95,
+            "expected >= 95% negative rejection on 2-item 512-bit bloom, got {}",
+            misses
+        );
+    }
+
+    #[test]
+    fn test_cold_parquet_bloom_time_and_service_pruning() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rudis_obs_cold_unit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let port = 17891;
+        set_obs_parquet_dir(port, Some(tmp_dir.clone()));
+        let old_max = OBS_MAX_LOGS_PER_SHARD.load(Ordering::Relaxed);
+        set_obs_max_logs_per_shard(4);
+
+        // Ingest 10 logs on one service so 6 are evicted into pending_cold_logs.
+        let base_ts: u64 = 1_750_000_000_000_000_000;
+        for i in 0..10u64 {
+            ingest_log_for_port(
+                port,
+                LogRecord {
+                    ts_ns: base_ts + i * 1_000_000_000,
+                    service: "unit-cold-svc".to_string(),
+                    severity: "INFO".to_string(),
+                    trace_id: String::new(),
+                    span_id: String::new(),
+                    body: format!("unitcoldtoken{} payload seq={}", i, i),
+                    attrs: BTreeMap::new(),
+                },
+            );
+        }
+
+        // Explicitly flush buffered evicted logs to a GZIP Parquet segment.
+        let seg = flush_cold_logs_to_parquet_for_port(port)
+            .expect("expected evicted logs to flush to parquet");
+        assert!(seg.path.exists());
+        assert_eq!(seg.row_count, 6);
+        assert!(seg.services.contains("unit-cold-svc"));
+        assert!(bloom_may_contain(&seg.token_bloom, "unitcoldtoken0"));
+
+        // 1. Time-range pruning: querying strictly after seg.max_ts_ns opens ZERO Parquet files!
+        let reads_before = OBS_COLD_PARQUET_READS_TOTAL.load(Ordering::Relaxed);
+        let hot_only = query_logs_for_port(
+            port,
+            &[("service".to_string(), "unit-cold-svc".to_string(), false)],
+            None,
+            seg.max_ts_ns + 1,
+            u64::MAX,
+            100,
+        );
+        assert_eq!(
+            OBS_COLD_PARQUET_READS_TOTAL.load(Ordering::Relaxed),
+            reads_before,
+            "hot-only time range should not open any cold Parquet files"
+        );
+        assert_eq!(hot_only.len(), 4);
+
+        // 2. Service pruning: querying another service opens ZERO Parquet files!
+        let reads_before = OBS_COLD_PARQUET_READS_TOTAL.load(Ordering::Relaxed);
+        let _ = query_logs_for_port(
+            port,
+            &[(
+                "service".to_string(),
+                "other-svc-never-flushed".to_string(),
+                false,
+            )],
+            None,
+            0,
+            u64::MAX,
+            100,
+        );
+        assert_eq!(
+            OBS_COLD_PARQUET_READS_TOTAL.load(Ordering::Relaxed),
+            reads_before,
+            "non-matching service should prune cold Parquet segment"
+        );
+
+        // 3. Bloom filter pruning: querying an absent token opens ZERO Parquet files!
+        let reads_before = OBS_COLD_PARQUET_READS_TOTAL.load(Ordering::Relaxed);
+        let _ = query_logs_for_port(
+            port,
+            &[("service".to_string(), "unit-cold-svc".to_string(), false)],
+            Some("definitelyabsentxyz987654"),
+            0,
+            u64::MAX,
+            100,
+        );
+        assert_eq!(
+            OBS_COLD_PARQUET_READS_TOTAL.load(Ordering::Relaxed),
+            reads_before,
+            "absent token should be pruned by 512-bit bloom filter"
+        );
+
+        // 4. Cold token query transparently opens Parquet and returns the evicted record!
+        let reads_before = OBS_COLD_PARQUET_READS_TOTAL.load(Ordering::Relaxed);
+        let cold_hits = query_logs_for_port(
+            port,
+            &[("service".to_string(), "unit-cold-svc".to_string(), false)],
+            Some("unitcoldtoken0"),
+            0,
+            u64::MAX,
+            100,
+        );
+        assert!(
+            OBS_COLD_PARQUET_READS_TOTAL.load(Ordering::Relaxed) > reads_before,
+            "expected cold Parquet read for evicted token"
+        );
+        assert_eq!(cold_hits.len(), 1);
+        assert!(cold_hits[0].body.contains("unitcoldtoken0"));
+
+        // Cleanup & restore defaults.
+        set_obs_max_logs_per_shard(old_max as usize);
+        set_obs_parquet_dir(port, None);
+        clear_cold_log_segments();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    static TAIL_SAMPLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct TailSamplingRestoreGuard;
+    impl Drop for TailSamplingRestoreGuard {
+        fn drop(&mut self) {
+            set_obs_tail_sample_rate_pct(DEFAULT_OBS_TAIL_SAMPLE_RATE_PCT);
+            set_obs_tail_slow_threshold_ms(DEFAULT_OBS_TAIL_SLOW_THRESHOLD_MS);
+        }
+    }
+
+    fn make_span(tid: &str, sid: &str, dur_ms: u64, status: &str) -> SpanRecord {
+        let start = 1_770_000_000_000_000_000u64;
+        SpanRecord {
+            trace_id: tid.to_string(),
+            span_id: sid.to_string(),
+            parent_span_id: String::new(),
+            service: "tail-svc".to_string(),
+            operation: "GET /op".to_string(),
+            start_ns: start,
+            end_ns: start + dur_ms * 1_000_000,
+            status: status.to_string(),
+            attrs: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn test_tail_sampling_zero_rate_keeps_errors_and_slow_traces() {
+        let _lock = TAIL_SAMPLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = TailSamplingRestoreGuard;
+
+        set_obs_tail_sample_rate_pct(0);
+        set_obs_tail_slow_threshold_ms(500);
+        assert_eq!(obs_tail_sample_rate_pct(), 0);
+        assert_eq!(obs_tail_slow_threshold_ms(), 500);
+
+        let err_tid = "tail-err-trace-001";
+        let slow_tid = "tail-slow-trace-001";
+        let fast_ok_tid = "tail-fast-ok-trace-001";
+
+        let err_spans = vec![
+            make_span(err_tid, "s1", 10, "OK"),
+            make_span(err_tid, "s2", 15, "ERROR"),
+        ];
+        let slow_spans = vec![make_span(slow_tid, "s1", 500, "OK")];
+        let fast_ok_spans = vec![make_span(fast_ok_tid, "s1", 25, "OK")];
+
+        assert!(
+            should_keep_trace_tail(err_tid, &err_spans),
+            "ERROR trace must always be kept even at rate_pct=0"
+        );
+        assert!(
+            should_keep_trace_tail(slow_tid, &slow_spans),
+            "slow trace (>= slow_threshold_ms) must always be kept even at rate_pct=0"
+        );
+        assert!(
+            !should_keep_trace_tail(fast_ok_tid, &fast_ok_spans),
+            "fast OK trace must be dropped at rate_pct=0"
+        );
+
+        // Ingest all three and run apply_tail_sampling_for_port.
+        for s in err_spans {
+            ingest_span(s);
+        }
+        for s in slow_spans {
+            ingest_span(s);
+        }
+        for s in fast_ok_spans {
+            ingest_span(s);
+        }
+
+        let (_kept, dropped) = apply_tail_sampling_for_port(0);
+        assert!(dropped >= 1, "expected fast OK trace to be dropped");
+        assert_eq!(
+            get_trace_spans(err_tid).len(),
+            2,
+            "ERROR trace must remain in RAM"
+        );
+        assert_eq!(
+            get_trace_spans(slow_tid).len(),
+            1,
+            "slow trace must remain in RAM"
+        );
+        assert!(
+            get_trace_spans(fast_ok_tid).is_empty(),
+            "fast OK trace must be evicted by tail sampling"
+        );
+    }
+
+    #[test]
+    fn test_tail_sampling_ten_percent_deterministic_and_counters() {
+        let _lock = TAIL_SAMPLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = TailSamplingRestoreGuard;
+
+        set_obs_tail_sample_rate_pct(10);
+        set_obs_tail_slow_threshold_ms(500);
+
+        let dropped_before = OBS_TRACES_SAMPLED_DROPPED.load(Ordering::Relaxed);
+        let total_fast = 200usize;
+        let mut expected_kept = 0usize;
+
+        for i in 0..total_fast {
+            let tid = format!("tail-det-fast-trace-{:04}", i);
+            let span = make_span(&tid, "root", 20, "OK");
+            let dec1 = should_keep_trace_tail(&tid, std::slice::from_ref(&span));
+            let dec2 = should_keep_trace_tail(&tid, std::slice::from_ref(&span));
+            assert_eq!(dec1, dec2, "decision must be deterministic for {}", tid);
+            if dec1 {
+                expected_kept += 1;
+            }
+            ingest_span(span);
+        }
+
+        let (_kept, dropped) = apply_tail_sampling_for_port(0);
+        let expected_dropped = total_fast - expected_kept;
+
+        // Verify ~90% dropped (allow wide statistical bounds for 200 hashes: 150..=195 dropped).
+        assert!(
+            (150..=195).contains(&expected_dropped),
+            "expected ~90% of 200 traces dropped at 10% rate, got {} dropped ({} kept)",
+            expected_dropped,
+            expected_kept
+        );
+        assert!(
+            dropped >= expected_dropped,
+            "expected at least {} dropped, got {}",
+            expected_dropped,
+            dropped
+        );
+        let dropped_after = OBS_TRACES_SAMPLED_DROPPED.load(Ordering::Relaxed);
+        assert!(
+            dropped_after >= dropped_before + expected_dropped as u64,
+            "OBS_TRACES_SAMPLED_DROPPED did not increment as expected"
+        );
+
+        // Verify kept traces are still readable and dropped traces are gone.
+        let mut actually_present = 0usize;
+        for i in 0..total_fast {
+            let tid = format!("tail-det-fast-trace-{:04}", i);
+            let span = make_span(&tid, "root", 20, "OK");
+            let should_keep = should_keep_trace_tail(&tid, &[span]);
+            let present = !get_trace_spans(&tid).is_empty();
+            assert_eq!(present, should_keep, "mismatch for {}", tid);
+            if present {
+                actually_present += 1;
+            }
+        }
+        assert_eq!(actually_present, expected_kept);
+
+        let (rate_pct, slow_ms, _k, d) = tail_sampling_stats();
+        assert_eq!(rate_pct, 10);
+        assert_eq!(slow_ms, 500);
+        assert_eq!(d, dropped_after);
+    }
+
+    #[test]
+    fn test_obs_health_summary_for_port_counts() {
+        let _lock = TAIL_SAMPLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = TailSamplingRestoreGuard;
+
+        set_obs_tail_sample_rate_pct(25);
+        let before = obs_health_summary_for_port(17899);
+        let traces_before = before["traces_in_ram"].as_u64().unwrap();
+        let logs_before = before["logs_in_ram"].as_u64().unwrap();
+        let err_before = before["recent_error_traces"].as_u64().unwrap();
+
+        let err_tid = "health-summary-err-trace-999";
+        let ok_tid = "health-summary-ok-trace-999";
+        ingest_span(make_span(err_tid, "e1", 10, "ERROR"));
+        ingest_span(make_span(ok_tid, "o1", 10, "OK"));
+        ingest_log(LogRecord {
+            ts_ns: 1_770_000_000_000_000_000,
+            service: "health-svc".to_string(),
+            severity: "ERROR".to_string(),
+            trace_id: err_tid.to_string(),
+            span_id: "e1".to_string(),
+            body: "health summary test log".to_string(),
+            attrs: BTreeMap::new(),
+        });
+
+        let after = obs_health_summary_for_port(17899);
+        assert_eq!(after["traces_in_ram"].as_u64().unwrap(), traces_before + 2);
+        assert!(after["logs_in_ram"].as_u64().unwrap() > logs_before);
+        assert_eq!(
+            after["recent_error_traces"].as_u64().unwrap(),
+            err_before + 1
+        );
+        assert_eq!(after["tail_sample_rate_pct"].as_u64().unwrap(), 25);
+        assert!(after.get("cold_parquet_segments").is_some());
+        assert!(after.get("cold_parquet_reads").is_some());
+        assert!(after.get("tail_sampled_dropped").is_some());
     }
 }

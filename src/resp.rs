@@ -915,6 +915,11 @@ pub enum Command {
         cmd: &'static str,
         args: Vec<Bytes>,
     },
+    /// Native PostgreSQL CDC `CDC.*` commands (see `crate::cdc`).
+    Cdc {
+        cmd: &'static str,
+        args: Vec<Bytes>,
+    },
     /// Internal `PSYNC2` replication carrier for zero-copy raw Kafka `RecordBatch v2` frames.
     KafkaReplicate {
         key: Bytes,
@@ -3676,6 +3681,34 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         })),
         "TS.INFO" => Ok(Some(Command::TimeSeries {
             cmd: "TS.INFO",
+            args: args[1..].to_vec(),
+        })),
+        "CDC.CREATE" => Ok(Some(Command::Cdc {
+            cmd: "CDC.CREATE",
+            args: args[1..].to_vec(),
+        })),
+        "CDC.STATUS" => Ok(Some(Command::Cdc {
+            cmd: "CDC.STATUS",
+            args: args[1..].to_vec(),
+        })),
+        "CDC.LIST" => Ok(Some(Command::Cdc {
+            cmd: "CDC.LIST",
+            args: args[1..].to_vec(),
+        })),
+        "CDC.PAUSE" => Ok(Some(Command::Cdc {
+            cmd: "CDC.PAUSE",
+            args: args[1..].to_vec(),
+        })),
+        "CDC.RESUME" => Ok(Some(Command::Cdc {
+            cmd: "CDC.RESUME",
+            args: args[1..].to_vec(),
+        })),
+        "CDC.DROP" => Ok(Some(Command::Cdc {
+            cmd: "CDC.DROP",
+            args: args[1..].to_vec(),
+        })),
+        "CDC.WAIT" => Ok(Some(Command::Cdc {
+            cmd: "CDC.WAIT",
             args: args[1..].to_vec(),
         })),
         "KAFKA.REPLICATE" => {

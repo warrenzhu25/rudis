@@ -16,6 +16,7 @@ pub mod slot_stats;
 pub mod timeseries;
 
 pub mod block;
+pub mod cdc;
 pub mod cluster;
 #[rustfmt::skip]
 pub mod command_docs;

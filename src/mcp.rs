@@ -1,14 +1,31 @@
 //! Built-in Model Context Protocol (MCP) server engine (`MCP.TOOLS`, `MCP.CALL`, `MCP.RPC`).
 //!
-//! Exposes Rudis KV, Semantic Cache, Vector Sets, Agent Memory/Checkpoints, and RediSearch
-//! as native MCP tools speaking both RESP (`MCP.TOOLS`, `MCP.CALL`) and JSON-RPC 2.0 (`MCP.RPC`).
+//! Exposes Rudis KV, Semantic Cache, Vector Sets, Agent Memory/Checkpoints, RediSearch,
+//! and the 7-Tool Ops Auto-Troubleshooting Suite as native MCP tools speaking both
+//! RESP (`MCP.TOOLS`, `MCP.CALL`) and JSON-RPC 2.0 (`MCP.RPC`).
 
 use bytes::Bytes;
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::resp::{Command, SetCondition, VsimTarget};
 use crate::search::SearchOptions;
+
+/// Strict allowlist of safe, reversible runtime parameters permitted for AI remediation
+/// via `rudis_safe_remediate`. Destructive commands and privileged config parameters
+/// (e.g. FLUSHALL, SHUTDOWN, SAVE, ACL, dir, requirepass) are permanently blocked.
+pub const SAFE_REMEDIATE_ALLOWLIST: &[&str] = &[
+    "hot-key-cache",
+    "hot-slot-rebalance",
+    "string-compression",
+    "autotune-mode",
+    "no-appendfsync-on-rewrite",
+    "cross-shard-spin",
+    "max-new-conns-per-sec",
+    "max-keys-scan-limit",
+    "obs-tail-sample-rate-pct",
+];
 
 #[derive(Debug, Clone)]
 pub struct McpToolDef {
@@ -173,6 +190,122 @@ pub fn builtin_mcp_tools() -> Vec<McpToolDef> {
                     "limit": { "type": "integer", "default": 10 }
                 },
                 "required": ["index", "query"]
+            }),
+        },
+        // --- 7-Tool Ops Auto-Troubleshooting Suite ---
+        McpToolDef {
+            name: "rudis_diagnose_all",
+            description: "Run an in-process zero-hop full-system health diagnosis across AutoTune, Slowlog, Hotkeys, TSDB cardinality, Observability, Replication, and CDC",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "focus": {
+                        "type": "string",
+                        "enum": ["all", "latency", "memory", "hotspots", "replication", "observability"],
+                        "default": "all",
+                        "description": "Diagnostic focus area"
+                    }
+                }
+            }),
+        },
+        McpToolDef {
+            name: "rudis_inspect_hotspots",
+            description: "Inspect hot-key cache status, hot-slot rebalance status, and live HOTKEYS tracking snapshot",
+            input_schema: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
+        McpToolDef {
+            name: "rudis_inspect_slowlog",
+            description: "Inspect recent slowlog entries alongside AutoTune slow-command root-cause diagnoses",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "count": {
+                        "type": "integer",
+                        "default": 10,
+                        "description": "Maximum number of slowlog entries and diagnoses to return"
+                    }
+                }
+            }),
+        },
+        McpToolDef {
+            name: "rudis_inspect_memory",
+            description: "Inspect MEMORY DOCTOR, MEMORY STATS, allocator counters, and TSDB series/label cardinality report",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "top_k": {
+                        "type": "integer",
+                        "default": 10,
+                        "description": "Top-K TSDB metrics and labels by cardinality"
+                    }
+                }
+            }),
+        },
+        McpToolDef {
+            name: "rudis_inspect_observability",
+            description: "Correlate spans, logs, and metrics by trace_id, or return observability health summary and recent logs",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "trace_id": {
+                        "type": "string",
+                        "description": "Optional trace ID for 3-in-1 span+log+metric correlation"
+                    },
+                    "service": {
+                        "type": "string",
+                        "description": "Optional service filter for recent logs"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "default": 20,
+                        "description": "Maximum number of recent logs to return"
+                    }
+                }
+            }),
+        },
+        McpToolDef {
+            name: "rudis_inspect_cdc_and_replication",
+            description: "Inspect replica health snapshot (online replicas, ACK lag, output buffer pressure) and active CDC subscriptions",
+            input_schema: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
+        McpToolDef {
+            name: "rudis_safe_remediate",
+            description: "Safely preview (dry_run=true default) or apply a strictly allowlisted reversible runtime parameter; blocks all destructive operations",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "parameter": {
+                        "type": "string",
+                        "enum": [
+                            "hot-key-cache",
+                            "hot-slot-rebalance",
+                            "string-compression",
+                            "autotune-mode",
+                            "no-appendfsync-on-rewrite",
+                            "cross-shard-spin",
+                            "max-new-conns-per-sec",
+                            "max-keys-scan-limit",
+                            "obs-tail-sample-rate-pct"
+                        ],
+                        "description": "Allowlisted safe runtime parameter"
+                    },
+                    "value": {
+                        "type": "string",
+                        "description": "Target value for the parameter"
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "When true (default), previews the change without mutating server state"
+                    }
+                },
+                "required": ["parameter", "value"]
             }),
         },
     ]
@@ -440,7 +573,655 @@ pub fn plan_tool_command(tool: &str, args: &Value) -> Result<Command, String> {
                 options: Box::new(options),
             })
         }
+        "rudis_safe_remediate" => {
+            let parameter = get_req_str(args, "parameter")?;
+            let value = get_req_str(args, "value")?;
+            let param_lower = parameter.trim().to_ascii_lowercase();
+            if !SAFE_REMEDIATE_ALLOWLIST.contains(&param_lower.as_str()) {
+                return Err(format!(
+                    "Parameter '{}' is blocked from AI remediation; destructive operations (such as FLUSHALL/SHUTDOWN) and non-whitelisted parameters are not permitted",
+                    parameter
+                ));
+            }
+            let dry_run = args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if dry_run {
+                return Err("rudis_safe_remediate with dry_run=true must be handled in-process without mutating state".to_string());
+            }
+            if param_lower == "obs-tail-sample-rate-pct" {
+                return Err("obs-tail-sample-rate-pct is handled directly in-process".to_string());
+            }
+            Ok(Command::ConfigSet(vec![(
+                Bytes::from(param_lower),
+                Bytes::from(value),
+            )]))
+        }
         _ => Err(format!("Unknown MCP tool: {}", tool)),
+    }
+}
+
+/// Converts a RESP2 flat key-value JSON array `[k1, v1, k2, v2, ...]` into a JSON object.
+/// Non-matching values are returned unchanged.
+pub fn resp_flat_kv_to_object(val: Value) -> Value {
+    let Value::Array(arr) = val else {
+        return val;
+    };
+    if arr.len() % 2 != 0 {
+        return Value::Array(arr);
+    }
+    let mut map = serde_json::Map::with_capacity(arr.len() / 2);
+    let mut iter = arr.into_iter();
+    while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+        let key_str = match k {
+            Value::String(s) => s,
+            other => other.to_string(),
+        };
+        map.insert(key_str, v);
+    }
+    Value::Object(map)
+}
+
+fn slowlog_entries_json(limit: usize) -> Vec<Value> {
+    crate::slowlog::slowlog_get(Some(limit as i64))
+        .into_iter()
+        .map(|e| {
+            let argv: Vec<String> = e
+                .argv
+                .iter()
+                .map(|b| String::from_utf8_lossy(b).to_string())
+                .collect();
+            json!({
+                "id": e.id,
+                "timestamp": e.timestamp,
+                "duration_us": e.duration_us,
+                "command": argv,
+                "client_addr": e.client_addr,
+                "client_name": e.client_name,
+                "original_argc": e.original_argc,
+            })
+        })
+        .collect()
+}
+
+fn tsdb_cardinality_json(base_port: u16, top_k: usize) -> (Value, usize, usize) {
+    let report = crate::timeseries::cardinality_report_for_port(base_port, top_k);
+    let total = report.total_series;
+    let max_s = report.max_series;
+    let val = json!({
+        "total_series": report.total_series,
+        "max_series": report.max_series,
+        "max_labels_per_series": report.max_labels_per_series,
+        "top_metrics": report.top_metrics,
+        "top_labels": report.top_labels,
+    });
+    (val, total, max_s)
+}
+
+fn hotkeys_snapshot_json(base_port: u16) -> Value {
+    let mut buf = Vec::new();
+    crate::hotkeys::run(base_port, false, &[Bytes::from_static(b"GET")], &mut buf);
+    let (val, _is_err) = resp_bytes_to_json(&buf);
+    resp_flat_kv_to_object(val)
+}
+
+fn replica_health_json(base_port: u16) -> (Value, crate::replication::ReplicaHealthSnapshot) {
+    let snap = crate::replication::get_replication_hub(base_port).replica_health_snapshot();
+    let worst = snap.worst.as_ref().map(|w| {
+        json!({
+            "id": w.id,
+            "peer": w.peer,
+            "ack_lag_secs": w.ack_lag_secs,
+            "obuf_bytes": w.obuf_bytes,
+            "obuf_pct": w.obuf_pct,
+        })
+    });
+    let val = json!({
+        "online_replicas": snap.online_replicas,
+        "max_ack_lag_secs": snap.max_ack_lag_secs,
+        "max_obuf_bytes": snap.max_obuf_bytes,
+        "max_obuf_pct": snap.max_obuf_pct,
+        "backpressure_active": crate::replication::backpressure_active(),
+        "congested_replicas": crate::replication::congested_replicas(),
+        "worst_replica": worst,
+    });
+    (val, snap)
+}
+
+/// Executes one of the 7 Ops/Troubleshooting MCP tools directly in-process (zero network hops).
+///
+/// Returns `Some((json_value, is_error))` when handled directly, or `None` for the 11 data-plane
+/// tools (and for `rudis_safe_remediate` with `dry_run=false` on a `CONFIG SET` parameter, which
+/// falls through to `plan_tool_command` for standard config validation).
+pub fn try_execute_ops_tool(base_port: u16, tool: &str, args: &Value) -> Option<(Value, bool)> {
+    match tool {
+        "rudis_diagnose_all" => {
+            let focus = args
+                .get("focus")
+                .and_then(|v| v.as_str())
+                .unwrap_or("all")
+                .to_ascii_lowercase();
+            let valid_focus = matches!(
+                focus.as_str(),
+                "all" | "latency" | "memory" | "hotspots" | "replication" | "observability"
+            );
+            if !valid_focus {
+                return Some((
+                    json!({
+                        "error": format!(
+                            "invalid focus '{}': expected one of all|latency|memory|hotspots|replication|observability",
+                            focus
+                        )
+                    }),
+                    true,
+                ));
+            }
+
+            let num_shards = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            let autotune_str = crate::autotune::render_json_report(base_port, num_shards);
+            let autotune: Value = serde_json::from_str(&autotune_str).unwrap_or_else(|_| json!({}));
+
+            let slowlog = slowlog_entries_json(10);
+            let hotkeys = json!({
+                "active": crate::hotkeys::active(),
+                "snapshot": hotkeys_snapshot_json(base_port),
+            });
+            let (tsdb_cardinality, total_series, max_series) = tsdb_cardinality_json(base_port, 5);
+            let observability = crate::observability::obs_health_summary_for_port(base_port);
+            let (replication, repl_snap) = replica_health_json(base_port);
+            let hot_cache_enabled = crate::hot_cache::enabled();
+            let hot_slot_rebalance_enabled = crate::router::hot_slot_rebalance_enabled();
+
+            let mut findings: Vec<Value> = Vec::new();
+            let mut recommended_actions: Vec<String> = Vec::new();
+            let mut push_rec = |rec: String| {
+                if !recommended_actions.contains(&rec) {
+                    recommended_actions.push(rec);
+                }
+            };
+
+            let include = |cat: &str| focus == "all" || focus == cat;
+
+            // 1. AutoTune alerts
+            if let Some(alerts) = autotune.get("alerts").and_then(|v| v.as_array()) {
+                for a in alerts.iter().take(10) {
+                    let sev = a
+                        .get("severity")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("WARN")
+                        .to_ascii_uppercase();
+                    let code = a.get("code").and_then(|v| v.as_str()).unwrap_or("AUTOTUNE");
+                    let msg = a.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                    if sev == "CRITICAL" || sev == "WARN" {
+                        let rec = format!(
+                            "Review AutoTune alert '{}' and inspect recent tuning actions",
+                            code
+                        );
+                        findings.push(json!({
+                            "severity": sev,
+                            "category": "autotune",
+                            "summary": msg,
+                            "evidence": a,
+                            "recommendation": rec,
+                        }));
+                        push_rec(rec);
+                    }
+                }
+            }
+
+            // 2. Memory pressure from AutoTune current sample
+            if include("memory") {
+                let mem_pct = autotune
+                    .pointer("/current/mem_pressure_pct")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                if mem_pct >= 90.0 {
+                    let rec = "Memory pressure >= 90%: call rudis_inspect_memory and consider enabling string-compression via rudis_safe_remediate".to_string();
+                    findings.push(json!({
+                        "severity": "CRITICAL",
+                        "category": "memory",
+                        "summary": format!("Critical memory pressure ({:.1}%)", mem_pct),
+                        "evidence": { "mem_pressure_pct": mem_pct },
+                        "recommendation": rec,
+                    }));
+                    push_rec(rec);
+                } else if mem_pct >= 80.0 {
+                    let rec = "Memory pressure >= 80%: call rudis_inspect_memory and consider enabling string-compression via rudis_safe_remediate".to_string();
+                    findings.push(json!({
+                        "severity": "WARN",
+                        "category": "memory",
+                        "summary": format!("Elevated memory pressure ({:.1}%)", mem_pct),
+                        "evidence": { "mem_pressure_pct": mem_pct },
+                        "recommendation": rec,
+                    }));
+                    push_rec(rec);
+                }
+            }
+
+            // 3. TSDB cardinality >= 80% of max_series
+            if (include("memory") || include("observability"))
+                && max_series > 0
+                && total_series.saturating_mul(10) >= max_series.saturating_mul(8)
+            {
+                let rec = "TSDB active series >= 80% of max_series: inspect top_metrics/top_labels via rudis_inspect_memory and reduce high-cardinality labels".to_string();
+                findings.push(json!({
+                    "severity": "WARN",
+                    "category": "tsdb_cardinality",
+                    "summary": format!("TSDB cardinality at {}/{} series (>= 80%)", total_series, max_series),
+                    "evidence": { "total_series": total_series, "max_series": max_series },
+                    "recommendation": rec,
+                }));
+                push_rec(rec);
+            }
+
+            // 4. Observability recent error traces
+            if include("observability") {
+                let err_traces = observability
+                    .get("recent_error_traces")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if err_traces > 0 {
+                    let rec = "Call rudis_inspect_observability to correlate error traces with logs and metrics".to_string();
+                    findings.push(json!({
+                        "severity": "WARN",
+                        "category": "observability",
+                        "summary": format!("{} recent error trace(s) detected", err_traces),
+                        "evidence": { "recent_error_traces": err_traces },
+                        "recommendation": rec,
+                    }));
+                    push_rec(rec);
+                }
+            }
+
+            // 5. Slowlog entries
+            if include("latency") && !slowlog.is_empty() {
+                let max_us = slowlog
+                    .iter()
+                    .filter_map(|e| e.get("duration_us").and_then(|v| v.as_u64()))
+                    .max()
+                    .unwrap_or(0);
+                let rec =
+                    "Call rudis_inspect_slowlog for detailed slow-command root-cause diagnoses"
+                        .to_string();
+                findings.push(json!({
+                    "severity": "WARN",
+                    "category": "latency",
+                    "summary": format!("{} recent slowlog entries (max {} us)", slowlog.len(), max_us),
+                    "evidence": { "count": slowlog.len(), "max_duration_us": max_us },
+                    "recommendation": rec,
+                }));
+                push_rec(rec);
+            }
+
+            // 6. Replication health
+            if include("replication")
+                && (repl_snap.max_ack_lag_secs > 10
+                    || repl_snap.max_obuf_pct >= 80
+                    || crate::replication::backpressure_active())
+            {
+                let rec = "Call rudis_inspect_cdc_and_replication to inspect lagging or congested replicas".to_string();
+                findings.push(json!({
+                    "severity": "WARN",
+                    "category": "replication",
+                    "summary": format!(
+                        "Replication pressure detected (max_ack_lag={}s, max_obuf_pct={}%)",
+                        repl_snap.max_ack_lag_secs, repl_snap.max_obuf_pct
+                    ),
+                    "evidence": replication.clone(),
+                    "recommendation": rec,
+                }));
+                push_rec(rec);
+            }
+
+            // 7. Hotspots advisory
+            if include("hotspots") && (!hot_cache_enabled || !hot_slot_rebalance_enabled) {
+                let rec = "Consider enabling hot-key-cache and hot-slot-rebalance via rudis_safe_remediate if experiencing skewed key traffic".to_string();
+                findings.push(json!({
+                    "severity": "INFO",
+                    "category": "hotspots",
+                    "summary": "One or more hotspot mitigations are currently disabled",
+                    "evidence": {
+                        "hot_cache_enabled": hot_cache_enabled,
+                        "hot_slot_rebalance_enabled": hot_slot_rebalance_enabled,
+                    },
+                    "recommendation": rec,
+                }));
+                push_rec(rec);
+            }
+
+            // Unapplied AutoTune suggestions
+            if let Some(actions) = autotune.get("actions").and_then(|v| v.as_array()) {
+                for a in actions.iter().take(5) {
+                    if a.get("applied").and_then(|v| v.as_bool()) == Some(false)
+                        && let (Some(param), Some(val)) = (
+                            a.get("parameter").and_then(|v| v.as_str()),
+                            a.get("new_value").and_then(|v| v.as_str()),
+                        )
+                    {
+                        push_rec(format!(
+                            "AutoTune suggests setting {}={} (preview with rudis_safe_remediate dry_run=true)",
+                            param, val
+                        ));
+                    }
+                }
+            }
+
+            let status = if findings
+                .iter()
+                .any(|f| f.get("severity").and_then(|v| v.as_str()) == Some("CRITICAL"))
+            {
+                "CRITICAL"
+            } else if findings
+                .iter()
+                .any(|f| f.get("severity").and_then(|v| v.as_str()) == Some("WARN"))
+            {
+                "WARN"
+            } else {
+                "HEALTHY"
+            };
+
+            Some((
+                json!({
+                    "status": status,
+                    "focus": focus,
+                    "findings": findings,
+                    "recommended_actions": recommended_actions,
+                    "signals": {
+                        "autotune": autotune,
+                        "slowlog": slowlog,
+                        "hotkeys": hotkeys,
+                        "tsdb_cardinality": tsdb_cardinality,
+                        "observability": observability,
+                        "replication": replication,
+                        "cdc": [],
+                        "hot_cache_enabled": hot_cache_enabled,
+                        "hot_slot_rebalance_enabled": hot_slot_rebalance_enabled,
+                    }
+                }),
+                false,
+            ))
+        }
+        "rudis_inspect_hotspots" => {
+            let hotkeys = hotkeys_snapshot_json(base_port);
+            Some((
+                json!({
+                    "hot_key_cache_enabled": crate::hot_cache::enabled(),
+                    "hot_slot_rebalance_enabled": crate::router::hot_slot_rebalance_enabled(),
+                    "hotkeys_tracking_active": crate::hotkeys::active(),
+                    "hotkeys": hotkeys,
+                }),
+                false,
+            ))
+        }
+        "rudis_inspect_slowlog" => {
+            let count = args
+                .get("count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(10)
+                .clamp(1, 128) as usize;
+            let entries = slowlog_entries_json(count);
+            let (total_diagnoses, cause_counts, recent_diagnoses) =
+                crate::autotune::recent_diagnoses(count);
+            let causes_json: Vec<Value> = cause_counts
+                .into_iter()
+                .map(|(cause, cnt)| json!({ "cause": cause, "count": cnt }))
+                .collect();
+            let diagnoses_json: Vec<Value> = recent_diagnoses
+                .into_iter()
+                .map(|d| {
+                    json!({
+                        "id": d.id,
+                        "ts": d.ts_unix,
+                        "cmd": d.cmd_name,
+                        "duration_us": d.duration_us,
+                        "argc": d.argc,
+                        "arg_bytes": d.approx_arg_bytes,
+                        "mem_pressure_pct": d.mem_pressure_pct,
+                        "ops_per_sec": d.ops_per_sec,
+                        "primary_cause": d.primary_cause,
+                        "causes": d.causes,
+                        "recommendation": d.recommendation,
+                    })
+                })
+                .collect();
+            Some((
+                json!({
+                    "slowlog_len": crate::slowlog::slowlog_len(),
+                    "slowlog_log_slower_than_us": crate::slowlog::SLOWLOG_LOG_SLOWER_THAN.load(Ordering::Relaxed),
+                    "entries": entries,
+                    "autotune_diagnoses": {
+                        "total": total_diagnoses,
+                        "cause_summary": causes_json,
+                        "recent": diagnoses_json,
+                    }
+                }),
+                false,
+            ))
+        }
+        "rudis_inspect_memory" => {
+            let top_k = args
+                .get("top_k")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(10)
+                .clamp(1, 100) as usize;
+            let (tsdb_cardinality, _, _) = tsdb_cardinality_json(base_port, top_k);
+            let alloc = crate::allocator::get_allocator_stats();
+            let maxmemory = crate::tiering::get_max_memory(base_port);
+            Some((
+                json!({
+                    "memory_doctor": Value::Null,
+                    "memory_stats": json!({}),
+                    "allocator": {
+                        "allocated": alloc.allocated,
+                        "active": alloc.active,
+                        "resident": alloc.resident,
+                    },
+                    "maxmemory": maxmemory,
+                    "tsdb_cardinality": tsdb_cardinality,
+                }),
+                false,
+            ))
+        }
+        "rudis_inspect_observability" => {
+            if let Some(trace_id) = args
+                .get("trace_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                let corr = crate::observability::correlate_by_trace_id_for_port(
+                    base_port, trace_id, 5_000,
+                );
+                let spans_json: Vec<Value> = corr
+                    .spans
+                    .into_iter()
+                    .map(|s| {
+                        let dur_ns = s.duration_ns();
+                        json!({
+                            "trace_id": s.trace_id,
+                            "span_id": s.span_id,
+                            "parent_span_id": s.parent_span_id,
+                            "service": s.service,
+                            "operation": s.operation,
+                            "start_ns": s.start_ns,
+                            "end_ns": s.end_ns,
+                            "duration_ms": dur_ns as f64 / 1_000_000.0,
+                            "status": s.status,
+                            "attrs": s.attrs,
+                        })
+                    })
+                    .collect();
+                let logs_json: Vec<Value> = corr
+                    .logs
+                    .into_iter()
+                    .map(|l| {
+                        json!({
+                            "ts_ns": l.ts_ns,
+                            "service": l.service,
+                            "severity": l.severity,
+                            "trace_id": l.trace_id,
+                            "span_id": l.span_id,
+                            "body": l.body,
+                            "attrs": l.attrs,
+                        })
+                    })
+                    .collect();
+                let metrics_json: Vec<Value> = corr
+                    .metrics
+                    .into_iter()
+                    .map(|(name, labels, samples)| {
+                        let pts: Vec<Value> = samples
+                            .into_iter()
+                            .map(|pt| json!([pt.ts_ms, pt.value]))
+                            .collect();
+                        json!({
+                            "metric": name,
+                            "labels": labels,
+                            "samples": pts,
+                        })
+                    })
+                    .collect();
+                return Some((
+                    json!({
+                        "mode": "correlate",
+                        "trace_id": corr.trace_id,
+                        "services": corr.services,
+                        "start_ms": corr.start_ms,
+                        "end_ms": corr.end_ms,
+                        "duration_ms": corr.duration_ms,
+                        "spans": spans_json,
+                        "logs": logs_json,
+                        "metrics": metrics_json,
+                    }),
+                    false,
+                ));
+            }
+
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .clamp(1, 200) as usize;
+            let mut filters: Vec<(String, String, bool)> = Vec::new();
+            if let Some(svc) = args
+                .get("service")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                filters.push(("service".to_string(), svc.to_string(), false));
+            }
+            let health = crate::observability::obs_health_summary_for_port(base_port);
+            let logs = crate::observability::query_logs_for_port(
+                base_port,
+                &filters,
+                None,
+                0,
+                u64::MAX,
+                limit,
+            );
+            let logs_json: Vec<Value> = logs
+                .into_iter()
+                .map(|l| {
+                    json!({
+                        "ts_ns": l.ts_ns,
+                        "service": l.service,
+                        "severity": l.severity,
+                        "trace_id": l.trace_id,
+                        "span_id": l.span_id,
+                        "body": l.body,
+                        "attrs": l.attrs,
+                    })
+                })
+                .collect();
+            Some((
+                json!({
+                    "mode": "summary",
+                    "health": health,
+                    "recent_logs": logs_json,
+                }),
+                false,
+            ))
+        }
+        "rudis_inspect_cdc_and_replication" => {
+            let (replication, _) = replica_health_json(base_port);
+            Some((
+                json!({
+                    "replication": replication,
+                    "cdc_subscriptions": [],
+                }),
+                false,
+            ))
+        }
+        "rudis_safe_remediate" => {
+            let parameter = match get_req_str(args, "parameter") {
+                Ok(p) => p,
+                Err(e) => return Some((json!({ "error": e }), true)),
+            };
+            let value = match get_req_str(args, "value") {
+                Ok(v) => v,
+                Err(e) => return Some((json!({ "error": e }), true)),
+            };
+            let param_lower = parameter.trim().to_ascii_lowercase();
+            if !SAFE_REMEDIATE_ALLOWLIST.contains(&param_lower.as_str()) {
+                return Some((
+                    json!({
+                        "error": format!(
+                            "Blocked: parameter '{}' is not in the safe AI remediation allowlist. Destructive or privileged operations (e.g. FLUSHALL, FLUSHDB, SHUTDOWN, SAVE, ACL, CONFIG REWRITE) are permanently denied from automated remediation.",
+                            parameter
+                        ),
+                        "parameter": parameter,
+                        "allowed_parameters": SAFE_REMEDIATE_ALLOWLIST,
+                    }),
+                    true,
+                ));
+            }
+            let dry_run = args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if dry_run {
+                return Some((
+                    json!({
+                        "dry_run": true,
+                        "would_apply": {
+                            "parameter": param_lower,
+                            "value": value,
+                        },
+                        "note": "Re-run with dry_run=false to apply."
+                    }),
+                    false,
+                ));
+            }
+            if param_lower == "obs-tail-sample-rate-pct" {
+                let pct = match value.trim().parse::<u32>() {
+                    Ok(n) if n <= 100 => n,
+                    _ => {
+                        return Some((
+                            json!({
+                                "error": "obs-tail-sample-rate-pct must be an integer between 0 and 100",
+                                "parameter": param_lower,
+                                "value": value,
+                            }),
+                            true,
+                        ));
+                    }
+                };
+                crate::observability::set_obs_tail_sample_rate_pct(pct);
+                return Some((
+                    json!({
+                        "applied": true,
+                        "parameter": param_lower,
+                        "value": pct.to_string(),
+                    }),
+                    false,
+                ));
+            }
+            // Fall through to `plan_tool_command` -> `Command::ConfigSet` for standard config validation.
+            None
+        }
+        _ => None,
     }
 }
 
@@ -744,5 +1525,213 @@ mod tests {
         let res = format_mcp_call_result(json!({"done": true}), false);
         assert_eq!(res["isError"], false);
         assert_eq!(res["content"][0]["type"], "text");
+    }
+
+    #[test]
+    fn test_ops_mcp_tools_registered_18_total() {
+        let tools = builtin_mcp_tools();
+        assert_eq!(
+            tools.len(),
+            18,
+            "expected 11 data-plane + 7 Ops MCP tools, got {}",
+            tools.len()
+        );
+        let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
+        for expected in [
+            "rudis_diagnose_all",
+            "rudis_inspect_hotspots",
+            "rudis_inspect_slowlog",
+            "rudis_inspect_memory",
+            "rudis_inspect_observability",
+            "rudis_inspect_cdc_and_replication",
+            "rudis_safe_remediate",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "missing Ops MCP tool '{}'",
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_ops_mcp_safe_remediate_allowlist_and_dry_run() {
+        // Dangerous / non-whitelisted params MUST be blocked with is_err = true
+        for blocked in [
+            "FLUSHALL",
+            "SHUTDOWN",
+            "dir",
+            "requirepass",
+            "maxmemory",
+            "save",
+            "eval",
+        ] {
+            let (val, is_err) = try_execute_ops_tool(
+                0,
+                "rudis_safe_remediate",
+                &json!({"parameter": blocked, "value": "yes", "dry_run": false}),
+            )
+            .expect("rudis_safe_remediate should handle blocked params directly");
+            assert!(is_err, "expected '{}' to be blocked", blocked);
+            assert!(
+                val["error"].as_str().unwrap_or("").contains("allowlist"),
+                "expected clear allowlist error for '{}', got: {}",
+                blocked,
+                val
+            );
+            assert!(
+                plan_tool_command(
+                    "rudis_safe_remediate",
+                    &json!({"parameter": blocked, "value": "yes", "dry_run": false})
+                )
+                .is_err(),
+                "plan_tool_command must also reject '{}'",
+                blocked
+            );
+        }
+
+        // Default dry_run (omitted -> true) must preview without mutating state
+        let orig_rate = crate::observability::obs_tail_sample_rate_pct();
+        let target_rate = if orig_rate == 42 { 37 } else { 42 };
+        let (preview, is_err) = try_execute_ops_tool(
+            0,
+            "rudis_safe_remediate",
+            &json!({"parameter": "obs-tail-sample-rate-pct", "value": target_rate.to_string()}),
+        )
+        .expect("dry_run=true should be handled directly");
+        assert!(!is_err);
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(
+            preview["would_apply"]["parameter"],
+            "obs-tail-sample-rate-pct"
+        );
+        assert_eq!(
+            crate::observability::obs_tail_sample_rate_pct(),
+            orig_rate,
+            "dry_run=true must not mutate obs_tail_sample_rate_pct"
+        );
+
+        // dry_run=false on obs-tail-sample-rate-pct applies directly
+        let (applied, is_err) = try_execute_ops_tool(
+            0,
+            "rudis_safe_remediate",
+            &json!({"parameter": "obs-tail-sample-rate-pct", "value": target_rate.to_string(), "dry_run": false}),
+        )
+        .expect("obs-tail-sample-rate-pct should apply directly");
+        assert!(!is_err);
+        assert_eq!(applied["applied"], true);
+        assert_eq!(
+            crate::observability::obs_tail_sample_rate_pct(),
+            target_rate
+        );
+        // Restore original rate
+        crate::observability::set_obs_tail_sample_rate_pct(orig_rate);
+
+        // Invalid obs-tail-sample-rate-pct (>100) rejected
+        let (_, is_err) = try_execute_ops_tool(
+            0,
+            "rudis_safe_remediate",
+            &json!({"parameter": "obs-tail-sample-rate-pct", "value": "150", "dry_run": false}),
+        )
+        .expect("invalid rate should return error directly");
+        assert!(is_err);
+
+        // Whitelisted CONFIG SET param with dry_run=false returns None from try_execute_ops_tool
+        // and plans into Command::ConfigSet via plan_tool_command
+        for allowed_cfg in [
+            "hot-key-cache",
+            "hot-slot-rebalance",
+            "string-compression",
+            "autotune-mode",
+            "no-appendfsync-on-rewrite",
+            "cross-shard-spin",
+            "max-new-conns-per-sec",
+            "max-keys-scan-limit",
+        ] {
+            assert!(
+                try_execute_ops_tool(
+                    0,
+                    "rudis_safe_remediate",
+                    &json!({"parameter": allowed_cfg, "value": "yes", "dry_run": false})
+                )
+                .is_none(),
+                "whitelisted CONFIG SET param '{}' with dry_run=false should fall through to plan_tool_command",
+                allowed_cfg
+            );
+            let cmd = plan_tool_command(
+                "rudis_safe_remediate",
+                &json!({"parameter": allowed_cfg, "value": "yes", "dry_run": false}),
+            )
+            .expect("whitelisted CONFIG SET param should plan cleanly");
+            assert!(matches!(cmd, Command::ConfigSet(_)));
+        }
+    }
+
+    #[test]
+    fn test_ops_mcp_direct_tools_in_process() {
+        // Data-plane tool returns None
+        assert!(try_execute_ops_tool(0, "rudis_kv_get", &json!({"key": "k"})).is_none());
+
+        // rudis_diagnose_all
+        let (diag, is_err) =
+            try_execute_ops_tool(0, "rudis_diagnose_all", &json!({"focus": "all"})).unwrap();
+        assert!(!is_err);
+        assert!(matches!(
+            diag["status"].as_str(),
+            Some("HEALTHY" | "WARN" | "CRITICAL")
+        ));
+        assert_eq!(diag["focus"], "all");
+        assert!(diag["findings"].is_array());
+        assert!(diag["recommended_actions"].is_array());
+        assert!(diag["signals"]["autotune"].is_object());
+        assert!(diag["signals"]["tsdb_cardinality"].is_object());
+        assert!(diag["signals"]["observability"].is_object());
+
+        // Invalid focus returns error
+        let (_, is_err) =
+            try_execute_ops_tool(0, "rudis_diagnose_all", &json!({"focus": "invalid"})).unwrap();
+        assert!(is_err);
+
+        // rudis_inspect_hotspots
+        let (hs, is_err) = try_execute_ops_tool(0, "rudis_inspect_hotspots", &json!({})).unwrap();
+        assert!(!is_err);
+        assert!(hs["hot_key_cache_enabled"].is_boolean());
+        assert!(hs["hot_slot_rebalance_enabled"].is_boolean());
+
+        // rudis_inspect_slowlog
+        let (sl, is_err) =
+            try_execute_ops_tool(0, "rudis_inspect_slowlog", &json!({"count": 5})).unwrap();
+        assert!(!is_err);
+        assert!(sl["entries"].is_array());
+        assert!(sl["autotune_diagnoses"]["recent"].is_array());
+
+        // rudis_inspect_memory
+        let (mem, is_err) = try_execute_ops_tool(0, "rudis_inspect_memory", &json!({})).unwrap();
+        assert!(!is_err);
+        assert!(mem["tsdb_cardinality"]["max_series"].is_u64());
+
+        // rudis_inspect_observability (summary and correlate)
+        let (obs, is_err) =
+            try_execute_ops_tool(0, "rudis_inspect_observability", &json!({})).unwrap();
+        assert!(!is_err);
+        assert_eq!(obs["mode"], "summary");
+        assert!(obs["health"].is_object());
+
+        let (corr, is_err) = try_execute_ops_tool(
+            0,
+            "rudis_inspect_observability",
+            &json!({"trace_id": "nonexistent-trace"}),
+        )
+        .unwrap();
+        assert!(!is_err);
+        assert_eq!(corr["mode"], "correlate");
+        assert_eq!(corr["trace_id"], "nonexistent-trace");
+
+        // rudis_inspect_cdc_and_replication
+        let (rep, is_err) =
+            try_execute_ops_tool(0, "rudis_inspect_cdc_and_replication", &json!({})).unwrap();
+        assert!(!is_err);
+        assert!(rep["replication"]["online_replicas"].is_u64());
+        assert!(rep["cdc_subscriptions"].is_array());
     }
 }

@@ -2658,6 +2658,15 @@ pub static CROSS_SHARD_MOVE_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(10_000);
 pub static ACTIVE_CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static MAX_CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(10000);
+/// `max-keys-scan-limit`: maximum number of keys/entries `KEYS` may scan
+/// before aborting/capping so a rogue `KEYS *` on a large keyspace cannot
+/// stall the event loop. `0` (default) means unlimited for full Redis
+/// compatibility.
+pub static MAX_KEYS_SCAN_LIMIT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// Number of times a `KEYS` scan hit `max-keys-scan-limit`.
+pub static KEYS_SCAN_GUARD_TRIPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 pub static MAX_MEMORY_POLICY: parking_lot::RwLock<String> = parking_lot::RwLock::new(String::new());
 
 static CONFIG_BACKUP_SEALED_TTL: std::sync::atomic::AtomicU64 =
@@ -3004,6 +3013,21 @@ static CONFIG_SLAVEOF: std::sync::LazyLock<parking_lot::RwLock<String>> =
 
 pub fn set_max_clients(limit: usize) {
     MAX_CLIENTS.store(limit, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn max_keys_scan_limit() -> usize {
+    MAX_KEYS_SCAN_LIMIT.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn set_max_keys_scan_limit(limit: usize) {
+    MAX_KEYS_SCAN_LIMIT.store(limit, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn keys_scan_guard_trips() -> u64 {
+    KEYS_SCAN_GUARD_TRIPS.load(Ordering::Relaxed)
 }
 
 /// When this process started, for INFO uptime.
@@ -4715,18 +4739,55 @@ async fn execute_command(
         None
     };
     let reply_start = out.len();
-    let fut = execute_command_inner(
-        cmd,
-        raw_argv,
-        stat_slot,
-        router,
-        client_id,
-        client_registry,
-        out,
-        asking,
-        authenticated,
-        auth_user,
-    );
+    let keys_guard_limit = if matches!(cmd, Command::Keys(_))
+        && *authenticated
+        && !crate::replication::is_startup_loading(router.base_port)
+    {
+        let limit = max_keys_scan_limit();
+        if limit > 0 {
+            let acl_ok = (!crate::acl::HAS_CUSTOM_ACL.load(Ordering::Relaxed)
+                && auth_user == "default")
+                || crate::acl::get_acl_for_port(router.port)
+                    .read()
+                    .users
+                    .get(auth_user.as_str())
+                    .is_some_and(|u| u.can_execute_command_with_first_arg("keys", None));
+            if acl_ok { Some(limit) } else { None }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let fut = async {
+        if let Some(limit) = keys_guard_limit {
+            let total_keys = router.dbsize().await;
+            if total_keys > limit {
+                KEYS_SCAN_GUARD_TRIPS.fetch_add(1, Ordering::Relaxed);
+                out.extend_from_slice(
+                    format!(
+                        "-ERR KEYS scan limit exceeded (max-keys-scan-limit: {}, keyspace: {}); use SCAN instead\r\n",
+                        limit, total_keys
+                    )
+                    .as_bytes(),
+                );
+                return false;
+            }
+        }
+        execute_command_inner(
+            cmd,
+            raw_argv,
+            stat_slot,
+            router,
+            client_id,
+            client_registry,
+            out,
+            asking,
+            authenticated,
+            auth_user,
+        )
+        .await
+    };
     #[cfg(debug_assertions)]
     let fut = Box::pin(fut);
     let quit = WithCurrentDb {

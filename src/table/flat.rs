@@ -1290,6 +1290,43 @@ impl RudisFlatTable {
         }
     }
 
+    /// Scans live entries matching `pattern`, stopping after `limit` visited
+    /// entries when `limit > 0`. Returns `(matched_keys, truncated)`.
+    pub fn keys_matching_bounded(&self, pattern: &[u8], limit: usize) -> (Vec<Bytes>, bool) {
+        let mut res = Vec::new();
+        let mut scanned = 0usize;
+        for seg in &self.segments {
+            if Self::is_hole(seg) {
+                continue;
+            }
+            for entry in seg.iter_entries() {
+                if limit > 0 && scanned >= limit {
+                    return (res, true);
+                }
+                scanned += 1;
+                if !crate::asm::is_importing_key(&entry.key)
+                    && crate::pubsub::glob_match(pattern, &entry.key)
+                {
+                    res.push(entry.key.to_bytes());
+                }
+            }
+        }
+        (res, false)
+    }
+
+    /// Scans live entries matching `pattern`, honoring the global
+    /// `max-keys-scan-limit` budget guard and incrementing
+    /// `KEYS_SCAN_GUARD_TRIPS` when the scan is capped.
+    pub fn keys_matching(&self, pattern: &[u8]) -> Vec<Bytes> {
+        let limit = crate::connection::max_keys_scan_limit();
+        let (res, truncated) = self.keys_matching_bounded(pattern, limit);
+        if truncated {
+            crate::connection::KEYS_SCAN_GUARD_TRIPS
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        res
+    }
+
     #[inline(always)]
     pub fn clear(&mut self) {
         let seg = RawSegment::new(64, 0);
@@ -1476,5 +1513,44 @@ impl RudisFlatTable {
             *slot = remap[*slot as usize];
         }
         self.layout_epoch += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_flat_table_keys_matching_budget_guard() {
+        static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _guard = TEST_LOCK.lock();
+
+        let prev = crate::connection::max_keys_scan_limit();
+        let mut table = RudisFlatTable::new(64);
+        for i in 0..20 {
+            let k = Bytes::from(format!("user:{i}"));
+            let entry =
+                RudisEntry::new(CompactKey::new(&k), RudisValue::Int(i as i64), Expiry::NONE);
+            table.insert(entry);
+        }
+
+        // Unlimited (limit = 0): returns all 20 keys, not truncated.
+        let (all, truncated) = table.keys_matching_bounded(b"user:*", 0);
+        assert_eq!(all.len(), 20);
+        assert!(!truncated);
+
+        // Bounded (limit = 7): stops after scanning 7 entries and reports truncated.
+        let (capped, truncated) = table.keys_matching_bounded(b"user:*", 7);
+        assert_eq!(capped.len(), 7);
+        assert!(truncated);
+
+        // Via global config + keys_matching(): increments KEYS_SCAN_GUARD_TRIPS.
+        let trips_before = crate::connection::keys_scan_guard_trips();
+        crate::connection::set_max_keys_scan_limit(5);
+        let matched = table.keys_matching(b"user:*");
+        assert_eq!(matched.len(), 5);
+        assert_eq!(crate::connection::keys_scan_guard_trips(), trips_before + 1);
+
+        crate::connection::set_max_keys_scan_limit(prev);
     }
 }

@@ -160,6 +160,10 @@ pub fn apply_config_value(
             LATENCY_MONITOR_THRESHOLD.store(parse_config_num(name, val_str)?, Ordering::Relaxed)
         }
         "maxclients" => set_max_clients(parse_config_num(name, val_str)?),
+        "max-new-conns-per-sec" => {
+            crate::server::set_max_new_conns_per_sec(parse_config_num(name, val_str)?)
+        }
+        "max-keys-scan-limit" => set_max_keys_scan_limit(parse_config_num(name, val_str)?),
         "protected-mode" => {
             crate::netsec::set_protected_mode(base_port, parse_config_bool(name, val_str)?)
         }
@@ -1040,6 +1044,11 @@ static CONFIG_GETTERS: &[(&str, ConfigGetter)] = &[
     ),
     ("maxclients", get_with!(|_r| get_max_clients().to_string())),
     (
+        "max-new-conns-per-sec",
+        get_num!(crate::server::MAX_NEW_CONNS_PER_SEC),
+    ),
+    ("max-keys-scan-limit", get_num!(MAX_KEYS_SCAN_LIMIT)),
+    (
         "slowlog-log-slower-than",
         get_num!(crate::slowlog::SLOWLOG_LOG_SLOWER_THAN),
     ),
@@ -1557,10 +1566,12 @@ fn validate_config_set_value(router: &Router, name: &str, val: &str) -> Result<(
         | "commandlog-large-request-max-len"
         | "commandlog-large-reply-max-len"
         | "maxclients"
+        | "max-keys-scan-limit"
         | "tracking-table-max-keys" => val
             .parse::<usize>()
             .map(drop)
             .map_err(|_| invalid_for(name)),
+        "max-new-conns-per-sec" => val.parse::<u64>().map(drop).map_err(|_| invalid_for(name)),
         "slowlog-entry-max-argc" => match val.parse::<usize>() {
             Ok(v) if v >= 2 => Ok(()),
             _ => Err(SetError::Line(
@@ -1877,4 +1888,207 @@ pub(super) fn apply_config_set_pairs(router: &Router, pairs: &[(Bytes, Bytes)], 
 /// A flag as CONFIG GET reports it.
 pub(super) fn yes_no(on: bool) -> String {
     if on { "yes" } else { "no" }.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn test_router(port: u16) -> Router {
+        let local_db = Rc::new(RefCell::new(ShardDb::new(port).with_shard(0)));
+        let pubsub = Rc::new(RefCell::new(crate::pubsub::PubSubHub::new()));
+        let aof_slot = crate::aof::AofSlot::default();
+        Router::new(
+            0,
+            1,
+            port,
+            local_db,
+            Vec::new(),
+            aof_slot,
+            pubsub,
+            std::env::temp_dir(),
+        )
+    }
+
+    #[test]
+    fn test_config_roundtrip_storm_and_keys_scan_limits() {
+        static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _guard = TEST_LOCK.lock();
+
+        let prev_conns = crate::server::max_new_conns_per_sec();
+        let prev_keys = max_keys_scan_limit();
+
+        let router = test_router(63991);
+
+        // CONFIG SET max-new-conns-per-sec 250
+        let mut out = Vec::new();
+        apply_config_set_pairs(
+            &router,
+            &[(
+                Bytes::from_static(b"max-new-conns-per-sec"),
+                Bytes::from_static(b"250"),
+            )],
+            &mut out,
+        );
+        assert_eq!(out, b"+OK\r\n");
+        assert_eq!(crate::server::max_new_conns_per_sec(), 250);
+        assert_eq!(
+            config_value_string(&router, "max-new-conns-per-sec").as_deref(),
+            Some("250")
+        );
+
+        // CONFIG SET max-keys-scan-limit 5000
+        out.clear();
+        apply_config_set_pairs(
+            &router,
+            &[(
+                Bytes::from_static(b"max-keys-scan-limit"),
+                Bytes::from_static(b"5000"),
+            )],
+            &mut out,
+        );
+        assert_eq!(out, b"+OK\r\n");
+        assert_eq!(max_keys_scan_limit(), 5000);
+        assert_eq!(
+            config_value_string(&router, "max-keys-scan-limit").as_deref(),
+            Some("5000")
+        );
+
+        // Invalid values must be rejected cleanly.
+        out.clear();
+        apply_config_set_pairs(
+            &router,
+            &[(
+                Bytes::from_static(b"max-keys-scan-limit"),
+                Bytes::from_static(b"-5"),
+            )],
+            &mut out,
+        );
+        assert!(
+            out.starts_with(b"-ERR"),
+            "got: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        assert_eq!(max_keys_scan_limit(), 5000);
+
+        out.clear();
+        apply_config_set_pairs(
+            &router,
+            &[(
+                Bytes::from_static(b"max-new-conns-per-sec"),
+                Bytes::from_static(b"notanumber"),
+            )],
+            &mut out,
+        );
+        assert!(
+            out.starts_with(b"-ERR"),
+            "got: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        assert_eq!(crate::server::max_new_conns_per_sec(), 250);
+
+        // CONFIG GET replies include both values.
+        out.clear();
+        write_config_get_reply(
+            &router,
+            &[
+                Bytes::from_static(b"max-new-conns-per-sec"),
+                Bytes::from_static(b"max-keys-scan-limit"),
+            ],
+            &mut out,
+        );
+        let reply = String::from_utf8_lossy(&out);
+        assert!(reply.contains("max-new-conns-per-sec"), "{reply}");
+        assert!(reply.contains("250"), "{reply}");
+        assert!(reply.contains("max-keys-scan-limit"), "{reply}");
+        assert!(reply.contains("5000"), "{reply}");
+
+        crate::server::set_max_new_conns_per_sec(prev_conns);
+        set_max_keys_scan_limit(prev_keys);
+    }
+
+    #[monoio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn test_keys_command_scan_budget_guard() {
+        static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _guard = TEST_LOCK.lock();
+
+        let prev_keys = max_keys_scan_limit();
+        let router = test_router(63992);
+        {
+            let mut db = router.local_db.borrow_mut();
+            for i in 0..10 {
+                db.set(
+                    Bytes::from(format!("k:{i}")),
+                    Bytes::from_static(b"v"),
+                    None,
+                );
+            }
+        }
+        let reg = RefCell::new(hashbrown::HashMap::<u64, ClientInfo>::new());
+        let mut asking = false;
+        let mut authenticated = true;
+        let mut auth_user = "default".to_string();
+
+        // With limit=0 (unlimited), KEYS * returns all 10 keys.
+        set_max_keys_scan_limit(0);
+        let mut out = Vec::new();
+        execute_command(
+            Command::Keys(Bytes::from_static(b"*")),
+            &router,
+            1,
+            &reg,
+            &mut out,
+            &mut asking,
+            &mut authenticated,
+            &mut auth_user,
+        )
+        .await;
+        let reply = String::from_utf8_lossy(&out);
+        assert!(reply.starts_with("*10\r\n"), "got: {reply}");
+
+        // With limit=5 (< 10 keys), KEYS * trips the guard cleanly.
+        let trips_before = keys_scan_guard_trips();
+        set_max_keys_scan_limit(5);
+        out.clear();
+        execute_command(
+            Command::Keys(Bytes::from_static(b"*")),
+            &router,
+            1,
+            &reg,
+            &mut out,
+            &mut asking,
+            &mut authenticated,
+            &mut auth_user,
+        )
+        .await;
+        let reply = String::from_utf8_lossy(&out);
+        assert!(
+            reply.starts_with("-ERR KEYS scan limit exceeded"),
+            "got: {reply}"
+        );
+        assert_eq!(keys_scan_guard_trips(), trips_before + 1);
+
+        // With limit=10 (== 10 keys), KEYS * is permitted.
+        set_max_keys_scan_limit(10);
+        out.clear();
+        execute_command(
+            Command::Keys(Bytes::from_static(b"*")),
+            &router,
+            1,
+            &reg,
+            &mut out,
+            &mut asking,
+            &mut authenticated,
+            &mut auth_user,
+        )
+        .await;
+        let reply = String::from_utf8_lossy(&out);
+        assert!(reply.starts_with("*10\r\n"), "got: {reply}");
+        assert_eq!(keys_scan_guard_trips(), trips_before + 1);
+
+        set_max_keys_scan_limit(prev_keys);
+    }
 }

@@ -19,7 +19,7 @@ use crate::timeseries::http::{http_resp, parse_query_params, snappy_decompress};
 
 use super::{
     LogRecord, SpanRecord, TraceQlFilter, correlate_by_trace_id_for_port_async,
-    get_trace_spans_for_port_async, ingest_log_for_port, ingest_span_for_port, query_logs,
+    get_trace_spans_for_port_async, ingest_log_for_port, ingest_span_for_port, query_logs_for_port,
     search_traces_traceql,
 };
 
@@ -916,7 +916,7 @@ fn parse_json_fields(line: &str) -> BTreeMap<String, String> {
 
 /// `GET /loki/api/v1/query_range?query={service="api"} |= "timeout" | json | status="500"`
 /// Also supports LogQL metric queries: `count_over_time({service="api"} [5m])` and `rate({service="api"} [5m])`.
-fn handle_loki_query_range(path_and_query: &str) -> Result<String, String> {
+fn handle_loki_query_range(path_and_query: &str, base_port: u16) -> Result<String, String> {
     let qs = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
     let params = parse_query_params(qs);
     let raw_expr = params
@@ -1059,7 +1059,8 @@ fn handle_loki_query_range(path_and_query: &str) -> Result<String, String> {
     } else {
         start_ns
     };
-    let mut logs = query_logs(
+    let mut logs = query_logs_for_port(
+        base_port,
         &filters,
         primary_contains,
         effective_start_ns,
@@ -1421,6 +1422,24 @@ fn handle_export_parquet(method: &str, path_and_query: &str, base_port: u16) -> 
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(10_000)
         .clamp(1, 10_000);
+    let codec = match params
+        .get("compress")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("gzip") | Some("gz") => crate::parquet_export::CompressionCodec::Gzip,
+        None | Some("") | Some("none") | Some("uncompressed") => {
+            crate::parquet_export::CompressionCodec::Uncompressed
+        }
+        Some(_) => {
+            return http_resp(
+                400,
+                "Bad Request",
+                "application/json",
+                "{\"error\":\"unsupported compress; expected 'gzip' or 'none'\"}",
+            );
+        }
+    };
 
     let (rows, payload, file_stem, s3_rel_key_prefix) = match dataset {
         "spans" => {
@@ -1432,17 +1451,17 @@ fn handle_export_parquet(method: &str, path_and_query: &str, base_port: u16) -> 
             let n = spans.len();
             (
                 n,
-                crate::parquet_export::export_spans_to_parquet(&spans),
+                crate::parquet_export::export_spans_to_parquet_with_codec(&spans, codec),
                 "spans".to_string(),
                 "obs/parquet/spans-".to_string(),
             )
         }
         "logs" => {
-            let logs = query_logs(&[], None, 0, u64::MAX, limit);
+            let logs = query_logs_for_port(base_port, &[], None, 0, u64::MAX, limit);
             let n = logs.len();
             (
                 n,
-                crate::parquet_export::export_logs_to_parquet(&logs),
+                crate::parquet_export::export_logs_to_parquet_with_codec(&logs, codec),
                 "logs".to_string(),
                 "obs/parquet/logs-".to_string(),
             )
@@ -1480,7 +1499,9 @@ fn handle_export_parquet(method: &str, path_and_query: &str, base_port: u16) -> 
             let s3_prefix = format!("obs/parquet/kafka_{}_p{}_", safe_topic, partition);
             (
                 n,
-                crate::parquet_export::export_kafka_records_to_parquet(topic, partition, &records),
+                crate::parquet_export::export_kafka_records_to_parquet_with_codec(
+                    topic, partition, &records, codec,
+                ),
                 stem,
                 s3_prefix,
             )
@@ -1668,10 +1689,12 @@ pub async fn try_handle_obs_http(
                 _ => None,
             }
         }
-        ("GET", "/loki/api/v1/query_range") => match handle_loki_query_range(path_and_query) {
-            Ok(json) => Some(http_resp(200, "OK", "application/json", &json)),
-            Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
-        },
+        ("GET", "/loki/api/v1/query_range") => {
+            match handle_loki_query_range(path_and_query, base_port) {
+                Ok(json) => Some(http_resp(200, "OK", "application/json", &json)),
+                Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
+            }
+        }
         ("GET", "/api/search") => {
             let qs = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
             let params = parse_query_params(qs);
@@ -1723,6 +1746,70 @@ pub async fn try_handle_obs_http(
         },
         ("GET" | "POST", "/api/v1/export/parquet") => {
             Some(handle_export_parquet(method, path_and_query, base_port))
+        }
+        ("GET", "/api/v1/observability/health") => {
+            let summary = super::obs_health_summary_for_port(base_port);
+            Some(http_resp(
+                200,
+                "OK",
+                "application/json",
+                &summary.to_string(),
+            ))
+        }
+        ("GET", "/api/v1/observability/sampling") => {
+            let (rate_pct, slow_threshold_ms, kept, dropped) = super::tail_sampling_stats();
+            let json = serde_json::json!({
+                "rate_pct": rate_pct,
+                "slow_threshold_ms": slow_threshold_ms,
+                "kept": kept,
+                "dropped": dropped,
+            });
+            Some(http_resp(200, "OK", "application/json", &json.to_string()))
+        }
+        ("POST", "/api/v1/observability/sampling") => {
+            let qs = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let params = parse_query_params(qs);
+            if let Some(r) = params.get("rate_pct").and_then(|s| s.parse::<u32>().ok()) {
+                super::set_obs_tail_sample_rate_pct(r);
+            }
+            if let Some(ms) = params
+                .get("slow_threshold_ms")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                super::set_obs_tail_slow_threshold_ms(ms);
+            }
+            let body_json = serde_json::from_slice::<Value>(body).ok();
+            if let Some(ref v) = body_json {
+                if let Some(r) = v.get("rate_pct").and_then(|x| x.as_u64()) {
+                    super::set_obs_tail_sample_rate_pct(r.min(100) as u32);
+                }
+                if let Some(ms) = v.get("slow_threshold_ms").and_then(|x| x.as_u64()) {
+                    super::set_obs_tail_slow_threshold_ms(ms);
+                }
+            }
+            let should_apply = params
+                .get("apply")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                || body_json
+                    .as_ref()
+                    .and_then(|v| v.get("apply"))
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+            let (applied_kept, applied_dropped) = if should_apply {
+                super::apply_tail_sampling_for_port(base_port)
+            } else {
+                (0, 0)
+            };
+            let (rate_pct, slow_threshold_ms, kept, dropped) = super::tail_sampling_stats();
+            let json = serde_json::json!({
+                "rate_pct": rate_pct,
+                "slow_threshold_ms": slow_threshold_ms,
+                "kept": kept,
+                "dropped": dropped,
+                "applied_kept": applied_kept,
+                "applied_dropped": applied_dropped,
+            });
+            Some(http_resp(200, "OK", "application/json", &json.to_string()))
         }
         _ => None,
     }

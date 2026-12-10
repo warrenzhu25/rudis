@@ -912,29 +912,17 @@ pub(super) async fn execute_command_inner(
                     return false;
                 }
             };
-            let planned = match crate::mcp::plan_tool_command(&tool, &args) {
-                Ok(cmd) => cmd,
-                Err(e) => {
-                    let err_obj =
-                        crate::mcp::format_mcp_call_result(serde_json::Value::String(e), true);
-                    let s = serde_json::to_string(&err_obj).unwrap_or_default();
-                    write_resp_bulk(out, s.as_bytes());
-                    return false;
-                }
-            };
-            let mut sub_out = Vec::new();
-            Box::pin(execute_command(
-                planned,
+            let (val, is_err) = execute_mcp_tool_call(
+                &tool,
+                &args,
                 router,
                 client_id,
                 client_registry,
-                &mut sub_out,
                 asking,
                 authenticated,
                 auth_user,
-            ))
+            )
             .await;
-            let (val, is_err) = crate::mcp::resp_bytes_to_json(&sub_out);
             let call_res = crate::mcp::format_mcp_call_result(val, is_err);
             let s = serde_json::to_string(&call_res).unwrap_or_default();
             write_resp_bulk(out, s.as_bytes());
@@ -987,37 +975,23 @@ pub(super) async fn execute_command_inner(
                         .get("arguments")
                         .cloned()
                         .unwrap_or_else(|| serde_json::json!({}));
-                    match crate::mcp::plan_tool_command(tool_name, &tool_args) {
-                        Ok(planned) => {
-                            let mut sub_out = Vec::new();
-                            Box::pin(execute_command(
-                                planned,
-                                router,
-                                client_id,
-                                client_registry,
-                                &mut sub_out,
-                                asking,
-                                authenticated,
-                                auth_user,
-                            ))
-                            .await;
-                            let (val, is_err) = crate::mcp::resp_bytes_to_json(&sub_out);
-                            let call_res = crate::mcp::format_mcp_call_result(val, is_err);
-                            serde_json::json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": call_res
-                            })
-                        }
-                        Err(e) => serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": crate::mcp::format_mcp_call_result(
-                                serde_json::Value::String(e),
-                                true
-                            )
-                        }),
-                    }
+                    let (val, is_err) = execute_mcp_tool_call(
+                        tool_name,
+                        &tool_args,
+                        router,
+                        client_id,
+                        client_registry,
+                        asking,
+                        authenticated,
+                        auth_user,
+                    )
+                    .await;
+                    let call_res = crate::mcp::format_mcp_call_result(val, is_err);
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": call_res
+                    })
                 }
                 _ => serde_json::json!({
                     "jsonrpc": "2.0",
@@ -1060,6 +1034,10 @@ pub(super) async fn execute_command_inner(
         }
         Command::TimeSeries { cmd, args } => {
             crate::timeseries::run_for_port(router.base_port, cmd, &args, out);
+            false
+        }
+        Command::Cdc { cmd, args } => {
+            crate::cdc::run_for_port(router.base_port, cmd, &args, out).await;
             false
         }
         Command::KafkaReplicate {
@@ -3314,4 +3292,142 @@ fn write_key_value(out: &mut Vec<u8>, k: &[u8], v: &[u8]) {
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(v);
     out.extend_from_slice(b"\r\n");
+}
+
+#[cfg(feature = "mcp")]
+async fn collect_cdc_statuses_json(base_port: u16) -> Vec<serde_json::Value> {
+    let mut list_buf = Vec::new();
+    crate::cdc::run_for_port(base_port, "CDC.LIST", &[], &mut list_buf).await;
+    let (list_val, list_err) = crate::mcp::resp_bytes_to_json(&list_buf);
+    if list_err {
+        return Vec::new();
+    }
+    let Some(names) = list_val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(names.len());
+    for n in names {
+        let Some(name_str) = n.as_str() else {
+            continue;
+        };
+        let mut st_buf = Vec::new();
+        crate::cdc::run_for_port(
+            base_port,
+            "CDC.STATUS",
+            &[Bytes::from(name_str.to_string())],
+            &mut st_buf,
+        )
+        .await;
+        let (st_val, st_err) = crate::mcp::resp_bytes_to_json(&st_buf);
+        if st_err {
+            out.push(serde_json::json!({ "name": name_str, "error": st_val }));
+        } else {
+            out.push(crate::mcp::resp_flat_kv_to_object(st_val));
+        }
+    }
+    out
+}
+
+#[cfg(feature = "mcp")]
+#[allow(clippy::too_many_arguments)]
+async fn execute_mcp_tool_call(
+    tool: &str,
+    args: &serde_json::Value,
+    router: &Router,
+    client_id: u64,
+    client_registry: &RefCell<hashbrown::HashMap<u64, ClientInfo>>,
+    asking: &mut bool,
+    authenticated: &mut bool,
+    auth_user: &mut String,
+) -> (serde_json::Value, bool) {
+    if let Some((mut val, is_err)) = crate::mcp::try_execute_ops_tool(router.base_port, tool, args)
+    {
+        if !is_err {
+            match tool {
+                "rudis_inspect_memory" => {
+                    let mut doc_buf = Vec::new();
+                    server::exec_memory(
+                        Command::Memory(MemorySubcommand::Doctor),
+                        router,
+                        &mut doc_buf,
+                    )
+                    .await;
+                    let (doc_val, _) = crate::mcp::resp_bytes_to_json(&doc_buf);
+
+                    let mut stats_buf = Vec::new();
+                    server::exec_memory(
+                        Command::Memory(MemorySubcommand::Stats),
+                        router,
+                        &mut stats_buf,
+                    )
+                    .await;
+                    let (stats_val, _) = crate::mcp::resp_bytes_to_json(&stats_buf);
+                    let stats_obj = crate::mcp::resp_flat_kv_to_object(stats_val);
+
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("memory_doctor".to_string(), doc_val);
+                        obj.insert("memory_stats".to_string(), stats_obj);
+                    }
+                }
+                "rudis_inspect_cdc_and_replication" => {
+                    let cdc_items = collect_cdc_statuses_json(router.base_port).await;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "cdc_subscriptions".to_string(),
+                            serde_json::Value::Array(cdc_items),
+                        );
+                    }
+                }
+                "rudis_diagnose_all" => {
+                    let cdc_items = collect_cdc_statuses_json(router.base_port).await;
+                    if let Some(signals) = val.get_mut("signals").and_then(|v| v.as_object_mut()) {
+                        signals.insert("cdc".to_string(), serde_json::Value::Array(cdc_items));
+                    }
+                }
+                _ => {}
+            }
+        }
+        return (val, is_err);
+    }
+
+    let planned = match crate::mcp::plan_tool_command(tool, args) {
+        Ok(cmd) => cmd,
+        Err(e) => return (serde_json::Value::String(e), true),
+    };
+    let mut sub_out = Vec::new();
+    Box::pin(execute_command(
+        planned,
+        router,
+        client_id,
+        client_registry,
+        &mut sub_out,
+        asking,
+        authenticated,
+        auth_user,
+    ))
+    .await;
+    let (val, is_err) = crate::mcp::resp_bytes_to_json(&sub_out);
+    if tool == "rudis_safe_remediate" && !is_err {
+        let param = args
+            .get("parameter")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let value = args
+            .get("value")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        return (
+            serde_json::json!({
+                "applied": true,
+                "parameter": param,
+                "value": value,
+                "result": val,
+            }),
+            false,
+        );
+    }
+    (val, is_err)
 }

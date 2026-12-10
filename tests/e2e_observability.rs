@@ -1032,3 +1032,340 @@ fn test_observability_parquet_export_http_endpoint() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_observability_auto_parquet_log_tiering_and_transparent_hybrid_query() {
+    let _obs_guard = OBS_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let port = 16950;
+    let http_port = 19950;
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "rudis_obs_auto_parquet_tier_e2e_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let parquet_dir = tmp_dir.join("cold_parquet");
+    std::fs::create_dir_all(&parquet_dir).unwrap();
+
+    struct RestoreGuard {
+        port: u16,
+        tmp_dir: std::path::PathBuf,
+    }
+    impl Drop for RestoreGuard {
+        fn drop(&mut self) {
+            rudis::observability::set_obs_max_logs_per_shard(0);
+            rudis::observability::set_obs_parquet_dir(self.port, None);
+            rudis::observability::clear_cold_log_segments();
+            let _ = std::fs::remove_dir_all(&self.tmp_dir);
+        }
+    }
+    let _restore = RestoreGuard {
+        port,
+        tmp_dir: tmp_dir.clone(),
+    };
+
+    rudis::observability::clear_cold_log_segments();
+    rudis::observability::set_obs_max_logs_per_shard(64);
+    rudis::observability::set_obs_parquet_dir(port, Some(parquet_dir.clone()));
+
+    rudis::config::set_data_dir(port, tmp_dir.clone());
+    rudis::telemetry::bind_metrics_listener(
+        port,
+        format!("127.0.0.1:{}", http_port).parse().unwrap(),
+    )
+    .expect("bind metrics listener");
+    start_test_server(port, 2);
+
+    for _ in 0..40 {
+        if TcpStream::connect(format!("127.0.0.1:{}", http_port)).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // Ingest 250 logs across services: 192 on `tier-alpha` (evicting exactly 128 to trigger
+    // automatic background Parquet flush, leaving 64 hot in RAM) and 58 on `tier-beta`.
+    let base_ts_ns: u64 = 1_760_000_000_000_000_000;
+    for i in 0..192u64 {
+        rudis::observability::ingest_log_for_port(
+            port,
+            rudis::observability::LogRecord {
+                ts_ns: base_ts_ns + i * 1_000_000,
+                service: "tier-alpha".to_string(),
+                severity: if i % 20 == 0 {
+                    "ERROR".to_string()
+                } else {
+                    "INFO".to_string()
+                },
+                trace_id: String::new(),
+                span_id: String::new(),
+                body: format!("alpha_log_seq_{:03} tokalpha{:03} status=ok", i, i),
+                attrs: std::collections::BTreeMap::new(),
+            },
+        );
+    }
+    for i in 0..58u64 {
+        rudis::observability::ingest_log_for_port(
+            port,
+            rudis::observability::LogRecord {
+                ts_ns: base_ts_ns + (192 + i) * 1_000_000,
+                service: "tier-beta".to_string(),
+                severity: "INFO".to_string(),
+                trace_id: String::new(),
+                span_id: String::new(),
+                body: format!("beta_log_seq_{:03} tokbeta{:03} status=ok", i, i),
+                attrs: std::collections::BTreeMap::new(),
+            },
+        );
+    }
+
+    // Wait for automatic background flush to write >= 1 compressed `.parquet` segment to disk.
+    let mut parquet_files = Vec::new();
+    for _ in 0..40 {
+        if let Ok(rd) = std::fs::read_dir(&parquet_dir) {
+            parquet_files = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("parquet"))
+                .collect();
+        }
+        if !parquet_files.is_empty()
+            && !rudis::observability::cold_log_segments_snapshot().is_empty()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !parquet_files.is_empty(),
+        "expected automatic background flush to create .parquet file(s) in {:?}",
+        parquet_dir
+    );
+
+    // Verify flushed Parquet file is valid GZIP Parquet and decodes cleanly.
+    let seg_raw = std::fs::read(&parquet_files[0]).expect("read flushed parquet file");
+    assert_eq!(&seg_raw[0..4], b"PAR1");
+    assert_eq!(&seg_raw[seg_raw.len() - 4..], b"PAR1");
+    let seg_logs =
+        rudis::parquet_export::read_logs_from_parquet(&seg_raw).expect("decode flushed parquet");
+    assert!(
+        seg_logs.len() >= 128,
+        "expected flushed parquet segment to have >= 128 rows, got {}",
+        seg_logs.len()
+    );
+
+    // Verify hot RAM only retains the latest subset for `tier-alpha` (<= 64).
+    let segs = rudis::observability::cold_log_segments_snapshot();
+    assert!(
+        !segs.is_empty(),
+        "cold_log_segments manifest should be populated"
+    );
+    let cold_max_ts = segs.iter().map(|s| s.max_ts_ns).max().unwrap_or(0);
+    let hot_reads_before = rudis::observability::OBS_COLD_PARQUET_READS_TOTAL
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let hot_only = rudis::observability::query_logs_for_port(
+        port,
+        &[("service".to_string(), "tier-alpha".to_string(), false)],
+        None,
+        cold_max_ts + 1,
+        u64::MAX,
+        500,
+    );
+    assert_eq!(
+        rudis::observability::OBS_COLD_PARQUET_READS_TOTAL
+            .load(std::sync::atomic::Ordering::Relaxed),
+        hot_reads_before,
+        "hot-only time range should open zero cold Parquet files"
+    );
+    assert!(
+        hot_only.len() <= 64 && !hot_only.is_empty(),
+        "expected hot RAM to keep only latest <= 64 tier-alpha logs, got {}",
+        hot_only.len()
+    );
+
+    // 1. Standard Loki query_range for an EVICTED COLD log token (`tokalpha000`)!
+    let cold_q = http_call(
+        http_port,
+        "GET",
+        "/loki/api/v1/query_range?query=%7Bservice%3D%22tier-alpha%22%7D%20%7C%3D%20%22tokalpha000%22",
+        None,
+    );
+    assert!(
+        cold_q.starts_with("HTTP/1.1 200"),
+        "cold Loki query failed: {}",
+        cold_q
+    );
+    assert!(
+        cold_q.contains("alpha_log_seq_000"),
+        "expected evicted cold log 'alpha_log_seq_000' via transparent hybrid query: {}",
+        cold_q
+    );
+
+    // 2. Standard Loki query_range for a RECENT HOT log token (`tokalpha191`)!
+    let hot_q = http_call(
+        http_port,
+        "GET",
+        "/loki/api/v1/query_range?query=%7Bservice%3D%22tier-alpha%22%7D%20%7C%3D%20%22tokalpha191%22",
+        None,
+    );
+    assert!(
+        hot_q.starts_with("HTTP/1.1 200"),
+        "hot Loki query failed: {}",
+        hot_q
+    );
+    assert!(
+        hot_q.contains("alpha_log_seq_191"),
+        "expected recent hot log 'alpha_log_seq_191' via Loki query: {}",
+        hot_q
+    );
+
+    // 3. Verify optional `?compress=gzip` on `/api/v1/export/parquet?dataset=logs`.
+    let mut s = TcpStream::connect(format!("127.0.0.1:{}", http_port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(
+        b"GET /api/v1/export/parquet?dataset=logs&compress=gzip&limit=50 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .unwrap();
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP header separator");
+    let hdr = String::from_utf8_lossy(&raw[..split]);
+    let body = &raw[split + 4..];
+    assert!(
+        hdr.starts_with("HTTP/1.1 200 OK"),
+        "gzip parquet export failed: {}",
+        hdr
+    );
+    let exported = rudis::parquet_export::read_logs_from_parquet(body)
+        .expect("decode gzip parquet HTTP export");
+    assert!(
+        !exported.is_empty(),
+        "expected non-empty decoded logs from ?compress=gzip export"
+    );
+}
+
+#[test]
+fn test_observability_tail_based_sampling_and_health_summary_e2e() {
+    let _obs_guard = OBS_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let port = 16952;
+    let http_port = 19952;
+
+    struct SamplingRestore;
+    impl Drop for SamplingRestore {
+        fn drop(&mut self) {
+            rudis::observability::set_obs_tail_sample_rate_pct(100);
+            rudis::observability::set_obs_tail_slow_threshold_ms(500);
+        }
+    }
+    let _restore = SamplingRestore;
+
+    rudis::telemetry::bind_metrics_listener(
+        port,
+        format!("127.0.0.1:{}", http_port).parse().unwrap(),
+    )
+    .expect("bind metrics listener");
+    start_test_server(port, 2);
+
+    for _ in 0..40 {
+        if TcpStream::connect(format!("127.0.0.1:{}", http_port)).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // 1. Configure tail sampling to 10% rate, 500ms slow threshold.
+    rudis::observability::set_obs_tail_sample_rate_pct(10);
+    rudis::observability::set_obs_tail_slow_threshold_ms(500);
+
+    // 2. Ingest 100 fast OK traces, 1 ERROR trace, and 1 slow trace (750ms).
+    let base_ns: u64 = 1_780_000_000_000_000_000;
+    for i in 0..100usize {
+        rudis::observability::ingest_span_for_port(
+            port,
+            rudis::observability::SpanRecord {
+                trace_id: format!("e2e-tail-fast-{:04}", i),
+                span_id: "root".to_string(),
+                parent_span_id: String::new(),
+                service: "tail-e2e".to_string(),
+                operation: "GET /ping".to_string(),
+                start_ns: base_ns,
+                end_ns: base_ns + 15_000_000, // 15ms
+                status: "OK".to_string(),
+                attrs: std::collections::BTreeMap::new(),
+            },
+        );
+    }
+    let err_tid = "e2e-tail-error-trace";
+    rudis::observability::ingest_span_for_port(
+        port,
+        rudis::observability::SpanRecord {
+            trace_id: err_tid.to_string(),
+            span_id: "root".to_string(),
+            parent_span_id: String::new(),
+            service: "tail-e2e".to_string(),
+            operation: "POST /pay".to_string(),
+            start_ns: base_ns,
+            end_ns: base_ns + 20_000_000,
+            status: "ERROR".to_string(),
+            attrs: std::collections::BTreeMap::new(),
+        },
+    );
+    let slow_tid = "e2e-tail-slow-trace";
+    rudis::observability::ingest_span_for_port(
+        port,
+        rudis::observability::SpanRecord {
+            trace_id: slow_tid.to_string(),
+            span_id: "root".to_string(),
+            parent_span_id: String::new(),
+            service: "tail-e2e".to_string(),
+            operation: "GET /report".to_string(),
+            start_ns: base_ns,
+            end_ns: base_ns + 750_000_000, // 750ms >= 500ms
+            status: "OK".to_string(),
+            attrs: std::collections::BTreeMap::new(),
+        },
+    );
+
+    // 3. Apply tail-based sampling (as triggered on GC tick / flush).
+    let (_kept, dropped) = rudis::observability::apply_tail_sampling_for_port(port);
+    assert!(
+        dropped >= 70,
+        "expected ~90% of 100 fast traces dropped, got {}",
+        dropped
+    );
+
+    // ERROR and slow traces MUST still be queryable via Tempo `/api/traces/{id}`.
+    let err_tempo = http_call(http_port, "GET", &format!("/api/traces/{}", err_tid), None);
+    assert!(
+        err_tempo.starts_with("HTTP/1.1 200") && err_tempo.contains("POST /pay"),
+        "ERROR trace missing after tail sampling: {}",
+        err_tempo
+    );
+    let slow_tempo = http_call(http_port, "GET", &format!("/api/traces/{}", slow_tid), None);
+    assert!(
+        slow_tempo.starts_with("HTTP/1.1 200") && slow_tempo.contains("GET /report"),
+        "slow trace missing after tail sampling: {}",
+        slow_tempo
+    );
+
+    // Count how many of the 100 fast traces survived (should be ~10%, i.e., <= 30).
+    let survived_fast = (0..100usize)
+        .filter(|i| {
+            !rudis::observability::get_trace_spans(&format!("e2e-tail-fast-{:04}", i)).is_empty()
+        })
+        .count();
+    assert!(
+        survived_fast <= 30,
+        "expected ~10% of 100 fast traces kept, got {}",
+        survived_fast
+    );
+
+    // 4. Verify `obs_health_summary_for_port` returns accurate diagnostic counts.
+    let health_json = rudis::observability::obs_health_summary_for_port(port);
+    assert_eq!(health_json["tail_sample_rate_pct"].as_u64(), Some(10));
+    assert!(health_json["tail_sampled_dropped"].as_u64().unwrap_or(0) >= 70);
+    assert!(health_json["recent_error_traces"].as_u64().unwrap_or(0) >= 1);
+    assert!(health_json["traces_in_ram"].as_u64().unwrap_or(0) >= 2);
+}

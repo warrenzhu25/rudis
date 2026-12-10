@@ -70,6 +70,88 @@ thread_local! {
     static ADOPTED_CLIENT_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// `max-new-conns-per-sec`: maximum new TCP connections admitted per second
+/// across the process. `0` (default) means unlimited so existing benchmarks
+/// and tests are unaffected.
+pub static MAX_NEW_CONNS_PER_SEC: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Total number of new connection attempts throttled by `max-new-conns-per-sec`.
+pub static CONN_STORM_THROTTLED_TOTAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+static CONN_RATE_EPOCH: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+static CONN_RATE_WINDOW_SEC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CONN_RATE_WINDOW_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub fn max_new_conns_per_sec() -> u64 {
+    MAX_NEW_CONNS_PER_SEC.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn set_max_new_conns_per_sec(limit: u64) {
+    MAX_NEW_CONNS_PER_SEC.store(limit, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn conn_storm_throttled_total() -> u64 {
+    CONN_STORM_THROTTLED_TOTAL.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn try_admit_new_connection_at(now_sec: u64, count_throttle: bool) -> bool {
+    let limit = MAX_NEW_CONNS_PER_SEC.load(Ordering::Relaxed);
+    if limit == 0 {
+        return true;
+    }
+    let prev_sec = CONN_RATE_WINDOW_SEC.load(Ordering::Relaxed);
+    if now_sec != prev_sec
+        && CONN_RATE_WINDOW_SEC
+            .compare_exchange(prev_sec, now_sec, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        CONN_RATE_WINDOW_COUNT.store(1, Ordering::Relaxed);
+        return true;
+    }
+    let count = CONN_RATE_WINDOW_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= limit {
+        true
+    } else {
+        if count_throttle {
+            CONN_STORM_THROTTLED_TOTAL.fetch_add(1, Ordering::Relaxed);
+        }
+        false
+    }
+}
+
+/// Attempts to admit one new connection under `max-new-conns-per-sec`.
+/// Returns `true` if admitted (or if the limit is `0` / disabled), or `false`
+/// (incrementing `CONN_STORM_THROTTLED_TOTAL`) if the per-second budget is
+/// exhausted.
+#[inline]
+pub fn try_admit_new_connection() -> bool {
+    let limit = MAX_NEW_CONNS_PER_SEC.load(Ordering::Relaxed);
+    if limit == 0 {
+        return true;
+    }
+    let now_sec = CONN_RATE_EPOCH.elapsed().as_secs() + 1;
+    try_admit_new_connection_at(now_sec, true)
+}
+
+/// Grace-window retry after a 1ms backpressure sleep: does not double-count
+/// `CONN_STORM_THROTTLED_TOTAL` if the window has not rolled over yet.
+#[inline]
+fn try_admit_new_connection_retry() -> bool {
+    let limit = MAX_NEW_CONNS_PER_SEC.load(Ordering::Relaxed);
+    if limit == 0 {
+        return true;
+    }
+    let now_sec = CONN_RATE_EPOCH.elapsed().as_secs() + 1;
+    try_admit_new_connection_at(now_sec, false)
+}
+
 /// Stack size for shard worker threads.
 ///
 /// Shard threads run deeply nested async state machines plus the embedded Lua
@@ -992,6 +1074,13 @@ pub fn run_shard_worker(
                     };
                     match accept_res {
                         Ok((mut stream, client_addr)) => {
+                            if !try_admit_new_connection() {
+                                monoio::time::sleep(std::time::Duration::from_millis(1)).await;
+                                if !try_admit_new_connection_retry() {
+                                    drop(stream);
+                                    continue;
+                                }
+                            }
                             let _ = stream.set_nodelay(true);
                             crate::connection::apply_tcp_keepalive(
                                 std::os::unix::io::AsRawFd::as_raw_fd(&stream),
@@ -1608,6 +1697,28 @@ async fn accept_loop(
         };
         match accept_res {
             Ok((stream, client_addr)) => {
+                if !try_admit_new_connection() {
+                    // Brief backpressure so connection storms don't starve
+                    // active connections; if the per-second budget is still
+                    // exhausted after the grace delay, reject cleanly.
+                    monoio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    if !try_admit_new_connection_retry() {
+                        let raw_fd = std::os::unix::io::AsRawFd::as_raw_fd(&stream);
+                        let msg = b"-ERR max new connections per second exceeded\r\n";
+                        // SAFETY: `msg` is a 'static byte slice and `raw_fd` is
+                        // `stream`'s open socket (dropped right below).
+                        unsafe {
+                            libc::send(
+                                raw_fd,
+                                msg.as_ptr() as *const libc::c_void,
+                                msg.len(),
+                                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                            );
+                        }
+                        drop(stream);
+                        continue;
+                    }
+                }
                 let raw_fd = std::os::unix::io::AsRawFd::as_raw_fd(&stream);
                 if crate::netsec::protected_mode_denies(router.base_port, client_addr.ip()) {
                     let msg = crate::netsec::PROTECTED_MODE_DENIED;
@@ -2188,5 +2299,43 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_connection_storm_rate_limiter() {
+        static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _guard = TEST_LOCK.lock();
+
+        // Save and restore global state so other tests see defaults.
+        let prev_limit = max_new_conns_per_sec();
+        set_max_new_conns_per_sec(0);
+        assert!(try_admit_new_connection(), "limit=0 must always admit");
+
+        // Configure limit = 3 per second and test deterministic window ticks.
+        set_max_new_conns_per_sec(3);
+        let base_throttled = conn_storm_throttled_total();
+        let sec = CONN_RATE_WINDOW_SEC
+            .load(Ordering::Relaxed)
+            .wrapping_add(100);
+        assert!(try_admit_new_connection_at(sec, true));
+        assert!(try_admit_new_connection_at(sec, true));
+        assert!(try_admit_new_connection_at(sec, true));
+        // 4th and 5th in the same second must be throttled.
+        assert!(!try_admit_new_connection_at(sec, true));
+        assert!(!try_admit_new_connection_at(sec, true));
+        assert_eq!(conn_storm_throttled_total(), base_throttled + 2);
+
+        // Next second rolls the window and admits again.
+        assert!(try_admit_new_connection_at(sec + 1, true));
+        assert!(try_admit_new_connection_at(sec + 1, true));
+        assert!(try_admit_new_connection_at(sec + 1, true));
+        assert!(!try_admit_new_connection_at(sec + 1, true));
+        assert_eq!(conn_storm_throttled_total(), base_throttled + 3);
+
+        // Retry helper does not double-count throttle metric.
+        assert!(!try_admit_new_connection_at(sec + 1, false));
+        assert_eq!(conn_storm_throttled_total(), base_throttled + 3);
+
+        set_max_new_conns_per_sec(prev_limit);
     }
 }
