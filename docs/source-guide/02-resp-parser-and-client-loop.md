@@ -1,6 +1,13 @@
 # 第 2 章：RESP 协议解析、客户端连接循环与 Pipeline 合并（Squashing）
 
-> **本章阅读目标**：先用纯文字把 `src/resp.rs`、`src/connection/client_loop.rs` 和 `src/connection/squash.rs` 串联起的请求前端热路径彻底讲清楚，再精选 5 段最核心的源码，通过行内中文注释把业务逻辑与 Rust 语法一并讲透。
+> **本章回答的问题**
+>
+> 1. 一段 TCP 字节流怎样被解析成 `Command`，又怎样避免复制数据？
+> 2. 连接主循环如何批量读取、解析、执行和回包？
+> 3. pipeline 里的多条命令怎样按目标 Shard 合并成批量消息（squashing）？
+> 4. 命令的 key 在本核和在其他核时，执行路径有什么不同？
+>
+> **配套阅读**：建议先读[博客第 1 篇](../blog/zh-CN/01-thread-per-core-and-io-uring.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
 > **涉及源码**：
 > - `src/resp.rs`（约 4,500 行）：强类型 `Command` 枚举定义、RESP 数组 / 行内命令 / Memcached 文本协议解析、防内存钉死零拷贝切片与高频热命令直出
@@ -11,59 +18,85 @@
 
 ## 一、文件职责与完整流程
 
-当新连接经第 1 章的监听循环交给某个 Shard 核后，请求便进入 Rudis 的**前端热路径**：字节流如何零拷贝拆成强类型命令、单线程上成百上千条并发连接如何互不串台地跑事件循环，以及客户端一口气发来几十上百条 Pipeline 命令时，如何通过 **Squashing（按分片批量合并）** 把跨核通信次数压到「每个目标分片仅一次投递」。
+第 1 章讲到，新连接被某个 Shard 接下。从这一刻起，请求进入**前端热路径**，本章回答三个问题：
 
-### 1. `src/resp.rs` 做了什么？
+- 收到的字节怎样变成一条条 `Command`，而且尽量不复制数据；
+- 一个核上同时跑着成百上千条连接，它们的状态怎样互不干扰；
+- 客户端一次发来几十条 pipeline 命令时，怎样把发往其他核的请求合并，做到“每个目标核只发一条消息”（squashing）。
 
-`src/resp.rs` 是整个服务端的协议入口与命令中间表示层，按从字节流到强类型指令的过程分为四个核心环节：
+三个问题分别对应下面三个文件。
 
-1. **严格控制体积的 `Command` 枚举与零拷贝原始参数**：所有 Redis / Valkey 及扩展命令都会被解析为统一的 `Command` 枚举。Rust 的枚举体积由最大变体决定，因此 Rudis 把冷门重型命令的大字段全部装箱（`Box`）放到堆上，并用编译期断言把整个 `Command` 死死压在 **128 字节（2 个 CPU 缓存行）以内**，让它在队列与跨核邮箱里按值搬运时保持极低开销；`DEL`、`HSET`、`ZADD` 等常见单参数命令列表则用栈内联数组 `SmallVec<[T; 1]>`，单参数场景零堆分配。为了支持 `MONITOR` 和 `SLOWLOG` 回放原始参数，解析器对参数不超过 16 个的标准帧只保留一份整帧引用 `RawArgv::Frame(Bytes)`，延迟到真正命中监控或慢日志时才按需切分。
-2. **协议分流与两阶段扫描校验**：入口函数 `parse_command_with_argv` 偷看缓冲区首字节：若以 `*` 开头走标准 RESP 数组解析 `parse_resp_array`，否则自动识别 Memcached 存储命令或 Redis 行内（Inline）文本命令。RESP 数组解析采用**两阶段扫描**——第一遍只读指针向前扫，不修改缓冲区：用防溢出的 `checked_add` 校验参数个数、`proto-max-bulk-len` 长度上限与 `\r\n` 边界，同时把前 16 个参数的 `(起始偏移, 长度)` 记在栈上定长数组里；只要发现字节不够就立刻返回「未完整（`Ok(None)`）」，等待下次读盘。
-3. **「防内存钉死」的零拷贝抉择**：确认整帧完整后，解析器并不是无脑做零拷贝切片。因为底层读缓冲区是一块 128 KB 的共享内存，如果某条小命令被长期存入数据库，零拷贝切片就会通过引用计数把整块 128 KB 缓冲一直钉在堆里无法回收。因此 Rudis 把命令分成三档：纯只读或进表即拷贝的短命令（如 `GET`、`DEL`、`INCR` 和小值 `SET`）直接零拷贝切出，整批跑完引用归零就能原地复用读缓冲；可能长期驻留的中小帧（不超过 64 KB）主动拷贝剥离成独立小块，立刻释放大缓冲；超过 64 KB 的大帧本身已占满大头，继续走零拷贝。
-4. **高频热命令直出与大包长度预估**：对 `GET`、`SET`、`DEL`、`HGET`、`HSET`、`MGET`、`MSET` 等 20 多个高频命令，解析器按命令字节长度直接分支匹配并原地切出 `Command`，完全绕过构造 `Vec<Bytes>`、转大写字符串和进入上千行通用命令分发函数 `build_command` 的开销。此外还提供 `incomplete_frame_len`，在半包到达时帮连接循环提前算出大帧总长度。
+### 1. `src/resp.rs`：把字节解析成命令
 
-### 2. `src/connection/client_loop.rs` 做了什么？
+`src/resp.rs` 是协议入口，把字节流解析成 `Command` 枚举。按处理顺序有四个要点。
 
-`src/connection/client_loop.rs` 驱动每一条客户端连接（TCP、TLS 或 Unix Socket）的完整生命周期，按单轮事件循环的顺序分为五个阶段：
+1. **`Command` 的大小被严格限制。** 所有命令都解析成同一个 `Command` 枚举。Rust 枚举的大小由最大的那个变体决定，所以不常用、字段又大的命令把字段装进 `Box` 放到堆上；再用一条编译期断言保证 `Command` 不超过 128 字节（两个缓存行）。这样它在队列和跨核邮箱里按值传递时很便宜。
+   - `DEL`、`HSET`、`ZADD` 这类“通常只带一个参数”的命令，参数列表用 `SmallVec<[T; 1]>`：只有一个参数时不分配堆内存。
+   - `MONITOR` 和 `SLOWLOG` 需要原始参数。对参数不超过 16 个的命令，解析器只保存整帧的引用（`RawArgv::Frame(Bytes)`），真正需要时才切分。
+2. **先分流，再分两遍扫描。** 入口函数 `parse_command_with_argv` 看缓冲区的第一个字节：是 `*` 就按 RESP 数组解析（`parse_resp_array`），否则按 Memcached 命令或 Redis 行内命令处理。
+   RESP 数组分两遍扫描。第一遍只读不改：检查参数个数和长度有没有超过上限（`proto-max-bulk-len`）、每段是否以 `\r\n` 结尾，并把前 16 个参数的位置记在栈上的数组里。数据还没收全时直接返回 `Ok(None)`，等下一次读到更多字节再来。
+3. **什么时候零拷贝，什么时候故意复制。** 读缓冲区是一块 128 KB 的内存。如果从中零拷贝切出一小段存进数据库，这一小段会通过引用计数把整块 128 KB 一直占着，无法回收。所以解析器把命令分成三类：
+   - 只读、或者写入时本来就会复制的短命令（`GET`、`DEL`、`INCR`、小值 `SET` 等）：零拷贝切出。一批命令执行完，引用计数归零，读缓冲可以原地复用。
+   - 可能长期留在数据库里的中小命令（整帧不超过 64 KB）：复制成独立的小块，马上释放大缓冲。
+   - 超过 64 KB 的大命令：本身就占了缓冲的大部分，继续零拷贝。
+4. **高频命令走捷径。** `GET`、`SET`、`DEL`、`HGET`、`HSET`、`MGET`、`MSET` 等 20 多个常用命令，按命令名的长度直接分支匹配，当场构造 `Command`，不经过通用路径（构造 `Vec<Bytes>`、转大写、进入上千行的 `build_command`）。另外，`incomplete_frame_len` 能在只收到半个大包时算出整包长度，供连接循环一次性扩容。
 
-1. **协程级线程局部隔离（`ClientScope`）**：在 `monoio` 单线程异步运行时里，同一核上同时挂着成百上千条连接协程，每次 `.await` 都可能切去服务别的连接。为了不用在几十层函数签名里来回传 `resp3`、`db`、`client_id`、`auth_user` 等上下文，Rudis 用 `thread_local!` 存当前连接状态，并在连接最外层包了一层 `ClientScope` Future——每次事件循环 `poll` 该连接前把它的私有快照换入线程局部变量，退出 `poll` 时再换回，彻底杜绝多连接交错执行时的状态串台。
-2. **连接级缓冲池复用与自适应读缓冲**：新连接建立时，从本核线程局部池（最多缓存 32 份）借出一套 `ConnScratch`，里面已经预备好 128 KB 读缓冲、64 KB 写缓冲、每个目标分片一个的跨线程应答器 `BatchResponder` 以及命令与响应容器，让频繁建连断连的短连接免去反复初始化内存的开销。连接断开时由 RAII 守卫在析构阶段自动清理注册表与订阅关系，并检查所有跨分片应答器已空闲后，把曾因大包膨胀过的缓冲缩容回初始大小再归还池中。
-3. **批量解析、大包精确预分配与非阻塞排空**：收到网络字节后，主循环反复调用 RESP 解析器，把缓冲里已经就绪的命令一次性全部拆进 `commands` 队列（单批上限 1,024 条或 1 MB，防止大导入任务饿死同核其他连接）。遇到半包时：若已实收至少 16 KB（防恶意客户端只发十几个字节就骗服务端分配大内存的 Slowloris 攻击），会调用 `incomplete_frame_len` 一次性精确扩容，避免多次倍增拷贝；随后尝试非阻塞 `read_ready` 直接捞出内核里已到达的剩余字节，只有刚解完单条命令且缓冲已空（最常见的非 Pipeline `P=1` 场景）才直接跳过，省去一次必然返回 `EAGAIN` 的系统调用。
-4. **模式切换与执行分流**：整批命令解析完后按类型分流：遇到 `SUBSCRIBE`、`PSYNC` 等切换协议态的命令，切入独立的 `run_pubsub_loop` 或复制流循环（不再返回主循环）；包含 `MULTI`/`EXEC`/`WATCH` 时走事务合并或逐条事务步进；处于 `MONITOR`、客户端缓存追踪、OOM 或阻塞态时退回逐条执行；如果只有 1 条普通命令，直接调用 `execute_command` 省去批处理开销；一旦是 2 条及以上普通 Pipeline 命令，则交由 `execute_commands_squashed` 批量合并执行。
-5. **限流背压、持久化屏障与批量写回**：整批执行完后，把等待中的客户端缓存失效通知追加到输出缓冲 `out_buf`，检查普通客户端输出缓冲软硬上限（超硬限直接断开保护内存）。若本批包含写命令且开启了需要等落盘的 AOF 策略，先异步等待 `aof_reply_barrier` 落盘完成，最后一次性把整批响应刷回内核 socket，并尝试调用 `buf.try_reclaim` 原地回收读缓冲头部空间。
+### 2. `src/connection/client_loop.rs`：一条连接的事件循环
 
-### 3. `src/connection/squash.rs` 做了什么？
+`src/connection/client_loop.rs` 负责一条连接（TCP、TLS 或 Unix Socket）从建立到断开的全过程。一轮循环分五步。
 
-`src/connection/squash.rs` 是 Rudis 高吞吐 Pipeline 的核心引擎，负责把客户端发来的一整批命令按数据归属分片拆桶合并，分为四个步骤：
+1. **用 `ClientScope` 隔离每条连接的状态。** 同一个核上挂着很多连接协程，每次 `.await` 都可能切换到别的连接。当前连接的 `resp3`、`db`、`client_id`、`auth_user` 等状态存在 `thread_local!` 里，免得在几十层函数之间层层传参。为了不串台，每条连接最外层包了一个 `ClientScope`：轮询（poll）这条连接前，把它的状态换进线程局部变量；轮询结束再换出来。
+2. **复用缓冲区。** 新连接从本核的缓冲池（最多 32 套）借一套 `ConnScratch`，里面有 128 KB 读缓冲、64 KB 写缓冲、每个目标核一个的应答器 `BatchResponder`，以及命令和响应容器。频繁建连、断连的短连接因此不用反复初始化内存。连接断开时，析构函数清理注册表和订阅关系；如果缓冲曾因大包变大，先缩回初始大小再还回池里。
+3. **一次解析一批命令。** 收到数据后，循环反复调用解析器，把缓冲里已经完整的命令全部取出放进 `commands` 队列。每批最多 1,024 条或 1 MB，避免一个大批量导入饿死同核的其他连接。
+   - 遇到半个大包、且已经收到至少 16 KB 时，用 `incomplete_frame_len` 一次扩容到位，避免一次次翻倍复制。设 16 KB 的门槛，是为了防止恶意客户端只发十几个字节就骗服务端分配大块内存（Slowloris 攻击）。
+   - 之后用非阻塞的 `read_ready` 把内核里已经到达的数据也读出来。例外是最常见的非 pipeline 场景：刚解析完一条命令、缓冲已经空了，这时再读必然返回 `EAGAIN`，就直接跳过。
+4. **按命令类型分流执行。**
+   - `SUBSCRIBE`、`PSYNC` 等会改变连接模式的命令：进入独立的 `run_pubsub_loop` 或复制循环，不再回到主循环。
+   - 含 `MULTI`/`EXEC`/`WATCH`：走事务路径。
+   - 处于 `MONITOR`、客户端缓存追踪、OOM 或阻塞状态：逐条执行。
+   - 只有 1 条普通命令：直接调用 `execute_command`。
+   - 2 条及以上普通命令：交给 `execute_commands_squashed` 合并执行（见下一节）。
+5. **写回之前的检查。** 先把待发的客户端缓存失效通知追加到输出缓冲 `out_buf`，再检查输出缓冲是否超过上限（超过硬上限直接断开，保护内存）。如果这批命令里有写操作、且 AOF 配置要求先落盘再回复，就等 `aof_reply_barrier` 完成。最后一次性把整批响应写回 socket，并用 `buf.try_reclaim` 回收读缓冲头部已用掉的空间。
 
-1. **前置安全体检与一次借用**：进入 `execute_commands_squashed` 后，先检查 ACL 权限、Cluster 槽位迁移状态、只读从库状态和 Keyspace 通知开关，只要有不适合批处理的情况就整体回退逐条执行。通过体检后，一次性获取本分片内存数据库 `local_db` 的可变借用，避免每条命令都重复触发 `RefCell` 运行时借用检查。
-2. **本地分片直通与冷数据解耦**：遍历本批每条命令，先算一次主键哈希与归属分片。若命令落在本核，直接走热路径查表并复用刚刚算好的 `key_hash`（免二次哈希）：`GET` 直接把紧凑结果 `CompactResp` 放进对应下标的响应槽位 `responses[idx]`，`SET`（在未开 AOF、无从库、无 Keyspace 通知的纯净写快路径下）直接写入并填入常量 `OK`。如果 `GET` 碰到已被分层存储换出到 NVMe 的冷 Key，绝不在持有 `local_db` 借用时做异步磁盘读，而是登记到 `local_cold_gets` 列表，等同步循环结束释放借用后再统一异步回捞。
-3. **远端分片按桶折叠与多键拆分**：若命令属于其他分片，先查热点读缓存；未命中则连同它在原始 Pipeline 里的序号 `idx` 和 `key_hash` 一起装进对应目标分片的桶 `remote_batches[target]`，同时在位图 `ShardSet` 里点亮该分片。对于 `MGET`、`MSET`、`DEL`、`EXISTS`、`TOUCH` 等多键命令，会把所有 Key 拆散折叠进各自归属分片的批次里，远端一次批量处理完后再拼回单条多键响应。
-4. **每分片单次投递与跨线程直写回槽**：调用 `flush_remote_batches_for`，只遍历位图里真正有货的远端分片，每个目标分片只发 **1 条** `ShardMessage::Batch`。每个分片附带一个复用的 `BatchResponder`，里面记下了本核 `responses` 数组的基址指针——因为不同分片负责的 Pipeline 下标互不重叠，远端分片执行完直接把结果写进 `responses[idx]`，连带把用完的命令 `Vec` 原样还回本核释放（既回收容器容量进 `items_pool`，又让 `Bytes` 引用计数递减留在本核，避免跨核缓存行乒乓）。本核先短暂自旋等待，未就绪再异步挂起；全部收回后，按原始 FIFO 顺序把 `responses` 一次性拼进 `out_buf`。
+### 3. `src/connection/squash.rs`：pipeline 合并执行
+
+`src/connection/squash.rs` 把一批 pipeline 命令按 key 所在的核分组，每组合并成一条消息发出。分四步。
+
+1. **先检查能不能批量执行。** 进入 `execute_commands_squashed` 后，先检查 ACL 权限、集群槽是否正在迁移、是否为只读从库、是否开了 keyspace 通知。有任何一项不适合批处理，就整批退回逐条执行。检查通过后，只借用一次本核数据库 `local_db`，不必每条命令都做一次 `RefCell` 借用检查。
+2. **本核的命令当场执行。** 对每条命令先算一次 key 的哈希，确定归属的核。属于本核的直接执行，并复用刚算好的哈希：
+   - `GET` 的结果直接放进响应数组的对应位置 `responses[idx]`；
+   - 在没有 AOF、没有从库、没有 keyspace 通知时，`SET` 直接写入，响应填常量 `OK`。
+
+   如果 `GET` 的 key 已被换出到 NVMe，不会在借用 `local_db` 的同时做异步读盘，而是先记进 `local_cold_gets`，等这一轮循环结束、借用释放后再统一读回。
+3. **其他核的命令放进对应的桶。** 属于其他核的命令，先查热点 key 缓存；没命中，就带上它在 pipeline 里的序号 `idx` 和哈希，放进目标核的桶 `remote_batches[target]`，并在位图 `ShardSet` 里标记这个核。`MGET`、`MSET`、`DEL`、`EXISTS`、`TOUCH` 等多 key 命令会把 key 拆开，分别放进各自所属核的桶，执行完再拼回一条响应。
+4. **每个目标核只发一条消息。** `flush_remote_batches_for` 只遍历位图里有命令的核，每个核发一条 `ShardMessage::Batch`，附带一个复用的 `BatchResponder`，其中记着本核 `responses` 数组的地址。
+   - 不同核负责的序号互不重叠，所以远端核执行完可以直接把结果写进 `responses[idx]`，不需要再传回来。
+   - 远端核还会把用完的命令容器原样还回本核，由本核释放。这样容器可以回到本核的复用池 `items_pool`，`Bytes` 的引用计数也在本核递减，避免缓存行在核之间来回搬。
+   - 本核先短暂自旋等结果，没好就异步挂起。全部收齐后，按原来的顺序把 `responses` 写进 `out_buf`。
 
 ### 核心函数定位表
 
 | 位置 | 符号 | 职责 |
 |---|---|---|
-| `src/resp.rs:L435-L1983` | `Command` | 统一命令中间表示枚举，编译期强制约束 `<= 128` 字节 |
-| `src/resp.rs:L2200-L2262` | `RawArgv` | 面向 `MONITOR`/`SLOWLOG` 的零拷贝延迟切分原始参数 |
-| `src/resp.rs:L2267-L2304` | `parse_command_with_argv` | 协议解析总入口（分流 RESP 数组、Memcached 与行内命令） |
-| `src/resp.rs:L2497-L2978` | `parse_resp_array` | RESP 两阶段扫描、防内存钉死零拷贝抉择与高频热命令直出 |
-| `src/connection/client_loop.rs:L52-L97` | `ClientScope` / `ClientThreadLocals` | 协程 `poll` 前后自动交换线程局部变量，防多连接状态串台 |
-| `src/connection/client_loop.rs:L282-L1119` | `handle_client_loop` | 主连接循环：缓冲借用、批量解析、大包预分配、分流执行与限流写回 |
-| `src/connection/client_loop.rs:L1132-L1281` | `ConnScratch` / `recycle_conn_scratch` | 连接级读写缓冲与 `BatchResponder` 线程局部池化及防膨胀缩容 |
-| `src/connection/squash.rs:L89-L1699` | `execute_commands_squashed` | Pipeline 按分片合并引擎：本地直通、冷读解耦与多键折叠 |
-| `src/connection/squash.rs:L1831-L1895` | `flush_remote_batches_for` | 按活跃分片位图每核单次发批、跨线程直写响应槽与本核回收容器 |
+| `src/resp.rs:L440-L1987` | `Command` | 统一命令中间表示枚举，编译期强制约束 `<= 128` 字节 |
+| `src/resp.rs:L2207-L2269` | `RawArgv` | 面向 `MONITOR`/`SLOWLOG` 的零拷贝延迟切分原始参数 |
+| `src/resp.rs:L2273-L2279` | `parse_command_with_argv` | 协议解析总入口（分流 RESP 数组、Memcached 与行内命令） |
+| `src/resp.rs:L2503-L2984` | `parse_resp_array` | RESP 两阶段扫描、防内存钉死零拷贝抉择与高频热命令直出 |
+| `src/connection/client_loop.rs:L53-L97` | `ClientScope` / `ClientThreadLocals` | 协程 `poll` 前后自动交换线程局部变量，防多连接状态串台 |
+| `src/connection/client_loop.rs:L122-L1149` | `handle_client_loop` | 主连接循环：缓冲借用、批量解析、大包预分配、分流执行与限流写回 |
+| `src/connection/client_loop.rs:L1151-L1278` | `ConnScratch` / `recycle_conn_scratch` | 连接级读写缓冲与 `BatchResponder` 线程局部池化及防膨胀缩容 |
+| `src/connection/squash.rs:L90-L112` | `execute_commands_squashed` | Pipeline 按分片合并引擎：本地直通、冷读解耦与多键折叠 |
+| `src/connection/squash.rs:L1839-L1903` | `flush_remote_batches_for` | 按活跃分片位图每核单次发批、跨线程直写响应槽与本核回收容器 |
 
 ---
 
 ## 二、核心源码精读
 
-下面精选本章最关键的 5 段真实代码。所有业务逻辑与 Rust 关键语法均以中文注释直接写在对应代码旁，无需来回翻页对照。
+下面是本章最关键的 5 段代码。片段是节选：中文注释为讲解所加，`// ...` 表示省略，个别地方把几行合成一行；以“源码位置”所指的仓库代码为准。
 
 ### 片段 1：`Command` 的 128 字节缓存行约束与 `SmallVec` / `RawArgv` 设计
 
-**源码位置**：`src/resp.rs:L435-L440, L512-L548, L1983, L2200-L2204`
+**源码位置**：`src/resp.rs:L435-L440, L512-L548, L1983, L2200-L2204`（节选）
 
 ```rust
 #[derive(Debug, PartialEq, Clone)]
@@ -115,7 +148,7 @@ pub enum RawArgv {
 
 ### 片段 2：RESP 两阶段解析、「防内存钉死」零拷贝与热命令直出
 
-**源码位置**：`src/resp.rs:L2598-L2675`
+**源码位置**：`src/resp.rs:L2597-L2678`
 
 ```rust
     // 进入此处前，Pass 1 已只读扫完完整帧，并把 <= 16 个参数的 (起始偏移, 长度) 存入栈数组 offsets。
@@ -191,7 +224,7 @@ pub enum RawArgv {
 
 ### 片段 3：`ClientScope` 线程局部隔离与主循环批量解析、大包精确预分配
 
-**源码位置**：`src/connection/client_loop.rs:L79-L97` & `src/connection/client_loop.rs:L359-L458`
+**源码位置**：`src/connection/client_loop.rs:L79-L94` & `src/connection/client_loop.rs:L359-L436`
 
 ```rust
 // --- 协程级线程局部状态隔离 ---
@@ -211,7 +244,7 @@ impl<F: std::future::Future> std::future::Future for ClientScope<F> {
     ) -> std::task::Poll<F::Output> {
         let this = &mut *self;
         // 每次恢复执行该连接前，把它的 RESP3 / DB / ClientID / ACL 用户名换入 thread_local!；
-        // 离开 poll 时立刻换回原值，保证同核并发的数百条连接绝不串台。
+        // 离开 poll 时立刻换回原值，保证同一个核上的几百条连接不会互相串数据。
         this.locals.swap_with_thread();
         let res = this.inner.as_mut().poll(cx);
         this.locals.swap_with_thread();
@@ -281,7 +314,7 @@ while !buf.is_empty() {
 
 ### 片段 4：Pipeline 本地分片直通热路径与冷数据异步解耦
 
-**源码位置**：`src/connection/squash.rs:L407-L481`
+**源码位置**：`src/connection/squash.rs:L408-L480`
 
 ```rust
 // 路由阶段顺手算出 (目标分片, key_hash)，后面查表/写表直接复用该哈希，避免二次哈希计算。
@@ -311,7 +344,7 @@ if let Some((mut target, key_hash)) = target_shard_and_hash_of_cmd(&cmd, router.
                         break 'local;
                     }
                     Ok(None) => {
-                        // 如果 Key 已被分层存储换出到磁盘，绝不在持有 RefCell 可变借用时 .await 读盘，
+                        // 如果 Key 已被分层存储换出到磁盘，不能在持有 RefCell 可变借用时 .await 读盘，
                         // 而是先登记到 local_cold_gets，等循环结束 drop(local_db) 后统一异步回捞。
                         let is_tiered = local_db.tier_manager.is_some()
                             && local_db.table.is_tiered(key).is_some();
@@ -345,7 +378,7 @@ if let Some((mut target, key_hash)) = target_shard_and_hash_of_cmd(&cmd, router.
 
 ### 片段 5：跨分片批量派发、零分配直写回槽与本核容器回收
 
-**源码位置**：`src/connection/squash.rs:L1831-L1895`
+**源码位置**：`src/connection/squash.rs:L1814-L1901`
 
 ```rust
 pub(crate) async fn flush_remote_batches_for(
@@ -359,7 +392,7 @@ pub(crate) async fn flush_remote_batches_for(
 ) {
     // 取出本核响应槽位数组的裸指针：每个远端分片只写自己负责的互不重叠下标 slot，
     // 避免远端再新建 Vec<CompactResp> 返回后本核二次搬运。
-    // 注意：该裸指针安全性依赖外层绝不中途取消（drop）此 Future。
+    // 注意：该裸指针安全性依赖外层不会中途取消（drop）此 Future。
     let resp_base_ptr = responses.as_mut_ptr();
     let mut pending = crate::shardset::ShardSet::new();
 
@@ -370,7 +403,7 @@ pub(crate) async fn flush_remote_batches_for(
             let responder = &responders[target_shard];
             responder.prepare(resp_base_ptr, responses.len());
             // 从对象池借一只空 Vec 换入 remote_batches[target_shard]：
-            // std::mem::replace 可以在不产生空洞的前提下，零拷贝把原 Vec 所有权移进跨核消息。
+            // std::mem::replace 可以不拷贝数据，直接把原 Vec 的所有权移进跨核消息。
             let next_items = items_pool.pop().unwrap_or_else(|| Vec::with_capacity(64));
             let msg = ShardMessage::Batch {
                 db: CURRENT_DB.get(),
@@ -405,7 +438,7 @@ pub(crate) async fn flush_remote_batches_for(
         std::hint::spin_loop();
     }
 
-    // 自旋未等到的分片转入异步挂起等待，绝不长时间空转浪费 CPU。
+    // 自旋未等到的分片转入异步挂起等待，不长时间空转占用 CPU。
     while let Some(target_shard) = pending.first() {
         let responder = &responders[target_shard];
         if let Some(mut recycled_items) = responder.wait_take().await {
@@ -419,21 +452,7 @@ pub(crate) async fn flush_remote_batches_for(
 
 ---
 
-## 三、代码审计记录与验证命令
-
-### 1. 审计发现与处理状态
-
-| 状态 | 位置 | 问题摘要 |
-|---|---|---|
-| **高危待修** | `src/connection/squash.rs:L1139-L1163, L1632-L1644` | Pipeline 中 `PUBLISH` 汇总复用 `folded_int_sums`，但汇总循环只统计 `== b":1\r\n"`，单分片订阅者 `>= 2` 时会被当成 `0` 忽略 |
-| **高危待修** | `src/connection/client_loop.rs:L616-L658` | `is_mode_switch_cmd` 检查早于 `has_tx` 且未判 `!in_multi`，`MULTI` 内或同批含 `SUBSCRIBE` 会绕过事务排队并丢弃事务态；且 `L619` 丢弃了 `quit` 返回值 |
-| **高危架构前提** | `src/connection/squash.rs:L1842-L1894` | `flush_remote_batches_for` 跨线程传递 `responses.as_mut_ptr()` 不具备取消安全性（外层若加 `timeout`/`select!` 会触发 UAF）；发送失败时 `responder.prepare` 未复位 |
-| **中危待修** | `src/resp.rs:L2502, L2550` / `L2208-L2232` | `parse_resp_array` 接受裸 `\n`，但 `RawArgv::frame_offsets` 只找 `\r\n` 且缺边界保护，导致裸 LF 帧在 `MONITOR`/`SLOWLOG` 中丢参数 |
-| **中危待修** | `src/resp.rs:L2513-L2517` | `*-` 开头的所有非法多批量长度（如 `*-abc\r\n`）被静默跳过，未返回 `Protocol error` |
-| **低危待修** | `src/connection/client_loop.rs:L735, L983-L1038` / `squash.rs:L1052` | Pub/Sub 退出漏调 `unwatch_keys`；输出硬限提前中断时 `tot_cmds` 虚高；慢路径本地写漏标 `has_local_writes` |
-| **维护陷阱** | `src/connection/squash.rs:L117` | `execute_commands_squashed_inner` 整函数禁用 `await_holding_refcell_ref` 警告，全靠人工 `drop(local_db)`，漏写会在并发重入时触发借用 panic |
-
-### 2. 验证命令
+## 三、动手验证
 
 ```bash
 # 1. RESP 解析器单元测试（含热路径、大帧分离、协议错误、边界长度）
@@ -452,3 +471,19 @@ cargo test --test test_cross_thread
 cargo test --test e2e_commands
 cargo test --test e2e_pubsub
 ```
+
+---
+
+## 附：本章代码审计记录
+
+初读可以跳过。这里记录的是逐行审计时发现的问题及处理结果，方便以后追溯；表中行号是审计当时的位置，之后可能已经变化。
+
+| 状态 | 位置 | 问题摘要 |
+|---|---|---|
+| **高危待修** | `src/connection/squash.rs:L1139-L1163, L1632-L1644` | Pipeline 中 `PUBLISH` 汇总复用 `folded_int_sums`，但汇总循环只统计 `== b":1\r\n"`，单分片订阅者 `>= 2` 时会被当成 `0` 忽略 |
+| **高危待修** | `src/connection/client_loop.rs:L616-L658` | `is_mode_switch_cmd` 检查早于 `has_tx` 且未判 `!in_multi`，`MULTI` 内或同批含 `SUBSCRIBE` 会绕过事务排队并丢弃事务态；且 `L619` 丢弃了 `quit` 返回值 |
+| **高危架构前提** | `src/connection/squash.rs:L1842-L1894` | `flush_remote_batches_for` 跨线程传递 `responses.as_mut_ptr()` 不具备取消安全性（外层若加 `timeout`/`select!` 会触发 UAF）；发送失败时 `responder.prepare` 未复位 |
+| **中危待修** | `src/resp.rs:L2502, L2550` / `L2208-L2232` | `parse_resp_array` 接受裸 `\n`，但 `RawArgv::frame_offsets` 只找 `\r\n` 且缺边界保护，导致裸 LF 帧在 `MONITOR`/`SLOWLOG` 中丢参数 |
+| **中危待修** | `src/resp.rs:L2513-L2517` | `*-` 开头的所有非法多批量长度（如 `*-abc\r\n`）被静默跳过，未返回 `Protocol error` |
+| **低危待修** | `src/connection/client_loop.rs:L735, L983-L1038` / `squash.rs:L1052` | Pub/Sub 退出漏调 `unwatch_keys`；输出硬限提前中断时 `tot_cmds` 虚高；慢路径本地写漏标 `has_local_writes` |
+| **维护陷阱** | `src/connection/squash.rs:L117` | `execute_commands_squashed_inner` 整函数禁用 `await_holding_refcell_ref` 警告，全靠人工 `drop(local_db)`，漏写会在并发重入时触发借用 panic |

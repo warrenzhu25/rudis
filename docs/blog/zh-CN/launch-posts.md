@@ -56,9 +56,9 @@ Rudis 采用 **Thread-per-Core（每核独占分片）+ Linux `io_uring`**，兼
   - 零落盘流式增量 RDB：20 万 Key（132.6 MB）从 Valkey 在线迁移到 Rudis 实测 **0.201 s（658.9 MB/s）**，`REPLICAOF NO ONE` 提升耗时 0.39 ms（业务实际切换的停顿取决于客户端或代理多快切到新地址）；Rudis 之间原生 per-shard 并行复制达 **789.5 MiB/s**；
   - 纯 Rust 自适应 LZF 压缩（1 KiB JSON 场景 `used_memory` **−80.8%**、RSS **−66.0%**）。
 - **自适应与 Self-Healing（默认开启，检测跑在后台采样或慢路径上，对命令热路径影响很小）**：
-  - **倾斜自适应**：Hot Key 阴影缓存 + 两层 Hot Slot 自动打散与核间均衡（详见博客 [第 9 篇](09-taming-skew-hot-slots-hot-keys-and-cross-shard-atomicity.md)）；
+  - **倾斜自适应**：Hot Key 阴影缓存 + 两层 Hot Slot 自动打散与核间均衡（详见博客 [第 6 篇](06-taming-skew-transactions-and-lua-sandbox.md)）；
   - **慢查询自动归因**：`AUTOTUNE DIAGNOSE` 只在命令进入慢日志时才做归因；
-  - **云上三大灰故障自愈**：慢 Replica 积压且 Master 内存 ≥85% 时精准只断最慢从节点保主（健康从节点零影响）、`/proc/stat` 单核 CPU Steal 持续过高自动 `sched_setaffinity` 迁往空闲健康核、慢盘 AOF `fsync` / IO PSI 过高自动开启 `no-appendfsync-on-rewrite`（详见博客 [第 13 篇](13-chaos-engineering-gray-failures-and-upstream-bug-mining.md)）。
+  - **云上三大灰故障自愈**：慢 Replica 积压且 Master 内存 ≥85% 时精准只断最慢从节点保主（健康从节点零影响）、`/proc/stat` 单核 CPU Steal 持续过高自动 `sched_setaffinity` 迁往空闲健康核、慢盘 AOF `fsync` / IO PSI 过高自动开启 `no-appendfsync-on-rewrite`（详见博客 [第 12 篇](12-testing-chaos-and-engineering-discipline.md)）。
 - **质量红线（AI 写代码更要靠严苛测试兜底）**：
   - 跑通 **89 套未修改的官方 Redis/Valkey TCL 测试套件** + 7 大主流语言 SDK 矩阵；
   - 跑通 **8 场景实时集群混沌工程套件**（`scripts/chaos_cluster.py`，36 秒全绿：主节点 `SIGKILL`、`SIGSTOP` 脑裂降级、ASM 槽迁移中途杀进程、非对称断连 `PSYNC2 +CONTINUE`、慢 Replica 保主、80ms 高 RTT 抖动代理，0 丢 `WAIT 1` 写、0 panic）。

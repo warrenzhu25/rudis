@@ -1,93 +1,116 @@
 # 第 8 章：NVMe 分层存储、零依赖 S3 与 Kafka 9092 网关
 
-> **本章阅读目标**：先用纯文字把本地 NVMe 分层存储（`src/tiering.rs`）、零框架依赖 S3 客户端（`src/s3.rs`）和 Kafka 9092 二进制协议网关（`src/kafka/`，含虚拟多 Broker、单端口粘性迁移、幂等生产者、O(log N) 时间戳检索、多副本 `acks=-1`、S3 冷 WAL LRU 缓存与 Log Compaction 日志压缩）的完整读写链路讲清楚，再精选 8 段最核心的真实源码，通过行内中文注释把系统编程细节与 Rust 惯用法一并讲透。
+> **本章回答的问题**
+>
+> 1. 冷数据怎样以 4 KB 页写入 NVMe？写满或读回时怎么处理？
+> 2. 不依赖 AWS SDK，S3 请求的签名（SigV4）和发送是怎样实现的？
+> 3. Kafka 网关怎样把收到的 RecordBatch 原样写入每核的 WAL，崩溃后又怎样恢复？
+> 4. 幂等生产者、多副本复制、按时间戳查 offset、Log Compaction 分别是怎样做的？
+>
+> **配套阅读**：建议先读[博客第 7 篇](../blog/zh-CN/07-nvme-tiering-and-ai-kv-cache.md)、[博客第 9 篇](../blog/zh-CN/09-pubsub-streams-and-kafka-gateway.md)、[博客第 11 篇](../blog/zh-CN/11-cloud-native-s3-k8s-operator-and-dx.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
 > **涉及源码**：
-> - `src/tiering.rs`（约 1,500 行）：每核 `ShardTierManager`、4KB `SmallBins` 拼页、大对象对齐 extent、4KB 读合并（Coalescing）、16 MiB 写背压与 `FALLOC_FL_PUNCH_HOLE` 打洞回收
-> - `src/s3.rs`（约 700 行）：零 `tokio`/`reqwest` 依赖的 S3 客户端、4 线程后台上传队列、`ring` 手写 AWS SigV4 签名与 RDB/冷段对象归档
+> - `src/tiering.rs`（约 1,610 行）：每核 `ShardTierManager`、4KB `SmallBins` 拼页、大对象对齐 extent、4KB 读合并（Coalescing）、16 MiB 写背压与 `FALLOC_FL_PUNCH_HOLE` 打洞回收
+> - `src/s3.rs`（约 750 行）：零 `tokio`/`reqwest` 依赖的 S3 客户端、4 线程后台上传队列、`ring` 手写 AWS SigV4 签名与 RDB/冷段对象归档
 > - `src/kafka/protocol.rs`、`src/kafka/log.rs`、`src/kafka/mod.rs`：15 个 Kafka 核心 API 编解码、SSE4.2 硬件 CRC32C、Raw `RecordBatch v2` 零反序列化透传、WAL-as-Segment 零双写、每核虚拟 Broker 与确定性分区放置、单端口粘性连接迁移（`AdoptKafkaConnection`）、幂等生产者去重与重启恢复、O(log N) 时间戳 `ListOffsets`、`PSYNC2` `KAFKA.REPLICATE` 多副本 `acks=-1`、S3 冷 WAL 4 槽 LRU 缓存与 `cleanup.policy=compact` 日志压缩
 
 ---
 
 ## 一、文件职责与完整流程
 
-Rudis 把「冷数据下沉 NVMe」「历史段归档 S3」和「Kafka 9092 协议接入」三条链路统一架在 Thread-per-Core 单核无锁底座之上。每个 Shard 核内部全部用 `thread_local!` 和 `Rc<RefCell<...>>` 运行，只有跨核路由、端口级全局统计（`TieringStats`）和后台 S3 上传线程池跨越线程边界。
+本章三条链路——冷数据下沉到 NVMe、历史数据段归档到 S3、Kafka 9092 协议接入——都建在“每核一线程”的基础上。每个 Shard 内部用 `thread_local!` 和 `Rc<RefCell<...>>` 运行；跨线程的只有三样：跨核路由、按端口汇总的全局统计 `TieringStats`，以及后台的 S3 上传线程池。
 
-### 1. `src/tiering.rs` 做了什么？
+### 1. `src/tiering.rs`：本地 NVMe 分层
 
-`src/tiering.rs` 为每个 Shard 核提供独立的本地 NVMe 冷数据分层引擎，内存吃紧时把冷键的值卸载到磁盘、内存只留一个 24 字节的 `TieredPointer` 句柄：
+每个 Shard 有自己的冷数据分层引擎。内存紧张时，把冷 key 的值写到磁盘，内存里只留一个 24 字节的句柄 `TieredPointer`。
 
-1. **每核独占数据文件与格式封装**：每个 Shard 启动时通过 `flock` 独占打开 `tier_shard_{shard_id}.db` 并清空旧内容（持久化恢复只认 RDB/AOF，不信任上次运行的裸磁盘偏移）。每条记录按 `b"TIER"` 魔数、类型、键值长度和覆盖键值体的 `XXH3_64` 校验和打包；文件按 64 MiB 步进预分配，同时额外缓存一份普通缓冲模式的只读文件句柄 `sync_read_file`，供同步路径直接 `pread` 免去反复 `open/close`。
-2. **小对象 4KB 拼页与大对象对齐 Extent**：小于 2048 B 的小记录先塞进 `SmallBinsManager` 的 4KB `ActiveBin` 拼装成整页再刷盘，避免小写入放大 NVMe IOPS；刷盘挂起期间页副本留在 `flushing` 表里，确保同核并发读仍能直接命中内存、且不会在写完成前被误回收。大于等于 2048 B 的大记录先刷掉当前小页，再按 4KB 对齐分配独立 extent 写入（支持通过 `RUDIS_DIRECT_IO` 切换 `O_DIRECT`）。
-3. **4KB 读合并、16 MiB 写背压与打洞 GC**：`OpManager` 负责两项关键保护——多个并发冷读命中同一 4KB 页时，只有首个请求发起底层 `read_exact_at`，其余请求挂到 `in_flight_reads` 等待列表，读完后以 `Rc<Vec<u8>>` 零拷贝广播给所有等待者；在途写入总字节超过 16 MiB 时立刻返回 `WouldBlock` 防止内存雪崩。删除键时递减页内活跃计数，整页归零或大对象释放后，后台 GC 通过 Linux `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` 打洞把物理块归还给 NVMe，并把空页号/空区间压回空闲栈复用。
-4. **零锁全服内存统计**：`TieringStats` 用 `CachePadded` 隔离每个核的原子内存计数，防止伪共享；各核首次访问后把 `Arc<TieringStats>` 缓存在 `TIER_STATS_TLS` 线程局部缓存中，稳态热路径零锁、零原子争用。
+1. **每核一个数据文件。**
+   - 每个 Shard 启动时用 `flock` 独占打开 `tier_shard_{shard_id}.db`，并清空旧内容。重启恢复只依赖 RDB/AOF，不信任上次运行留下的磁盘偏移。
+   - 每条记录包含魔数 `b"TIER"`、类型、key 和值的长度，以及覆盖 key 和值的 `XXH3_64` 校验和。
+   - 文件按 64 MiB 一步预先分配空间。另外缓存一个普通（非 `O_DIRECT`）模式打开的只读文件句柄 `sync_read_file`，同步路径可以直接 `pread`，不用反复 `open`/`close`。
+2. **小记录拼成 4 KB 页，大记录单独对齐存放。**
+   - 小于 2048 B 的记录先放进 `SmallBinsManager` 的 4 KB 页 `ActiveBin`，拼满一页再写盘，避免大量小写入浪费 NVMe 的 IOPS。写盘进行中，页的副本留在 `flushing` 表里：同核的并发读仍能从内存读到，这一页也不会在写完之前被回收。
+   - 不小于 2048 B 的记录，先把当前的小页写掉，再按 4 KB 对齐单独分配一段空间（extent）写入。可通过 `RUDIS_DIRECT_IO` 切换到 `O_DIRECT`。
+3. **合并重复读、限制在途写、回收空洞。** `OpManager` 提供两项保护：
+   - 多个并发冷读命中同一个 4 KB 页时，只有第一个真正调用 `read_exact_at`，其余的挂在 `in_flight_reads` 上等待；读完后用 `Rc<Vec<u8>>` 把同一份数据交给所有等待者。
+   - 在途写入总量超过 16 MiB 时，立即返回 `WouldBlock`，防止内存失控。
 
-### 2. `src/s3.rs` 做了什么？
+   删除 key 时，所在页的活跃计数减一。整页清空或大记录被释放后，后台 GC 调用 Linux 的 `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` 在文件里“打洞”，把物理块还给磁盘，空出来的页号和区间放回空闲栈复用。
+4. **全局内存统计不加锁。** `TieringStats` 里每个核的原子计数各自用 `CachePadded` 隔开，避免伪共享。各核第一次访问后，把 `Arc<TieringStats>` 缓存在线程局部变量 `TIER_STATS_TLS` 里，之后热路径上没有锁，也没有原子争用。
 
-为了不在 `monoio` 运行时之外强行引入第二套 `tokio` 和 `reqwest` 依赖树，`src/s3.rs` 用约 700 行代码实现了自包含的 S3 对象存储客户端：
+### 2. `src/s3.rs`：不依赖 SDK 的 S3 客户端
 
-1. **端口隔离与非阻塞后台上传**：全局 `PORT_S3` 按基准端口隔离配置，每个开启 S3 的端口派生 4 个专用后台 OS 线程（`rudis-s3-{port}-{0..3}`），共享一个容量 2048 的 `flume` 有界通道。Shard 热路径归档冷段或删段时只做非阻塞 `try_send`，队列满时宁可放弃远端归档、保留本地 NVMe 副本，绝不阻塞主事件循环。
-2. **手写 AWS SigV4 与原生 HTTP/1.1**：基于 `ring` 实现 SHA-256 与四级 HMAC-SHA256 密钥派生，用 Howard Hinnant 纯整数日历算法生成 `x-amz-date`（甚至不依赖 `chrono`），通过标准库 `TcpStream` 或 `rustls::StreamOwned` 直接收发 HTTP/1.1 PUT/GET/DELETE，支撑 RDB 快照备份冷恢复与 Kafka/Stream 历史封段归档兜底。
+为了不在 `monoio` 之外再引入一整套 `tokio` + `reqwest` 依赖，`src/s3.rs` 用大约 700 行代码自己实现了 S3 客户端。
 
-### 3. `src/kafka/`（`protocol.rs`、`log.rs`、`mod.rs`）做了什么？
+1. **按端口隔离配置，后台线程上传。** 全局的 `PORT_S3` 按端口区分配置。每个启用 S3 的端口派生 4 个后台线程（`rudis-s3-{port}-{0..3}`），共用一个容量 2048 的 `flume` 有界通道。Shard 要归档或删除冷数据段时只做非阻塞的 `try_send`；队列满了，就放弃这次远端归档、保留本地 NVMe 上的副本，绝不阻塞事件循环。
+2. **自己实现 AWS SigV4 和 HTTP/1.1。** 用 `ring` 计算 SHA-256 和四级 HMAC-SHA256 密钥派生；用 Howard Hinnant 的纯整数日历算法生成 `x-amz-date`（连 `chrono` 都不需要）；通过标准库的 `TcpStream` 或 `rustls::StreamOwned` 直接发送 HTTP/1.1 的 PUT/GET/DELETE。它支撑 RDB 快照的备份与冷恢复，以及 Kafka/Stream 历史数据段的归档。
 
-`src/kafka/` 让 Rudis 直接在 9092 端口兼容 `kcat`、`franz-go`、`rdkafka` 等标准 Kafka 客户端，同时与 Redis Stream 互通：
+### 3. `src/kafka/`：Kafka 协议网关
 
-1. **二进制协议与硬件加速校验（`protocol.rs`）**：`KafkaReader` 零拷贝借用请求帧，`KafkaWriter::new_framed` 预留 4 字节大端长度头并在收尾原地回填，避免整包拷贝。覆盖 `Produce`、`Fetch`、`ListOffsets`、`Metadata`、`ApiVersions`、`CreateTopics`/`DeleteTopics`、`InitProducerId` 及完整 Consumer Group 协议共 15 个 API，自动兼容 KIP-482 flexible 紧凑编码；内置基于 SSE4.2 指令的硬件 CRC32C 校验和纯 Rust LZ4 Frame 解压器。
-2. **Raw `RecordBatch v2` 零反序列化透传（`log.rs`）**：传统消息代理在写入时拆包、消费时重新打包并重算校验和，CPU 浪费极大。Rudis 巧妙利用了 Kafka v2 帧布局——**`base_offset`（字节 `[0..8]`）位于 CRC32C 校验区（`[21..]`）之外**。`Produce` 到来后，通过确定的分区路由键 `__kafka:{topic}:{partition}` 固定落到单个 Shard，只需用硬件 CRC32C 校验一次并原地覆写 `base_offset`，整块原始字节（哪怕带 LZ4/Snappy/Zstd 压缩）直接入库；`Fetch` 时原样吐回客户端，只有在 Redis 侧调用 `XLEN`/`XRANGE` 或降级复制时才按需解码。
-3. **WAL-as-Segment 零双写与崩溃恢复（`log.rs`）**：开启 `--kafka-wal-sync write|fsync` 后，每核通过单次 `writev()` 把 `KWAL` 帧顺序写入 `rudis_kafka_wal_{port}_s{id}.log`。当内存热尾 `hot_batches` 超过阈值时，不再往 `ShardTierManager` 做二次写盘，而是直接释放内存 `Bytes`、只留一个 24 字节的 `WalBatchRef` 指向 WAL 里的精确偏移；冷读时经 16 MiB 每核 `RawSegmentCache` LRU 缓存或直接 `pread` 读回，彻底消除写放大。重启时 `recover_shard_wal_on_shard` 顺序扫描 WAL、逐帧校验魔数与 CRC32C，仅构建 24 字节索引实现零 RAM 恢复，并用 `set_len` + `sync_data` 干净截断掉电留下的半截撕裂尾帧。
-4. **连接循环与消费组协调（`mod.rs`）**：承接 9092 TCP 连接，使用每连接复用的 `read_buf`（`slice_mut(0..flen)`）消除控制面堆分配，解析请求头并按 API 分派到对应处理器，负责 Topic 分区注册、Consumer Group 成员加入/同步（优先协商 `cooperative-sticky` 增量重平衡）/心跳/位点提交，以及向目标 Shard 发起 `kafka_produce_raw` / `kafka_fetch_raw` 路由调用。
-5. **每核虚拟 Broker 与确定性分区放置（`router.rs` + `kafka/mod.rs`）**：为了消除多核场景下「客户端连到 Shard A、分区落在 Shard B」带来的跨核转发开销，Rudis 在两处协同发力：
-   - **确定性轮询放置**：`src/router.rs::kafka_partition_shard` 对形如 `__kafka:{topic}:{partition}` 的分区键不再做全键随机哈希，而是按 `(hash(topic) + partition) % num_shards` 放置。这样同一 Topic 的 `P` 个分区严格均匀打散到全部 CPU 核（消除生日悖论热点），同时不同单分区 Topic 的基准核也各不相同。
-   - **每核虚拟 Broker（Per-Shard Virtual Brokers）**：开启每核端口模式后，`Metadata` 响应直接向标准 Kafka 客户端广播 `N` 个虚拟 Broker（`node_id = 0..N-1`，端口 `kafka_port + shard_id`），并把每个分区的 `leader_id` 填成其归属核号。标准 Kafka 客户端（`rdkafka`/`franz-go`/Kafka Java）无需任何改造，就会自动直连对应分区的物理核，实现零跳（zero-hop）本地直写直读。
-6. **单端口粘性连接迁移（`AdoptKafkaConnection`）**：当用户仅暴露单个 9092 端口（不开启多虚拟端口）时，客户端连接可能因 `SO_REUSEPORT` 落在非目标核上。`handle_kafka_connection` 通过线程局部提示 `LAST_KAFKA_FRAME_SHARD` 追踪每帧实际命中的远端核：一旦连续 3 帧都发往同一个远端核 `target_shard`，当前核就通过 `IntoRawFd::into_raw_fd(stream)` 放弃裸文件描述符所有权，经无锁邮箱投递 `ShardMessage::AdoptKafkaConnection` 给目标核；目标核的 `spawn_mailbox_worker` 收到后用 `FromRawFd` 接管同一个 TCP socket 并无缝续跑 `handle_kafka_connection`——客户端零感知断连，后续全部请求直接转为单核零跳快路径。
-7. **幂等生产者去重与重启恢复（`kafka/log.rs`）**：`Produce` 热路径无需反序列化记录体，直接按 Kafka RecordBatch v2 固定偏移读取头部中的 `producer_id`（`[43..51]`）、`producer_epoch`（`[51..53]`）和 `base_sequence`（`[53..57]`），查本分区 `producer_states` 表：
-   - 若 `epoch < prev.epoch`，返回 `ERR_INVALID_PRODUCER_EPOCH` 拦截僵尸生产者；
-   - 若 `epoch == prev.epoch` 且 `base_seq <= prev.last_end_seq`，判定为网络重试导致的重复批次，直接返回当初分配的 `last_base_offset` 且不重复落盘；
-   - 若 `base_seq > prev.last_end_seq + 1`，返回 `ERR_OUT_OF_ORDER_SEQUENCE_NUMBER`。
-   - 节点重启回放 WAL（`recover_shard_wal_on_shard`）时，同样顺手从每帧 `RecordBatch v2` 头部恢复 `producer_states`，确保跨重启幂等语义不断档。
-8. **O(log N) 时间戳 `ListOffsets`（`kafka/log.rs`）**：每个内存热批（`RawBatchEntry`）和磁盘 WAL 索引（`WalBatchRef`）都直接记录从 v2 头部 `[35..43]` 零解码提取的 `max_timestamp`。当消费者按时间戳查位点时，`find_offset_by_timestamp_on_shard` 先在 `wal_batches`、再在 `hot_batches` 上调用 `partition_point(|b| b.max_timestamp < target_ts_ms)` 做二分查找，以 O(log N) 复杂度直接定位首个 `max_timestamp >= target_ts_ms` 的批次起始偏移，全程不读盘、不解压。
-9. **多副本高可用 `acks=-1`（`PSYNC2` `KAFKA.REPLICATE`）**：当节点开启了主从复制（未开启时仅一次 `Relaxed` 原子读判断，零开销），`produce_raw_on_shard` 在本地落盘后直接拼装一条 RESP 帧 `*4\r\n$15\r\nKAFKA.REPLICATE\r\n<key>\r\n<base_offset>\r\n<raw_batch>` 推入分片复制流，由从节点走 `ShardMessage::KafkaApplyReplicated` 原样回放。若生产者请求 `acks == -1`（即 `acks=all`），`handle_produce` 会异步等待 `replication::wait_replicas(base_port, 1, wait_ms)` 确认至少 1 个 `PSYNC2` 从节点 ACK 后再回包；若超时未收到 ACK，则返回 `ERR_REQUEST_TIMED_OUT (7)` 触发客户端安全重试（结合上面的幂等去重实现端到端不丢不重）。
-10. **S3 冷 WAL 4 槽 LRU 缓存（`kafka/log.rs`）**：当本地旧 WAL 段已归档至 S3 并按保留策略清理本地文件后，消费者回溯历史数据会触发按需冷读。为避免顺序消费同一个归档段里的数百个连续批次时反复向 S3 发起 HTTP GET，`S3_WAL_SEG_CACHE` 在每个 Shard 核维护一个纯单线程、4 槽容量的 `RefCell<VecDeque<(String, Vec<u8>)>>` LRU 缓存：命中时将条目移到队尾并直接按偏移切片返回，未命中才调用 `s3::get_chunk_from_s3` 拉取并淘汰队首最久未用段。
-11. **Kafka Log Compaction 日志压缩（`cleanup.policy=compact`，`kafka/mod.rs` + `kafka/log.rs`）**：针对变更日志（Changelog）与状态快照类 Topic，Rudis 实现了标准 Kafka 键级日志压缩，完整链路分四步执行：
-    - **策略配置与触发**：客户端在 `CreateTopics` 请求中携带 `cleanup.policy=compact`（或 `compact,delete`）时，`handle_create_topics` 会调用 `set_topic_compacted` 登记压缩策略（同时支持运维环境变量 `RUDIS_KAFKA_COMPACT_TOPICS` 覆盖）。每次写入递增分区的 `dirty_batches` 计数；一旦达到阈值（`get_compaction_batch_threshold`），在释放 `RAW_PARTITION_LOGS` 线程局部借用后自动触发 `compact_partition_on_shard`。
-    - **键去重、墓碑删除与无键保留**：压缩器解码该分区全部 `wal_batches` 与 `hot_batches` 并按 `offset` 升序排列。对每个非空键记录其最高 `offset` 以及最新值是否为墓碑（`value.is_none()`）：同一键只保留最高 `offset` 的记录；若最新记录是墓碑则彻底清除该键；无键（`key.is_none()`）或空键记录原样保留，严格遵循 Kafka 压缩语义。
-    - **原子 WAL 滚段与 `KDEL` 崩溃恢复标记**：将存活记录按原始 `offset` 与时间戳升序重新编码为干净的 `RecordBatch v2`。若启用了 WAL，先调用 `wal.roll_segment()` 滚出新段，再写入一条 `KDEL` 墓碑帧（确保若在压缩中途崩溃，重启回放 WAL 时会丢弃该分区在 `KDEL` 之前的所有旧帧，避免旧键复活），随后追加压缩后的新批次。
-    - **索引替换与旧段 GC**：原子替换该分区的 `wal_batches`/`hot_batches` 并将 `dirty_batches` 清零，接着扫描本核全部活跃分区的引用段集合 `live_segs`，调用 `gc_shard_wal_segments` 立即删除零引用的过期旧 WAL 段，释放磁盘空间。
+`src/kafka/`（`protocol.rs`、`log.rs`、`mod.rs`）让 Rudis 在 9092 端口直接兼容 `kcat`、`franz-go`、`rdkafka` 等标准 Kafka 客户端，并和 Redis Stream 互通。
+
+1. **二进制协议与硬件校验（`protocol.rs`）。** `KafkaReader` 直接借用请求帧，不复制；`KafkaWriter::new_framed` 先预留 4 字节的大端长度头，写完再回填，避免整包复制。共支持 15 个 API：`Produce`、`Fetch`、`ListOffsets`、`Metadata`、`ApiVersions`、`CreateTopics`/`DeleteTopics`、`InitProducerId`，以及完整的消费者组协议；自动兼容 KIP-482 的 flexible 紧凑编码。内置基于 SSE4.2 指令的硬件 CRC32C 校验，以及纯 Rust 的 LZ4 Frame 解压。
+2. **原样存储 `RecordBatch v2`，不反序列化（`log.rs`）。** 传统消息代理写入时拆包、消费时重新打包并重算校验和，很耗 CPU。Rudis 利用了 Kafka v2 格式的一个特点：**`base_offset`（第 0–7 字节）不在 CRC32C 的校验范围（第 21 字节起）之内。**
+   - `Produce` 到来时，按分区键 `__kafka:{topic}:{partition}` 确定归属的 Shard。这个 Shard 用硬件 CRC32C 校验一次，原地改写 `base_offset`，然后把整块原始字节（即使是 LZ4/Snappy/Zstd 压缩的）直接存下来。
+   - `Fetch` 时原样返回给客户端。只有在 Redis 一侧调用 `XLEN`/`XRANGE`，或者需要降级复制时，才按需解码。
+3. **WAL 本身就是数据段，不写两次；崩溃后可恢复（`log.rs`）。**
+   - 开启 `--kafka-wal-sync write|fsync` 后，每个核用一次 `writev()` 把 `KWAL` 帧顺序写进 `rudis_kafka_wal_{port}_s{id}.log`。
+   - 内存里的热数据 `hot_batches` 超过阈值时，不再另外写一份到 `ShardTierManager`，而是直接释放内存里的 `Bytes`，只留一个 24 字节的 `WalBatchRef`，指向 WAL 里的精确位置。冷读时经过每核 16 MiB 的 LRU 缓存 `RawSegmentCache`，或直接 `pread` 读回。这样没有写放大。
+   - 重启时，`recover_shard_wal_on_shard` 顺序扫描 WAL，逐帧校验魔数和 CRC32C，只重建 24 字节的索引（不把数据读进内存）；断电留下的半截尾帧，用 `set_len` + `sync_data` 截掉。
+4. **连接循环与消费组协调（`mod.rs`）。** 接受 9092 端口的连接；每条连接复用一个 `read_buf`（`slice_mut(0..flen)`），控制面不分配堆内存。解析请求头后按 API 分发：注册 Topic 分区；处理消费组成员的加入、同步（优先协商 `cooperative-sticky` 增量重平衡）、心跳和位点提交；向目标 Shard 发起 `kafka_produce_raw` / `kafka_fetch_raw`。
+5. **每核一个虚拟 Broker，分区确定性地分配到核（`router.rs` + `kafka/mod.rs`）。** 多核时，客户端连在核 A、分区却在核 B，就要跨核转发。两处设计消除这一点：
+   - **确定性的分区放置**：`src/router.rs` 的 `kafka_partition_shard` 对 `__kafka:{topic}:{partition}` 这类分区键，不再对整个 key 做哈希，而是用 `(hash(topic) + partition) % num_shards`。同一个 Topic 的 P 个分区因此均匀分布到所有核（不会因随机哈希碰撞而扎堆），不同单分区 Topic 的起点核也各不相同。
+   - **每核一个虚拟 Broker**：开启每核端口模式后，`Metadata` 响应告诉客户端有 N 个 Broker（`node_id = 0..N-1`，端口 `kafka_port + shard_id`），并把每个分区的 `leader_id` 填成它所在的核号。标准 Kafka 客户端（`rdkafka`、`franz-go`、Kafka Java）不需要任何改动，就会直接连到分区所在的那个核，读写都不用跨核。
+6. **只开一个端口时，把连接迁到目标核（`AdoptKafkaConnection`）。** 如果只暴露一个 9092 端口，连接可能被 `SO_REUSEPORT` 分到不对的核上。`handle_kafka_connection` 通过线程局部变量 `LAST_KAFKA_FRAME_SHARD` 记录每帧实际发往哪个核。连续 3 帧都发往同一个其他核 `target_shard` 时，当前核用 `IntoRawFd::into_raw_fd(stream)` 交出文件描述符，经邮箱发送 `ShardMessage::AdoptKafkaConnection`。目标核的 `spawn_mailbox_worker` 收到后，用 `FromRawFd` 接管同一个 TCP 连接，继续运行 `handle_kafka_connection`。客户端感觉不到断开，之后的请求都在目标核本地处理。
+7. **幂等生产者去重，重启后状态不丢（`kafka/log.rs`）。** `Produce` 不需要解析记录内容，直接从 `RecordBatch v2` 头部的固定位置读出 `producer_id`（第 43–50 字节）、`producer_epoch`（第 51–52 字节）、`base_sequence`（第 53–56 字节），查本分区的 `producer_states` 表：
+   - `epoch < prev.epoch`：返回 `ERR_INVALID_PRODUCER_EPOCH`，拦住已经被替换的旧生产者；
+   - `epoch == prev.epoch` 且 `base_seq <= prev.last_end_seq`：这是网络重试造成的重复批次，直接返回当初分配的 `last_base_offset`，不再写一遍；
+   - `base_seq > prev.last_end_seq + 1`：返回 `ERR_OUT_OF_ORDER_SEQUENCE_NUMBER`。
+
+   重启回放 WAL（`recover_shard_wal_on_shard`）时，也从每帧的头部恢复 `producer_states`，所以幂等性在重启后依然有效。
+8. **按时间戳查位点，O(log N)（`kafka/log.rs`）。** 内存里的每个批次（`RawBatchEntry`）和磁盘 WAL 的每条索引（`WalBatchRef`）都记着从头部第 35–42 字节直接取出的 `max_timestamp`。消费者按时间戳查位点时，`find_offset_by_timestamp_on_shard` 依次在 `wal_batches` 和 `hot_batches` 上调用 `partition_point(|b| b.max_timestamp < target_ts_ms)` 二分查找，找到第一个 `max_timestamp >= target_ts_ms` 的批次起点。全程不读盘、不解压。
+9. **多副本与 `acks=-1`（通过 `PSYNC2` 的 `KAFKA.REPLICATE`）。** 开启了主从复制时（没开时只多一次 `Relaxed` 原子读），`produce_raw_on_shard` 在本地写完后，拼一条 RESP 帧 `*4\r\n$15\r\nKAFKA.REPLICATE\r\n<key>\r\n<base_offset>\r\n<raw_batch>` 放进本分片的复制流；从节点通过 `ShardMessage::KafkaApplyReplicated` 原样回放。
+   生产者要求 `acks == -1`（即 `acks=all`）时，`handle_produce` 异步等待 `replication::wait_replicas(base_port, 1, wait_ms)`，确认至少一个 `PSYNC2` 从节点 ACK 后再回复；超时则返回 `ERR_REQUEST_TIMED_OUT (7)`，让客户端安全重试。配合上面的幂等去重，做到端到端不丢、不重。
+10. **S3 上的冷 WAL 用 4 槽 LRU 缓存（`kafka/log.rs`）。** 旧 WAL 段归档到 S3、本地文件按保留策略删除之后，消费者回看历史数据就要从 S3 读。顺序消费同一个归档段里的几百个批次时，为了不每次都发一次 HTTP GET，每个 Shard 维护一个 `S3_WAL_SEG_CACHE`：单线程使用、容量 4 槽的 `RefCell<VecDeque<(String, Vec<u8>)>>`。命中时把条目移到队尾，按偏移切片返回；没命中才调用 `s3::get_chunk_from_s3` 拉取，并淘汰最久没用的那一段。
+11. **日志压缩（`cleanup.policy=compact`，`kafka/mod.rs` + `kafka/log.rs`）。** 用于变更日志、状态快照这类 Topic，按 key 只保留最新值。分四步：
+    - **配置与触发**：`CreateTopics` 请求里带 `cleanup.policy=compact`（或 `compact,delete`）时，`handle_create_topics` 调用 `set_topic_compacted` 登记（也可用环境变量 `RUDIS_KAFKA_COMPACT_TOPICS` 指定）。每次写入让分区的 `dirty_batches` 加一；达到阈值（`get_compaction_batch_threshold`）后，在释放 `RAW_PARTITION_LOGS` 的线程局部借用之后，自动调用 `compact_partition_on_shard`。
+    - **按 key 去重，处理删除标记**：解码该分区所有的 `wal_batches` 和 `hot_batches`，按 `offset` 排序。对每个非空 key，只保留 `offset` 最大的那条；如果最新一条是删除标记（墓碑，`value.is_none()`），这个 key 整个删掉；没有 key 或 key 为空的记录原样保留。这与 Kafka 的压缩语义一致。
+    - **原子地切换 WAL 段，写入 `KDEL` 标记**：把保留下来的记录按原来的 `offset` 和时间戳重新编码成 `RecordBatch v2`。启用了 WAL 时，先调用 `wal.roll_segment()` 开一个新段，写一条 `KDEL` 标记帧，再写压缩后的批次。这样如果压缩中途崩溃，重启回放时会丢弃该分区在 `KDEL` 之前的旧帧，已删除的 key 不会“复活”。
+    - **替换索引，回收旧段**：原子地替换该分区的 `wal_batches`/`hot_batches`，把 `dirty_batches` 清零；然后统计本核所有分区仍在引用的段 `live_segs`，调用 `gc_shard_wal_segments` 删除不再被引用的旧 WAL 段，释放磁盘空间。
 
 ### 核心函数定位表
 
 | 位置 | 符号 | 职责 |
 |---|---|---|
-| `src/tiering.rs:L398-L420` | `with_tier_stats` | 基于 `TIER_STATS_TLS` 的零锁每核统计访问 |
+| `src/tiering.rs:L410-L420` | `with_tier_stats` | 基于 `TIER_STATS_TLS` 的零锁每核统计访问 |
 | `src/tiering.rs:L494-L542` | `OpManager::read_page_coalesced` | 并发冷读命中同一 4KB 页时的读合并与零拷贝广播 |
 | `src/tiering.rs:L896-L980` | `ShardTierManager::stash_record` | 16 MiB 写背压、重入安全 4KB `SmallBins` 拼页与大对象 extent 落盘 |
 | `src/tiering.rs:L1115-L1138` | `encode_tiered_record` | 封装 `TIER` 魔数、类型、键值长度与 `XXH3_64` 校验和 |
 | `src/s3.rs:L156-L178` | `enqueue_chunk_upload` | 向 4 线程后台上传队列非阻塞投递 S3 归档任务 |
-| `src/s3.rs:L292-L449` | `S3Client::request` | 手写 AWS SigV4 四级 HMAC 签名与原生 HTTP/1.1 收发 |
+| `src/s3.rs:L410-L465` | `S3Client::request` | 手写 AWS SigV4 四级 HMAC 签名与原生 HTTP/1.1 收发 |
 | `src/router.rs:L685-L705` | `kafka_partition_shard` | 确定性轮询放置 `(hash(topic) + partition) % num_shards`，消除分区热点 |
-| `src/kafka/protocol.rs:L120-L155` | `crc32c` / `crc32c_sse42` | 运行时探测 SSE4.2 指令集的硬件加速 CRC32C 校验 |
-| `src/kafka/log.rs:L78-L107` | `load_s3_wal_segment_cached` | 每核 4 槽 `VecDeque` LRU 缓存，消除 S3 冷 WAL 顺序回溯的重复 GET |
-| `src/kafka/log.rs:L317-L365` | `ShardWal::append` | 单次 `writev()` 原子拼写 3 段离散内存写入 `KWAL` 帧 |
-| `src/kafka/log.rs:L684-L865` | `recover_shard_wal_on_shard` | 零 RAM 恢复 `WalBatchRef` 索引、幂等生产者状态并截断撕裂尾帧 |
-| `src/kafka/log.rs:L989-L1035` | `validate_and_patch_raw_batches` | 校验 `RecordBatch v2` CRC32C 并原地修补 `base_offset` |
-| `src/kafka/log.rs:L1110-L1220` | `produce_raw_on_shard` | 幂等生产者去重、`KAFKA.REPLICATE` 主从复制与 WAL-as-Segment 零双写驱逐 |
-| `src/kafka/log.rs:L1456-L1640` | `compact_partition_on_shard` | Kafka `cleanup.policy=compact` 键去重、墓碑删除、WAL 滚段 + `KDEL` 崩溃标记与旧段 GC |
-| `src/kafka/log.rs:L1594-L1622` | `find_offset_by_timestamp_on_shard` | 基于 `partition_point` 的 O(log N) 时间戳二分定位 |
-| `src/kafka/mod.rs:L1028-L1140` | `handle_kafka_connection` | Kafka 9092 连接循环、复用 `read_buf` 与单端口粘性迁移（`AdoptKafkaConnection`） |
-| `src/kafka/mod.rs:L1333-L1386` | `handle_metadata` | 每核虚拟 Broker 广播（`kafka_port + shard_id`）与零跳 Leader 路由 |
-| `src/kafka/mod.rs:L1569-L1585` | `handle_produce`（`acks=-1`） | 等待 `PSYNC2` 从节点 ACK 并在超时时返回 `ERR_REQUEST_TIMED_OUT` |
-| `src/kafka/mod.rs:L2079-L2110` | `handle_create_topics`（`cleanup.policy`） | 解析 `cleanup.policy=compact` 配置并启用分区日志压缩 |
+| `src/kafka/protocol.rs:L141-L176` | `crc32c` / `crc32c_sse42` | 运行时探测 SSE4.2 指令集的硬件加速 CRC32C 校验 |
+| `src/kafka/log.rs:L306-L329` | `load_s3_wal_segment_cached` | 每核 4 槽 `VecDeque` LRU 缓存，消除 S3 冷 WAL 顺序回溯的重复 GET |
+| `src/kafka/log.rs:L539-L571` | `ShardWal::append` | 单次 `writev()` 原子拼写 3 段离散内存写入 `KWAL` 帧 |
+| `src/kafka/log.rs:L906-L1158` | `recover_shard_wal_on_shard` | 零 RAM 恢复 `WalBatchRef` 索引、幂等生产者状态并截断撕裂尾帧 |
+| `src/kafka/log.rs:L1220-L1274` | `validate_and_patch_raw_batches` | 校验 `RecordBatch v2` CRC32C 并原地修补 `base_offset` |
+| `src/kafka/log.rs:L1343-L1601` | `produce_raw_on_shard` | 幂等生产者去重、`KAFKA.REPLICATE` 主从复制与 WAL-as-Segment 零双写驱逐 |
+| `src/kafka/log.rs:L1613-L1797` | `compact_partition_on_shard` | Kafka `cleanup.policy=compact` 键去重、墓碑删除、WAL 滚段 + `KDEL` 崩溃标记与旧段 GC |
+| `src/kafka/log.rs:L2072-L2100` | `find_offset_by_timestamp_on_shard` | 基于 `partition_point` 的 O(log N) 时间戳二分定位 |
+| `src/kafka/mod.rs:L1033-L1145` | `handle_kafka_connection` | Kafka 9092 连接循环、复用 `read_buf` 与单端口粘性迁移（`AdoptKafkaConnection`） |
+| `src/kafka/mod.rs:L1639-L1775` | `handle_metadata` | 每核虚拟 Broker 广播（`kafka_port + shard_id`）与零跳 Leader 路由 |
+| `src/kafka/mod.rs:L1781-L1992` | `handle_produce`（`acks=-1`） | 等待 `PSYNC2` 从节点 ACK 并在超时时返回 `ERR_REQUEST_TIMED_OUT` |
+| `src/kafka/mod.rs:L2444-L2539` | `handle_create_topics`（`cleanup.policy`） | 解析 `cleanup.policy=compact` 配置并启用分区日志压缩 |
 
 ---
 
 ## 二、核心源码精读
 
-下面精选本章最关键的 8 段真实代码。所有系统编程细节与 Rust 关键语法均以中文注释直接写在对应代码旁，无需来回翻页对照。
+下面是本章最关键的 8 段代码。片段是节选：中文注释为讲解所加，`// ...` 表示省略，个别地方把几行合成一行；以“源码位置”所指的仓库代码为准。
 
 ### 片段 1：`ShardTierManager::stash_record` — 4KB `SmallBins` 重入安全拼页与写背压
 
-**源码位置**：`src/tiering.rs:L896-L955`
+**源码位置**：`src/tiering.rs:L896-L998`
 
 ```rust
 pub async fn stash_record(
@@ -108,13 +131,13 @@ pub async fn stash_record(
     let record_len = record.len();
 
     // RAII 守卫模式：构造时原子加上 record_len，无论本函数正常返回、出错还是异步 Future 被取消，
-    // 离开作用域时 Drop 都会自动扣减，绝不会泄漏 pending_stash_bytes 计数。
+    // 离开作用域时 Drop 都会自动扣减，不会泄漏 pending_stash_bytes 计数。
     let _pending = PendingStash::start(&self.op_manager, record_len);
 
     if record_len < SMALL_VALUE_LIMIT {
         // 关键并发陷阱：单线程异步里虽无多线程数据竞争，但存在跨 `.await` 的逻辑重入！
         // 下面 flush_active_bin().await 挂起期间，同核其他协程可能已经新建并填满了新的 active_bin，
-        // 因此必须用 loop 在每次唤醒后重新检查 can_fit，绝不能直接覆盖 active_bin。
+        // 因此必须用 loop 在每次唤醒后重新检查 can_fit，不能直接覆盖 active_bin。
         loop {
             let active = self
                 .small_bins
@@ -133,7 +156,7 @@ pub async fn stash_record(
             }
         }
 
-        // 用独立大括号把 RefCell::borrow_mut() 限定在同步代码块内，确保绝不跨 `.await` 持有。
+        // 用独立大括号把 RefCell::borrow_mut() 限定在同步代码块内，确保不跨 `.await` 持有。
         let (ptr, should_flush) = {
             let mut bins = self.small_bins.borrow_mut();
             let (page_idx, item) = bins.append_to_active(key.clone(), &record, val_type);
@@ -174,7 +197,7 @@ pub async fn stash_record(
 
 ### 片段 2：`validate_and_patch_raw_batches` 与 SSE4.2 硬件 CRC32C
 
-**源码位置**：`src/kafka/log.rs:L989-L1035` & `src/kafka/protocol.rs:L140-L155`
+**源码位置**：`src/kafka/log.rs:L1220-L1269` & `src/kafka/protocol.rs:L142-L173`
 
 ```rust
 pub fn validate_and_patch_raw_batches(
@@ -214,7 +237,7 @@ pub fn validate_and_patch_raw_batches(
         if records_count <= 0 {
             return Err(ERR_CORRUPT_MESSAGE);
         }
-        // 零反序列化透传的精髓：base_offset 在 [0..8]，位于 CRC 覆盖区之外！
+        // 不反序列化就能透传的原因：base_offset 在 [0..8]，不在 CRC 覆盖范围内。
         // 原地覆写服务端分配的递增偏移后，整块字节无需重算 CRC 即可直接入库和发给消费者。
         owned[pos..pos + 8].copy_from_slice(&(cur_offset as i64).to_be_bytes());
         cur_offset += records_count as u64;
@@ -233,7 +256,7 @@ pub fn validate_and_patch_raw_batches(
 unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
     let mut crc: u64 = !0u32 as u64;
-    // `as_chunks::<8>()` 零开销把切片拆成 8 字节定长数组切片 + 尾部余数，彻底消除循环内越界检查。
+    // `as_chunks::<8>()` 把切片拆成 8 字节定长数组切片加尾部余数，循环内不再需要越界检查。
     let (chunks, remainder) = data.as_chunks::<8>();
     for chunk in chunks {
         let word = u64::from_le_bytes(*chunk);
@@ -249,7 +272,7 @@ unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
 
 ### 片段 3：`ShardWal::append` — 单次 `writev()` 分散写与部分写推进
 
-**源码位置**：`src/kafka/log.rs:L317-L365`
+**源码位置**：`src/kafka/log.rs:L542-L582`
 
 ```rust
 fn append(
@@ -311,13 +334,13 @@ fn append(
 
 ### 片段 4：`WAL-as-Segment` 零双写驱逐与崩溃恢复截断
 
-**源码位置**：`src/kafka/log.rs:L1215-L1240` & `src/kafka/log.rs:L760-L865`
+**源码位置**：`src/kafka/log.rs:L1476-L1507` & `src/kafka/log.rs:L1092-L1099`
 
 ```rust
-// --- 1. 热路径：WAL-as-Segment 零双写驱逐 ---
+// --- 1. 热路径：WAL 即 Segment，驱逐时不再写第二次 ---
 // 开启 WAL 后，批次数据已经在 wal_file_offset 落盘；
 // 内存热尾超限时直接释放 64KB~1MB 的 Bytes，只保留 24 字节的 WalBatchRef 冷索引，
-// 彻底省掉再写一遍 NVMe Segment 的写放大！Fetch 命中时通过 FileExt::read_exact_at (pread)
+// 省掉再写一遍 NVMe Segment 的写放大。Fetch 命中时通过 FileExt::read_exact_at (pread)
 // 拿着不可变引用 &self 按偏移直接读回，完全不干扰 O_APPEND 顺序写位置。
 if wal_mode != KafkaWalSync::None {
     let hot_cap = chunk_threshold.max(1024 * 1024);
@@ -371,7 +394,7 @@ if wal_mode != KafkaWalSync::None {
         if !frame_valid || total_records == 0 {
             break;
         }
-        // 零 RAM 恢复：哪怕 WAL 有几十 GB，恢复时也只建 24B WalBatchRef 索引，不把正文常驻内存。
+        // 恢复时不把数据读进内存：即使 WAL 有几十 GB，恢复时也只建 24B WalBatchRef 索引，不把正文常驻内存。
         RAW_PARTITION_LOGS.with(|cell| {
             let mut logs = cell.borrow_mut();
             let log = logs.entry((base_port, key_bytes)).or_default();
@@ -396,10 +419,10 @@ if wal_mode != KafkaWalSync::None {
 
 ### 片段 5：`S3Client::request` — 零框架依赖的 AWS SigV4 派生与原生 HTTP/1.1 发送
 
-**源码位置**：`src/s3.rs:L322-L334` & `src/s3.rs:L417-L449`
+**源码位置**：`src/s3.rs:L338-L349` & `src/s3.rs:L433-L464`
 
 ```rust
-    // AWS SigV4 四级 HMAC-SHA256 派生密钥链（底层直接调用 ring::hmac，零 tokio/reqwest 依赖）：
+    // AWS SigV4 四级 HMAC-SHA256 派生密钥链（底层直接调用 ring::hmac，不依赖 tokio/reqwest）：
     // k_date -> k_region -> k_service("s3") -> k_signing("aws4_request")，最后签名待签字符串。
     let k_date = hmac_sha256(
         format!("AWS4{}", secret_key).as_bytes(),
@@ -446,10 +469,10 @@ if wal_mode != KafkaWalSync::None {
 
 ### 片段 6：确定性分区放置、虚拟 Broker 与单端口粘性连接迁移
 
-**源码位置**：`src/router.rs:L685-L705` & `src/kafka/mod.rs:L1112-L1138`
+**源码位置**：`src/router.rs:L685-L704` & `src/kafka/mod.rs:L1117-L1141`
 
 ```rust
-// --- 1. src/router.rs:L685-L705 —— (hash(topic) + partition) % num_shards 确定性轮询放置 ---
+// --- 1. src/router.rs —— (hash(topic) + partition) % num_shards 确定性轮询放置 ---
 #[inline(always)]
 fn kafka_partition_shard(key: &[u8], num_shards: usize) -> Option<usize> {
     if !key.starts_with(b"__kafka:") {
@@ -472,11 +495,11 @@ fn kafka_partition_shard(key: &[u8], num_shards: usize) -> Option<usize> {
         part = part.checked_mul(10)?.checked_add((b - b'0') as usize)?;
     }
     let base = shard_of_hash(crate::table::hash_key(topic), num_shards);
-    // 同一 Topic 的连续分区严格轮询分布到每个核，彻底避免多分区热点扎堆。
+    // 同一 Topic 的连续分区严格轮询分布到每个核，避免多个分区挤在同一个核上。
     Some((base + part) % num_shards)
 }
 
-// --- 2. src/kafka/mod.rs:L1112-L1138 —— 单端口模式下的粘性连接跨核迁移 ---
+// --- 2. src/kafka/mod.rs —— 单端口模式下的粘性连接跨核迁移 ---
 // `#[cfg(unix)]` 表示仅在 Unix/Linux 平台编译（依赖 POSIX RawFd 移交）。
 #[cfg(unix)]
 if allow_sticky_migrate && let Some(target_shard) = target_hint {
@@ -512,10 +535,10 @@ if allow_sticky_migrate && let Some(target_shard) = target_hint {
 
 ### 片段 7：幂等生产者去重、`KAFKA.REPLICATE` 多副本复制、O(log N) 时间戳检索与 S3 冷缓存
 
-**源码位置**：`src/kafka/log.rs:L1144-L1201`, `L1594-L1622` & `L84-L107`
+**源码位置**：`src/kafka/log.rs:L1249-L1313, L1915-L1948, L173-L193`（节选）
 
 ```rust
-// --- 1. 零解码幂等生产者去重与 PSYNC2 主从复制（src/kafka/log.rs:L1144-L1201） ---
+// --- 1. 不解码的幂等生产者去重与 PSYNC2 主从复制（src/kafka/log.rs） ---
 if let Some((pid, epoch, base_seq)) = prod_meta
     && let Some(&prev) = log.producer_states.get(&pid)
 {
@@ -540,7 +563,7 @@ if let Some((pid, epoch, base_seq)) = prod_meta
     }
 }
 ...
-// 仅在存在活跃从节点时构造 RESP 复制帧；单机部署仅 1 次 Relaxed 原子读，近乎零开销。
+// 仅在存在活跃从节点时构造 RESP 复制帧；单机部署仅 1 次 Relaxed 原子读，开销可以忽略。
 if crate::replication::is_replication_active(base_port) {
     let off_str = base_offset.to_string();
     let mut frame = Vec::with_capacity(64 + key.len() + off_str.len() + patched.len());
@@ -555,7 +578,7 @@ if crate::replication::is_replication_active(base_port) {
     crate::replication::propagate_shard_bytes(base_port, shard_id, &frame);
 }
 
-// --- 2. O(log N) 时间戳二分定位（src/kafka/log.rs:L1594-L1622） ---
+// --- 2. O(log N) 时间戳二分定位（src/kafka/log.rs） ---
 pub fn find_offset_by_timestamp_on_shard(
     base_port: u16,
     key: &Bytes,
@@ -588,9 +611,9 @@ pub fn find_offset_by_timestamp_on_shard(
     })
 }
 
-// --- 3. 每核 4 槽 S3 冷 WAL LRU 缓存（src/kafka/log.rs:L84-L107） ---
+// --- 3. 每核 4 槽 S3 冷 WAL LRU 缓存（src/kafka/log.rs） ---
 fn load_s3_wal_segment_cached(port: u16, s3_key: &str) -> Option<Vec<u8>> {
-    // S3_WAL_SEG_CACHE 是 thread_local! 的 RefCell<VecDeque<...>>，单核访问零锁竞争。
+    // S3_WAL_SEG_CACHE 是 thread_local! 的 RefCell<VecDeque<...>>，只在本核访问，没有锁竞争。
     if let Some(hit) = S3_WAL_SEG_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         if let Some(pos) = cache.iter().position(|(k, _)| k == s3_key) {
@@ -619,10 +642,10 @@ fn load_s3_wal_segment_cached(port: u16, s3_key: &str) -> Option<Vec<u8>> {
 
 ### 片段 8：Kafka Log Compaction（`cleanup.policy=compact`）与原子 WAL 滚段回收
 
-**源码位置**：`src/kafka/mod.rs:L2079-L2110` & `src/kafka/log.rs:L1327-L1329, L1439-L1441, L1503-L1635`
+**源码位置**：`src/kafka/mod.rs:L2473-L2501` & `src/kafka/log.rs:L1478-L1486, L1596-L1597, L1661-L1790`
 
 ```rust
-// --- 1. CreateTopics 解析 cleanup.policy=compact（src/kafka/mod.rs:L2079-L2110） ---
+// --- 1. CreateTopics 解析 cleanup.policy=compact（src/kafka/mod.rs） ---
 let mut is_compacted = false;
 let cfg_n = r.read_array_len(flex)?.unwrap_or(0);
 for _ in 0..cfg_n {
@@ -645,7 +668,7 @@ if is_compacted {
     set_topic_compacted(base_port, &name, true);
 }
 
-// --- 2. 写路径脏批次计数与自动触发（src/kafka/log.rs:L1327-L1329 & L1439-L1441） ---
+// --- 2. 写路径脏批次计数与自动触发（src/kafka/log.rs） ---
 log.dirty_batches += 1;
 let trigger_compact =
     topic_compacted && compact_threshold > 0 && log.dirty_batches >= compact_threshold;
@@ -655,7 +678,7 @@ if should_auto_compact && let Some(stream_key) = key_str_opt {
     let _ = compact_partition_on_shard(base_port, shard_id, stream_key);
 }
 
-// --- 3. 核心压缩逻辑：键去重、墓碑删除、无键保留（src/kafka/log.rs:L1503-L1537） ---
+// --- 3. 核心压缩逻辑：键去重、墓碑删除、无键保留（src/kafka/log.rs） ---
 // 为每个非空 key 追踪 (最高 offset, 最新值是否为墓碑)。
 let mut latest_by_key: HashMap<Bytes, (i64, bool)> = HashMap::new();
 for rec in &all_records {
@@ -693,14 +716,14 @@ for rec in all_records {
     }
 }
 
-// --- 4. 原子 WAL 滚段 + KDEL 崩溃恢复标记 + 过期旧段 GC（src/kafka/log.rs:L1565-L1634） ---
+// --- 4. 原子 WAL 滚段 + KDEL 崩溃恢复标记 + 过期旧段 GC（src/kafka/log.rs） ---
 if wal.write_pos > 0 {
     // 滚出新 WAL 段，使压缩前的旧段变为只读不可变段，方便后续按引用计数整体删除。
     wal.roll_segment()
         .map_err(|e| format!("roll wal segment for compaction: {}", e))?;
 }
 // 先写 `KDEL` 墓碑帧再写压缩后的新批次：若中途崩溃，启动恢复回放 WAL 时遇到 KDEL
-// 会清空该分区此前已回放的旧帧，从而保证崩溃恢复后绝不出现“已删除旧键复活”。
+// 会清空该分区此前已回放的旧帧，从而保证崩溃恢复后不会出现“已删除旧键复活”。
 wal.append_tombstone(&key_bytes, fsync)
     .map_err(|e| format!("write compaction tombstone: {}", e))?;
 if let Some((first_offset, offset_span, max_ts, ref encoded)) = compacted_batch {
@@ -740,13 +763,13 @@ if use_wal {
 
 ---
 
-## 三、验证命令
+## 三、动手验证
 
 ```bash
 # 1. NVMe 分层存储单元测试（SmallBins 拼页、并发写重入、读合并、打洞 GC、flock 防冲突）
 cargo test --lib tiering::tests
 
-# 2. 零依赖 S3 客户端单元测试（AWS SigV4 确定性签名、Mock HTTP PUT/GET/DELETE 与 RDB 冷恢复）
+# 2. 不依赖外部 SDK 的 S3 客户端单元测试（AWS SigV4 确定性签名、Mock HTTP PUT/GET/DELETE 与 RDB 冷恢复）
 cargo test --lib s3::tests
 
 # 3. Kafka 二进制协议单元测试（SSE4.2/软件 CRC32C、ZigZag Varint、RecordBatch v2、LZ4 解压）

@@ -1,45 +1,84 @@
 # 第 6 章：持久化与主从复制
 
-> **本章阅读目标**：先用纯文字把 `src/redis_rdb.rs`、`src/aof.rs` 和 `src/replication.rs` 在无 `fork()` 架构下的完整持久化与主从复制链路彻底讲清楚，再精选 5 段最核心的真实源码，通过行内中文注释把实现逻辑与 Rust 系统编程惯用法一并讲透。
+> **本章回答的问题**
+>
+> 1. 不用 `fork()`，怎样生成一致的 RDB 快照？
+> 2. `appendfsync always` 下 AOF 怎样做组提交？AOF 重写怎样不阻塞服务？
+> 3. 主从全量同步怎样按核并行？之后的增量复制（`PSYNC2`）怎样衔接？
+> 4. 从 Valkey/Redis 在线迁移时，收到的 RDB 怎样边收边分发给各个核？
+>
+> **配套阅读**：建议先读[博客第 4 篇](../blog/zh-CN/04-persistence-replication-and-zero-downtime-migration.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
 > **涉及源码**：
 > - `src/redis_rdb.rs`（约 4,250 行）：Redis/Valkey RDB v1–v12 与 DUMP 编解码、LZF/listpack/ziplist 解析、异步让出式加载、`StreamingRdbDemuxer` 零解压流式按核分发
 > - `src/aof.rs`（约 3,400 行）：每核 `AofWriter` 双缓冲与 `pwrite` 写穿、`appendfsync always` 组提交、`MappedFile` 零拷贝 `mmap` 回放、无阻塞增量重写与后台截断关闭
-> - `src/replication.rs`（约 7,780 行）：`ReplicationHub`、`ReplicationBacklog` 环形积压缓冲、`FullSyncCut` 无 Fork 每核切点与 `psync_holes`、`RdbSpool` 四后端落盘、双通道复制与每核并行 `DFLY FLOW`
+> - `src/replication.rs`（约 4,900 行）：`ReplicationHub`、`ReplicationBacklog` 环形积压缓冲、`FullSyncCut` 无 Fork 每核切点与 `psync_holes`、`RdbSpool` 四后端落盘、双通道复制与每核并行 `DFLY FLOW`
+> - `src/replication/sync.rs`：全量同步数据的接收与装载，包括 `RdbSpool`（含 `memfd_create` 内存文件）与每核并行的 `DFLY FLOW`（原在 `src/replication.rs`，已拆出）
 
 ---
 
 ## 一、文件职责与完整流程
 
-传统单线程 Redis 依赖操作系统 `fork()` 做 RDB 快照、AOF 重写和主从全量同步，但在多核 Thread-per-Core 架构下，`fork()` 不仅会带来写时复制（COW）内存翻倍与页表拷贝毛刺，还会和多线程状态、异步 `io_uring` 产生严重冲突。Rudis 彻底放弃 `fork()`，把持久化与复制拆解为 RDB 编解码、每核无阻塞 AOF 和主从复制三条相互协作的纯用户态流水线。
+Redis 靠 `fork()` 做三件事：RDB 快照、AOF 重写、主从全量同步。在每核一线程的架构里，`fork()` 有几个问题：写时复制（COW）可能让内存翻倍，复制页表会造成延迟毛刺，而且和多线程状态、异步 `io_uring` 很难相处。
 
-### 1. `src/redis_rdb.rs` 做了什么？
+Rudis 完全不用 `fork()`，把持久化和复制拆成三条在用户态运行、相互配合的流水线：RDB 编解码、每核独立的 AOF、主从复制。
 
-`src/redis_rdb.rs` 负责所有二进制快照的读写与流式切分，兼顾与 Redis/Valkey 的完整二进制兼容以及多核并行加载效率：
+### 1. `src/redis_rdb.rs`：RDB 的读写与流式切分
 
-1. **全版本兼容的 RDB 编解码**：写入端把标准数据类型（String、List、Hash、Set、ZSet、Stream）编码为标准 RDB v11 格式；Rudis 扩展数据类型（JSON、Vector、Search 索引、CRDT、Stream 扩展状态）则封装进名为 `rudis-ext` 的 AUX 辅助字段，确保既不破坏标准格式，也能完整落盘恢复。读取端支持 RDB v1–v12 以及历史紧凑编码（LZF 压缩、ziplist、listpack、intset、zipmap）。
-2. **离线 `mmap` 与异步让出式加载**：进程启动时通过 `load_file_with_crc` 配合只读内存映射加载本地 RDB，各分片只挑出属于自己负责的键（按 `target_shard(key)` 过滤）。当副本开启异步加载（`async_loading`，边对外提供读服务边装载全量快照）时，改用 `load_file_async_with_crc`，每加载 128 个键或校验 1 MB CRC64 就主动让出一次协程调度权，避免阻塞客户端请求。
-3. **零解压流式按核分发（`StreamingRdbDemuxer`）**：主从全量同步收到 TCP 字节流时，如果先整份落盘再让 N 个核各自从头扫描，既浪费磁盘 I/O 又重复消耗 CPU。`StreamingRdbDemuxer::feed` 在网络接收端边收包边只解析记录头部与键名，直接调用 `skip_value` 跳过值体字节——**完全不做 LZF 解压，也不构造内存对象**，算出 `target_shard(key)` 后立刻把原始记录字节切片路由到对应分片的 `out_chunks[sid]` 队列，由 N 个核在传输过程中并行完成解压和插表。期间还会追踪每个分片的 `SELECTDB` 状态与紧贴在键之前的过期时间前缀（`pending_prefix`），保证跨块切分后语义完全一致，并顺带增量算出整份 RDB 的 CRC64。
+这个文件负责所有二进制快照的读写，既要和 Redis/Valkey 的格式完全兼容，也要能多核并行加载。
 
-### 2. `src/aof.rs` 做了什么？
+1. **兼容各版本的 RDB 格式。**
+   - 写：标准类型（String、List、Hash、Set、ZSet、Stream）按标准 RDB v11 格式编码；Rudis 自己的扩展类型（JSON、Vector、Search 索引、CRDT、Stream 的扩展状态）放进名为 `rudis-ext` 的 AUX 字段。这样不破坏标准格式，也能完整保存和恢复。
+   - 读：支持 RDB v1–v12，以及历史上的紧凑编码（LZF 压缩、ziplist、listpack、intset、zipmap）。
+2. **启动时用 `mmap` 加载，必要时边加载边让出 CPU。** 启动时，`load_file_with_crc` 以只读内存映射的方式打开本地 RDB，每个分片只挑出属于自己的 key（按 `target_shard(key)` 过滤）。从库开启了异步加载（`async_loading`：一边对外提供读服务，一边装载全量快照）时，改用 `load_file_async_with_crc`，每加载 128 个 key 或校验 1 MB 的 CRC64，就让出一次 CPU，不阻塞客户端。
+3. **边接收边按核分发（`StreamingRdbDemuxer`）。** 全量同步时，如果先把整份 RDB 写到磁盘，再让 N 个核各自从头扫一遍，既浪费磁盘 I/O，又重复消耗 CPU。
+   `StreamingRdbDemuxer::feed` 在网络数据到达时就开始处理：只解析每条记录的头部和 key，用 `skip_value` 跳过值本身——**不解压 LZF，也不构造内存对象**——算出 `target_shard(key)` 后，把这条记录的原始字节放进对应分片的队列 `out_chunks[sid]`。各个核在传输进行中就并行地解压、插入。
+   - 它会记住每个分片当前的 `SELECTDB` 状态，以及紧挨在 key 前面的过期时间前缀（`pending_prefix`），保证一条记录跨两个数据块时语义不变；
+   - 同时增量计算整份 RDB 的 CRC64。
 
-`src/aof.rs` 为每个 Shard 核提供独立的 AOF 日志写入、重放与无阻塞重写能力，核心目标是把 `fsync` 延迟和文件切换抖动降到最低：
+### 2. `src/aof.rs`：每核独立的 AOF
 
-1. **双缓冲原地编码与进度追踪**：每核持有一个 `AofWriter`，通过 `buffer` 和 `spare_buffer` 两块缓冲乒乓复用（归还时若容量 ≤ 4 MiB 就清空复留，稳态零堆分配），命令直接原地编码成 RESP 字节追加进去。跨线程共享的 `AofProgress` 用单调递增的原子字节坐标（`appended` / `written` / `fsynced`）向 `WAITAOF` 和重写流程汇报进度；一旦写盘失败就记录 `errno` 并拉高全局错误计数，写热路径只需一次无锁原子读即可在磁盘满时立刻返回 `-MISCONF`。运行时动态开启 `appendonly yes` 时，先写入临时增量文件 `incr_path`，直到首次全量重写完成并原子重命名后才转正，防止中途崩溃留下缺历史数据的残缺 AOF。
-2. **`everysec`/`no` 写穿捷径与 `always` 组提交**：在 `everysec` 和 `no` 模式下，只要当前没有在途异步写块（`inflight == 0`），`write_through` 会直接走同步 `pwrite` 把几 KB 缓冲写进操作系统页缓存，避开每批走 `io_uring` 往返导致的吞吐折半，同时保证进程被 `kill -9` 时已回复客户端的数据不丢；后台定时器每秒执行一次 `fsync` 推进 `fsynced`。在 `always` 模式下，多个并发连接汇入 `sync_durable` 做组提交（Group Commit）：先到者完成写块与 `sync_data()` 并推高 `durable` 偏移，后到者发现自己的目标偏移已被覆盖就直接搭便车返回，且能通过指针比对感知后台重写换文件并自动重刷。
-3. **无 Fork 增量重写与后台截断回收**：触发 `BGREWRITEAOF` 时，`rewrite_shard_aof_live` 先同步拍下当前分片的轻量内存视图（`AofImage`）和逻辑游标，交给后台线程 `aof-rewrite` 写出 RDB Preamble 头部和全量快照。快照写完后进入 `catch_up_and_swap`：在命令间隙每次拷贝最多 4 MiB 旧 AOF 尾部并让出调度；当剩余尾部缩到 1 MiB 以内时，先派独立线程做最多 3 轮预 `fsync`，把大头脏页提前刷走；最后等在途异步写归零，利用单线程事件循环「无 `.await` 即天然互斥」的特性，一口气完成最后 ≤ 1 MiB 尾部拷贝、按需补刷、原子 `rename` 和 `AofWriter` 句柄切换。被换下的旧大文件不会在 Shard 线程里直接 `close()`（否则内核同步释放几百 MB 磁盘块会卡顿数十毫秒），而是把文件描述符交给专用后台线程 `aof-close` 异步截断并关闭。
-4. **只读 `mmap` 零拷贝回放**：启动重放 AOF 或解析本地 RDB 时，使用 `MappedFile` 以 `MAP_PRIVATE` + `MADV_SEQUENTIAL` 顺序预读映射整个文件，配合 `bytes::Bytes::from_owner` 零拷贝共享给多个分片线程。
+每个 Shard 有自己的 AOF：写入、重放、不阻塞服务的重写。目标是把 `fsync` 的延迟和换文件时的抖动降到最低。
 
-### 3. `src/replication.rs` 做了什么？
+1. **两块缓冲交替使用，并记录写入进度。**
+   - 每个核有一个 `AofWriter`，用 `buffer` 和 `spare_buffer` 两块缓冲轮流使用（归还时容量不超过 4 MiB 就清空保留），稳定运行时不分配堆内存。命令直接编码成 RESP 字节追加进去。
+   - 跨线程共享的 `AofProgress` 用三个只增不减的原子字节位置（`appended` / `written` / `fsynced`），向 `WAITAOF` 和重写流程报告进度。
+   - 写盘失败时记下 `errno` 并增加全局错误计数；写命令只需一次无锁的原子读，就能在磁盘满时立刻返回 `-MISCONF`。
+   - 运行中用 `appendonly yes` 打开 AOF 时，先写到一个临时的增量文件 `incr_path`，等第一次全量重写完成、原子重命名之后才正式启用。这样中途崩溃不会留下缺少历史数据的 AOF。
+2. **`everysec`/`no` 走同步写，`always` 做组提交。**
+   - `everysec` 和 `no` 模式下，只要当前没有正在进行的异步写（`inflight == 0`），`write_through` 就直接用同步的 `pwrite` 把几 KB 的缓冲写进操作系统页缓存。这避免了每批都走一次 `io_uring` 往返导致吞吐减半，也保证进程被 `kill -9` 时，已经回复给客户端的数据不会丢。后台定时器每秒做一次 `fsync`，推进 `fsynced`。
+   - `always` 模式下，多个连接的写请求在 `sync_durable` 里汇合成一次提交（group commit）：先到的负责写入并调用 `sync_data()`，然后推进 `durable` 位置；后到的发现自己要求的位置已经被覆盖，直接返回。它还会通过比较文件指针发现后台重写换了文件，必要时重新刷一次。
+3. **不用 `fork()` 的 AOF 重写，旧文件在后台回收。**
+   - 执行 `BGREWRITEAOF` 时，`rewrite_shard_aof_live` 先同步拍下本分片的轻量内存视图（`AofImage`）和当前的逻辑位置，交给后台线程 `aof-rewrite` 写出 RDB 前导头和全量快照。
+   - 快照写完后进入 `catch_up_and_swap`：利用命令之间的空隙，每次最多拷贝 4 MiB 旧 AOF 的尾部，然后让出 CPU。剩余尾部小于 1 MiB 时，先派一个独立线程做最多 3 轮预 `fsync`，把大部分脏页提前刷掉。
+   - 最后等正在进行的异步写清零。单线程事件循环里，只要中间没有 `.await` 就不会被打断，于是可以一次完成：拷贝最后不到 1 MiB 的尾部、需要时补一次刷盘、原子 `rename`、切换 `AofWriter` 的文件句柄。
+   - 被换下来的旧文件可能有几百 MB，在 Shard 线程里直接 `close()` 会让内核同步释放磁盘块，卡住几十毫秒。所以文件描述符交给专门的后台线程 `aof-close` 去截断和关闭。
+4. **用只读 `mmap` 回放。** 启动时重放 AOF 或解析本地 RDB，都用 `MappedFile` 以 `MAP_PRIVATE` + `MADV_SEQUENTIAL`（提示内核顺序预读）映射整个文件，再用 `bytes::Bytes::from_owner` 零拷贝地共享给多个分片线程。
 
-`src/replication.rs` 实现了主节点复制枢纽（`ReplicationHub`）与从节点状态机（`run_replica_worker`），同时兼容标准 Redis/Valkey 协议与 Rudis 专属的高速多核同步：
+### 3. `src/replication.rs` 与 `src/replication/sync.rs`：主从复制
 
-1. **主节点定序、积压缓冲与背压流控**：所有分片的写命令都会汇总到 `ReplicationHub::deliver`。为了保证所有从节点看到的全局字节流顺序严格一致，主节点在持有 `backlog` 写锁期间完成三件事：推进全局 `master_repl_offset`、写入延迟分配的环形缓冲区 `ReplicationBacklog`（未满前按 `Vec` 增长，触顶后转为原地环形覆盖）、以及拷贝进各从节点的 `pending` 缓冲；真正可能触发系统调用的唤醒通知（`flume`）和超限断连（`libc::shutdown`）全部移到锁外执行。每个 `ConnectedReplica` 还维护了软/硬输出缓冲限流、带迟滞阈值的写路径背压（`repl-backpressure-threshold`），以及服务于 `WAIT`、`WAITAOF` 和 `min-replicas-to-write` 的 ACK 偏移追踪。
-2. **无 Fork 全量同步切点（`FullSyncCut`）与空洞保护（`psync_holes`）**：由于没有 `fork()`，各分片只能在不同时刻依次拍完快照。分片 `i` 拍完后会立刻调用 `arm_full_sync` 把自己的 `armed[i]` 置为 `true`：此后未 `arm` 分片的新写入直接跳过（因为会落在该分片稍后拍的快照里），已 `arm` 分片的新写入则暂存进 `FullSyncCut.pre`，等所有分片拍完由 `finish_full_sync` 拼在快照后面发出。因为过渡期间 `pre` 只收了部分分片的写入，其字节序与全局 `backlog` 并不一一对应，主节点会把 `[start, offset)` 区间登记到 `psync_holes`；如果从节点恰好在这个区间断线回来请求 `PSYNC`，`try_partial_resync` 命中空洞就会强制回退全量同步，彻底避免数据错乱。
-3. **从节点握手与三种同步模式**：从节点建立 TCP 连接并完成 `PING`、`AUTH`、`REPLCONF` 握手后，按对端能力择优进入三种同步路径：
-   - **模式 A（Rudis 间每核并行 `DFLY FLOW`）**：当主从同为 Rudis 且核数一致时，主从协商进入多流模式，直接把每核独立的 `run_shard_dfly_flow` 任务派发到各分片自己的 `io_uring` 线程，N 条 TCP 连接并行接收分片快照并原地装载，切入稳态后继续在本核直连消费增量命令，彻底消除 Shard 0 单核网络与跨核拷贝瓶颈。
-   - **模式 B（双通道复制）**：协商 `dual-channel` 后，一条连接专收 RDB 快照，另一条主连接配合后台 `SideReader` 并发缓冲期间产生的增量流，缩短全量切换窗口。
-   - **模式 C（标准 PSYNC2 与 `RdbSpool` 四后端）**：发出 `PSYNC <replid> <offset+1>`，命中 `+CONTINUE` 则直接增量追赶并周期回报 `REPLCONF ACK`；收到 `+FULLRESYNC` 则交由 `RdbSpool` 接收，按配置自动选用 `Streaming`（默认，边收边用 `StreamingRdbDemuxer` 按核并行装载）、`Memfd`（Linux 无盘模式，用 `memfd_create` 匿名内存文件避免 `Vec` 扩容翻倍并 O(1) `mmap`）、`File`（落盘临时文件后 `mmap` 并立即 `unlink`）或 `Memory` 回退。
+这部分实现主库一侧的复制枢纽 `ReplicationHub` 和从库一侧的状态机 `run_replica_worker`，既兼容标准的 Redis/Valkey 协议，也支持 Rudis 之间的多核并行同步。
+
+1. **主库：给写入定序、维护积压缓冲、控制流量。** 所有分片的写命令都汇总到 `ReplicationHub::deliver`。为了让所有从库看到完全相同的字节流顺序，主库在持有 `backlog` 写锁时做三件事：
+   - 推进全局的 `master_repl_offset`；
+   - 写进环形积压缓冲 `ReplicationBacklog`（没写满之前像 `Vec` 一样增长，满了之后原地循环覆盖）；
+   - 拷贝到每个从库的待发缓冲 `pending`。
+
+   可能触发系统调用的操作——唤醒发送任务（`flume`）、断开超限的从库（`libc::shutdown`）——都放到锁外执行。每个 `ConnectedReplica` 还维护：输出缓冲的软/硬上限；带迟滞的写路径背压（`repl-backpressure-threshold`）；以及 `WAIT`、`WAITAOF`、`min-replicas-to-write` 需要的 ACK 位置。
+2. **没有 `fork()` 时的全量同步切点（`FullSyncCut`）和“空洞”保护（`psync_holes`）。** 没有 `fork()`，各分片只能在不同时刻依次拍快照。处理方法是：
+   - 分片 `i` 拍完快照后，立即调用 `arm_full_sync`，把 `armed[i]` 设为 `true`；
+   - 之后，还没拍快照的分片上的新写入直接跳过，因为它们会包含在该分片稍后拍的快照里；已经拍完的分片上的新写入，暂存进 `FullSyncCut.pre`；
+   - 所有分片都拍完后，`finish_full_sync` 把 `pre` 接在快照后面发给从库。
+
+   过渡期间 `pre` 只收了一部分分片的写入，它的字节顺序和全局 `backlog` 对不上。所以主库把这段 `[start, offset)` 区间登记进 `psync_holes`。如果某个从库恰好在这个区间断线、回来请求 `PSYNC`，`try_partial_resync` 发现落在空洞里，就强制改走全量同步，避免数据错乱。
+3. **从库：握手后选择三种同步方式之一。** 从库建立连接、完成 `PING`、`AUTH`、`REPLCONF` 握手后，根据对端的能力选择：
+   - **A. Rudis 之间的每核并行 `DFLY FLOW`**：主从都是 Rudis 且核数相同时，进入多流模式。每个分片在自己的 `io_uring` 线程上运行 `run_shard_dfly_flow`，N 条 TCP 连接并行接收各分片的快照并直接装载；进入稳定状态后，继续在本核直接接收增量命令。这样就不存在“Shard 0 一个核收所有数据、再分发给其他核”的瓶颈。
+   - **B. 双通道复制**：协商 `dual-channel` 后，一条连接专门接收 RDB 快照，主连接上的后台 `SideReader` 同时缓存这段时间产生的增量命令，缩短全量同步的切换窗口。
+   - **C. 标准 PSYNC2**：发送 `PSYNC <replid> <offset+1>`。收到 `+CONTINUE` 就直接增量追赶，并定期回报 `REPLCONF ACK`；收到 `+FULLRESYNC` 则交给 `RdbSpool`（在 `src/replication/sync.rs`）接收数据。`RdbSpool` 有四种后端，按配置选择：
+     - `Streaming`（默认）：边收边用 `StreamingRdbDemuxer` 按核并行装载；
+     - `Memfd`（Linux 无盘模式）：用 `memfd_create` 创建匿名内存文件，避免 `Vec` 扩容时翻倍复制，装载时 O(1) 地 `mmap`；
+     - `File`：写到临时文件后 `mmap`，并立即 `unlink`；
+     - `Memory`：以上都不可用时的回退方案。
 
 ### 核心函数定位表
 
@@ -49,25 +88,25 @@
 | `src/redis_rdb.rs:L2692-L2771` | `load_file_async_with_crc` | 异步分步加载（每 128 键 / 1 MB CRC 让出），支持副本边服务边加载 |
 | `src/redis_rdb.rs:L2850-L3050` | `StreamingRdbDemuxer::feed` | 边收 TCP 流边按 `target_shard(key)` 切出原始 RDB 记录，零解压并增量算 CRC64 |
 | `src/aof.rs:L548-L596` | `AofWriter::sync_durable` | `appendfsync always` 组提交：写缓冲、等在途块、`sync_data()`、检测重写换文件 |
-| `src/aof.rs:L616-L685` | `AofWriter::write_through` | `everysec`/`no` 写穿捷径：无在途块时直接同步 `pwrite` 进页缓存 |
-| `src/aof.rs:L880-L1049` | `rewrite_shard_aof_live` | 无 Fork 增量 AOF 重写入口：构建分片 `AofImage` 并交后台线程写 RDB Preamble |
+| `src/aof.rs:L616-L647` | `AofWriter::write_through` | `everysec`/`no` 写穿捷径：无在途块时直接同步 `pwrite` 进页缓存 |
+| `src/aof.rs:L880-L906` | `rewrite_shard_aof_live` | 无 Fork 增量 AOF 重写入口：构建分片 `AofImage` 并交后台线程写 RDB Preamble |
 | `src/aof.rs:L1207-L1344` | `catch_up_and_swap` | 增量追尾、离核预 `fsync`、单核无命令穿插临界 `rename` 与 `AofWriter` 切换 |
 | `src/aof.rs:L1574-L1652` | `MappedFile` | `mmap(PROT_READ, MAP_PRIVATE)` + `MADV_SEQUENTIAL` 只读文件映射 |
-| `src/replication.rs:L2303-L2346` | `arm_full_sync` / `finish_full_sync` | 无 Fork 每核全量快照切点管理与乱序区间 `psync_holes` 登记 |
-| `src/replication.rs:L2658-L2693` | `try_partial_resync` | PSYNC2 部分重同步判定（校验 `replid`、积压范围与 `psync_holes`） |
-| `src/replication.rs:L2727-L2949` | `deliver` / `append_locked` | 主节点复制分发核心：锁内定序写 backlog 与副本缓冲，锁外唤醒写协程 |
-| `src/replication.rs:L5008-L5328` | `RdbSpool` | 全量同步 RDB 接收器：统一封装 `Streaming`/`Memfd`/`File`/`Memory` 四种后端 |
-| `src/replication.rs:L5885-L6098` | `run_shard_dfly_flow` | 单核原生 `DFLY FLOW` 协程：在本核 `io_uring` 建连、收块、装载并消费增量流 |
+| `src/replication.rs:L2306-L2341` | `arm_full_sync` / `finish_full_sync` | 无 Fork 每核全量快照切点管理与乱序区间 `psync_holes` 登记 |
+| `src/replication.rs:L2661-L2696` | `try_partial_resync` | PSYNC2 部分重同步判定（校验 `replid`、积压范围与 `psync_holes`） |
+| `src/replication.rs:L2730-L2952` | `deliver` / `append_locked` | 主节点复制分发核心：锁内定序写 backlog 与副本缓冲，锁外唤醒写协程 |
+| `src/replication/sync.rs:L116-L469` | `RdbSpool` | 全量同步 RDB 接收器：统一封装 `Streaming`/`Memfd`/`File`/`Memory` 四种后端 |
+| `src/replication/sync.rs:L1034-L1247` | `run_shard_dfly_flow` | 单核原生 `DFLY FLOW` 协程：在本核 `io_uring` 建连、收块、装载并消费增量流 |
 
 ---
 
 ## 二、核心源码精读
 
-下面精选本章最关键的 5 段真实代码。所有业务逻辑与 Rust 关键语法均以中文注释直接写在对应代码旁，无需来回翻页对照。
+下面是本章最关键的 5 段代码。片段是节选：中文注释为讲解所加，`// ...` 表示省略，个别地方把几行合成一行；以“源码位置”所指的仓库代码为准。
 
 ### 片段 1：`StreamingRdbDemuxer::feed` — 零解压按核切流与半包恢复
 
-**源码位置**：`src/redis_rdb.rs:L2987-L3049`
+**源码位置**：`src/redis_rdb.rs:L2969-L3036`
 
 ```rust
                 t => match r.string() {
@@ -86,7 +125,7 @@
                             Err(e) => Err(e),
                         }
                     }
-                    // 核心零解压优化：skip_value 只按长度前缀跳过值体字节，
+                    // 关键优化：不解压：skip_value 只按长度前缀跳过值体字节，
                     // 完全不做 LZF 解压也不构造对象，把重活均匀摊给 N 个目标分片并行完成。
                     Ok(key) => match skip_value(t, &mut r) {
                         Ok(()) => {
@@ -137,7 +176,7 @@
 
 ### 片段 2：`AofWriter::sync_durable` — `appendfsync always` 组提交与防换文件漏刷
 
-**源码位置**：`src/aof.rs:L548-L596`
+**源码位置**：`src/aof.rs:L527-L594`
 
 ```rust
     // 参数是单线程引用计数 + 内部可变性容器 Rc<RefCell<Self>>：
@@ -201,7 +240,7 @@
 
 ### 片段 3：`catch_up_and_swap` — 无阻塞 AOF 重写的离核预刷与无锁临界切换
 
-**源码位置**：`src/aof.rs:L1258-L1340`
+**源码位置**：`src/aof.rs:L1258-L1342`
 
 ```rust
         // 当旧 AOF 尚未拷贝的尾部缩到 1 MiB（TAIL_SYNC_BYTES）以内时，准备进入临界切换：
@@ -232,7 +271,7 @@
         {
             let mut w = aof.borrow_mut();
             // 关键并发模型：在 monoio 单线程协作式事件循环里，只要下面这段代码里
-            // 没有任何 `.await`，当前任务就会独占整个核一口气执行完，天然互斥无需加锁！
+            // 没有任何 `.await`，当前任务会在本核上一次执行完，期间不会被其他任务打断，所以不需要加锁。
             if w.inflight == 0 {
                 let mut t = SwitchTimer::start();
                 // 同步 pwrite 把内存里残余的最后几 KB 刷进旧 AOF（内部用 ManuallyDrop 借用裸 fd，
@@ -268,7 +307,7 @@
 
 ### 片段 4：`ReplicationHub::finish_full_sync` — 无 Fork 切点收口与 `psync_holes` 保护
 
-**源码位置**：`src/replication.rs:L2317-L2346`
+**源码位置**：`src/replication.rs:L2320-L2340`
 
 ```rust
     pub fn finish_full_sync(&self, id: u64) -> (String, u64, Vec<u8>) {
@@ -282,7 +321,7 @@
         let pre = match self.replicas.read().get(&id) {
             Some(rep) => match &rep.full_sync {
                 Some(cut) => {
-                    // std::mem::take 把 Mutex<Vec<u8>> 里的暂存字节 O(1) 移出并留回空 Vec，零拷贝。
+                    // std::mem::take 把 Mutex<Vec<u8>> 里的暂存字节 O(1) 移出并留回空 Vec，不拷贝数据。
                     let pre = std::mem::take(&mut *cut.pre.lock());
                     // Release 置位 all_armed：通知所有核的 deliver() 热路径，
                     // 该副本此后不再分流暂存，直接并入正常主复制流。
@@ -298,7 +337,7 @@
         // 而「后拍快照的分片」的同期写入已经直接进了快照本身，并不在 pre 里。
         // 因此在 [start, offset) 这段过渡区间内，副本收到的字节序与全局 backlog 并不同构！
         // 若副本恰巧在消费 pre 中途断线并拿这段区间里的偏移来 PSYNC，
-        // 主节点命中 psync_holes 就会强制回退全量同步，绝不发错位的 backlog 字节。
+        // 主节点命中 psync_holes 就会强制回退全量同步，不会发送错位的 backlog 字节。
         let start = offset.saturating_sub(pre.len() as u64);
         if start < offset {
             self.psync_holes.lock().push((start, offset));
@@ -309,7 +348,7 @@
 
 ### 片段 5：`RdbSpool::in_memory` — Linux `memfd_create` 零盘内存文件与所有权移交
 
-**源码位置**：`src/replication.rs:L5074-L5095`
+**源码位置**：`src/replication/sync.rs:L202-L226`
 
 ```rust
     fn in_memory(header: RdbLen) -> Self {
@@ -319,7 +358,7 @@
             use std::os::unix::io::FromRawFd;
             // 无盘接收几 GB RDB 时，如果直接用 Vec<u8> 追加，扩容翻倍会引发多次大块 memcpy 与峰值内存暴涨；
             // memfd_create 创建纯内存匿名文件，由内核按页增量分配，收完后还能 O(1) mmap 零拷贝共享给 N 个核。
-            // 语法说明：`c"rudis-rdb-spool"` 是 Rust 1.77+ 的 C 字符串字面量，编译期自带末尾 '\0'，零堆分配。
+            // 语法说明：`c"rudis-rdb-spool"` 是 Rust 1.77+ 的 C 字符串字面量，编译期自带末尾 '\0'，不需要堆分配。
             let fd = unsafe { libc::memfd_create(c"rudis-rdb-spool".as_ptr(), libc::MFD_CLOEXEC) };
             if fd >= 0 {
                 // 检查 fd >= 0 后立刻用 from_raw_fd 把裸描述符移交给标准库 File 的 RAII 所有权管理：
@@ -339,23 +378,7 @@
 
 ---
 
-## 三、代码审计记录与验证命令
-
-### 1. 审计发现与处理状态
-
-| 状态 | 位置 | 问题摘要 |
-|---|---|---|
-| **高危待修** | `src/replication.rs:L5547-L5617`, `L7358-L7395` | `SideReader` 缺少 `Drop` 实现：若双通道同步在 `.await` 处被取消或 panic，后台线程仍可能对已关闭/复用的裸 `fd` 调用 `poll`/`read`，存在 Use-After-Close 竞态 |
-| **高危待修** | `src/replication.rs:L6233`, `L6441`, `L6027-L6096` | `DFLY FLOW` 结束快照时硬编码偏移 `0` 且稳态不推进 `master_repl_offset`；断开回退标准 PSYNC2 时可能触发 `+CONTINUE` 重放已进快照的非幂等写命令 |
-| **中高危待修** | `src/aof.rs:L478-L499` | `AofWriter::chunk_written` 在多块并发在途且较早块写失败（如 `ENOSPC`）时，若后续块成功可能静默丢弃失败块并误清 `-MISCONF`，导致 AOF 出现数据空洞 |
-| **中高危待修** | `src/replication.rs:L6392-L6408` | 异构核数 `DFLY FLOW` 丢弃了 `demux.feed` 的 `Ok(StreamDemuxStatus::FallbackRequired)` 返回值，遇到 `rudis-ext` 扩展记录时会静默截断后续键 |
-| **中危待修** | `src/replication.rs:L6031-L6096`, `L6468-L6545` | `DFLY FLOW` 稳态 `s.read().await` 未包 `repl-timeout` 且无 `shutdown(SHUT_RDWR)` 中断句柄，`REPLICAOF NO ONE` 后主库空闲时流任务会挂起泄漏 |
-| **低中危待修** | `src/redis_rdb.rs:L2886-L2901`, `src/replication.rs:L5168-L5180` | `StreamingRdbDemuxer` 漏处理 Redis 7.0 RC 的 `OP_FUNCTION_PRE_GA`（246），且 `RdbSpool` 在 `OP_EOF` 之后静默忽略尾部脏字节 |
-| **低危待清理** | `src/aof.rs:L1530-L1539`, `L1010-L1033` | `APPENDFSYNC_ALWAYS_ANY` 切离 `always` 后永不清零，残留跨核原子加开销；`rewrite_live_inner` 有两处 `.expect()` 可改为返回 `Fallback` 错误 |
-
-> **核查备注**：`src/redis_rdb.rs:L677-L689` 中 `lp_backlen_size()` 使用 `< 16383` / `< 2097151` / `< 268435455`（而非 `<=`），这是刻意复刻 Redis/Valkey `listpack.c::lpEncodeBacklen` 的二进制兼容行为，并非越界缺陷。
-
-### 2. 验证命令
+## 三、动手验证
 
 ```bash
 # 1. RDB 编解码、LZF/listpack/ziplist、异常输入防 panic 与 StreamingRdbDemuxer 测试
@@ -370,3 +393,21 @@ cargo test --lib replication::tests
 # 4. 聚焦流式 RDB 与不支持模块跳过测试
 cargo test --lib rdb_skip_unsupported_modules_flag_controls_module2_and_aux
 ```
+
+---
+
+## 附：本章代码审计记录
+
+初读可以跳过。这里记录的是逐行审计时发现的问题及处理结果，方便以后追溯；表中行号是审计当时的位置，之后可能已经变化。
+
+| 状态 | 位置 | 问题摘要 |
+|---|---|---|
+| **高危待修** | `src/replication.rs:L5547-L5617`, `L7358-L7395` | `SideReader` 缺少 `Drop` 实现：若双通道同步在 `.await` 处被取消或 panic，后台线程仍可能对已关闭/复用的裸 `fd` 调用 `poll`/`read`，存在 Use-After-Close 竞态 |
+| **高危待修** | `src/replication.rs:L6233`, `L6441`, `L6027-L6096` | `DFLY FLOW` 结束快照时硬编码偏移 `0` 且稳态不推进 `master_repl_offset`；断开回退标准 PSYNC2 时可能触发 `+CONTINUE` 重放已进快照的非幂等写命令 |
+| **中高危待修** | `src/aof.rs:L478-L499` | `AofWriter::chunk_written` 在多块并发在途且较早块写失败（如 `ENOSPC`）时，若后续块成功可能静默丢弃失败块并误清 `-MISCONF`，导致 AOF 出现数据空洞 |
+| **中高危待修** | `src/replication.rs:L6392-L6408` | 异构核数 `DFLY FLOW` 丢弃了 `demux.feed` 的 `Ok(StreamDemuxStatus::FallbackRequired)` 返回值，遇到 `rudis-ext` 扩展记录时会静默截断后续键 |
+| **中危待修** | `src/replication.rs:L6031-L6096`, `L6468-L6545` | `DFLY FLOW` 稳态 `s.read().await` 未包 `repl-timeout` 且无 `shutdown(SHUT_RDWR)` 中断句柄，`REPLICAOF NO ONE` 后主库空闲时流任务会挂起泄漏 |
+| **低中危待修** | `src/redis_rdb.rs:L2886-L2901`, `src/replication.rs:L5168-L5180` | `StreamingRdbDemuxer` 漏处理 Redis 7.0 RC 的 `OP_FUNCTION_PRE_GA`（246），且 `RdbSpool` 在 `OP_EOF` 之后静默忽略尾部脏字节 |
+| **低危待清理** | `src/aof.rs:L1530-L1539`, `L1010-L1033` | `APPENDFSYNC_ALWAYS_ANY` 切离 `always` 后永不清零，残留跨核原子加开销；`rewrite_live_inner` 有两处 `.expect()` 可改为返回 `Fallback` 错误 |
+
+> **核查备注**：`src/redis_rdb.rs:L677-L689` 中 `lp_backlen_size()` 使用 `< 16383` / `< 2097151` / `< 268435455`（而非 `<=`），这是刻意复刻 Redis/Valkey `listpack.c::lpEncodeBacklen` 的二进制兼容行为，并非越界缺陷。

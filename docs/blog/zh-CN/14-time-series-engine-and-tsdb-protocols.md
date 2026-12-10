@@ -2,6 +2,8 @@
 
 *《[Rudis 内部原理](README.md)》系列第 14 篇。*
 
+> 对照代码阅读：源码导读[第 11 章](../../source-guide/11-timeseries-tsdb-and-unified-observability.md) · [术语表](../../source-guide/glossary.md)
+
 ---
 
 ## 1. 背景与核心概念扫盲
@@ -11,8 +13,10 @@
 对没有专门做过时序数据库（TSDB）的工程师来说，理解 TSDB 的核心在于四个基础概念：
 
 1. **高基数（High Cardinality）**：如果一个监控指标带有 `pod_id`、`user_id` 这类取值极多的标签，标签组合出的不同时间序列总数会轻松达到数万甚至数百万条。如果按标签查指标时每次都全表遍历所有序列，查询延迟会瞬间失控。
-2. **Gorilla 压缩（Delta-of-Delta + XOR）**：时间序列有两个天然的统计学规律——时间戳往往按固定周期（如每秒一次）递增，所以「相邻时间差的差值（二阶差分，Delta-of-Delta）」绝大多数时候都是 `0`，只需 **1 个比特**就能存下；相邻两个浮点数值（如 CPU 利用率 `45.25` 和 `45.50`）在 IEEE-754 二进制位上高度相似，做一次按位异或（XOR）后前后缀全是 `0`，只需存中间极少几个有效比特。Facebook 在 VLDB 2015 论文中提出的 **Gorilla 算法**正是利用这两个规律，把原始每个点占用的 16 字节（8 字节时间戳 + 8 字节双精度浮点）压缩到仅 **1–2 字节**。
-3. **标签倒排索引（Inverted Label Index）**：类似全文搜索引擎把「词 → 文档列表」建索引，TSDB 把「`label_key=label_value` → 匹配序列集合」建倒排表。查询 `env="prod" AND service="api"` 时只需对两个小集合求交集，复杂度只取决于**命中的序列数**，而不是全库总序列数。
+2. **Gorilla 压缩（delta-of-delta + XOR）**：Facebook 在 VLDB 2015 的论文里提出的 **Gorilla 算法**，把每个点原本的 16 字节（8 字节时间戳加 8 字节双精度浮点）压缩到 **1–2 字节**左右（具体取决于数据的规律程度）。它利用了时间序列的两个规律：
+   - 时间戳通常按固定周期（比如每秒一次）递增，所以“相邻时间差的差”（二阶差分，delta-of-delta）大多是 `0`，**1 个比特**就能存下；
+   - 相邻的两个浮点值（比如 CPU 利用率 `45.25` 和 `45.50`）在 IEEE-754 的二进制表示上很接近，按位异或（XOR）后，前后都是一串 `0`，只需要存中间少数几个有效比特。
+3. **标签倒排索引**：和全文检索建立“词 → 文档列表”的索引一样，TSDB 建立“`label_key=label_value` → 序列集合”的倒排表。查询 `env="prod" AND service="api"` 时，只需要对两个集合求交集，开销取决于**匹配到的序列数**，而不是库里序列的总数。
 4. **流式降采样（Compaction / Downsampling）**：监控数据往往既需要看「最近 1 小时秒级精度」，也需要看「过去 30 天分钟级趋势」。如果在写入秒级原始点的同时，由引擎自动按时间桶算出分钟级均值/最大值并写入另一条汇总序列，长期存储成本能再降一个数量级。
 
 ---
@@ -39,7 +43,7 @@
 
 ## 3. Rudis TSDB v2 的架构设计与实现
 
-Rudis 早期版本的 `timeseries` 模块非常朴素：只是一把全局 `RwLock` 保护的 `BTreeMap`，每个点用未压缩的 `VecDeque<Sample>`（16 字节/点）存在纯内存里，用来记录 Rudis 自身的 15 项 1 秒级自监控指标。为了把它演进成一个真正可用、高性能且能对接开源生态的时序引擎，我们完成了四块核心升级（`src/timeseries/`）：
+Rudis 早期的 `timeseries` 模块很简单：一个由全局 `RwLock` 保护的 `BTreeMap`，每个点用未压缩的 `VecDeque<Sample>`（每点 16 字节）存在内存里，只用来记录 Rudis 自己的 15 项、每秒一次的监控指标。为了把它变成一个真正能用、性能够好、能接入开源生态的时序引擎，我们做了四块主要改动（`src/timeseries/`）：
 
 ```text
   Redis 客户端 (TS.ADD/MADD/RANGE)     Prometheus / Grafana Agent       Telegraf / IoT 采集器
@@ -48,20 +52,20 @@ Rudis 早期版本的 `timeseries` 模块非常朴素：只是一把全局 `RwLo
                └───────────────────┬───────────────┴─────────────────────────────┘
                                    ▼
                  ┌──────────────────────────────────────────────────┐
-                 │           Rudis TSDB v2 (32 分片并发引擎)          │
+                 │           Rudis TSDB v2 (32 分片并发引擎)        │
                  │                                                  │
                  │  ┌────────────────────┐  ┌────────────────────┐  │
-                 │  │ 32 路锁条带 TsShard │  │ 标签倒排索引        │  │
-                 │  │  ├─ active 热缓冲   │  │ (k,v) -> 序列集合   │  │
-                 │  │  ├─ Gorilla 压缩块  │  │ O(命中数) 集合求交  │  │
-                 │  │  └─ 流式降采样规则   │  └────────────────────┘  │
+                 │  │ 32路锁条带 TsShard │  │ 标签倒排索引       │  │
+                 │  │  ├─ active 热缓冲  │  │ (k,v) -> 序列集合  │  │
+                 │  │  ├─ Gorilla 压缩块 │  │ O(命中数) 集合求交 │  │
+                 │  │  └─ 流式降采样规则 │  └────────────────────┘  │
                  │  └─────────┬──────────┘                          │
                  └────────────┼─────────────────────────────────────┘
                               │ 每满 256 点自动封块（Gorilla 压缩）
                               ▼
-             ┌─────────────────────────────────────────────┐
+             ┌───────────────────────────────────────────────────┐
              │ 本地块级二进制 WAL (启动自动恢复) + S3 异步冷归档 │
-             └─────────────────────────────────────────────┘
+             └───────────────────────────────────────────────────┘
 ```
 
 ### 3.1 32 路锁条带分片与 Gorilla 压缩块
@@ -111,22 +115,22 @@ fn encode_xor_value(
 
 ### 3.2 标签倒排索引与流式降采样规则
 
-每次创建新序列或调用 `TS.ALTER` 修改标签时，同步更新 `InvertedLabelIndex` 里的两个映射：`by_pair[(k, v)] -> 序列集合` 与 `by_key[k] -> 序列集合`。查询时先把所有正向条件（`=`、存在）的集合求交集，再剔除负向条件（`!=`、不存在），彻底告别全库线性扫描。
+每次创建新序列或用 `TS.ALTER` 修改标签时，同时更新 `InvertedLabelIndex` 里的两个映射：`by_pair[(k, v)] -> 序列集合` 和 `by_key[k] -> 序列集合`。查询时，先对所有正向条件（`=`、标签存在）的集合求交集，再去掉负向条件（`!=`、标签不存在）的序列，不需要扫描全部序列。
 
-流式降采样通过 `TS.CREATERULE src dst AGGREGATION avg 60000` 挂接在源序列上：每来一条新样本，规则累加器只维护当前打开时间桶的 `sum/min/max/first/last/count`；一旦新时间戳跨入下一个桶，就把上一桶的聚合值自动写入目标序列，整条链路 O(1) 内存、零后台扫描。
+流式降采样用 `TS.CREATERULE src dst AGGREGATION avg 60000` 挂在源序列上：每来一条新样本，规则只更新当前时间桶的 `sum/min/max/first/last/count`；新样本的时间戳进入下一个桶时，就把上一个桶的聚合结果写进目标序列。每条规则只占常数大小的内存，也不需要后台扫描。
 
 ### 3.3 块级二进制 WAL 持久化、S3 异步归档与透明冷回读
 
-每当一个 Gorilla 压缩块封口，引擎把它以紧凑的二进制记录（魔数 `TSCH` + key + retention + labels + 时间范围 + Gorilla 压缩字节）追加写入数据目录下的 `rudis_ts_wal_{port}.log`；进程优雅停机时自动把所有未满 256 点的 `active` 热缓冲也封块落盘；重启时由 Shard 0 一次性顺序回放恢复所有序列与倒排索引。
+每封存一个 Gorilla 压缩块，就把它写成一条二进制记录（魔数 `TSCH`、key、保留时长、标签、时间范围、压缩字节），追加到数据目录下的 `rudis_ts_wal_{port}.log`。正常停机时，还没攒满 256 个点的 `active` 缓冲也会封成块写盘。重启时由 Shard 0 按顺序回放一遍，恢复所有序列和倒排索引。
 
-如果配置了 `--s3-snapshot-uri`，封口块还会通过异步后台队列 `s3::enqueue_chunk_upload` 零阻塞归档到对象存储，并在 `SealedTsChunk` 上记录对应的 `s3_key`。更重要的是，查询链路支持**透明的 S3 冷块回读（Cold Read Fallback）**：当历史压缩块已释放本地内存字节、仅保留元数据时，`collect_range_with_port` 会自动调用 `s3::get_chunk_from_s3` 按需拉回原始 Gorilla 字节并就地解码，同时递增原子计数器 `TS_S3_COLD_READS_TOTAL`（在 `/metrics` 端点以 Prometheus 上游标准名称 `prometheus_tsdb_s3_cold_reads_total` 暴露），对上层 `TS.RANGE` 和 PromQL 查询完全透明。
+配置了 `--s3-snapshot-uri` 时，封存的块还会通过后台队列 `s3::enqueue_chunk_upload` 异步上传到对象存储，不阻塞写入，并在 `SealedTsChunk` 上记下对应的 `s3_key`。查询时支持**从 S3 回读冷块**：历史块的字节已经从本地内存释放、只剩元数据时，`collect_range_with_port` 会调用 `s3::get_chunk_from_s3` 把 Gorilla 字节拉回来解码，同时让计数器 `TS_S3_COLD_READS_TOTAL` 加一（在 `/metrics` 上的名字是 `prometheus_tsdb_s3_cold_reads_total`）。对 `TS.RANGE` 和 PromQL 查询来说，这个过程是透明的。
 
 ### 3.4 零外部依赖对接 Prometheus 与 InfluxDB 生态
 
 复用 Rudis 现有的 `--metrics-port` HTTP 监听端口（`src/telemetry.rs` 与 `src/timeseries/http.rs`），我们用纯 Rust 实现了零外部依赖的 Snappy 块解压器与 Protobuf 线协议解码器，直接对外提供经过端到端兼容验证的标准生态接口：
 
-- **Prometheus Remote Write（`POST /api/v1/write`）**：完整支持 Snappy 压缩的 Protobuf `WriteRequest` 线协议，Prometheus、Grafana Agent、VictoriaMetrics `vmagent` 与 OpenTelemetry Collector 零改造即可写入；
-- **InfluxDB Line Protocol（`POST /api/v2/write` & `POST /write`）**：原生解析 `measurement,tag=v field=1.0 [ts]` 格式（支持 `ns`/`us`/`ms`/`s` 时间精度），直接兼容 Telegraf 与各类 IoT 采集器；
+- **Prometheus Remote Write（`POST /api/v1/write`）**：支持 Snappy 压缩的 Protobuf `WriteRequest`。Prometheus、Grafana Agent、VictoriaMetrics 的 `vmagent` 和 OpenTelemetry Collector 不用改就能写入；
+- **InfluxDB Line Protocol（`POST /api/v2/write` 和 `POST /write`）**：解析 `measurement,tag=v field=1.0 [ts]` 格式（时间精度支持 `ns`/`us`/`ms`/`s`），Telegraf 和各种 IoT 采集器可以直接写入；
 - **PromQL 递归下降 AST 引擎与 Grafana 元数据 API**：
   - `GET /api/v1/query` & `GET /api/v1/query_range`：基于纯 Rust 手写递归下降语法树 **`PromExpr`** 与统一的瞬时/区间求值器，全面覆盖：
     - **核心基础**：标签选择器（含零外部依赖正则匹配 `=~` / `!~`）、计数器速率函数 `rate()` / `irate()` / `increase()`（内置计数器重置处理）与 `sum` / `avg` / `min` / `max` / `count` 配合 `by (...)` 分组归约；
@@ -173,7 +177,7 @@ cargo run --release --example tsdb_bench
 
 ### 5.1 CNCF `prometheus/compliance` 实测结果（23 / 23 通过，100.0%）
 
-为了避免“自说自话式兼容”，我们直接拿 **CNCF 官方 `prometheus/compliance`（`promql-test-queries.yml`）** 里的 23 类核心查询对 Rudis TSDB 进行了逐项实测。随着全新递归下降 AST（`PromExpr`）及 P0+P1 能力落地，合规通过率从早期的 17/23（73.9%）跃升至 **23 / 23（100.0%）**：
+为了不只是自己说兼容，我们用 **`prometheus/compliance`** 仓库（`promql-test-queries.yml`）里的 23 类核心查询逐项测试了 Rudis 的 TSDB。在实现了递归下降的语法树（`PromExpr`）和 P0、P1 级别的功能之后，通过数从早期的 17/23（73.9%）提高到 **23/23**：
 
 - **向量选择器与元数据（全部通过）**：裸指标名、`=`、`!=`、`=~`、`!~`、多标签组合筛选，以及 `/api/v1/labels`、`/api/v1/series` 与真实 Snappy Protobuf `POST /api/v1/write`；
 - **聚合与分组修饰符（全部通过）**：`sum` / `avg` / `max` / `min` / `count` 配合 `by (...)` 与 **`without (...)`**，以及 **`topk` / `bottomk`** 排序截断；

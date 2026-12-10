@@ -38,7 +38,7 @@ In a single-threaded engine like Redis or Valkey, cross-key atomicity is trivial
 
 | Design Axis | Redis / Valkey | Dragonfly | Rudis (`src/scripting.rs`) |
 | :--- | :--- | :--- | :--- |
-| **Lua VM Ownership** | 1 global Lua 5.1 VM on the main thread | Per-shard VMs; multi-shard takes a global coordinator barrier | **1 private Lua 5.1 VM per shard core** (zero global VM lock) |
+| **Lua VM Ownership** | 1 global Lua 5.1 VM on the main thread | Per-shard VMs; multi-shard takes a global coordinator barrier | **1 private Lua 5.4 VM per shard core** (with Lua 5.1 compatibility shims; no global VM lock) |
 | **Single-Shard `EVAL`** | Serializes behind every other command | Local on owning shard | **100% local on owning core**, scaling linearly across cores |
 | **Multi-Shard `EVAL`** | Trivially atomic (1 thread) | Global hop / barrier across shards | **No-convoy VLL** (`ShardTxLock` / `KeyTxLocksGuard`, **89.0K ops/s**) |
 | **Sandbox Hardening** | Basic `os`/`io` removal | Basic sandbox | Strict sandbox: strips `os`/`io`/`debug`/`dofile`/`loadfile`, enforces instruction & memory ceilings, isolates panics |

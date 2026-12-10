@@ -1,65 +1,105 @@
 # 第 4 章：极致紧凑内存与 DashTable 可扩展哈希引擎
 
-> **本章阅读目标**：先用纯文字把 `src/compact.rs`、`src/table.rs`、`src/table/string.rs` 和 `src/shard.rs` 如何将单条 KV 压到 40 字节并实现无全局 Rehash 抖动的完整机制讲清楚，再精选 5 段最核心的源码，通过行内中文注释把内存布局与 Rust 底层语法一并讲透。
+> **本章回答的问题**
+>
+> 1. 一条 KV 记录怎样压进 40 字节？`CompactKey` 和 `CompactStr` 里分别存了什么？
+> 2. 堆上字符串的所有权如何手工管理，才不会重复释放？
+> 3. DashTable 如何只分裂一个段来扩容，避免整表 rehash 的停顿？
+> 4. 读路径怎样惰性删除过期 key？写路径怎样原地覆写、不重新分配内存？
+>
+> **配套阅读**：建议先读[博客第 2 篇](../blog/zh-CN/02-storage-engine-and-memory.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
 > **涉及源码**：
-> - `src/compact.rs`（约 2,100 行）：24 字节 `CompactKey`（含 40-bit 内联 TTL）、16 字节 `CompactStr`（多级位压缩、LZF 压缩、拆包胖指针、读时共享与原地覆写）
-> - `src/table.rs`（约 6,500 行）：40 字节 `RudisEntry`、DashTable 可扩展哈希引擎（`RudisFlatTable` / `RawSegment` / 分离式 Arena）、单段分裂与伙伴段缩容、`RudisTable` 过期与淘汰
-> - `src/table/string.rs`（约 700 行）：字符串读写热路径、惰性过期检查与读时零拷贝共享升级
-> - `src/shard.rs`（约 3,400 行）：单核私有 `ShardDb` 数据库包装、DB 0 内嵌零跳转、定时主动过期循环
+> - `src/compact.rs`（约 2,450 行）：24 字节 `CompactKey`（含 40-bit 内联 TTL）、16 字节 `CompactStr`（多级位压缩、LZF 压缩、拆包胖指针、读时共享与原地覆写）
+> - `src/table.rs`（约 5,590 行）：40 字节 `RudisEntry`、DashTable 可扩展哈希引擎（`RudisFlatTable` / `RawSegment` / 分离式 Arena）、单段分裂与伙伴段缩容、`RudisTable` 过期与淘汰
+> - `src/table/string.rs`（约 1,120 行）：字符串读写热路径、惰性过期检查与读时零拷贝共享升级
+> - `src/shard.rs`（约 4,200 行）：单核私有 `ShardDb` 数据库包装、DB 0 内嵌零跳转、定时主动过期循环
 
 ---
 
 ## 一、文件职责与完整流程
 
-在 Rudis 的单核独享架构里，每个 CPU 核独占一份 `ShardDb`，本地读写全程没有锁竞争。真正决定内存占用上限与尾延迟表现的，是底层的两个硬核设计：一是把一条包含 Key、Value 甚至过期时间的记录严丝合缝压进 **40 字节**，短键值零堆分配；二是用 **DashTable 可扩展哈希 + SwissTable 16 字节控制组** 彻底取代传统 Redis 的双表渐进式 Rehash，把扩容成本永远锁在单段微秒级。
+每个核独占一份 `ShardDb`，本核读写不需要锁。在此基础上，决定内存占用和尾延迟的是两项设计：
 
-### 1. `src/compact.rs` 做了什么？
+- **紧凑的记录布局**：一条记录（key、value，甚至过期时间）压进 40 字节，短的 key 和 value 不需要堆分配；
+- **按段扩容的哈希表**：用 DashTable（可扩展哈希）加 SwissTable 式的 16 字节控制组，取代 Redis 的“双表渐进式 rehash”。扩容时只动一个段，耗时在微秒级。
 
-`src/compact.rs` 负责 Key 和字符串 Value 的极致内存压缩，没有使用 C 风格的手写 tagged pointer，而是把 Rust 的枚举判别式、Niche（空洞值）复用与位并行压榨到了极致：
+### 1. `src/compact.rs`：key 和字符串值的紧凑表示
 
-1. **24 字节 `CompactKey`（把 TTL 直接塞进 Key 里）**：传统做法会在每条记录里额外放一个 8 到 16 字节的过期时间字段，即使 90% 的 Key 没有 TTL 也要白交空间。Rudis 把过期时间直接融入 `CompactKey`：无 TTL 且不超过 23 字节的短 Key 直接内联，零堆分配、零 TTL 开销；带 TTL 且不超过 18 字节的短 Key，把相对启动基准时间的纳秒值压缩成 **40-bit 毫秒数（5 字节）**（覆盖约 34.8 年，且基准时间对齐到整壁钟毫秒，保证 `PEXPIREAT` 往返无误差）；超过 18 字节或 34.8 年才退回堆切片 `HeapTtl`，把精确 8 字节 `u64` 放在切片前 8 字节。由于枚举只用了 6 个变体，编译器还能直接借用未使用的 tag 空洞表示 `Option::None`，连 `Option<CompactKey>` 也只有 24 字节。
-2. **16 字节 `CompactStr`（多级位压缩 + 拆包胖指针）**：普通 `Box<[u8]>` 是 16 字节胖指针，放进枚举加 tag 会膨胀到 24 字节。Rudis 把堆切片拆成 `u32` 长度（4 字节，远超 Redis 单值上限）加 `NonNull<u8>` 薄指针（8 字节），和 1 字节 tag 刚好凑成 **16 字节**，并用 `ManuallyDrop` + 自定义 `Drop` 精确归还内存。对于内联的 15 字节（120 bit）载荷，按字符集和长度分为多档：15 字节内原始内联、16–17 字节 7-bit ASCII 压缩（支持 SWAR 位并行及 x86 BMI2 硬件指令 `_pext_u64`）、18–20 字节 6-bit、21–24 字节 5-bit、25–30 字节 4-bit 十六进制，连长度字节都通过枚举变体名隐式编码。
-3. **jemalloc 尺寸类感知压缩、读时共享与原地覆写**：对于 25–255 字节的堆字符串，只有在位压缩后能真正降到更小的 `jemalloc` 分配档位时才压缩，避免白耗 CPU 却不省物理内存；超过 256 字节若开启压缩，仅在 LZF 节省 20% 以上且降档时才压缩。此外，大字符串首次被读取时会原地零拷贝升级为引用计数共享的 `Shared(Box<Bytes>)`，后续读取只增计数不拷贝；而频繁覆写等长字符串（如压测固定 payload）时，`try_overwrite_in_place` 直接在原堆缓冲区内覆写，免去一次 `malloc` 加一次 `free`。
+这里没有用 C 风格手写的带标签指针，而是靠 Rust 枚举的判别值、Niche 优化（借用类型里不可能出现的位模式来存枚举标签）和位运算来压缩。
 
-### 2. `src/table.rs` 与 `src/table/string.rs` 做了什么？
+1. **24 字节的 `CompactKey`，过期时间也放在里面。** 常见做法是每条记录单独放一个 8–16 字节的过期时间字段，即使九成 key 没有 TTL 也要付这份空间。`CompactKey` 按情况分几种表示：
+   - 没有 TTL、长度不超过 23 字节：key 直接内联，不分配堆内存，也不占 TTL 空间；
+   - 有 TTL、长度不超过 18 字节：过期时间换算成相对进程启动时刻的毫秒数，存成 40 位（5 字节），可覆盖约 34.8 年。启动时刻对齐到整毫秒，所以 `PEXPIREAT` 写进去再读出来没有误差；
+   - 更长的 key，或过期时间超出 34.8 年：存成堆上的切片 `HeapTtl`，前 8 字节放完整的 `u64` 过期时间。
 
-`src/table.rs` 和 `src/table/string.rs` 构成了核心哈希引擎与 Redis 语义表，流程分为四个环节：
+   这个枚举只用了 6 个变体，编译器可以拿没用到的标签值表示 `None`，所以 `Option<CompactKey>` 也只占 24 字节。
+2. **16 字节的 `CompactStr`。** 普通的 `Box<[u8]>` 是 16 字节（指针 + 长度），放进枚举再加个标签就变成 24 字节。`CompactStr` 把它拆成 4 字节的 `u32` 长度和 8 字节的 `NonNull<u8>` 指针，加 1 字节标签，正好 16 字节；内存由 `ManuallyDrop` 加自定义的 `Drop` 负责释放。
+   内联存储时有 15 字节（120 位）可用，按内容的字符集和长度分档：
+   - 15 字节以内：原样存放；
+   - 16–17 字节的 ASCII：每字符压成 7 位（用 SWAR 位并行实现，x86 上可用 BMI2 的 `_pext_u64` 指令）；
+   - 18–20 字节压成 6 位，21–24 字节压成 5 位，25–30 字节的十六进制串压成 4 位。
 
-1. **40 字节 `RudisEntry` 与分离式 Arena**：`RudisValue` 利用嵌套 Niche 优化把外层枚举 tag 塞进 `CompactStr` 未使用的 tag 空间里，自身仍保持 16 字节，加上 24 字节 `CompactKey` 刚好构成 **40 字节的 `RudisEntry`**。在底层 `RawSegment`（单段上限 1,024 主槽 + 4 个 Stash 溢出槽）里，哈希槽并不直接平铺 40 字节条目，而是只放 1 字节指纹 `ctrl` 加 2 字节下标 `slot_idx`，真正存活的条目密集存放在独立数组 `entries`（Arena）里，删除留下的空洞记在 1 bit/项的 `holes` 位图中优先复用。这样即使可扩展哈希分裂后装载率降到 50%，**每个空槽也只占 3 字节**，避免浪费 20 字节/槽。
-2. **16 字节 SIMD 控制组查找与 Stash 缓冲**：查表时先对 Key 做哈希混合，取高 7 位作指纹、中位索引目录 `directory` 找到目标 `RawSegment`、低 10 位作为段内起始槽位。随后预取 `slot_idx` 缓存行，以 16 字节为一组（通过纯 Safe Rust 循环让 LLVM 自动向量化为 SSE2 字节比较指令）并行比对指纹；按三角步长探测，前两组没找到且未遇 `EMPTY` 时顺手检查 4 槽 `stash_ctrl`（高负载下暂存冲突键、推迟分裂），遇到 `EMPTY` 立刻止步。
-3. **无全局抖动的单段分裂与增量缩容**：Rudis 彻底抛弃了 Redis 的双表渐进式 Rehash。当某个 `RawSegment` 剩余可写空槽 `growth_left` 归零时：若存活条目不足一半（墓碑太多），就地重建清墓碑；若单段还不到 1,024 槽，原地翻倍；满 1,024 槽时**只把这 1 个段一分为二**（仅迁移约 900 个条目，全部驻留 L2 Cache，微秒级完成），仅在局部深度追上全局深度时才把 `directory` 整数数组翻倍镜像。大量删键后，后台定时调用 `shrink_step` 增量合并条目总数不超过 256 的伙伴段并按需减半目录。
-4. **读写热路径、双轨过期与采样淘汰**：`src/table/string.rs` 的 `get_with_hash` 在命中条目后先做惰性过期检查（`num_expires == 0` 时完全跳过）、按需触发大串 `make_shared()`、最后更新 16-bit LRU/LFU 访问戳；写路径优先尝试原地覆写，否则插入准备好的槽位。后台定时任务调用 `active_expire_cycle` 沿循环游标最多扫描 512 槽、检查 20 个带 TTL 的 Key；内存触顶时由 `try_evict_one_key_with` 基于 `last_access` 或 TTL 采样淘汰。
+   长度本身也不占字节，而是由枚举变体隐含。
+3. **只在真能省内存时压缩；读时共享；原地覆写。**
+   - 25–255 字节的堆字符串，只有压缩后能落进 jemalloc 更小的分配档位时才压缩，否则白费 CPU 却省不了物理内存。超过 256 字节且开启了压缩时，只有 LZF 能省 20% 以上、并且能降一档，才会压缩。
+   - 大字符串第一次被读时，原地升级成引用计数共享的 `Shared(Box<Bytes>)`，之后的读取只加引用计数，不复制。
+   - 反复覆写同样长度的字符串时（比如压测里固定长度的值），`try_overwrite_in_place` 直接写进原来的堆缓冲区，省掉一次 `malloc` 和一次 `free`。
 
-### 3. `src/shard.rs` 做了什么？
+### 2. `src/table.rs`、`src/table/flat.rs` 与 `src/table/string.rs`：哈希表与字符串语义
 
-`src/shard.rs` 将单核的 `RudisTable` 封装为线程私有的 `ShardDb`：把最常用的当前库（默认 DB 0）直接内嵌在 `ShardDb.table` 字段里，其余逻辑库按需懒创建在 `tables: Vec<Option<RudisTable>>` 中，执行 `SELECT` 切换库时用 `std::mem::replace` 交换，使 99% 只用 DB 0 的热路径完全免除数组索引和 `Option` 解包。同时统一调度本核所有活跃 DB 的 `active_expire_cycle`，并在清理后把失效的冷存储指针交给分层存储层回收磁盘空间。
+这几个文件组成哈希表本身以及 Redis 字符串命令的语义层，分四点。
+
+1. **40 字节的 `RudisEntry`，条目和槽位分开存放。** `RudisValue` 靠嵌套的 Niche 优化，把自己的标签塞进 `CompactStr` 没用到的标签值里，所以仍是 16 字节；加上 24 字节的 `CompactKey`，`RudisEntry` 正好 40 字节。
+   在段 `RawSegment`（每段最多 1,024 个主槽，外加 4 个 Stash 溢出槽）里，槽位并不直接存 40 字节的条目，只存 1 字节的指纹 `ctrl` 和 2 字节的下标 `slot_idx`。条目紧密地放在另一个数组 `entries` 里；删除留下的空位记在每项 1 位的 `holes` 位图里，插入时优先复用。
+   好处是：可扩展哈希在段分裂后装载率可能只有一半左右，这时每个空槽只浪费 3 字节，而不是 40 字节。
+2. **一次比较 16 个槽，冲突的 key 先进 Stash。** 查找时对 key 的哈希做混合，再分三段使用：高 7 位做指纹，中间几位在目录 `directory` 里定位到哪个段，低 10 位是段内的起始槽位。
+   接着预取 `slot_idx` 所在的缓存行，以 16 个槽为一组比较指纹。这段比较是普通的 safe Rust 循环，由 LLVM 自动向量化成 SSE2 字节比较指令。探测按三角数步长前进；前两组没找到、也没遇到空槽时，顺带检查 4 个 Stash 槽（负载高时用来暂放冲突的 key，推迟段分裂）；一旦遇到空槽就停止。
+3. **扩容只分裂一个段，缩容按需进行。** Redis 扩容时要建一张两倍大的新表，再渐进地把旧表数据搬过去。Rudis 不这样做。某个段的可写空槽 `growth_left` 用完时，分三种情况：
+   - 存活条目不到一半（被删除的墓碑太多）：原地重建，清掉墓碑；
+   - 这个段还不到 1,024 槽：原地扩成两倍；
+   - 已经 1,024 槽：只把这一个段一分为二，大约搬 900 个条目，数据都在 L2 缓存里，微秒级完成。只有当这个段的局部深度追上全局深度时，才把 `directory` 这个整数数组翻倍。
+
+   大量删除 key 之后，后台定时调用 `shrink_step`，把两个加起来不超过 256 个条目的“伙伴段”合并，必要时把目录减半。
+4. **读写路径、两种过期和采样淘汰。**
+   - 读：`get_with_hash` 命中后先检查是否过期（本表没有带 TTL 的 key 时跳过这一步），需要的话把大字符串升级为共享，最后更新 16 位的 LRU/LFU 访问时间戳。
+   - 写：先尝试原地覆写，不行再插入到准备好的槽位。
+   - 主动过期：后台定时调用 `active_expire_cycle`，沿着一个循环游标每次最多扫 512 个槽、检查 20 个带 TTL 的 key。
+   - 淘汰：内存达到上限时，`try_evict_one_key_with` 按 `last_access` 或 TTL 采样，选一个 key 淘汰。
+
+### 3. `src/shard.rs`：把哈希表包装成一个核的数据库
+
+`src/shard.rs` 把一个核的 `RudisTable` 包装成本线程私有的 `ShardDb`。
+
+- 当前使用的库（默认 DB 0）直接放在 `ShardDb.table` 字段里；其他逻辑库按需创建，放在 `tables: Vec<Option<RudisTable>>` 中。`SELECT` 切换库时用 `std::mem::replace` 交换。这样绝大多数只用 DB 0 的请求，不需要数组下标和 `Option` 解包。
+- 统一调度本核所有库的 `active_expire_cycle`；清理过期 key 后，把失效的冷数据指针交给分层存储，回收磁盘空间。
 
 ### 核心函数定位表
 
 | 位置 | 符号 | 职责 |
 |---|---|---|
-| `src/compact.rs:L60-L106` | `CompactKey` | 24 字节紧凑 Key，内置 40-bit 毫秒级 TTL 与 Niche 优化 |
-| `src/compact.rs:L711-L864` | `CompactStr` | 16 字节紧凑字符串，支持 4/5/6/7-bit 位压缩、LZF 与拆包胖指针 |
-| `src/compact.rs:L1381-L1424, L1682-L1726` | `from_box` / `take_box` / `Drop` | 拆包 `Box<[u8]>` 为 `(u32, NonNull<u8>)` 与 `ManuallyDrop` 防双重释放 |
+| `src/compact.rs:L61-L82` | `CompactKey` | 24 字节紧凑 Key，内置 40-bit 毫秒级 TTL 与 Niche 优化 |
+| `src/compact.rs:L711-L790` | `CompactStr` | 16 字节紧凑字符串，支持 4/5/6/7-bit 位压缩、LZF 与拆包胖指针 |
+| `src/compact.rs:L1381-L1387, L1408-L1424, L1682-L1726` | `from_box` / `take_box` / `Drop` | 拆包 `Box<[u8]>` 为 `(u32, NonNull<u8>)` 与 `ManuallyDrop` 防双重释放 |
 | `src/compact.rs:L1873-L1947` | `try_overwrite_in_place` | 等长堆字符串零 `malloc`/`free` 原地覆写 |
-| `src/table.rs:L1474-L1736` | `RudisValue` / `RudisEntry` | 嵌套 Niche 16 字节值枚举与严格 40 字节 KV 条目 |
-| `src/table.rs:L1859-L1867, L2387-L2432` | `probe_group_match_or_empty` / `RawSegment::find_entry` | 零 `unsafe` 自动向量化 16B 控制组探测与 4 槽 Stash 查找 |
-| `src/table.rs:L2037-L2059, L2711-L2737` | `RawSegment` / `RudisFlatTable` | 分离式 Arena（空槽仅 3B）与 DashTable 目录结构 |
-| `src/table.rs:L2874-L2974` | `RudisFlatTable::split_or_grow_segment` | 单段微秒级分裂、墓碑清理与目录翻倍 |
+| `src/table.rs:L49-L309` | `RudisValue` / `RudisEntry` | 嵌套 Niche 16 字节值枚举与严格 40 字节 KV 条目 |
+| `src/table.rs:L434-L442` | `probe_group_match_or_empty` | 零 `unsafe` 自动向量化 16B 控制组探测 |
+| `src/table/flat.rs:L367-L412` | `find_entry` | 段内控制组探测与 4 槽 Stash 查找 |
+| `src/table/flat.rs:L17-L39, L692-L1480` | `RawSegment` / `RudisFlatTable` | 分离式 Arena（空槽仅 3B）与 DashTable 目录结构 |
+| `src/table/flat.rs:L855-L955` | `RudisFlatTable::split_or_grow_segment` | 单段微秒级分裂、墓碑清理与目录翻倍 |
 | `src/table/string.rs:L13-L57` | `RudisTable::get_with_hash` | 字符串读热路径、惰性过期、大串读时共享升级与 LRU/LFU 更新 |
-| `src/table.rs:L4647-L4673, L6308-L6345` | `set_extended_with_hash` / `active_expire_cycle` | 原地覆写写路径与时间片受限的主动过期抽样循环 |
-| `src/shard.rs:L1167-L1235, L3291-L3317` | `ShardDb` / `switch_db_slow` / `active_expire_cycle` | 单核数据库封装、DB 0 零跳转内嵌与全库过期调度 |
+| `src/table.rs:L1734-L1773, L3408-L3445` | `set_extended_with_hash` / `active_expire_cycle` | 原地覆写写路径与时间片受限的主动过期抽样循环 |
+| `src/shard.rs:L18-L4193, L76-L86, L2142-L2168` | `ShardDb` / `switch_db_slow` / `active_expire_cycle` | 单核数据库封装、DB 0 零跳转内嵌与全库过期调度 |
 
 ---
 
 ## 二、核心源码精读
 
-下面精选本章最关键的 5 段真实代码。所有内存布局技巧与 Rust 底层语法（Niche 优化、`const _: () = assert!`、`ManuallyDrop`、`NonNull<u8>`、自动向量化 SIMD、Rust 2024 `+ use<>` 生命周期捕获等）均以中文注释直接写在对应代码旁，无需来回翻页对照。
+下面是本章最关键的 5 段代码。片段是节选：中文注释为讲解所加，`// ...` 表示省略，个别地方把几行合成一行；以“源码位置”所指的仓库代码为准。
 
 ### 片段 1：编译期锁死 40 字节条目与嵌套 Niche 优化
 
-**源码位置**：`src/compact.rs:L60-L85` & `src/table.rs:L1474-L1498, L1731-L1736`
+**源码位置**：`src/compact.rs:L60-L85` & `src/table.rs:L49-L73, L305-L311`
 
 ```rust
 // --- 24 字节 CompactKey（src/compact.rs） ---
@@ -108,7 +148,7 @@ const _: () = assert!(std::mem::size_of::<RudisEntry>() == 40);
 
 ### 片段 2：`CompactStr` 拆包胖指针、`ManuallyDrop` 防双重释放与自定义 `Drop`
 
-**源码位置**：`src/compact.rs:L1381-L1424, L1682-L1726`
+**源码位置**：`src/compact.rs:L1381-L1420, L1682-L1724`
 
 ```rust
     // 为什么不直接存 Box<[u8]>？因为 Box<[u8]> 是 16B 胖指针，放进枚举加 1B tag 会膨胀到 24B！
@@ -172,12 +212,12 @@ impl Drop for CompactStr {
 
 ### 片段 3：零 `unsafe` 自动向量化 16 字节控制组与 Stash 探测
 
-**源码位置**：`src/table.rs:L1859-L1867, L2387-L2432`
+**源码位置**：`src/table.rs:L434-L453` & `src/table/flat.rs:L367-L410`
 
 ```rust
-// 「零 unsafe SIMD」技巧：对定长 16 字节数组写极简循环，
+// 不写 unsafe 的 SIMD 技巧：对定长 16 字节数组写极简循环，
 // LLVM 自动向量化器会把它精准编译为 x86 SSE2 的 pcmpeqb + pmovmskb 指令，
-// 既享受 16 路并行指纹比对，又保持 100% Safe Rust。
+// 既能 16 路并行比较指纹，又全部是 Safe Rust。
 #[inline(always)]
 fn probe_group_match_or_empty(group: &[u8; GROUP_SIZE], tag: u8) -> (u16, u16) {
     let mut match_mask = 0u16;
@@ -247,7 +287,7 @@ pub fn find_entry(&self, key: &[u8], h: u64) -> Option<(usize, &RudisEntry)> {
 
 ### 片段 4：DashTable 单段微秒级分裂与 Rust 2024 `+ use<>` 生命周期控制
 
-**源码位置**：`src/table.rs:L2178, L2874-L2974`
+**源码位置**：`src/table/flat.rs:L158, L855-L955`（节选）
 
 ```rust
 // Rust 2024 关键语法：fn drain_entries(&mut self) -> impl Iterator<Item = (RudisEntry, u16)> + use<>
@@ -287,7 +327,7 @@ fn split_or_grow_segment(&mut self, mut dir_idx: usize, mut seg_id: usize, mixed
         let mut seg_one = RawSegment::new(SEG_CAP, d + 1);
         let bit_shift = SEG_SHIFT + (d as usize);
 
-        // 先按新的第 d 位统计两边数量，精确预分配 Arena（零多余内存浪费）。
+        // 先按新的第 d 位统计两边数量，精确预分配 Arena（不多分配内存）。
         let moved: Vec<(RudisEntry, u16, u64)> = self.segments[seg_id]
             .drain_entries()
             .map(|(entry, acc)| (entry, acc, mix_hash(hash_key(&entry.key))))
@@ -326,7 +366,7 @@ fn split_or_grow_segment(&mut self, mut dir_idx: usize, mut seg_id: usize, mixed
 
 ### 片段 5：读路径惰性过期 + 读时共享升级，与写路径零分配原地覆写
 
-**源码位置**：`src/table/string.rs:L13-L57` & `src/table.rs:L4647-L4673`
+**源码位置**：`src/table/string.rs:L13-L54` & `src/table.rs:L1711-L1757`
 
 ```rust
 // --- 读热路径（src/table/string.rs） ---
@@ -402,19 +442,7 @@ if let Some(idx) = existing
 
 ---
 
-## 三、代码审计记录与验证命令
-
-### 1. 审计发现与处理状态
-
-| 状态 | 位置 | 问题摘要 |
-|---|---|---|
-| **高危待修** | `src/table.rs:L4378-L4385` | `try_evict_one_key_with` 的 `volatile-ttl` 分支遗漏 `checked += 1`，导致每次淘汰退化为遍历全表 `bound` 个槽位的 $O(N)$ 扫描 |
-| **中危待修** | `src/table.rs:L1786-L1788, L2908-L2934` | `fxhash::hash64` 无随机种子且单段分裂无 `global_depth` 上限，恶意同哈希 Key 可打爆目录并在 `d >= 54` 时触发移位溢出 |
-| **中危待修** | `src/table.rs:L2566-L2570, L2589-L2603` | `RawSegment::insert_at` 存在重复的不可达 Arena 扩容死代码分支，且该分支未将扩容字节计入 `grown` |
-| **低危待修** | `src/table.rs:L1180-L1203, L2552-L2554` | `decode_stream_chunk` 未校验上限直接 `Vec::with_capacity` 有损坏输入 OOM 风险；`find_or_prepare_insert_raw` 为 `pub` 但未守卫 `growth_left > 0` |
-| **已核验安全** | `src/compact.rs` / `src/table.rs` 全部 `unsafe` | 拆包指针、BMI2、`write_unaligned`、`Drop` 与 `clock_gettime` 逐一核验无 UB、无 Double-Free；仅 `HeapCompressed` 解压出错时静默返回空 `Vec` 需留意 |
-
-### 2. 验证命令
+## 三、动手验证
 
 ```bash
 # 1. 运行 CompactKey / CompactStr（4/5/6/7-bit 位压缩、BMI2 一致性、LZF、原地覆写）全部单元测试
@@ -432,3 +460,17 @@ cargo test --test e2e_memory
 # 5. 使用 Miri 检查 src/compact.rs 中的 unsafe 指针、对齐、Stacked Borrows 与内存泄漏
 cargo +nightly miri test --lib compact::tests
 ```
+
+---
+
+## 附：本章代码审计记录
+
+初读可以跳过。这里记录的是逐行审计时发现的问题及处理结果，方便以后追溯；表中行号是审计当时的位置，之后可能已经变化。
+
+| 状态 | 位置 | 问题摘要 |
+|---|---|---|
+| **高危待修** | `src/table.rs:L4378-L4385` | `try_evict_one_key_with` 的 `volatile-ttl` 分支遗漏 `checked += 1`，导致每次淘汰退化为遍历全表 `bound` 个槽位的 $O(N)$ 扫描 |
+| **中危待修** | `src/table.rs:L1786-L1788, L2908-L2934` | `fxhash::hash64` 无随机种子且单段分裂无 `global_depth` 上限，恶意同哈希 Key 可打爆目录并在 `d >= 54` 时触发移位溢出 |
+| **中危待修** | `src/table.rs:L2566-L2570, L2589-L2603` | `RawSegment::insert_at` 存在重复的不可达 Arena 扩容死代码分支，且该分支未将扩容字节计入 `grown` |
+| **低危待修** | `src/table.rs:L1180-L1203, L2552-L2554` | `decode_stream_chunk` 未校验上限直接 `Vec::with_capacity` 有损坏输入 OOM 风险；`find_or_prepare_insert_raw` 为 `pub` 但未守卫 `growth_left > 0` |
+| **已核验安全** | `src/compact.rs` / `src/table.rs` 全部 `unsafe` | 拆包指针、BMI2、`write_unaligned`、`Drop` 与 `clock_gettime` 逐一核验无 UB、无 Double-Free；仅 `HeapCompressed` 解压出错时静默返回空 `Vec` 需留意 |
