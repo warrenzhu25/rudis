@@ -74,7 +74,8 @@ Rudis 早期的 `timeseries` 模块很简单：一个由全局 `RwLock` 保护�
 
 - 新点写入 `active` 缓冲（按时间戳有序插入，重复时间戳覆盖）；
 - `active` 攒满 `256` 个点后，立即执行零外部依赖的纯 Rust Gorilla 编码封成不可变字节块，并把 `active` 清空；
-- 范围查询（`TS.RANGE` / `TS.MRANGE` / `query_range`）先用每个块的 `[min_ts, max_ts]` 做 O(1) 区间剪枝，只解码真正重叠的压缩块。
+- 范围查询（`TS.RANGE` / `TS.MRANGE` / `query_range`）先用每个块的 `[min_ts, max_ts]` 做 O(1) 区间剪枝，只解码真正重叠的压缩块；
+- 瞬时点查（如 `TS.GET` 与 PromQL instant query）采用**倒序单块查找**，直接定位覆盖目标时间戳的最新单个块解码，避免回放整条历史 Gorilla 链。
 
 ```rust
 // src/timeseries/gorilla.rs — Gorilla 浮点值 XOR 压缩核心
@@ -113,9 +114,13 @@ fn encode_xor_value(
 }
 ```
 
-### 3.2 标签倒排索引与流式降采样规则
+### 3.2 标签倒排索引、基数护栏与流式降采样规则
 
-每次创建新序列或用 `TS.ALTER` 修改标签时，同时更新 `InvertedLabelIndex` 里的两个映射：`by_pair[(k, v)] -> 序列集合` 和 `by_key[k] -> 序列集合`。查询时，先对所有正向条件（`=`、标签存在）的集合求交集，再去掉负向条件（`!=`、标签不存在）的序列，不需要扫描全部序列。
+每次创建新序列或用 `TS.ALTER` 修改标签时，同时更新 `InvertedLabelIndex` 里的两级映射：`by_pair[label_name][label_value] -> 序列集合` 和 `by_key[label_name] -> 序列集合`。两级结构让标签值枚举和正则匹配（`=~` / `!~`）只需扫描该标签名下的取值子表，查询时先对所有正向条件（`=`、标签存在）的集合求交集，再去掉负向条件（`!=`、标签不存在）的序列，不需要扫描全部序列。
+
+为了防止生产环境里高基数标签失控打爆内存，引擎内置了基数上限与空闲回收机制：
+- **基数护栏**：默认限制总序列数 `max_series = 100,000`、每条序列最多 `max_labels_per_series = 64` 个标签；HTTP 写入路径触及上限时返回标准 **`429 Too Many Requests`**；
+- **空闲序列保留期 GC**：超过保留窗口且不再有新数据写入的空闲序列会被自动回收，并同步移除其倒排索引项，释放内存与基数配额。
 
 流式降采样用 `TS.CREATERULE src dst AGGREGATION avg 60000` 挂在源序列上：每来一条新样本，规则只更新当前时间桶的 `sum/min/max/first/last/count`；新样本的时间戳进入下一个桶时，就把上一个桶的聚合结果写进目标序列。每条规则只占常数大小的内存，也不需要后台扫描。
 

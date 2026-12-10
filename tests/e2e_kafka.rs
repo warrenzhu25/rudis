@@ -1631,8 +1631,36 @@ fn test_kafka_p1_multireplica_acks_all_via_psync2() {
     );
 }
 
+static COMPACTION_RETENTION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct DeleteRetentionGuard<'a> {
+    _lock: std::sync::MutexGuard<'a, ()>,
+    prev_ms: u64,
+}
+
+impl<'a> DeleteRetentionGuard<'a> {
+    fn new(ms: u64) -> Self {
+        let lock = COMPACTION_RETENTION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_ms = rudis::kafka::log::get_compaction_delete_retention_ms();
+        rudis::kafka::log::set_compaction_delete_retention_ms(ms);
+        Self {
+            _lock: lock,
+            prev_ms,
+        }
+    }
+}
+
+impl Drop for DeleteRetentionGuard<'_> {
+    fn drop(&mut self) {
+        rudis::kafka::log::set_compaction_delete_retention_ms(self.prev_ms);
+    }
+}
+
 #[test]
 fn test_kafka_log_compaction_dedup_and_tombstone() {
+    let _retention_guard = DeleteRetentionGuard::new(0);
     let redis_port = 16920;
     let kafka_port = 19150;
     let tmp_dir = std::env::temp_dir().join(format!(
@@ -1737,10 +1765,24 @@ fn test_kafka_log_compaction_dedup_and_tombstone() {
     }];
     let _ = kafka_roundtrip(&mut ks, build_produce_v9(4, 1, "compacted-kv", 0, &b3));
 
-    // 3. Verify automatic threshold compaction ran and deduplicated 5 -> 2 records.
+    // 3. Wait for background async threshold compaction to finish and apply via Phase 3
+    //    (triggered on Fetch/Produce), deduplicating 5 -> 2 records.
+    let mut stats = None;
+    for attempt in 0..80 {
+        let _ = kafka_roundtrip(
+            &mut ks,
+            build_fetch_v12(100 + attempt, 0, "compacted-kv", 0, 0),
+        );
+        if let Some(s) =
+            rudis::kafka::log::last_compaction_stats(redis_port, "__kafka:compacted-kv:0")
+        {
+            stats = Some(s);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
     let (before, after) =
-        rudis::kafka::log::last_compaction_stats(redis_port, "__kafka:compacted-kv:0")
-            .expect("expected automatic compaction stats after 3rd batch");
+        stats.expect("expected automatic background compaction stats after 3rd batch");
     assert_eq!(before, 5);
     assert_eq!(after, 2);
     assert!(after < before);
@@ -2786,6 +2828,7 @@ fn test_kafka_read_committed_lso_barrier_aborted_txns_and_ktxn_wal_recovery() {
 
 #[test]
 fn test_kafka_compaction_kcmp_wal_recovery_preserves_next_offset() {
+    let _retention_guard = DeleteRetentionGuard::new(0);
     let orig_port = 16938;
     let recover_port = 16939;
     let orig_dir = std::env::temp_dir().join(format!("rudis_kcmp_orig_{}", std::process::id()));
@@ -2890,4 +2933,306 @@ fn test_kafka_compaction_kcmp_wal_recovery_preserves_next_offset() {
 
     let _ = std::fs::remove_dir_all(&orig_dir);
     let _ = std::fs::remove_dir_all(&recover_dir);
+}
+
+#[test]
+fn test_kafka_compaction_delete_retention_ms_tombstone_grace_period() {
+    let _retention_guard = DeleteRetentionGuard::new(60_000);
+    assert_eq!(
+        rudis::kafka::log::get_compaction_delete_retention_ms(),
+        60_000
+    );
+
+    let port = 16940;
+    let dir = std::env::temp_dir().join(format!(
+        "rudis_kafka_tombstone_grace_{}_{}",
+        std::process::id(),
+        port
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    rudis::config::set_data_dir(port, dir.clone());
+    rudis::kafka::log::set_kafka_wal_sync(port, rudis::kafka::log::KafkaWalSync::Fsync);
+    rudis::kafka::set_topic_compacted(port, "tomb-grace", true);
+    rudis::kafka::log::set_compaction_batch_threshold(port, 0);
+
+    let stream_key = "__kafka:tomb-grace:0";
+    let key_bytes = Bytes::from_static(b"__kafka:tomb-grace:0");
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    // Produce:
+    // - k_fresh: value then FRESH tombstone (age ~0ms < 60_000ms grace -> MUST be retained)
+    // - k_old:   value then EXPIRED tombstone (age 120_000ms >= 60_000ms grace -> MUST be purged)
+    // - k_live:  live value -> MUST be retained
+    let batch = [
+        KafkaRecord {
+            offset: 0,
+            timestamp_ms: now_ms - 1_000,
+            key: Some(Bytes::from_static(b"k_fresh")),
+            value: Some(Bytes::from_static(b"v_fresh")),
+        },
+        KafkaRecord {
+            offset: 1,
+            timestamp_ms: now_ms,
+            key: Some(Bytes::from_static(b"k_fresh")),
+            value: None, // Fresh tombstone within delete.retention.ms!
+        },
+        KafkaRecord {
+            offset: 2,
+            timestamp_ms: now_ms - 200_000,
+            key: Some(Bytes::from_static(b"k_old")),
+            value: Some(Bytes::from_static(b"v_old")),
+        },
+        KafkaRecord {
+            offset: 3,
+            timestamp_ms: now_ms - 120_000,
+            key: Some(Bytes::from_static(b"k_old")),
+            value: None, // Expired tombstone beyond delete.retention.ms!
+        },
+        KafkaRecord {
+            offset: 4,
+            timestamp_ms: now_ms,
+            key: Some(Bytes::from_static(b"k_live")),
+            value: Some(Bytes::from_static(b"v_live")),
+        },
+    ];
+    let raw = Bytes::from(encode_record_batch(&batch));
+    rudis::kafka::log::produce_raw_on_shard(port, 0, &key_bytes, raw, false).unwrap();
+
+    // Pass 1 (delete.retention.ms = 60_000): fresh tombstone retained, expired tombstone purged.
+    let (before1, after1) =
+        rudis::kafka::log::compact_partition_on_shard(port, 0, stream_key).unwrap();
+    assert_eq!(before1, 5);
+    assert_eq!(
+        after1, 2,
+        "fresh tombstone and live key must survive; expired tombstone must be purged"
+    );
+
+    let (fetched1, hwm1, _) =
+        rudis::kafka::log::fetch_raw_on_shard(port, 0, &key_bytes, 0, 1024 * 1024, None).unwrap();
+    assert_eq!(hwm1, 5);
+    let recs1 = decode_record_batches(&fetched1).unwrap();
+    assert_eq!(recs1.len(), 2);
+    assert_eq!(recs1[0].offset, 1);
+    assert_eq!(recs1[0].key.as_deref(), Some(b"k_fresh".as_slice()));
+    assert_eq!(
+        recs1[0].value, None,
+        "fresh tombstone must be retained for lagging compacted consumers"
+    );
+    assert_eq!(recs1[1].offset, 4);
+    assert_eq!(recs1[1].key.as_deref(), Some(b"k_live".as_slice()));
+    assert_eq!(recs1[1].value.as_deref(), Some(b"v_live".as_slice()));
+
+    // Pass 2 (delete.retention.ms = 0 -> expired immediately): fresh tombstone is now purged.
+    rudis::kafka::log::set_compaction_delete_retention_ms(0);
+    let (before2, after2) =
+        rudis::kafka::log::compact_partition_on_shard(port, 0, stream_key).unwrap();
+    assert_eq!(before2, 2);
+    assert_eq!(after2, 1, "expired tombstone must be purged on next pass");
+
+    let (fetched2, hwm2, log_start2) =
+        rudis::kafka::log::fetch_raw_on_shard(port, 0, &key_bytes, 0, 1024 * 1024, None).unwrap();
+    assert_eq!(hwm2, 5);
+    assert_eq!(log_start2, 4);
+    let recs2 = decode_record_batches(&fetched2).unwrap();
+    assert_eq!(recs2.len(), 1);
+    assert_eq!(recs2[0].offset, 4);
+    assert_eq!(recs2[0].key.as_deref(), Some(b"k_live".as_slice()));
+    assert_eq!(recs2[0].value.as_deref(), Some(b"v_live".as_slice()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_kafka_background_async_compaction_preserves_concurrent_tail() {
+    let _retention_guard = DeleteRetentionGuard::new(0);
+    let redis_port = 16941;
+    let kafka_port = 19941;
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "rudis_kafka_async_compact_tail_{}_{}",
+        std::process::id(),
+        redis_port
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    rudis::config::set_data_dir(redis_port, tmp_dir.clone());
+    rudis::kafka::set_kafka_port(redis_port, Some(kafka_port));
+    rudis::kafka::log::set_kafka_wal_sync(redis_port, rudis::kafka::log::KafkaWalSync::Fsync);
+    // Trigger background async compaction after 4 batches.
+    rudis::kafka::log::set_compaction_batch_threshold(redis_port, 4);
+    start_test_server(redis_port, 2);
+
+    let mut ks = None;
+    for _ in 0..40 {
+        if let Ok(s) = TcpStream::connect(format!("127.0.0.1:{}", kafka_port)) {
+            ks = Some(s);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let mut ks = ks.expect("failed to connect to Kafka port");
+    ks.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    // 1. CreateTopics v5 with `cleanup.policy=compact`.
+    {
+        let mut w = KafkaWriter::default();
+        write_req_header(&mut w, API_CREATE_TOPICS, 5, 1, true);
+        w.write_array_len(1, true);
+        w.write_string("async-compact-tail", true);
+        w.write_i32(1);
+        w.write_i16(1);
+        w.write_array_len(0, true);
+        w.write_array_len(1, true);
+        w.write_string("cleanup.policy", true);
+        w.write_nullable_string(Some("compact"), true);
+        w.write_empty_tagged_fields(true);
+        w.write_empty_tagged_fields(true);
+        w.write_i32(5000);
+        w.write_bool(false);
+        w.write_empty_tagged_fields(true);
+
+        let resp = kafka_roundtrip(&mut ks, w.into_framed());
+        let mut r = KafkaReader::new(&resp);
+        assert_eq!(r.read_i32().unwrap(), 1);
+        r.skip_tagged_fields().unwrap();
+        let _throttle = r.read_i32().unwrap();
+        assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+        assert_eq!(r.read_string(true).unwrap(), "async-compact-tail");
+        assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+    }
+
+    // 2. Produce 4 batches (200 records total, 10 unique keys repeated + k9 tombstoned)
+    //    so batch #4 triggers background async compaction on `rudis-kafka-compact`.
+    let mut corr_id = 10;
+    for batch_idx in 0..4 {
+        let mut recs = Vec::with_capacity(50);
+        for i in 0..50 {
+            let k_idx = i % 10;
+            let key = format!("k{}", k_idx);
+            let value = if batch_idx == 3 && k_idx == 9 {
+                None // Tombstone k9 in final prefix batch
+            } else {
+                Some(Bytes::from(format!("v_b{}_i{}", batch_idx, i)))
+            };
+            recs.push(KafkaRecord {
+                offset: i as i64,
+                timestamp_ms: 1_700_000_400_000 + (batch_idx * 100 + i) as i64,
+                key: Some(Bytes::from(key)),
+                value,
+            });
+        }
+        let _ = kafka_roundtrip(
+            &mut ks,
+            build_produce_v9(corr_id, 1, "async-compact-tail", 0, &recs),
+        );
+        corr_id += 1;
+    }
+
+    // Raise threshold before sending the 10 concurrent tail batches so only the
+    // prefix compaction pass runs and its stats remain observable as (200, 9).
+    rudis::kafka::log::set_compaction_batch_threshold(redis_port, 100);
+
+    // 3. Immediately produce 10 concurrent tail batches while background compaction runs!
+    for tail_idx in 0..10 {
+        let recs = [KafkaRecord {
+            offset: 0,
+            timestamp_ms: 1_700_000_500_000 + tail_idx as i64,
+            key: Some(Bytes::from(format!("tail-{}", tail_idx))),
+            value: Some(Bytes::from(format!("tail-val-{}", tail_idx))),
+        }];
+        let _ = kafka_roundtrip(
+            &mut ks,
+            build_produce_v9(corr_id, 1, "async-compact-tail", 0, &recs),
+        );
+        corr_id += 1;
+    }
+
+    // 4. Wait for background async compaction to complete and be applied via Phase 3.
+    let mut stats = None;
+    for _ in 0..80 {
+        let _ = kafka_roundtrip(
+            &mut ks,
+            build_fetch_v12(corr_id, 0, "async-compact-tail", 0, 0),
+        );
+        corr_id += 1;
+        if let Some(s) =
+            rudis::kafka::log::last_compaction_stats(redis_port, "__kafka:async-compact-tail:0")
+        {
+            stats = Some(s);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let (before, after) =
+        stats.expect("background async compaction must complete and record stats");
+    assert_eq!(before, 200, "compacted prefix had 200 records");
+    assert_eq!(after, 9, "9 keys (k0..k8) survive; k9 tombstoned");
+
+    // 5. Fetch all records from offset 0 and verify deduplicated prefix + ALL 10 concurrent tail records!
+    let fresp = kafka_roundtrip(
+        &mut ks,
+        build_fetch_v12(corr_id, 0, "async-compact-tail", 0, 0),
+    );
+    let mut r = KafkaReader::new(&fresp);
+    assert_eq!(r.read_i32().unwrap(), corr_id);
+    r.skip_tagged_fields().unwrap();
+    let _throttle = r.read_i32().unwrap();
+    assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+    let _sess = r.read_i32().unwrap();
+    assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+    assert_eq!(r.read_string(true).unwrap(), "async-compact-tail");
+    assert_eq!(r.read_array_len(true).unwrap().unwrap(), 1);
+    assert_eq!(r.read_i32().unwrap(), 0);
+    assert_eq!(r.read_i16().unwrap(), ERR_NONE);
+    let hwm = r.read_i64().unwrap();
+    assert_eq!(
+        hwm, 210,
+        "HWM must preserve all 200 prefix + 10 tail offsets"
+    );
+    let _lso = r.read_i64().unwrap();
+    let _log_start = r.read_i64().unwrap();
+    let _aborted = r.read_array_len(true).unwrap().unwrap();
+    let _pref_rep = r.read_i32().unwrap();
+    let raw_bytes = r.read_nullable_bytes(true).unwrap().unwrap();
+    let decoded = decode_record_batches(raw_bytes).unwrap();
+
+    // 9 deduplicated prefix records (k0..k8) + 10 concurrent tail records (tail-0..tail-9) = 19 total
+    assert_eq!(
+        decoded.len(),
+        19,
+        "must have 9 compacted prefix records + 10 concurrently produced tail records"
+    );
+    assert!(
+        !decoded
+            .iter()
+            .any(|rec| rec.key.as_deref() == Some(b"k9".as_slice())),
+        "tombstoned prefix key k9 must be purged"
+    );
+    for k_idx in 0..9 {
+        let expected_key = format!("k{}", k_idx);
+        let expected_val = format!("v_b3_i{}", 40 + k_idx);
+        let rec = decoded
+            .iter()
+            .find(|r| r.key.as_deref() == Some(expected_key.as_bytes()))
+            .expect("prefix key must survive compaction");
+        assert_eq!(rec.value.as_deref(), Some(expected_val.as_bytes()));
+    }
+    for tail_idx in 0..10 {
+        let expected_key = format!("tail-{}", tail_idx);
+        let expected_val = format!("tail-val-{}", tail_idx);
+        let rec = decoded
+            .iter()
+            .find(|r| r.key.as_deref() == Some(expected_key.as_bytes()))
+            .expect("concurrent tail record must be preserved");
+        assert_eq!(rec.offset, 200 + tail_idx as i64);
+        assert_eq!(rec.value.as_deref(), Some(expected_val.as_bytes()));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

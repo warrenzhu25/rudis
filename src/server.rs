@@ -819,6 +819,7 @@ pub fn run_shard_worker(
                             .map(|d| d.as_nanos() as u64)
                             .unwrap_or(0);
                         crate::observability::evict_expired_for_port(base_port, now_ns);
+                        crate::timeseries::evict_expired_idle_series_for_port(base_port);
                     }
                 }
             }

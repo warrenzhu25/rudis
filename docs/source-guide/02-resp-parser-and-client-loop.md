@@ -86,7 +86,7 @@
 | `src/connection/client_loop.rs:L122-L1149` | `handle_client_loop` | 主连接循环：缓冲借用、批量解析、大包预分配、分流执行与限流写回 |
 | `src/connection/client_loop.rs:L1151-L1278` | `ConnScratch` / `recycle_conn_scratch` | 连接级读写缓冲与 `BatchResponder` 线程局部池化及防膨胀缩容 |
 | `src/connection/squash.rs:L90-L112` | `execute_commands_squashed` | Pipeline 按分片合并引擎：本地直通、冷读解耦与多键折叠 |
-| `src/connection/squash.rs:L1839-L1903` | `flush_remote_batches_for` | 按活跃分片位图每核单次发批、跨线程直写响应槽与本核回收容器 |
+| `src/connection/squash.rs:L1848-L1912` | `flush_remote_batches_for` | 按活跃分片位图每核单次发批、跨线程直写响应槽与本核回收容器 |
 
 ---
 
@@ -314,7 +314,7 @@ while !buf.is_empty() {
 
 ### 片段 4：Pipeline 本地分片直通热路径与冷数据异步解耦
 
-**源码位置**：`src/connection/squash.rs:L408-L480`
+**源码位置**：`src/connection/squash.rs:L410-L482`
 
 ```rust
 // 路由阶段顺手算出 (目标分片, key_hash)，后面查表/写表直接复用该哈希，避免二次哈希计算。
@@ -378,7 +378,7 @@ if let Some((mut target, key_hash)) = target_shard_and_hash_of_cmd(&cmd, router.
 
 ### 片段 5：跨分片批量派发、零分配直写回槽与本核容器回收
 
-**源码位置**：`src/connection/squash.rs:L1814-L1901`
+**源码位置**：`src/connection/squash.rs:L1823-L1910`
 
 ```rust
 pub(crate) async fn flush_remote_batches_for(

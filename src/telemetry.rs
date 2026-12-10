@@ -630,6 +630,8 @@ async fn serve_metrics_conn(router: &crate::router::Router, mut stream: monoio::
             | ("GET", "/api/v1/correlate")
             | ("GET", "/loki/api/v1/query_range")
             | ("GET", "/api/search")
+            | ("GET", "/api/v1/export/parquet")
+            | ("POST", "/api/v1/export/parquet")
     ) || (method == "GET"
         && (path_only.starts_with("/api/traces/") || path_only.starts_with("/api/v1/label/")));
     if is_obs_or_ts_route {

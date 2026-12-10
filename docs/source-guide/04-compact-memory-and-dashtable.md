@@ -88,8 +88,8 @@
 | `src/table/flat.rs:L17-L39, L692-L1480` | `RawSegment` / `RudisFlatTable` | 分离式 Arena（空槽仅 3B）与 DashTable 目录结构 |
 | `src/table/flat.rs:L855-L955` | `RudisFlatTable::split_or_grow_segment` | 单段微秒级分裂、墓碑清理与目录翻倍 |
 | `src/table/string.rs:L13-L57` | `RudisTable::get_with_hash` | 字符串读热路径、惰性过期、大串读时共享升级与 LRU/LFU 更新 |
-| `src/table.rs:L1734-L1773, L3408-L3445` | `set_extended_with_hash` / `active_expire_cycle` | 原地覆写写路径与时间片受限的主动过期抽样循环 |
-| `src/shard.rs:L18-L4193, L76-L86, L2142-L2168` | `ShardDb` / `switch_db_slow` / `active_expire_cycle` | 单核数据库封装、DB 0 零跳转内嵌与全库过期调度 |
+| `src/table.rs:L1739-L1778, L3413-L3450` | `set_extended_with_hash` / `active_expire_cycle` | 原地覆写写路径与时间片受限的主动过期抽样循环 |
+| `src/shard.rs:L18-L4200, L76-L86, L2149-L2175` | `ShardDb` / `switch_db_slow` / `active_expire_cycle` | 单核数据库封装、DB 0 零跳转内嵌与全库过期调度 |
 
 ---
 
@@ -366,7 +366,7 @@ fn split_or_grow_segment(&mut self, mut dir_idx: usize, mut seg_id: usize, mixed
 
 ### 片段 5：读路径惰性过期 + 读时共享升级，与写路径零分配原地覆写
 
-**源码位置**：`src/table/string.rs:L13-L54` & `src/table.rs:L1711-L1757`
+**源码位置**：`src/table/string.rs:L13-L54` & `src/table.rs:L1716-L1762`
 
 ```rust
 // --- 读热路径（src/table/string.rs） ---

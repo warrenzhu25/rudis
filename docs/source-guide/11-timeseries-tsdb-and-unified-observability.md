@@ -15,7 +15,8 @@
 > - `src/timeseries/http.rs`（2,025 行）：零外部依赖 Snappy 解压、Prometheus Remote Write、InfluxDB Line Protocol 与递归下降 PromQL AST（`PromExpr`、`histogram_quantile`、二元运算、`by`/`without`、`topk`/`bottomk`、`offset` 与子查询，CNCF PromQL 类别覆盖 23/23）
 > - `src/observability/mod.rs`（1,196 行）：`hash(trace_id) % 32` Span+Log 同分片共置、日志词元倒排索引（`token_index`）、Span 写入自动派生 RED/服务依赖图指标（`record_span_red_metrics`）、64 KiB `BufWriter` 二进制 `OBSS`/`OBSL` WAL、TTL 保留期 GC、`OBSB` S3 冷 Trace 归档包与透明冷读回源、三合一关联查询 `correlate_by_trace_id_for_port`
 > - `src/observability/http.rs`（1,694 行）& `src/telemetry.rs`（`Transfer-Encoding: chunked` 解码）：纯 Rust `OtlpPb` Protobuf 线协议解码、`flate2` gzip 解压、OTLP/HTTP、Loki Snappy Protobuf 推送（`ingest_loki_push_pb`）、LogQL 流水线、Tempo TraceQL（`parse_traceql`）与 `/api/v1/correlate` 接口
-> - `src/observability/grpc.rs`（616 行）：零外部 `tonic`/`h2`/`prost` 依赖的纯 Rust OTLP gRPC 服务器（HTTP/2 h2c 帧状态机 + HPACK 动态表与 `OnceLock` Huffman Trie 解码 + gRPC 5 字节帧与 gzip 解压）
+> - `src/observability/grpc.rs`（约 980 行）：零外部 `tonic`/`h2`/`prost` 依赖的纯 Rust OTLP gRPC 服务器（HTTP/2 h2c 帧状态机、`HEADERS` + `CONTINUATION` 头块重组、RFC 7541 HPACK 动态表与 `OnceLock` Huffman Trie 解码 + gRPC 5 字节帧与 gzip 解压）
+> - `src/parquet_export.rs`（约 1,200 行）：零外部依赖的纯 Rust Parquet v1 列式导出器（手写 `PAR1` 魔数与 Thrift Compact Footer），支持将 Span、Log 与 Kafka 记录直接导出为标准 `.parquet` 文件
 
 ---
 
@@ -35,7 +36,7 @@ TSDB v2 同时服务三类用户：Redis 的 `TS.*` 命令、Rudis 自己的秒�
    - **数值用异或**（IEEE-754 XOR）：把 `f64` 的位模式当成 `u64`，和前一个值异或。值没变时结果为 0，只需 **1 位**；值缓慢变化时，沿用上一个样本的前导零和尾随零个数，只存中间的有效位。
    - 原本每个样本 16 字节，压缩后约 **1.3–2.2 字节**，压缩比 8–12 倍。
 3. **边写边降采样（`CompactionRule`）。** 每条源时间线可以挂多条 `TS.CREATERULE` 规则（`Avg`/`Sum`/`Min`/`Max`/`First`/`Last`/`Count`）。每次 `Series::push` 时顺便更新当前时间桶的累加值；新样本一旦进入下一个 `bucket_ms` 时间桶，就结束旧桶，把聚合结果写入目标时间线（目标也可以再有自己的规则）。整个过程是流式的，内存 O(1)，不需要事后再扫一遍数据。
-4. **标签倒排索引（`InvertedLabelIndex`）。** 新时间线第一次创建时，把它的每个标签 `(k, v)` 登记到两张表：`by_pair: HashMap<(String, String), BTreeSet<String>>` 和 `by_key: HashMap<String, BTreeSet<String>>`。执行 `TS.MRANGE` 或 PromQL 查询时，先对所有“正向”条件（`Eq`、`Exists`、`RegexMatch`）取 `BTreeSet` 的交集，把候选范围缩小到与匹配数量相当；再去掉满足“负向”条件（`Neq`、`NotExists`、`RegexNotMatch`）的时间线。
+4. **两级标签倒排索引、基数上限与空闲序列 GC（`InvertedLabelIndex`）。** 新时间线第一次创建时，把它的每个标签 `(k, v)` 登记到两张表：两级映射 `by_pair: HashMap<String, HashMap<String, BTreeSet<String>>>`（按标签名再按标签值分桶，避免单表全扫并便于精确回收空键）和 `by_key: HashMap<String, BTreeSet<String>>`。执行 `TS.MRANGE` 或 PromQL 查询时，先对所有“正向”条件（`Eq`、`Exists`、`RegexMatch`）取 `BTreeSet` 的交集，把候选范围缩小到与匹配数量相当；再去掉满足“负向”条件（`Neq`、`NotExists`、`RegexNotMatch`）的时间线。引擎同时强制执行时间线基数上限（`max_series` 与单序列标签数限制），并定期通过 `evict_expired_idle_series` 回收已过期的空闲序列，同步从 `InvertedLabelIndex` 移除残留条目，防止高基数或短生命周期标签撑爆内存。
 5. **块级二进制 WAL，以及从 S3 读回冷数据。** 开启持久化时，每封出一个新的 Gorilla 块，就加一把轻量的写锁，把带魔数 `b"TSCH"` 的整块追加到 `rudis_ts_wal_{port}.log`；重启时由 `recover_ts_wal` 顺序回放，恢复内存中的块和倒排索引。历史块归档到 S3 后，可以释放本地的 `chunk.bytes`。查询范围用到这些冷块时，`collect_range_with_port` 自动调用 `s3::get_chunk_from_s3` 拉回来解压，调用方不需要关心数据在哪里。
 6. **兼容开源协议的 HTTP 接口，以及完整的 PromQL 解析器（`src/timeseries/http.rs`）。** 内置 Rust 实现的 Snappy 解压和 Protobuf 解析，直接支持：
    - Prometheus Remote Write（`POST /api/v1/write`）；
@@ -65,8 +66,8 @@ TSDB v2 同时服务三类用户：Redis 的 `TS.*` 命令、Rudis 自己的秒�
    - **OTLP/HTTP**（`src/telemetry.rs` + `src/observability/http.rs`）：OpenTelemetry Collector 推送的 HTTP 请求分三层处理——传输层解析 `Transfer-Encoding: chunked`（最多 16 MiB，超出返回 `413`）；压缩层对 `Content-Encoding: gzip` 用 `flate2::read::GzDecoder` 解压；协议层用零拷贝的游标 `OtlpPb` 直接解码 OTLP 的 Metrics/Traces/Logs（Protobuf 或 JSON）。
    - **OTLP gRPC**（`src/observability/grpc.rs`）：为了在 `monoio` 里支持标准的 4317 端口，又不引入 `tonic`/`h2`/`prost` 这一整套依赖，用大约 600 行 Rust 实现了一个 HTTP/2 明文（h2c）服务端：
      - 校验 24 字节的连接序言，发送 `SETTINGS` 和 16 MiB 的 `WINDOW_UPDATE`；
-     - 循环处理 `SETTINGS`/`PING`/`GOAWAY`/`HEADERS`/`DATA` 帧，及时回送流级和连接级的流控窗口；
-     - 内置 HPACK 静态表、动态表，以及按 RFC 7541 构建（首次使用时用 `OnceLock` 建好）的 Huffman 解码树；
+     - 循环处理 `SETTINGS`/`PING`/`GOAWAY`/`HEADERS`/`CONTINUATION`/`DATA` 帧，通过 `H2HeaderAssembler` 按 RFC 7540 §6.10 重组跨帧的 `HEADERS` + `CONTINUATION` 头块并限制总长度，及时回送流级和连接级的流控窗口；
+     - 内置遵循 **RFC 7541** 的 HPACK 静态表、严格按 `name.len() + value.len() + 32` 字节计账与支持 `Dynamic Table Size Update` 的动态表（`HpackDynTable`），以及首次使用时用 `OnceLock` 构建的 Huffman 解码树；
      - 收到 `END_STREAM` 后，按 gRPC 的 5 字节前缀（`[compressed_flag: 1B][len: 4B BE]`）拆出消息，需要时 gzip 解压，再交给 `ingest_otlp_{traces,logs,metrics}_pb` 入库，并返回标准的 `grpc-status` trailer。
 4. **Loki 推送、LogQL，以及日志的词倒排索引（`http.rs` + `mod.rs`）。**
    - **Loki Protobuf 写入**：Promtail / Grafana Alloy 默认推送 Snappy 压缩的 `logproto.PushRequest`。`ingest_loki_push_pb` 先尝试 `snappy_decode_block` 解压（没压缩的原始 Protobuf 也能处理），再用 `OtlpPb` 解出标签 `{labels}`、纳秒时间戳和日志正文。
@@ -79,12 +80,14 @@ TSDB v2 同时服务三类用户：Redis 的 `TS.*` 命令、Rudis 自己的秒�
      - 在同一分片里找到父 Span 的服务名时，生成跨服务调用的边 `traces_service_graph_request_total{client, server}`。
 
      Grafana 可以直接用 PromQL 的 `histogram_quantile` 画 P99 延迟和服务拓扑图，不需要另外部署 SpanMetrics Connector。
-6. **按保留期淘汰，旧 Trace 打包归档到 S3（`OBSB`）。** 每个分片按 `RUDIS_OBS_MAX_TRACES_PER_SHARD`（默认 8,192）和 `RUDIS_OBS_RETENTION_SECS`（默认 24 小时）淘汰 Trace。淘汰时，`evict_trace_and_archive` 把这个 `trace_id` 的所有 Span 和同分片的日志打包成一个 `b"OBSB"` 二进制包，非阻塞地交给 `s3::enqueue_obs_upload` 上传到 `obs/traces/{trace_id}.bin`，并在内存的 `cold_trace_index` 里记下对象键。之后查询在内存里找不到时，`get_trace_and_logs_for_port` 自动查这个索引，从 S3 拉回并解压。
-7. **一次请求拿到“调用链 + 日志 + 指标”（`/api/v1/correlate`）。** 收到 `GET /api/v1/correlate?trace_id=...&window_pad_ms=...` 时，`correlate_by_trace_id_for_port`：
-   1. 从单个分片取出这个 Trace 的全部 Span 和相关日志（内存里没有就从 S3 读回）；
+6. **按保留期淘汰、S3 归档（`OBSB`）与异步冷读回源。** 每个分片按 `RUDIS_OBS_MAX_TRACES_PER_SHARD`（默认 8,192）和 `RUDIS_OBS_RETENTION_SECS`（默认 24 小时）淘汰 Trace。淘汰时，`evict_trace_and_archive` 把这个 `trace_id` 的所有 Span 和同分片的日志打包成一个 `b"OBSB"` 二进制包，非阻塞地交给 `s3::enqueue_obs_upload` 上传到 `obs/traces/{trace_id}.bin`，并在内存的 `cold_trace_index` 里记下对象键。之后 HTTP 查询在热内存里找不到时，通过异步冷读路径（`fetch_cold_trace_from_s3_async`、`get_trace_and_logs_for_port_async`、`correlate_by_trace_id_for_port_async`）把 S3 拉取卸载到后台线程并用异步通道回传结果，避免阻塞 `monoio` 事件循环。
+7. **一次请求拿到“调用链 + 日志 + 指标”（`/api/v1/correlate`）与零依赖 Parquet v1 导出（`src/parquet_export.rs`）。** 收到 `GET /api/v1/correlate?trace_id=...&window_pad_ms=...` 时，`correlate_by_trace_id_for_port_async`：
+   1. 从单个分片取出这个 Trace 的全部 Span 和相关日志（内存里没有就异步从 S3 读回）；
    2. 汇总出涉及的服务列表 `services` 和时间范围 `[start_ms, end_ms]`，两端各放宽 `window_pad_ms`（默认 30 秒）；
    3. 用 TSDB 的倒排索引一次取出这些服务在这个时间窗内的全部指标；
    4. 在一个 HTTP 响应里返回完整的调用链、日志和指标。
+
+   需要把历史观测数据或 Kafka 消息交给 DuckDB/Spark/ClickHouse 做离线分析时，`src/parquet_export.rs` 提供了零外部依赖的纯 Rust Parquet v1 导出器（`write_parquet`、`export_spans_to_parquet`、`export_logs_to_parquet`、`export_kafka_records_to_parquet`），手写 `PAR1` 魔数、PLAIN 列页与 Thrift Compact 协议 Footer，无需引入 `arrow`/`parquet` 重型依赖树。
 
 ### 关键规格一览
 
@@ -102,22 +105,22 @@ TSDB v2 同时服务三类用户：Redis 的 `TS.*` 命令、Rudis 自己的秒�
 | 位置 | 符号 | 职责 |
 |---|---|---|
 | `src/timeseries/gorilla.rs:L88-L190` | `encode_chunk` / `encode_xor_value` | Gorilla Delta-of-Delta 时间戳 + IEEE-754 `f64` XOR 有效位窗口压缩 |
-| `src/timeseries/mod.rs:L89-L111` | `CompactionRule::observe` | 流式时间桶累加器，跨桶自动闭合产出降采样点 |
-| `src/timeseries/mod.rs:L181-L303` | `Series::push` / `collect_range_with_port` | 活跃缓冲维护、256 点封块、保留期裁剪与 S3 冷块透明回源 |
-| `src/timeseries/mod.rs:L493-L550` | `InvertedLabelIndex::query` | 正向标签倒排交集 + 负向/正则二次过滤 |
-| `src/timeseries/mod.rs:L588-L630` | `TsEngine::upsert_sample` | 32 分片写入、新序列建倒排、WAL 持久化与降采样级联写入 |
-| `src/timeseries/http.rs:L499-L540` | `PromExpr` | 递归下降 PromQL AST（选择器、子查询、`by`/`without`、`topk`、`histogram_quantile`、二元运算） |
-| `src/timeseries/http.rs:L948-L1179` | `parse_promql_expr` | 按优先级递归解析 PromQL 表达式为 `PromExpr` AST |
-| `src/timeseries/http.rs:L1323-L1375` | `compute_histogram_quantile` | `+Inf` 边界校验、累计单调修正与桶内线性插值分位数计算 |
-| `src/observability/mod.rs:L222-L286` | `ObsShard::insert_log` / `evict_expired` | 日志写入同步构建 `token_index` 词元倒排与 TTL 过期裁剪 |
-| `src/observability/mod.rs:L678-L769` | `record_span_red_metrics` | Span 写入自动派生 RED 计数/直方图桶与 Service Graph 边指标入 TSDB |
-| `src/observability/mod.rs:L1001-L1079` | `query_logs`（词元倒排加速） | 单词元查 `token_index` 并用 `seq - first_seq` O(1) 定位日志 |
-| `src/observability/http.rs:L28-L98` | `OtlpPb` | 零外部依赖的 Protobuf 线协议解码器（Varint/Fixed64/Bytes/Skip） |
-| `src/observability/http.rs:L738-L832` | `ingest_loki_push_pb` | Loki Snappy 压缩 `logproto.PushRequest` Protobuf 零依赖解析 |
+| `src/timeseries/mod.rs:L130-L152` | `CompactionRule::observe` | 流式时间桶累加器，跨桶自动闭合产出降采样点 |
+| `src/timeseries/mod.rs:L248-L377` | `Series::push` / `collect_range_with_port` | 活跃缓冲维护、256 点封块、保留期裁剪与 S3 冷块透明回源 |
+| `src/timeseries/mod.rs:L585-L646` | `InvertedLabelIndex::query` | 正向标签倒排交集 + 负向/正则二次过滤 |
+| `src/timeseries/mod.rs:L695-L744` | `TsEngine::upsert_sample` | 32 分片写入、新序列建倒排、WAL 持久化与降采样级联写入 |
+| `src/timeseries/http.rs:L505-L546` | `PromExpr` | 递归下降 PromQL AST（选择器、子查询、`by`/`without`、`topk`、`histogram_quantile`、二元运算） |
+| `src/timeseries/http.rs:L954-L1188` | `parse_promql_expr` | 按优先级递归解析 PromQL 表达式为 `PromExpr` AST |
+| `src/timeseries/http.rs:L1343-L1398` | `compute_histogram_quantile` | `+Inf` 边界校验、累计单调修正与桶内线性插值分位数计算 |
+| `src/observability/mod.rs:L265-L355` | `ObsShard::insert_log` / `evict_expired` | 日志写入同步构建 `token_index` 词元倒排与 TTL 过期裁剪 |
+| `src/observability/mod.rs:L749-L850` | `record_span_red_metrics` | Span 写入自动派生 RED 计数/直方图桶与 Service Graph 边指标入 TSDB |
+| `src/observability/mod.rs:L1200-L1281` | `query_logs`（词元倒排加速） | 单词元查 `token_index` 并用 `seq - first_seq` O(1) 定位日志 |
+| `src/observability/http.rs:L30-L102` | `OtlpPb` | 零外部依赖的 Protobuf 线协议解码器（Varint/Fixed64/Bytes/Skip） |
+| `src/observability/http.rs:L747-L846` | `ingest_loki_push_pb` | Loki Snappy 压缩 `logproto.PushRequest` Protobuf 零依赖解析 |
 | `src/observability/http.rs:L1118-L1220` | LogQL 流水线解析 | `count_over_time`/`rate`、`\|=`/`!=`、`\| json`/`\| logfmt` 与字段过滤 |
-| `src/observability/http.rs:L1182-L1240` | `parse_traceql` | Tempo TraceQL 多条件合取过滤（服务/操作/状态/时长区间/Span 属性） |
-| `src/observability/grpc.rs:L114-L316` | `handle_h2_connection` / `dispatch_grpc_request` | 纯 Rust HTTP/2 h2c 帧状态机、流控窗口维护与 gRPC 5B 帧/gzip 分发 |
-| `src/observability/grpc.rs:L566-L616` | `huffman_trie` / `hpack_huffman_decode` | `OnceLock` 懒构建 RFC 7541 HPACK Huffman Trie 与逐位解码 |
+| `src/observability/http.rs:L1216-L1281` | `parse_traceql` | Tempo TraceQL 多条件合取过滤（服务/操作/状态/时长区间/Span 属性） |
+| `src/observability/grpc.rs:L208-L469` | `handle_h2_connection` / `dispatch_grpc_request` | 纯 Rust HTTP/2 h2c 帧状态机、流控窗口维护与 gRPC 5B 帧/gzip 分发 |
+| `src/observability/grpc.rs:L776-L826` | `huffman_trie` / `hpack_huffman_decode` | `OnceLock` 懒构建 RFC 7541 HPACK Huffman Trie 与逐位解码 |
 | `src/telemetry.rs:L637-L695` | HTTP `chunked` 解码循环 | 增量读取十六进制分块帧并附 16 MiB 防打爆上限 |
 
 ---
@@ -208,7 +211,7 @@ fn encode_xor_value(
 
 ### 片段 2：TSDB 32 分片写入、倒排标签索引交集与 S3 冷块回源
 
-**源码位置**：`src/timeseries/mod.rs:L570-L690`, `L570-L630` & `L270-L296`
+**源码位置**：`src/timeseries/mod.rs:L665-L740`, `L570-L630` & `L270-L296`
 
 ```rust
 // --- 1. 32 分片锁条带引擎与写入路径（src/timeseries/mod.rs） ---
@@ -339,7 +342,7 @@ pub fn collect_range_with_port(&self, base_port: u16, from_ms: u64, to_ms: u64) 
 
 ### 片段 3：64 KiB `BufWriter` 观测 WAL 与 `OBSB` S3 冷归档淘汰
 
-**源码位置**：`src/observability/mod.rs:L330-L353`, `L280-L305` & `L429-L441`
+**源码位置**：`src/observability/mod.rs:L399-L422`, `L280-L305` & `L429-L441`
 
 ```rust
 // --- 1. 持久 64 KiB BufWriter 二进制 WAL（src/observability/mod.rs） ---
@@ -412,7 +415,7 @@ pub fn encode_trace_bundle(spans: &[SpanRecord], logs: &[LogRecord]) -> Vec<u8> 
 
 ### 片段 4：单分片零跳查询、S3 透明冷读与三合一关联查询
 
-**源码位置**：`src/observability/mod.rs:L1132-L1191` & `L884-L948`
+**源码位置**：`src/observability/mod.rs:L1334-L1414` & `L884-L948`
 
 ```rust
 // --- 1. 单分片同时取出 Span + Log，未命中时透明回源 S3（src/observability/mod.rs） ---
@@ -507,7 +510,7 @@ pub fn correlate_by_trace_id_for_port(
 
 ### 片段 5：纯 Rust OTLP Protobuf 线协议解码器与 `flate2` Gzip 解压
 
-**源码位置**：`src/observability/http.rs:L28-L74` & `L1012-L1042`
+**源码位置**：`src/observability/http.rs:L30-L71` & `L1012-L1042`
 
 ```rust
 // --- 1. 不依赖外部库、不拷贝数据的 Protobuf 解析游标（src/observability/http.rs） ---
@@ -585,7 +588,7 @@ pub fn try_handle_obs_http(
 
 ### 片段 6：HTTP `Transfer-Encoding: chunked` 流式分块解码
 
-**源码位置**：`src/telemetry.rs:L636-L695`
+**源码位置**：`src/telemetry.rs:L638-L723`
 
 ```rust
         // 生产环境 OTel Collector 常以 HTTP/1.1 Transfer-Encoding: chunked 推送压缩批次，
@@ -659,7 +662,7 @@ pub fn try_handle_obs_http(
 
 ### 片段 7：递归下降 PromQL AST（`PromExpr`）与 `histogram_quantile` 分位数插值
 
-**源码位置**：`src/timeseries/http.rs:L1283-L1388` & `L1323-L1375`
+**源码位置**：`src/timeseries/http.rs:L1303-L1411` & `L1323-L1375`
 
 ```rust
 // --- 1. 强类型递归 PromQL AST（src/timeseries/http.rs） ---
@@ -762,7 +765,7 @@ fn compute_histogram_quantile(phi: f64, buckets: &mut [(f64, f64)]) -> f64 {
 
 ### 片段 8：纯 Rust OTLP gRPC 服务器（HTTP/2 h2c 帧循环、gRPC 分发与 HPACK Huffman Trie）
 
-**源码位置**：`src/observability/grpc.rs:L114-L289` & `L566-L616`
+**源码位置**：`src/observability/grpc.rs:L208-L469` & `L776-L826`（节选）
 
 ```rust
 // --- 1. 不依赖外部库的 HTTP/2 h2c 帧状态机（src/observability/grpc.rs 节选） ---

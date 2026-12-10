@@ -87,11 +87,11 @@ Rudis 完全不用 `fork()`，把持久化和复制拆成三条在用户态运�
 | `src/redis_rdb.rs:L2606-L2668` | `load_file_with_crc` | 同步加载 RDB 文件，支持跳过已验证 CRC64 与按 `shard_id` 过滤键 |
 | `src/redis_rdb.rs:L2692-L2771` | `load_file_async_with_crc` | 异步分步加载（每 128 键 / 1 MB CRC 让出），支持副本边服务边加载 |
 | `src/redis_rdb.rs:L2850-L3050` | `StreamingRdbDemuxer::feed` | 边收 TCP 流边按 `target_shard(key)` 切出原始 RDB 记录，零解压并增量算 CRC64 |
-| `src/aof.rs:L548-L596` | `AofWriter::sync_durable` | `appendfsync always` 组提交：写缓冲、等在途块、`sync_data()`、检测重写换文件 |
-| `src/aof.rs:L616-L647` | `AofWriter::write_through` | `everysec`/`no` 写穿捷径：无在途块时直接同步 `pwrite` 进页缓存 |
-| `src/aof.rs:L880-L906` | `rewrite_shard_aof_live` | 无 Fork 增量 AOF 重写入口：构建分片 `AofImage` 并交后台线程写 RDB Preamble |
-| `src/aof.rs:L1207-L1344` | `catch_up_and_swap` | 增量追尾、离核预 `fsync`、单核无命令穿插临界 `rename` 与 `AofWriter` 切换 |
-| `src/aof.rs:L1574-L1652` | `MappedFile` | `mmap(PROT_READ, MAP_PRIVATE)` + `MADV_SEQUENTIAL` 只读文件映射 |
+| `src/aof.rs:L579-L630` | `AofWriter::sync_durable` | `appendfsync always` 组提交：写缓冲、等在途块、`sync_data()`、检测重写换文件 |
+| `src/aof.rs:L650-L681` | `AofWriter::write_through` | `everysec`/`no` 写穿捷径：无在途块时直接同步 `pwrite` 进页缓存 |
+| `src/aof.rs:L917-L944` | `rewrite_shard_aof_live` | 无 Fork 增量 AOF 重写入口：构建分片 `AofImage` 并交后台线程写 RDB Preamble |
+| `src/aof.rs:L1245-L1382` | `catch_up_and_swap` | 增量追尾、离核预 `fsync`、单核无命令穿插临界 `rename` 与 `AofWriter` 切换 |
+| `src/aof.rs:L1612-L1690` | `MappedFile` | `mmap(PROT_READ, MAP_PRIVATE)` + `MADV_SEQUENTIAL` 只读文件映射 |
 | `src/replication.rs:L2306-L2341` | `arm_full_sync` / `finish_full_sync` | 无 Fork 每核全量快照切点管理与乱序区间 `psync_holes` 登记 |
 | `src/replication.rs:L2661-L2696` | `try_partial_resync` | PSYNC2 部分重同步判定（校验 `replid`、积压范围与 `psync_holes`） |
 | `src/replication.rs:L2730-L2952` | `deliver` / `append_locked` | 主节点复制分发核心：锁内定序写 backlog 与副本缓冲，锁外唤醒写协程 |
@@ -176,7 +176,7 @@ Rudis 完全不用 `fork()`，把持久化和复制拆成三条在用户态运�
 
 ### 片段 2：`AofWriter::sync_durable` — `appendfsync always` 组提交与防换文件漏刷
 
-**源码位置**：`src/aof.rs:L527-L594`
+**源码位置**：`src/aof.rs:L558-L628`
 
 ```rust
     // 参数是单线程引用计数 + 内部可变性容器 Rc<RefCell<Self>>：
@@ -240,7 +240,7 @@ Rudis 完全不用 `fork()`，把持久化和复制拆成三条在用户态运�
 
 ### 片段 3：`catch_up_and_swap` — 无阻塞 AOF 重写的离核预刷与无锁临界切换
 
-**源码位置**：`src/aof.rs:L1258-L1342`
+**源码位置**：`src/aof.rs:L1296-L1380`
 
 ```rust
         // 当旧 AOF 尚未拷贝的尾部缩到 1 MiB（TAIL_SYNC_BYTES）以内时，准备进入临界切换：

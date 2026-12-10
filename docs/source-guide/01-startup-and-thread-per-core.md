@@ -78,15 +78,15 @@ Rudis 的整体架构是“每核一线程、互不共享数据”（Thread-per-
 | 位置 | 符号 | 职责 |
 |---|---|---|
 | `src/main.rs:L207-L253` | `split_redis_server_args` | 拆分 `redis-server` 风格位置参数与 Rudis 原生 CLI 标志 |
-| `src/main.rs:L265-L1039` | `main` | 进程初始化、硬件探测、端口预检、创建邮箱网格、派生并监督所有 Shard 线程 |
+| `src/main.rs:L265-L1053` | `main` | 进程初始化、硬件探测、端口预检、创建邮箱网格、派生并监督所有 Shard 线程 |
 | `src/server.rs:L13-L17` | `CatchUnwind` | 捕获单连接异步任务内的 panic，隔离故障不拖垮整核 |
 | `src/server.rs:L49-L62` | `supervise_shard` | 监控单核异常退出，触发进程级 Fail-Fast 重启 |
 | `src/server.rs:L216-L249` | `LoadedDb` / `StartupLoaded` | 将加载线程构建的 `ShardDb` 与内存记账安全移交给 Shard 线程 |
 | `src/server.rs:L491-L506` | `shard_uring_builder` | 探测 Linux 5.19+ `io_uring` 协作任务标志并缓存结果 |
-| `src/server.rs:L508-L1359` | `run_shard_worker` | 单个 Shard 核的完整生命周期入口 |
+| `src/server.rs:L508-L1364` | `run_shard_worker` | 单个 Shard 核的完整生命周期入口 |
 | `src/server_mailbox.rs:L21-L2800` | `spawn_mailbox_worker` | 跨核邮箱消费循环：批量排空、防饥饿让步、脚本挂起时只放行控制面消息 |
-| `src/server.rs:L1565-L1579` | `accept_polling` | 固定 `accept()` Future 轮询停机，避免 `io_uring` 取消竞态丢连接 |
-| `src/server.rs:L1582-L1725` | `accept_loop` | 接收连接、保护模式拦截、TCP 调优、跨核连接再均衡与任务派发 |
+| `src/server.rs:L1576-L1590` | `accept_polling` | 固定 `accept()` Future 轮询停机，避免 `io_uring` 取消竞态丢连接 |
+| `src/server.rs:L1593-L1736` | `accept_loop` | 接收连接、保护模式拦截、TCP 调优、跨核连接再均衡与任务派发 |
 
 ---
 
@@ -96,7 +96,7 @@ Rudis 的整体架构是“每核一线程、互不共享数据”（Thread-per-
 
 ### 片段 1：创建无锁跨核网格与 32 MiB 栈的 Shard 线程
 
-**源码位置**：`src/main.rs:L981-L1029`
+**源码位置**：`src/main.rs:L995-L1043`
 
 ```rust
     // 提前创建 N×N 的无锁跨核通信网格：每个核一启动就握有直达其他所有核的发送端，
@@ -254,7 +254,7 @@ fn shard_uring_builder() -> io_uring::Builder {
 
 ### 片段 4：`accept_polling` 防 `io_uring` 丢连接与跨核连接移交
 
-**源码位置**：`src/server.rs:L1565-L1576` & `src/server.rs:L1647-L1689`
+**源码位置**：`src/server.rs:L1576-L1587` & `src/server.rs:L1658-L1700`
 
 ```rust
 async fn accept_polling(

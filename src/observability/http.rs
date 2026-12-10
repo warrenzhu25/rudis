@@ -9,6 +9,7 @@
 //! - `GET  /api/traces/{trace_id}`— Grafana Tempo Trace Lookup
 //! - `GET  /api/search`           — Grafana Tempo Trace Search (`?service=...&minDuration=...`)
 //! - `GET  /api/v1/correlate`     — Rudis Native 3-in-1 Correlation (`?trace_id=...` or `?service=...`)
+//! - `GET/POST /api/v1/export/parquet` — Apache Parquet v1 export (`?dataset=spans|logs&limit=10000[&dest=s3]`)
 
 use std::collections::BTreeMap;
 
@@ -1383,6 +1384,102 @@ async fn handle_correlate(path_and_query: &str, base_port: u16) -> Result<String
     ))
 }
 
+fn http_resp_parquet(dataset: &str, body: &[u8]) -> Vec<u8> {
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: application/vnd.apache.parquet\r\n\
+         Content-Disposition: attachment; filename=\"{}.parquet\"\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        dataset,
+        body.len()
+    );
+    let mut out = Vec::with_capacity(header.len() + body.len());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn handle_export_parquet(method: &str, path_and_query: &str, base_port: u16) -> Vec<u8> {
+    let qs = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let params = parse_query_params(qs);
+    let dataset = params.get("dataset").map(String::as_str).unwrap_or("");
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(10_000)
+        .clamp(1, 10_000);
+
+    let (rows, payload) = match dataset {
+        "spans" => {
+            let spans: Vec<SpanRecord> = search_traces_traceql(&TraceQlFilter::default(), limit)
+                .into_iter()
+                .flat_map(|(_, s)| s)
+                .take(limit)
+                .collect();
+            let n = spans.len();
+            (n, crate::parquet_export::export_spans_to_parquet(&spans))
+        }
+        "logs" => {
+            let logs = query_logs(&[], None, 0, u64::MAX, limit);
+            let n = logs.len();
+            (n, crate::parquet_export::export_logs_to_parquet(&logs))
+        }
+        _ => {
+            return http_resp(
+                400,
+                "Bad Request",
+                "application/json",
+                "{\"error\":\"unknown dataset; expected 'spans' or 'logs'\"}",
+            );
+        }
+    };
+
+    if method == "POST"
+        && let Some(dest) = params.get("dest").map(String::as_str)
+    {
+        if dest != "s3" {
+            return http_resp(
+                400,
+                "Bad Request",
+                "application/json",
+                "{\"error\":\"unsupported dest; expected 's3'\"}",
+            );
+        }
+        let Some(cfg) = crate::s3::get_s3_config(base_port) else {
+            return http_resp(
+                400,
+                "Bad Request",
+                "application/json",
+                "{\"error\":\"S3 is not configured\"}",
+            );
+        };
+        let ts_ms = crate::timeseries::unix_now_ms();
+        let rel_key = format!("obs/parquet/{}-{}.parquet", dataset, ts_ms);
+        let full_key = cfg.full_key(&rel_key);
+        let bytes_len = payload.len();
+        let upload_key = full_key.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = crate::s3::S3Client::new(cfg).put_object(&upload_key, &payload) {
+                crate::log_warning!(
+                    "Observability Parquet S3 upload failed for '{}': {}",
+                    upload_key,
+                    e
+                );
+            }
+        });
+        let json = format!(
+            "{{\"status\":\"ok\",\"key\":{},\"rows\":{},\"bytes\":{}}}",
+            json_escape(&full_key),
+            rows,
+            bytes_len
+        );
+        return http_resp(200, "OK", "application/json", &json);
+    }
+
+    http_resp_parquet(dataset, &payload)
+}
+
 fn maybe_gunzip_obs_body<'a>(
     body: &'a [u8],
     is_gzip: bool,
@@ -1564,6 +1661,9 @@ pub async fn try_handle_obs_http(
             Ok(json) => Some(http_resp(200, "OK", "application/json", &json)),
             Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
         },
+        ("GET" | "POST", "/api/v1/export/parquet") => {
+            Some(handle_export_parquet(method, path_and_query, base_port))
+        }
         _ => None,
     }
 }

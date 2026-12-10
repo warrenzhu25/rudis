@@ -26,7 +26,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use bytes::{Bytes, BytesMut};
 use parking_lot::RwLock;
@@ -34,7 +34,7 @@ use parking_lot::RwLock;
 use crate::kafka::protocol::{
     ERR_CORRUPT_MESSAGE, ERR_INVALID_PRODUCER_EPOCH, ERR_INVALID_REQUEST,
     ERR_OUT_OF_ORDER_SEQUENCE_NUMBER, KafkaRecord, crc32c, decode_record_batches,
-    encode_record_batch,
+    decode_record_batches_zero_copy, encode_record_batch,
 };
 use crate::table::{StreamId, TIER_TYPE_STREAM_CHUNK, TieredPointer};
 use crate::tiering::ShardTierManager;
@@ -416,14 +416,40 @@ fn clear_txn_ledger_for_key(base_port: u16, key: &[u8]) {
 
 /// Default dirty-batch threshold before automatic log compaction runs on a compacted partition.
 pub const DEFAULT_COMPACTION_BATCH_THRESHOLD: usize = 64;
+/// Default tombstone grace period (`delete.retention.ms` = 24 hours) before compacted tombstones
+/// are purged, giving lagging compacted consumers time to observe deletions.
+pub const DEFAULT_COMPACTION_DELETE_RETENTION_MS: u64 = 86_400_000;
 
 static COMPACTED_TOPICS: std::sync::OnceLock<RwLock<HashMap<(u16, String), bool>>> =
     std::sync::OnceLock::new();
 static ENV_COMPACT_TOPICS: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
 static COMPACTION_BATCH_THRESHOLD: std::sync::OnceLock<RwLock<HashMap<u16, usize>>> =
     std::sync::OnceLock::new();
+static COMPACTION_DELETE_RETENTION_MS: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
 static LAST_COMPACTION_STATS: std::sync::OnceLock<RwLock<HashMap<(u16, String), (usize, usize)>>> =
     std::sync::OnceLock::new();
+
+fn compaction_delete_retention_ms_cell() -> &'static AtomicU64 {
+    COMPACTION_DELETE_RETENTION_MS.get_or_init(|| {
+        let initial = std::env::var("RUDIS_KAFKA_DELETE_RETENTION_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_COMPACTION_DELETE_RETENTION_MS);
+        AtomicU64::new(initial)
+    })
+}
+
+/// Returns the configured tombstone grace period (`delete.retention.ms`, default 24h,
+/// overridable via `RUDIS_KAFKA_DELETE_RETENTION_MS`).
+pub fn get_compaction_delete_retention_ms() -> u64 {
+    compaction_delete_retention_ms_cell().load(Ordering::Acquire)
+}
+
+/// Updates the compaction tombstone grace period (`delete.retention.ms`) dynamically.
+/// Setting `0` purges tombstones immediately on the next compaction pass.
+pub fn set_compaction_delete_retention_ms(ms: u64) {
+    compaction_delete_retention_ms_cell().store(ms, Ordering::Release);
+}
 
 fn env_compact_topics() -> &'static HashSet<String> {
     ENV_COMPACT_TOPICS.get_or_init(|| {
@@ -1887,6 +1913,11 @@ pub struct KafkaPartitionLog {
     pub log_start_offset: u64,
     /// Number of uncompacted batches appended since the last compaction pass.
     pub dirty_batches: usize,
+    /// True while a background async compaction pass is in flight for this partition.
+    pub compacting: bool,
+    /// Monotonic generation counter incremented when starting a compaction pass,
+    /// guarding Phase 3 apply against stale results after partition delete/recreate.
+    pub compaction_epoch: u64,
     /// Idempotent producer deduplication table: `producer_id -> ProducerSeqState`.
     pub producer_states: HashMap<i64, ProducerSeqState>,
     /// Last active WAL segment ID published to `COLD_WAL_SNAPSHOTS`.
@@ -1909,6 +1940,8 @@ pub fn produce_raw_on_shard(
     raw_batch: Bytes,
     has_tier: bool,
 ) -> Result<(i64, i64, Option<PendingRawSeal>), i16> {
+    drain_completed_compactions_on_shard(base_port, shard_id);
+
     let wal_mode = get_kafka_wal_sync(base_port);
     let chunk_threshold = crate::kafka::get_stream_chunk_bytes(base_port);
     let compact_threshold = get_compaction_batch_threshold(base_port);
@@ -2054,8 +2087,10 @@ pub fn produce_raw_on_shard(
         log.hot_bytes += batch_len;
         log.next_offset += rec_count as u64;
         log.dirty_batches += 1;
-        let trigger_compact =
-            topic_compacted && compact_threshold > 0 && log.dirty_batches >= compact_threshold;
+        let trigger_compact = topic_compacted
+            && compact_threshold > 0
+            && !log.compacting
+            && log.dirty_batches >= compact_threshold;
 
         // WAL-as-Segment fast path: when WAL is enabled, data is ALREADY durably
         // on disk at `wal_loc`. Evict oldest hot RAM entries directly into
@@ -2106,20 +2141,25 @@ pub fn produce_raw_on_shard(
                 log.last_published_wal_seg = active_seg;
             }
             if evicted_any {
-                let mut live_segs = HashSet::new();
-                for ((p, _), l) in logs.iter() {
-                    if *p == base_port {
-                        for w in &l.wal_batches {
-                            live_segs.insert(w.seg_id);
-                        }
-                        for h in &l.hot_batches {
-                            if let Some((sid, _)) = h.wal_loc {
-                                live_segs.insert(sid);
+                let any_compacting = logs
+                    .iter()
+                    .any(|((p, _), l)| *p == base_port && l.compacting);
+                if !any_compacting {
+                    let mut live_segs = HashSet::new();
+                    for ((p, _), l) in logs.iter() {
+                        if *p == base_port {
+                            for w in &l.wal_batches {
+                                live_segs.insert(w.seg_id);
+                            }
+                            for h in &l.hot_batches {
+                                if let Some((sid, _)) = h.wal_loc {
+                                    live_segs.insert(sid);
+                                }
                             }
                         }
                     }
+                    gc_shard_wal_segments(base_port, shard_id, &live_segs);
                 }
-                gc_shard_wal_segments(base_port, shard_id, &live_segs);
             }
             return (Ok(ret), trigger_compact);
         }
@@ -2170,61 +2210,268 @@ pub fn produce_raw_on_shard(
     });
 
     if should_auto_compact && let Some(stream_key) = key_str_opt {
-        let _ = compact_partition_on_shard(base_port, shard_id, stream_key);
+        let _ = spawn_background_compaction_on_shard(base_port, shard_id, stream_key);
     }
 
     result
 }
 
-/// Performs standard Kafka key-based log compaction (`cleanup.policy=compact`) on a single
-/// partition owned by this shard:
-/// - Decodes all raw RecordBatch v2 entries (both `wal_batches` and `hot_batches`) for `stream_key`.
-/// - For records with a non-empty `key`: keeps ONLY the record with the highest offset.
-/// - If the latest record for a key is a tombstone (`value.is_none()`), drops that key completely.
-/// - Unkeyed records (`key.is_none()` or empty key) are preserved as-is.
-/// - Re-encodes surviving records (preserving original offsets & timestamps in ascending order)
-///   into a clean compacted RecordBatch v2, writes it atomically to a rolled WAL segment (when WAL
-///   is active), replaces the partition's index entries, and reclaims obsolete WAL segments.
-/// - Returns `(records_before, records_after)`.
-pub fn compact_partition_on_shard(
+// ---------------------------------------------------------------------------
+// 3-Phase Background Async Log Compaction (Snapshot -> OS Thread -> Apply)
+// ---------------------------------------------------------------------------
+
+struct CompactionSnapshot {
+    base_port: u16,
+    shard_id: usize,
+    stream_key: String,
+    key_bytes: Bytes,
+    compaction_epoch: u64,
+    compact_upto_offset: u64,
+    delete_retention_ms: u64,
+    wal_dir: PathBuf,
+    wal_refs: Vec<WalBatchRef>,
+    sealed_s3_keys: HashMap<u64, String>,
+    hot_raws: Vec<Bytes>,
+    has_wal_locs: bool,
+}
+
+struct CompactionOutput {
+    records_before: usize,
+    records_after: usize,
+    /// Compacted pre-LSO batches: `(first_offset, offset_span, max_timestamp, raw_bytes)`.
+    compacted_batches: Vec<(u64, u32, i64, Bytes)>,
+}
+
+struct CompactionResult {
+    base_port: u16,
+    shard_id: usize,
+    stream_key: String,
+    key_bytes: Bytes,
+    compaction_epoch: u64,
+    compact_upto_offset: u64,
+    has_wal_locs: bool,
+    outcome: Result<CompactionOutput, String>,
+}
+
+struct ShardCompactionInbox {
+    has_ready: AtomicBool,
+    results: parking_lot::Mutex<Vec<CompactionResult>>,
+}
+
+impl ShardCompactionInbox {
+    fn new() -> Self {
+        Self {
+            has_ready: AtomicBool::new(false),
+            results: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn push(&self, res: CompactionResult) {
+        let mut g = self.results.lock();
+        g.push(res);
+        PENDING_COMPACTION_RESULTS.fetch_add(1, Ordering::Release);
+        self.has_ready.store(true, Ordering::Release);
+    }
+
+    fn drain_if_ready(&self) -> Vec<CompactionResult> {
+        if !self.has_ready.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut g = self.results.lock();
+        let out = std::mem::take(&mut *g);
+        self.has_ready.store(false, Ordering::Release);
+        if !out.is_empty() {
+            PENDING_COMPACTION_RESULTS.fetch_sub(out.len(), Ordering::AcqRel);
+        }
+        out
+    }
+}
+
+static PENDING_COMPACTION_RESULTS: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_COMPACTION_INBOXES: std::sync::OnceLock<
+    RwLock<HashMap<(u16, usize), Arc<ShardCompactionInbox>>>,
+> = std::sync::OnceLock::new();
+
+thread_local! {
+    static TLS_COMPACTION_INBOXES: RefCell<HashMap<(u16, usize), Arc<ShardCompactionInbox>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn global_compaction_inboxes() -> &'static RwLock<HashMap<(u16, usize), Arc<ShardCompactionInbox>>>
+{
+    GLOBAL_COMPACTION_INBOXES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn get_or_create_shard_compaction_inbox(
+    base_port: u16,
+    shard_id: usize,
+) -> Arc<ShardCompactionInbox> {
+    if let Some(inbox) =
+        TLS_COMPACTION_INBOXES.with(|cell| cell.borrow().get(&(base_port, shard_id)).cloned())
+    {
+        return inbox;
+    }
+    let inbox = {
+        let mut g = global_compaction_inboxes().write();
+        g.entry((base_port, shard_id))
+            .or_insert_with(|| Arc::new(ShardCompactionInbox::new()))
+            .clone()
+    };
+    TLS_COMPACTION_INBOXES.with(|cell| {
+        cell.borrow_mut()
+            .insert((base_port, shard_id), inbox.clone());
+    });
+    inbox
+}
+
+fn get_shard_compaction_inbox_if_exists(
+    base_port: u16,
+    shard_id: usize,
+) -> Option<Arc<ShardCompactionInbox>> {
+    if let Some(inbox) =
+        TLS_COMPACTION_INBOXES.with(|cell| cell.borrow().get(&(base_port, shard_id)).cloned())
+    {
+        return Some(inbox);
+    }
+    let inbox = GLOBAL_COMPACTION_INBOXES
+        .get()?
+        .read()
+        .get(&(base_port, shard_id))
+        .cloned()?;
+    TLS_COMPACTION_INBOXES.with(|cell| {
+        cell.borrow_mut()
+            .insert((base_port, shard_id), inbox.clone());
+    });
+    Some(inbox)
+}
+
+fn clear_compacting_flag(base_port: u16, key_bytes: &Bytes, compaction_epoch: u64) {
+    RAW_PARTITION_LOGS.with(|cell| {
+        let mut logs = cell.borrow_mut();
+        if let Some(log) = logs.get_mut(&(base_port, key_bytes.clone()))
+            && log.compaction_epoch == compaction_epoch
+        {
+            log.compacting = false;
+        }
+    });
+}
+
+/// Phase 1 (fast shard-thread snapshot): captures `compacting = true`, pre-LSO `wal_batches`
+/// and `hot_batches` descriptors/bytes, `compact_upto_offset`, and `delete_retention_ms`.
+fn snapshot_partition_for_compaction(
     base_port: u16,
     shard_id: usize,
     stream_key: &str,
-) -> Result<(usize, usize), String> {
-    const MAX_COMPACTED_BATCH_BYTES: usize = 1024 * 1024;
-    const MAX_OFFSET_DELTA: i64 = i32::MAX as i64;
-
+) -> Result<Option<CompactionSnapshot>, String> {
     let key_bytes = Bytes::copy_from_slice(stream_key.as_bytes());
-    let (wal_refs, hot_raws, has_wal_locs, hwm) = RAW_PARTITION_LOGS.with(|cell| {
-        let logs = cell.borrow();
-        let Some(log) = logs.get(&(base_port, key_bytes.clone())) else {
+    let snap_inner = RAW_PARTITION_LOGS.with(|cell| {
+        let mut logs = cell.borrow_mut();
+        let Some(log) = logs.get_mut(&(base_port, key_bytes.clone())) else {
             return Err(format!(
                 "partition '{}' not found on shard {}",
                 stream_key, shard_id
             ));
         };
-        let wal_refs = log.wal_batches.clone();
+        if log.compacting {
+            return Ok(None);
+        }
+        let hwm = log.next_offset;
+        // Stop compaction strictly before LSO so `Pending` transactional batches (and any
+        // batches at or beyond LSO) are preserved raw and never compacted into committed records.
+        let mut compact_upto_offset = partition_lso(base_port, stream_key, hwm);
+        if compact_upto_offset == 0 {
+            return Ok(None);
+        }
+
+        // Align `compact_upto_offset` to batch boundaries so every batch is cleanly
+        // either strictly before `compact_upto_offset` or at/beyond it.
+        for w in &log.wal_batches {
+            if w.first_offset < compact_upto_offset
+                && w.first_offset + w.record_count as u64 > compact_upto_offset
+            {
+                compact_upto_offset = w.first_offset;
+            }
+        }
+        for h in &log.hot_batches {
+            if h.first_offset < compact_upto_offset
+                && h.first_offset + h.record_count as u64 > compact_upto_offset
+            {
+                compact_upto_offset = h.first_offset;
+            }
+        }
+        if compact_upto_offset == 0 {
+            return Ok(None);
+        }
+
+        let wal_refs: Vec<WalBatchRef> = log
+            .wal_batches
+            .iter()
+            .copied()
+            .filter(|b| b.first_offset < compact_upto_offset)
+            .collect();
         let hot_raws: Vec<Bytes> = log
             .hot_batches
             .iter()
+            .filter(|b| b.first_offset < compact_upto_offset)
             .map(|b| b.raw_bytes.clone())
             .collect();
         let has_wal_locs =
-            !wal_refs.is_empty() || log.hot_batches.iter().any(|b| b.wal_loc.is_some());
-        Ok((wal_refs, hot_raws, has_wal_locs, log.next_offset))
+            !log.wal_batches.is_empty() || log.hot_batches.iter().any(|b| b.wal_loc.is_some());
+
+        log.compacting = true;
+        log.compaction_epoch = log.compaction_epoch.wrapping_add(1);
+        let compaction_epoch = log.compaction_epoch;
+
+        Ok(Some((
+            compaction_epoch,
+            compact_upto_offset,
+            wal_refs,
+            hot_raws,
+            has_wal_locs,
+        )))
     })?;
 
-    // Stop compaction strictly before LSO so `Pending` transactional batches (and any
-    // batches at or beyond LSO) are preserved raw and never compacted into committed records!
-    let lso = partition_lso(base_port, stream_key, hwm);
-    if lso == 0 {
-        return Ok((0, 0));
-    }
+    let Some((compaction_epoch, compact_upto_offset, wal_refs, hot_raws, has_wal_locs)) =
+        snap_inner
+    else {
+        return Ok(None);
+    };
+
+    let wal_dir = crate::config::data_dir(base_port);
+    let sealed_s3_keys = if !wal_refs.is_empty() {
+        SHARD_WALS
+            .with(|cell| cell.borrow().get(&(base_port, shard_id)).cloned())
+            .map(|w| w.lock().sealed_s3_keys.clone())
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    Ok(Some(CompactionSnapshot {
+        base_port,
+        shard_id,
+        stream_key: stream_key.to_string(),
+        key_bytes,
+        compaction_epoch,
+        compact_upto_offset,
+        delete_retention_ms: get_compaction_delete_retention_ms(),
+        wal_dir,
+        wal_refs,
+        sealed_s3_keys,
+        hot_raws,
+        has_wal_locs,
+    }))
+}
+
+/// Phase 2 (pure compute + lock-free read-only `pread`, safe to run on a background OS thread):
+/// reads snapshotted WAL/hot batches, decodes zero-copy, deduplicates by key with
+/// `delete.retention.ms` tombstone grace period, and re-encodes into bounded RecordBatch v2 chunks.
+fn run_compaction_compute(snap: &CompactionSnapshot) -> Result<CompactionOutput, String> {
+    const MAX_COMPACTED_BATCH_BYTES: usize = 1024 * 1024;
+    const MAX_OFFSET_DELTA: i64 = i32::MAX as i64;
 
     let mut all_records: Vec<KafkaRecord> = Vec::new();
-    let mut tail_raw_batches: Vec<(u64, u32, i64, Bytes)> = Vec::new();
-
-    let mut process_raw_blob = |raw: &[u8]| -> Result<(), String> {
+    let mut process_raw_blob = |raw: &Bytes| -> Result<(), String> {
         let mut pos = 0usize;
         while pos + 61 <= raw.len() {
             let blen_i32 = i32::from_be_bytes(raw[pos + 8..pos + 12].try_into().unwrap());
@@ -2241,30 +2488,20 @@ pub fn compact_partition_on_shard(
             let frame_slice = &raw[pos..frame_end];
             let frame_base_off = i64::from_be_bytes(frame_slice[0..8].try_into().unwrap()) as u64;
             let attrs = i16::from_be_bytes(frame_slice[21..23].try_into().unwrap());
-            if frame_base_off >= lso {
-                let last_off_delta =
-                    i32::from_be_bytes(frame_slice[23..27].try_into().unwrap()).max(0) as u32;
-                let max_ts = i64::from_be_bytes(frame_slice[35..43].try_into().unwrap());
-                let recs =
-                    i32::from_be_bytes(frame_slice[57..61].try_into().unwrap()).max(1) as u32;
-                let span = last_off_delta.saturating_add(1).max(recs);
-                tail_raw_batches.push((
-                    frame_base_off,
-                    span,
-                    max_ts,
-                    Bytes::copy_from_slice(frame_slice),
-                ));
+            if frame_base_off >= snap.compact_upto_offset {
+                // Strictly stop at `compact_upto_offset`; post-LSO frames remain untouched in log.
             } else if (attrs & 0x0010) != 0
-                && is_txn_batch_aborted(base_port, &key_bytes, frame_base_off)
+                && is_txn_batch_aborted(snap.base_port, &snap.key_bytes, frame_base_off)
             {
                 // Skip Aborted transactional batches during compaction!
             } else {
-                let recs = decode_record_batches(frame_slice).map_err(|code| {
-                    format!(
-                        "failed to decode RecordBatch v2 during compaction (err={})",
-                        code
-                    )
-                })?;
+                let recs =
+                    decode_record_batches_zero_copy(frame_slice, Some(raw)).map_err(|code| {
+                        format!(
+                            "failed to decode RecordBatch v2 during compaction (err={})",
+                            code
+                        )
+                    })?;
                 all_records.extend(recs);
             }
             pos = frame_end;
@@ -2272,52 +2509,114 @@ pub fn compact_partition_on_shard(
         Ok(())
     };
 
-    for wref in &wal_refs {
+    // Read snapshotted WAL batches using independent read-only File handles (never locking ShardWal).
+    let mut open_segs: HashMap<u64, File> = HashMap::new();
+    let mut s3_seg_cache: HashMap<u64, Vec<u8>> = HashMap::new();
+    for wref in &snap.wal_refs {
         let mut buf = vec![0u8; wref.byte_len as usize];
-        if !read_wal_batch_into(base_port, shard_id, wref.seg_id, wref.file_offset, &mut buf) {
+        let read_ok = {
+            if let std::collections::hash_map::Entry::Vacant(e) = open_segs.entry(wref.seg_id) {
+                let path =
+                    wal_segment_path(&snap.wal_dir, snap.base_port, snap.shard_id, wref.seg_id);
+                if let Ok(f) = OpenOptions::new().read(true).open(path) {
+                    e.insert(f);
+                }
+            }
+            if let Some(f) = open_segs.get_mut(&wref.seg_id) {
+                #[cfg(unix)]
+                {
+                    f.read_exact_at(&mut buf, wref.file_offset).is_ok()
+                }
+                #[cfg(not(unix))]
+                {
+                    f.seek(SeekFrom::Start(wref.file_offset)).is_ok()
+                        && f.read_exact(&mut buf).is_ok()
+                }
+            } else if let Some(s3_key) = snap.sealed_s3_keys.get(&wref.seg_id) {
+                if !s3_seg_cache.contains_key(&wref.seg_id)
+                    && let Ok(Some(seg_bytes)) =
+                        crate::s3::get_chunk_from_s3(snap.base_port, s3_key)
+                {
+                    s3_seg_cache.insert(wref.seg_id, seg_bytes);
+                }
+                if let Some(seg_bytes) = s3_seg_cache.get(&wref.seg_id) {
+                    let start = wref.file_offset as usize;
+                    let end = start + buf.len();
+                    if end <= seg_bytes.len() {
+                        buf.copy_from_slice(&seg_bytes[start..end]);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if !read_ok {
             return Err(format!(
                 "failed to read WAL segment {} at offset {} for '{}'",
-                wref.seg_id, wref.file_offset, stream_key
+                wref.seg_id, wref.file_offset, snap.stream_key
             ));
         }
-        process_raw_blob(&buf)?;
+        let raw_bytes = Bytes::from(buf);
+        process_raw_blob(&raw_bytes)?;
     }
-    for raw in &hot_raws {
+    for raw in &snap.hot_raws {
         process_raw_blob(raw)?;
     }
 
     let records_before = all_records.len();
     all_records.sort_by_key(|r| r.offset);
 
-    // Track (highest_offset, is_tombstone) for every non-empty key.
-    let mut latest_by_key: HashMap<Bytes, (i64, bool)> = HashMap::new();
+    // Track (highest_offset, is_tombstone, timestamp_ms) for every non-empty key.
+    let mut latest_by_key: HashMap<Bytes, (i64, bool, i64)> = HashMap::new();
     for rec in &all_records {
         if let Some(ref k) = rec.key
             && !k.is_empty()
         {
             match latest_by_key.get_mut(k) {
-                Some((off, is_tomb)) => {
+                Some((off, is_tomb, ts_ms)) => {
                     if rec.offset >= *off {
                         *off = rec.offset;
                         *is_tomb = rec.value.is_none();
+                        *ts_ms = rec.timestamp_ms;
                     }
                 }
                 None => {
-                    latest_by_key.insert(k.clone(), (rec.offset, rec.value.is_none()));
+                    latest_by_key.insert(
+                        k.clone(),
+                        (rec.offset, rec.value.is_none(), rec.timestamp_ms),
+                    );
                 }
             }
         }
     }
 
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
     let mut surviving: Vec<KafkaRecord> = Vec::with_capacity(all_records.len());
     for rec in all_records {
         match &rec.key {
             Some(k) if !k.is_empty() => {
-                if let Some(&(latest_off, is_tomb)) = latest_by_key.get(k)
+                if let Some(&(latest_off, is_tomb, latest_ts)) = latest_by_key.get(k)
                     && rec.offset == latest_off
-                    && !is_tomb
                 {
-                    surviving.push(rec);
+                    if !is_tomb {
+                        surviving.push(rec);
+                    } else {
+                        let ts_ms = if latest_ts >= 0 { latest_ts as u64 } else { 0 };
+                        let purge = snap.delete_retention_ms == 0
+                            || now_ms.saturating_sub(ts_ms) >= snap.delete_retention_ms;
+                        if !purge {
+                            surviving.push(rec);
+                        }
+                    }
                 }
             }
             _ => surviving.push(rec),
@@ -2357,25 +2656,123 @@ pub fn compact_partition_on_shard(
         chunk_start = chunk_end;
     }
 
-    let wal_mode = get_kafka_wal_sync(base_port);
-    let use_wal = wal_mode != KafkaWalSync::None || has_wal_locs;
+    Ok(CompactionOutput {
+        records_before,
+        records_after,
+        compacted_batches,
+    })
+}
+
+/// Phase 3 (fast shard-thread apply): atomically splices the compacted prefix with any
+/// concurrent/post-LSO tail batches appended while compaction ran, writes the atomic `KCMP`
+/// WAL frame (plus tail batches), updates `publish_cold_wal_snapshot`, and clears `compacting`.
+fn apply_compaction_result_on_shard(res: CompactionResult) -> Result<(usize, usize), String> {
+    let output = match res.outcome {
+        Ok(out) => out,
+        Err(e) => {
+            clear_compacting_flag(res.base_port, &res.key_bytes, res.compaction_epoch);
+            return Err(e);
+        }
+    };
+
+    // Inspect current partition state on this shard and collect any tail batches >= compact_upto_offset.
+    let current_state = RAW_PARTITION_LOGS.with(|cell| {
+        let logs = cell.borrow();
+        let log = logs.get(&(res.base_port, res.key_bytes.clone()))?;
+        if !log.compacting || log.compaction_epoch != res.compaction_epoch {
+            return None;
+        }
+        let tail_wal_refs: Vec<WalBatchRef> = log
+            .wal_batches
+            .iter()
+            .copied()
+            .filter(|w| w.first_offset >= res.compact_upto_offset)
+            .collect();
+        let tail_hot_entries: Vec<RawBatchEntry> = log
+            .hot_batches
+            .iter()
+            .filter(|h| h.first_offset >= res.compact_upto_offset)
+            .cloned()
+            .collect();
+        Some((tail_wal_refs, tail_hot_entries, log.next_offset))
+    });
+
+    let Some((tail_wal_refs, tail_hot_entries, current_hwm)) = current_state else {
+        // Partition was deleted or recreated while compaction was in flight; discard stale result.
+        return Ok((0, 0));
+    };
+
+    let wal_mode = get_kafka_wal_sync(res.base_port);
+    let use_wal = wal_mode != KafkaWalSync::None || res.has_wal_locs;
     let fsync = wal_mode == KafkaWalSync::Fsync;
     let mut new_wal_refs: Vec<WalBatchRef> = Vec::new();
+    let mut active_seg_id = 0u64;
+    let tail_count = tail_wal_refs.len() + tail_hot_entries.len();
 
     if use_wal {
-        let wal_arc = get_or_open_shard_wal(base_port, shard_id)
-            .map_err(|err| format!("open kafka wal for compaction: {}", err))?;
+        let mut tail_raw_batches: Vec<(u64, u32, i64, Bytes)> = Vec::with_capacity(tail_count);
+        for wref in &tail_wal_refs {
+            let mut buf = vec![0u8; wref.byte_len as usize];
+            if !read_wal_batch_into(
+                res.base_port,
+                res.shard_id,
+                wref.seg_id,
+                wref.file_offset,
+                &mut buf,
+            ) {
+                clear_compacting_flag(res.base_port, &res.key_bytes, res.compaction_epoch);
+                return Err(format!(
+                    "failed to read tail WAL segment {} at offset {} for '{}'",
+                    wref.seg_id, wref.file_offset, res.stream_key
+                ));
+            }
+            tail_raw_batches.push((
+                wref.first_offset,
+                wref.record_count,
+                wref.max_timestamp,
+                Bytes::from(buf),
+            ));
+        }
+        for h in &tail_hot_entries {
+            tail_raw_batches.push((
+                h.first_offset,
+                h.record_count,
+                h.max_timestamp,
+                h.raw_bytes.clone(),
+            ));
+        }
+
+        let wal_arc = match get_or_open_shard_wal(res.base_port, res.shard_id) {
+            Ok(w) => w,
+            Err(err) => {
+                clear_compacting_flag(res.base_port, &res.key_bytes, res.compaction_epoch);
+                return Err(format!("open kafka wal for compaction: {}", err));
+            }
+        };
         let mut wal = wal_arc.lock();
-        if wal.write_pos > 0 {
-            wal.roll_segment()
-                .map_err(|e| format!("roll wal segment for compaction: {}", e))?;
+        if wal.write_pos > 0
+            && let Err(e) = wal.roll_segment()
+        {
+            drop(wal);
+            clear_compacting_flag(res.base_port, &res.key_bytes, res.compaction_epoch);
+            return Err(format!("roll wal segment for compaction: {}", e));
         }
         // Single atomic KCMP frame replacing prior WAL entries while preserving `next_offset`!
-        let (seg_id, batch_file_offsets) = wal
-            .append_compaction(&key_bytes, hwm, &compacted_batches, fsync)
-            .map_err(|e| format!("write atomic KCMP compaction frame: {}", e))?;
+        let (seg_id, batch_file_offsets) = match wal.append_compaction(
+            &res.key_bytes,
+            current_hwm,
+            &output.compacted_batches,
+            fsync,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                drop(wal);
+                clear_compacting_flag(res.base_port, &res.key_bytes, res.compaction_epoch);
+                return Err(format!("write atomic KCMP compaction frame: {}", e));
+            }
+        };
         for ((first_offset, offset_span, max_ts, encoded), file_offset) in
-            compacted_batches.iter().zip(batch_file_offsets)
+            output.compacted_batches.iter().zip(batch_file_offsets)
         {
             new_wal_refs.push(WalBatchRef {
                 seg_id,
@@ -2386,11 +2783,17 @@ pub fn compact_partition_on_shard(
                 byte_len: encoded.len() as u32,
             });
         }
-        // Preserve any untouched post-LSO tail batches raw in the new segment after KCMP.
+        // Preserve any untouched post-LSO or concurrently appended tail batches raw after KCMP.
         for (first_offset, offset_span, max_ts, raw_bytes) in &tail_raw_batches {
-            let (tail_seg_id, file_offset) = wal
-                .append(&key_bytes, *first_offset, raw_bytes, fsync)
-                .map_err(|e| format!("write post-LSO tail batch to wal: {}", e))?;
+            let (tail_seg_id, file_offset) =
+                match wal.append(&res.key_bytes, *first_offset, raw_bytes, fsync) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        drop(wal);
+                        clear_compacting_flag(res.base_port, &res.key_bytes, res.compaction_epoch);
+                        return Err(format!("write post-LSO tail batch to wal: {}", e));
+                    }
+                };
             new_wal_refs.push(WalBatchRef {
                 seg_id: tail_seg_id,
                 first_offset: *first_offset,
@@ -2400,23 +2803,33 @@ pub fn compact_partition_on_shard(
                 byte_len: raw_bytes.len() as u32,
             });
         }
+        active_seg_id = wal.active_seg_id;
     }
 
     RAW_PARTITION_LOGS.with(|cell| {
         let mut logs = cell.borrow_mut();
-        if let Some(log) = logs.get_mut(&(base_port, key_bytes.clone())) {
+        if let Some(log) = logs.get_mut(&(res.base_port, res.key_bytes.clone())) {
             log.wal_batches.clear();
             log.hot_batches.clear();
             log.hot_bytes = 0;
-            log.dirty_batches = 0;
+            log.dirty_batches = tail_count;
+            log.compacting = false;
             if use_wal {
                 log.log_start_offset = new_wal_refs
                     .first()
                     .map(|w| w.first_offset)
                     .unwrap_or(log.next_offset);
                 log.wal_batches = new_wal_refs;
+                publish_cold_wal_snapshot(
+                    res.base_port,
+                    res.shard_id,
+                    &res.key_bytes,
+                    active_seg_id,
+                    log,
+                );
+                log.last_published_wal_seg = active_seg_id;
             } else {
-                for (first_offset, offset_span, max_ts, encoded) in compacted_batches {
+                for (first_offset, offset_span, max_ts, encoded) in output.compacted_batches {
                     log.hot_bytes += encoded.len();
                     log.hot_batches.push_back(RawBatchEntry {
                         first_offset,
@@ -2426,15 +2839,9 @@ pub fn compact_partition_on_shard(
                         wal_loc: None,
                     });
                 }
-                for (first_offset, offset_span, max_ts, raw_bytes) in tail_raw_batches {
-                    log.hot_bytes += raw_bytes.len();
-                    log.hot_batches.push_back(RawBatchEntry {
-                        first_offset,
-                        record_count: offset_span,
-                        max_timestamp: max_ts,
-                        raw_bytes,
-                        wal_loc: None,
-                    });
+                for h in tail_hot_entries {
+                    log.hot_bytes += h.raw_bytes.len();
+                    log.hot_batches.push_back(h);
                 }
                 log.log_start_offset = log
                     .hot_batches
@@ -2445,29 +2852,133 @@ pub fn compact_partition_on_shard(
         }
 
         if use_wal {
-            remove_cold_wal_snapshot(base_port, &key_bytes);
-            let mut live_segs = HashSet::new();
-            for ((p, _), l) in logs.iter() {
-                if *p == base_port {
-                    for w in &l.wal_batches {
-                        live_segs.insert(w.seg_id);
-                    }
-                    for h in &l.hot_batches {
-                        if let Some((sid, _)) = h.wal_loc {
-                            live_segs.insert(sid);
+            let any_other_compacting = logs
+                .iter()
+                .any(|((p, _), l)| *p == res.base_port && l.compacting);
+            if !any_other_compacting {
+                let mut live_segs = HashSet::new();
+                for ((p, _), l) in logs.iter() {
+                    if *p == res.base_port {
+                        for w in &l.wal_batches {
+                            live_segs.insert(w.seg_id);
+                        }
+                        for h in &l.hot_batches {
+                            if let Some((sid, _)) = h.wal_loc {
+                                live_segs.insert(sid);
+                            }
                         }
                     }
                 }
+                gc_shard_wal_segments(res.base_port, res.shard_id, &live_segs);
             }
-            gc_shard_wal_segments(base_port, shard_id, &live_segs);
         }
     });
 
-    prune_aborted_txn_entries_below(base_port, &key_bytes, lso);
+    prune_aborted_txn_entries_below(res.base_port, &res.key_bytes, res.compact_upto_offset);
 
     KAFKA_COMPACTIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
-    record_last_compaction_stats(base_port, stream_key, records_before, records_after);
-    Ok((records_before, records_after))
+    record_last_compaction_stats(
+        res.base_port,
+        &res.stream_key,
+        output.records_before,
+        output.records_after,
+    );
+    Ok((output.records_before, output.records_after))
+}
+
+/// Drains and applies any completed background async compactions queued for `(base_port, shard_id)`.
+/// Fast-path cost when no background compaction is ready is a single `AtomicUsize` load.
+pub fn drain_completed_compactions_on_shard(base_port: u16, shard_id: usize) -> usize {
+    if PENDING_COMPACTION_RESULTS.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let Some(inbox) = get_shard_compaction_inbox_if_exists(base_port, shard_id) else {
+        return 0;
+    };
+    let ready = inbox.drain_if_ready();
+    let count = ready.len();
+    for res in ready {
+        let _ = apply_compaction_result_on_shard(res);
+    }
+    count
+}
+
+/// Starts a background async compaction pass for `stream_key` on a dedicated OS thread
+/// (`rudis-kafka-compact`), returning `true` if a compaction pass was launched or `false`
+/// if one is already in flight / nothing to compact.
+pub fn spawn_background_compaction_on_shard(
+    base_port: u16,
+    shard_id: usize,
+    stream_key: &str,
+) -> bool {
+    let Ok(Some(snap)) = snapshot_partition_for_compaction(base_port, shard_id, stream_key) else {
+        return false;
+    };
+    let inbox = get_or_create_shard_compaction_inbox(base_port, shard_id);
+    let base_port = snap.base_port;
+    let shard_id = snap.shard_id;
+    let stream_key = snap.stream_key.clone();
+    let key_bytes = snap.key_bytes.clone();
+    let key_bytes_err = key_bytes.clone();
+    let compaction_epoch = snap.compaction_epoch;
+    let compact_upto_offset = snap.compact_upto_offset;
+    let has_wal_locs = snap.has_wal_locs;
+
+    let spawned = std::thread::Builder::new()
+        .name("rudis-kafka-compact".into())
+        .spawn(move || {
+            let outcome = run_compaction_compute(&snap);
+            inbox.push(CompactionResult {
+                base_port,
+                shard_id,
+                stream_key,
+                key_bytes,
+                compaction_epoch,
+                compact_upto_offset,
+                has_wal_locs,
+                outcome,
+            });
+        });
+
+    if spawned.is_err() {
+        clear_compacting_flag(base_port, &key_bytes_err, compaction_epoch);
+        return false;
+    }
+    true
+}
+
+/// Performs standard Kafka key-based log compaction (`cleanup.policy=compact`) synchronously
+/// on a single partition owned by this shard:
+/// - Decodes all raw RecordBatch v2 entries (both `wal_batches` and `hot_batches`) for `stream_key`.
+/// - For records with a non-empty `key`: keeps ONLY the record with the highest offset.
+/// - If the latest record for a key is a tombstone (`value.is_none()`), purges it once
+///   `delete.retention.ms` has elapsed (or immediately when `delete.retention.ms == 0`),
+///   otherwise retains the tombstone for lagging compacted consumers.
+/// - Unkeyed records (`key.is_none()` or empty key) are preserved as-is.
+/// - Re-encodes surviving records (preserving original offsets & timestamps in ascending order)
+///   into bounded compacted RecordBatch v2 frames, writes them atomically as a `KCMP` WAL frame
+///   (when WAL is active), replaces the partition's index entries, and reclaims obsolete WAL segments.
+/// - Returns `(records_before, records_after)`.
+pub fn compact_partition_on_shard(
+    base_port: u16,
+    shard_id: usize,
+    stream_key: &str,
+) -> Result<(usize, usize), String> {
+    drain_completed_compactions_on_shard(base_port, shard_id);
+    let Some(snap) = snapshot_partition_for_compaction(base_port, shard_id, stream_key)? else {
+        return Ok((0, 0));
+    };
+    let outcome = run_compaction_compute(&snap);
+    apply_compaction_result_on_shard(CompactionResult {
+        base_port: snap.base_port,
+        shard_id: snap.shard_id,
+        stream_key: snap.stream_key,
+        key_bytes: snap.key_bytes,
+        compaction_epoch: snap.compaction_epoch,
+        compact_upto_offset: snap.compact_upto_offset,
+        has_wal_locs: snap.has_wal_locs,
+        outcome,
+    })
 }
 
 /// Completes async `O_DIRECT` NVMe offload + optional S3 upload for a sealed raw segment.
@@ -2572,6 +3083,8 @@ pub fn fetch_raw_on_shard(
     max_bytes: usize,
     tm: Option<&Rc<ShardTierManager>>,
 ) -> Option<(Vec<u8>, i64, i64)> {
+    drain_completed_compactions_on_shard(base_port, shard_id);
+
     RAW_PARTITION_LOGS.with(|cell| {
         let logs = cell.borrow();
         let log = logs.get(&(base_port, key.clone()))?;
@@ -2809,20 +3322,25 @@ pub fn delete_raw_log_on_shard(
         if wal_mode != KafkaWalSync::None {
             remove_cold_wal_snapshot(base_port, key);
             append_shard_wal_tombstone(base_port, shard_id, key, wal_mode);
-            let mut live_segs = HashSet::new();
-            for ((p, _), l) in logs.iter() {
-                if *p == base_port {
-                    for w in &l.wal_batches {
-                        live_segs.insert(w.seg_id);
-                    }
-                    for h in &l.hot_batches {
-                        if let Some((sid, _)) = h.wal_loc {
-                            live_segs.insert(sid);
+            let any_compacting = logs
+                .iter()
+                .any(|((p, _), l)| *p == base_port && l.compacting);
+            if !any_compacting {
+                let mut live_segs = HashSet::new();
+                for ((p, _), l) in logs.iter() {
+                    if *p == base_port {
+                        for w in &l.wal_batches {
+                            live_segs.insert(w.seg_id);
+                        }
+                        for h in &l.hot_batches {
+                            if let Some((sid, _)) = h.wal_loc {
+                                live_segs.insert(sid);
+                            }
                         }
                     }
                 }
+                gc_shard_wal_segments(base_port, shard_id, &live_segs);
             }
-            gc_shard_wal_segments(base_port, shard_id, &live_segs);
         }
         true
     })

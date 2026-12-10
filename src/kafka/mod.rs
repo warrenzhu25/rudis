@@ -9,7 +9,10 @@
 pub mod log;
 pub mod protocol;
 
-pub use log::{is_topic_compacted, set_topic_compacted};
+pub use log::{
+    get_compaction_delete_retention_ms, is_topic_compacted, set_compaction_delete_retention_ms,
+    set_topic_compacted,
+};
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};

@@ -838,3 +838,121 @@ fn test_observability_p0_p1_loki_pb_logql_traceql_red_and_grpc() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_observability_parquet_export_http_endpoint() {
+    let _obs_guard = OBS_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let port = 16948;
+    let http_port = 19948;
+    let tmp_dir =
+        std::env::temp_dir().join(format!("rudis_obs_parquet_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    rudis::config::set_data_dir(port, tmp_dir.clone());
+    rudis::telemetry::bind_metrics_listener(
+        port,
+        format!("127.0.0.1:{}", http_port).parse().unwrap(),
+    )
+    .expect("bind metrics listener");
+    start_test_server(port, 2);
+
+    for _ in 0..40 {
+        if TcpStream::connect(format!("127.0.0.1:{}", http_port)).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // Ingest at least one span and one log so both datasets are non-empty.
+    rudis::observability::ingest_span_for_port(
+        port,
+        rudis::observability::SpanRecord {
+            trace_id: "parquet-trace-001".to_string(),
+            span_id: "parquet-span-001".to_string(),
+            parent_span_id: String::new(),
+            service: "analytics".to_string(),
+            operation: "GET /export".to_string(),
+            start_ns: 1_700_000_300_000_000_000,
+            end_ns: 1_700_000_300_045_000_000,
+            status: "OK".to_string(),
+            attrs: std::collections::BTreeMap::new(),
+        },
+    );
+    rudis::observability::ingest_log_for_port(
+        port,
+        rudis::observability::LogRecord {
+            ts_ns: 1_700_000_300_010_000_000,
+            service: "analytics".to_string(),
+            severity: "INFO".to_string(),
+            trace_id: "parquet-trace-001".to_string(),
+            span_id: "parquet-span-001".to_string(),
+            body: "parquet export smoke log".to_string(),
+            attrs: std::collections::BTreeMap::new(),
+        },
+    );
+
+    let http_get_raw = |path: &str| -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{}", http_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            path
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        let hdr = String::from_utf8_lossy(&raw[..split]).to_string();
+        let body = raw[split + 4..].to_vec();
+        (hdr, body)
+    };
+
+    for dataset in ["spans", "logs"] {
+        let (hdr, body) = http_get_raw(&format!(
+            "/api/v1/export/parquet?dataset={}&limit=100",
+            dataset
+        ));
+        assert!(
+            hdr.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 for {}: {}",
+            dataset,
+            hdr
+        );
+        assert!(
+            hdr.contains("Content-Type: application/vnd.apache.parquet"),
+            "missing parquet content-type: {}",
+            hdr
+        );
+        assert!(
+            hdr.contains(&format!("filename=\"{}.parquet\"", dataset)),
+            "missing content-disposition: {}",
+            hdr
+        );
+        assert!(
+            body.len() > 16,
+            "expected non-empty parquet payload for {}, got {} bytes",
+            dataset,
+            body.len()
+        );
+        assert_eq!(&body[0..4], b"PAR1", "missing leading PAR1 for {}", dataset);
+        assert_eq!(
+            &body[body.len() - 4..],
+            b"PAR1",
+            "missing trailing PAR1 for {}",
+            dataset
+        );
+    }
+
+    // Unknown dataset must return 400 Bad Request.
+    let (bad_hdr, _) = http_get_raw("/api/v1/export/parquet?dataset=unknown");
+    assert!(
+        bad_hdr.starts_with("HTTP/1.1 400"),
+        "expected 400 for unknown dataset: {}",
+        bad_hdr
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
