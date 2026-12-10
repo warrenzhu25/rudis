@@ -946,6 +946,82 @@ fn test_observability_parquet_export_http_endpoint() {
         );
     }
 
+    // Produce Kafka records to `events` partition 0 and verify Kafka Parquet export!
+    let kafka_key = rudis::kafka::kafka_stream_key("events", 0);
+    let raw_batch = rudis::kafka::protocol::encode_record_batch(&[
+        rudis::kafka::protocol::KafkaRecord {
+            offset: 0,
+            timestamp_ms: 1_700_000_300_123,
+            key: Some(bytes::Bytes::from_static(b"order-42")),
+            value: Some(bytes::Bytes::from_static(b"{\"status\":\"created\"}")),
+        },
+        rudis::kafka::protocol::KafkaRecord {
+            offset: 1,
+            timestamp_ms: 1_700_000_300_456,
+            key: Some(bytes::Bytes::from_static(b"order-43")),
+            value: Some(bytes::Bytes::from_static(b"{\"status\":\"shipped\"}")),
+        },
+    ]);
+    rudis::kafka::log::produce_raw_on_shard(
+        port,
+        1, // simulate non-zero shard ownership to verify cross-shard HTTP Parquet read!
+        &kafka_key,
+        bytes::Bytes::from(raw_batch),
+        false,
+    )
+    .expect("produce kafka raw batch");
+
+    let (k_hdr, k_body) =
+        http_get_raw("/api/v1/export/parquet?dataset=kafka&topic=events&partition=0&limit=100");
+    assert!(
+        k_hdr.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 for kafka parquet: {}",
+        k_hdr
+    );
+    assert!(
+        k_hdr.contains("Content-Type: application/vnd.apache.parquet"),
+        "missing parquet content-type for kafka: {}",
+        k_hdr
+    );
+    assert!(
+        k_hdr.contains("filename=\"kafka_events_p0.parquet\""),
+        "missing kafka content-disposition: {}",
+        k_hdr
+    );
+    assert!(
+        k_body.len() > 16,
+        "expected non-empty kafka parquet payload, got {} bytes",
+        k_body.len()
+    );
+    assert_eq!(
+        &k_body[0..4],
+        b"PAR1",
+        "missing leading PAR1 for kafka parquet"
+    );
+    assert_eq!(
+        &k_body[k_body.len() - 4..],
+        b"PAR1",
+        "missing trailing PAR1 for kafka parquet"
+    );
+    assert!(
+        k_body.windows(b"order-42".len()).any(|w| w == b"order-42"),
+        "kafka parquet payload missing produced key 'order-42'"
+    );
+    assert!(
+        k_body
+            .windows(b"{\"status\":\"shipped\"}".len())
+            .any(|w| w == b"{\"status\":\"shipped\"}"),
+        "kafka parquet payload missing produced value"
+    );
+
+    // Missing `topic` for dataset=kafka must return 400 Bad Request.
+    let (missing_topic_hdr, _) = http_get_raw("/api/v1/export/parquet?dataset=kafka");
+    assert!(
+        missing_topic_hdr.starts_with("HTTP/1.1 400"),
+        "expected 400 when topic is omitted for dataset=kafka: {}",
+        missing_topic_hdr
+    );
+
     // Unknown dataset must return 400 Bad Request.
     let (bad_hdr, _) = http_get_raw("/api/v1/export/parquet?dataset=unknown");
     assert!(

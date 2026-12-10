@@ -1141,6 +1141,164 @@ pub fn try_fetch_cold_direct(
     }
 }
 
+/// Bounded per-partition cross-shard snapshot of recent raw RecordBatch v2 frames so
+/// Shard 0's HTTP Parquet exporter can read freshly produced in-memory batches from
+/// any shard without touching another shard's thread-local `RAW_PARTITION_LOGS`.
+const MAX_PARQUET_SNAPSHOT_BATCHES_PER_PARTITION: usize = 256;
+const MAX_PARQUET_SNAPSHOT_BYTES_PER_PARTITION: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct PartitionParquetSnapshot {
+    batches: VecDeque<(u64, Bytes)>,
+    total_bytes: usize,
+}
+
+static GLOBAL_PARQUET_BATCH_SNAPSHOTS: std::sync::OnceLock<
+    RwLock<HashMap<(u16, Bytes), PartitionParquetSnapshot>>,
+> = std::sync::OnceLock::new();
+
+fn parquet_batch_snapshots() -> &'static RwLock<HashMap<(u16, Bytes), PartitionParquetSnapshot>> {
+    GLOBAL_PARQUET_BATCH_SNAPSHOTS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn record_parquet_batch_snapshot(base_port: u16, key: &Bytes, first_offset: u64, raw: Bytes) {
+    let mut map = parquet_batch_snapshots().write();
+    let snap = map.entry((base_port, key.clone())).or_default();
+    snap.total_bytes += raw.len();
+    snap.batches.push_back((first_offset, raw));
+    while snap.batches.len() > MAX_PARQUET_SNAPSHOT_BATCHES_PER_PARTITION
+        || (snap.total_bytes > MAX_PARQUET_SNAPSHOT_BYTES_PER_PARTITION && snap.batches.len() > 1)
+    {
+        if let Some((_, old)) = snap.batches.pop_front() {
+            snap.total_bytes = snap.total_bytes.saturating_sub(old.len());
+        } else {
+            break;
+        }
+    }
+}
+
+fn replace_parquet_batch_snapshot(
+    base_port: u16,
+    key: &Bytes,
+    batches: impl IntoIterator<Item = (u64, Bytes)>,
+) {
+    let mut snap = PartitionParquetSnapshot::default();
+    for (first_offset, raw) in batches {
+        snap.total_bytes += raw.len();
+        snap.batches.push_back((first_offset, raw));
+        while snap.batches.len() > MAX_PARQUET_SNAPSHOT_BATCHES_PER_PARTITION
+            || (snap.total_bytes > MAX_PARQUET_SNAPSHOT_BYTES_PER_PARTITION
+                && snap.batches.len() > 1)
+        {
+            if let Some((_, old)) = snap.batches.pop_front() {
+                snap.total_bytes = snap.total_bytes.saturating_sub(old.len());
+            } else {
+                break;
+            }
+        }
+    }
+    let mut map = parquet_batch_snapshots().write();
+    if snap.batches.is_empty() {
+        map.remove(&(base_port, key.clone()));
+    } else {
+        map.insert((base_port, key.clone()), snap);
+    }
+}
+
+fn remove_parquet_batch_snapshot(base_port: u16, key: &[u8]) {
+    if let Some(m) = GLOBAL_PARQUET_BATCH_SNAPSHOTS.get() {
+        m.write().remove(&(base_port, Bytes::copy_from_slice(key)));
+    }
+}
+
+/// Reads up to `limit` decoded Kafka records `(offset, timestamp_ms, key, value)` for
+/// `(base_port, topic, partition)` safely from any thread (including Shard 0's HTTP handler),
+/// combining immutable rolled WAL batches from `COLD_WAL_SNAPSHOTS` with freshly produced
+/// in-memory batches from `GLOBAL_PARQUET_BATCH_SNAPSHOTS`.
+pub fn read_partition_records_for_parquet(
+    base_port: u16,
+    topic: &str,
+    partition: i32,
+    limit: usize,
+) -> Vec<(i64, i64, Vec<u8>, Vec<u8>)> {
+    if limit == 0 || topic.is_empty() || partition < 0 {
+        return Vec::new();
+    }
+    let key = crate::kafka::kafka_stream_key(topic, partition);
+    let mut out: Vec<(i64, i64, Vec<u8>, Vec<u8>)> = Vec::with_capacity(limit.min(1024));
+    let mut last_offset: Option<i64> = None;
+
+    let mut append_decoded = |raw: &Bytes| -> bool {
+        if let Ok(recs) = decode_record_batches_zero_copy(raw, Some(raw)) {
+            for rec in recs {
+                if last_offset.is_some_and(|lo| rec.offset <= lo) {
+                    continue;
+                }
+                last_offset = Some(rec.offset);
+                out.push((
+                    rec.offset,
+                    rec.timestamp_ms,
+                    rec.key.map(|b| b.to_vec()).unwrap_or_default(),
+                    rec.value.map(|b| b.to_vec()).unwrap_or_default(),
+                ));
+                if out.len() >= limit {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    // 1. Read immutable rolled WAL batches (if any) via lock-free read-only pread.
+    let cold_snap = COLD_WAL_SNAPSHOTS
+        .get()
+        .and_then(|m| m.read().get(&(base_port, key.clone())).cloned());
+    if let Some(snap) = cold_snap {
+        let dir = crate::config::data_dir(base_port);
+        let mut open_segs: HashMap<u64, File> = HashMap::new();
+        for wref in snap.batches.iter() {
+            if wref.seg_id >= snap.active_seg_id {
+                break;
+            }
+            if let std::collections::hash_map::Entry::Vacant(e) = open_segs.entry(wref.seg_id) {
+                let path = wal_segment_path(&dir, base_port, snap.owner_shard, wref.seg_id);
+                if let Ok(f) = OpenOptions::new().read(true).open(path) {
+                    e.insert(f);
+                }
+            }
+            let Some(file) = open_segs.get_mut(&wref.seg_id) else {
+                continue;
+            };
+            let mut buf = vec![0u8; wref.byte_len as usize];
+            #[cfg(unix)]
+            let read_ok = file.read_exact_at(&mut buf, wref.file_offset).is_ok();
+            #[cfg(not(unix))]
+            let read_ok = file.seek(SeekFrom::Start(wref.file_offset)).is_ok()
+                && file.read_exact(&mut buf).is_ok();
+            if read_ok && append_decoded(&Bytes::from(buf)) {
+                return out;
+            }
+        }
+    }
+
+    // 2. Read freshly produced in-memory batches from the cross-shard Parquet snapshot.
+    let hot_batches: Vec<(u64, Bytes)> = GLOBAL_PARQUET_BATCH_SNAPSHOTS
+        .get()
+        .and_then(|m| {
+            m.read()
+                .get(&(base_port, key.clone()))
+                .map(|s| s.batches.iter().cloned().collect())
+        })
+        .unwrap_or_default();
+    for (_first_off, raw) in hot_batches {
+        if append_decoded(&raw) {
+            return out;
+        }
+    }
+
+    out
+}
+
 type SharedShardWal = Arc<parking_lot::Mutex<ShardWal>>;
 
 static GLOBAL_SHARD_WALS: std::sync::OnceLock<RwLock<HashMap<(u16, usize), SharedShardWal>>> =
@@ -1330,6 +1488,7 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
                     break;
                 }
                 clear_txn_ledger_for_key(base_port, &key_buf);
+                remove_parquet_batch_snapshot(base_port, &key_buf);
                 RAW_PARTITION_LOGS.with(|cell| {
                     cell.borrow_mut().remove(&(base_port, Bytes::from(key_buf)));
                 });
@@ -1518,6 +1677,7 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
 
                 let key_bytes = Bytes::from(key_buf);
                 clear_txn_ledger_for_key(base_port, &key_bytes);
+                remove_parquet_batch_snapshot(base_port, &key_bytes);
                 RAW_PARTITION_LOGS.with(|cell| {
                     let mut logs = cell.borrow_mut();
                     let log = logs.entry((base_port, key_bytes)).or_default();
@@ -1648,6 +1808,12 @@ pub fn recover_shard_wal_on_shard(base_port: u16, shard_id: usize) -> usize {
             } else {
                 None
             };
+            record_parquet_batch_snapshot(
+                base_port,
+                &key_bytes,
+                base_offset,
+                Bytes::from(batch_buf),
+            );
             RAW_PARTITION_LOGS.with(|cell| {
                 let mut logs = cell.borrow_mut();
                 let log = logs.entry((base_port, key_bytes)).or_default();
@@ -2077,6 +2243,7 @@ pub fn produce_raw_on_shard(
 
         KAFKA_PRODUCE_BATCHES_TOTAL.fetch_add(1, Ordering::Relaxed);
         let batch_len = patched.len();
+        record_parquet_batch_snapshot(base_port, key, base_offset, patched.clone());
         log.hot_batches.push_back(RawBatchEntry {
             first_offset: base_offset,
             record_count: rec_count,
@@ -2806,6 +2973,18 @@ fn apply_compaction_result_on_shard(res: CompactionResult) -> Result<(usize, usi
         active_seg_id = wal.active_seg_id;
     }
 
+    let snapshot_compacted: Vec<(u64, Bytes)> = output
+        .compacted_batches
+        .iter()
+        .map(|(off, _, _, raw)| (*off, raw.clone()))
+        .chain(
+            tail_hot_entries
+                .iter()
+                .map(|h| (h.first_offset, h.raw_bytes.clone())),
+        )
+        .collect();
+    replace_parquet_batch_snapshot(res.base_port, &res.key_bytes, snapshot_compacted);
+
     RAW_PARTITION_LOGS.with(|cell| {
         let mut logs = cell.borrow_mut();
         if let Some(log) = logs.get_mut(&(res.base_port, res.key_bytes.clone())) {
@@ -3231,6 +3410,7 @@ pub fn apply_replicated_raw_batch_on_shard(
             return;
         }
         let blen = patched.len();
+        record_parquet_batch_snapshot(base_port, key, base_offset, patched.clone());
         log.hot_batches.push_back(RawBatchEntry {
             first_offset: base_offset,
             record_count: rec_count,
@@ -3311,6 +3491,7 @@ pub fn delete_raw_log_on_shard(
             return false;
         };
         clear_txn_ledger_for_key(base_port, key);
+        remove_parquet_batch_snapshot(base_port, key);
         for seg in log.sealed_segments {
             if let Some(tm) = tm {
                 tm.on_key_deleted(seg.ptr);

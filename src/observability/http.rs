@@ -9,7 +9,7 @@
 //! - `GET  /api/traces/{trace_id}`— Grafana Tempo Trace Lookup
 //! - `GET  /api/search`           — Grafana Tempo Trace Search (`?service=...&minDuration=...`)
 //! - `GET  /api/v1/correlate`     — Rudis Native 3-in-1 Correlation (`?trace_id=...` or `?service=...`)
-//! - `GET/POST /api/v1/export/parquet` — Apache Parquet v1 export (`?dataset=spans|logs&limit=10000[&dest=s3]`)
+//! - `GET/POST /api/v1/export/parquet` — Apache Parquet v1 export (`?dataset=spans|logs|kafka[&topic=t&partition=0]&limit=10000[&dest=s3]`)
 
 use std::collections::BTreeMap;
 
@@ -1384,14 +1384,26 @@ async fn handle_correlate(path_and_query: &str, base_port: u16) -> Result<String
     ))
 }
 
-fn http_resp_parquet(dataset: &str, body: &[u8]) -> Vec<u8> {
+fn sanitize_filename_segment(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn http_resp_parquet(file_stem: &str, body: &[u8]) -> Vec<u8> {
     let header = format!(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: application/vnd.apache.parquet\r\n\
          Content-Disposition: attachment; filename=\"{}.parquet\"\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
-        dataset,
+        file_stem,
         body.len()
     );
     let mut out = Vec::with_capacity(header.len() + body.len());
@@ -1410,7 +1422,7 @@ fn handle_export_parquet(method: &str, path_and_query: &str, base_port: u16) -> 
         .unwrap_or(10_000)
         .clamp(1, 10_000);
 
-    let (rows, payload) = match dataset {
+    let (rows, payload, file_stem, s3_rel_key_prefix) = match dataset {
         "spans" => {
             let spans: Vec<SpanRecord> = search_traces_traceql(&TraceQlFilter::default(), limit)
                 .into_iter()
@@ -1418,19 +1430,67 @@ fn handle_export_parquet(method: &str, path_and_query: &str, base_port: u16) -> 
                 .take(limit)
                 .collect();
             let n = spans.len();
-            (n, crate::parquet_export::export_spans_to_parquet(&spans))
+            (
+                n,
+                crate::parquet_export::export_spans_to_parquet(&spans),
+                "spans".to_string(),
+                "obs/parquet/spans-".to_string(),
+            )
         }
         "logs" => {
             let logs = query_logs(&[], None, 0, u64::MAX, limit);
             let n = logs.len();
-            (n, crate::parquet_export::export_logs_to_parquet(&logs))
+            (
+                n,
+                crate::parquet_export::export_logs_to_parquet(&logs),
+                "logs".to_string(),
+                "obs/parquet/logs-".to_string(),
+            )
+        }
+        "kafka" => {
+            let topic = params.get("topic").map(|s| s.trim()).unwrap_or("");
+            if topic.is_empty() {
+                return http_resp(
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    "{\"error\":\"missing or empty 'topic' parameter for dataset=kafka\"}",
+                );
+            }
+            let partition = match params.get("partition").map(|s| s.trim()) {
+                None | Some("") => 0i32,
+                Some(p) => match p.parse::<i32>() {
+                    Ok(v) if v >= 0 => v,
+                    _ => {
+                        return http_resp(
+                            400,
+                            "Bad Request",
+                            "application/json",
+                            "{\"error\":\"invalid 'partition' parameter; expected non-negative integer\"}",
+                        );
+                    }
+                },
+            };
+            let records = crate::kafka::log::read_partition_records_for_parquet(
+                base_port, topic, partition, limit,
+            );
+            let n = records.len();
+            let safe_topic = sanitize_filename_segment(topic);
+            let stem = format!("kafka_{}_p{}", safe_topic, partition);
+            let s3_prefix = format!("obs/parquet/kafka_{}_p{}_", safe_topic, partition);
+            (
+                n,
+                crate::parquet_export::export_kafka_records_to_parquet(topic, partition, &records),
+                stem,
+                s3_prefix,
+            )
         }
         _ => {
             return http_resp(
                 400,
                 "Bad Request",
                 "application/json",
-                "{\"error\":\"unknown dataset; expected 'spans' or 'logs'\"}",
+                "{\"error\":\"unknown dataset; expected 'spans', 'logs', or 'kafka'\"}",
             );
         }
     };
@@ -1455,7 +1515,7 @@ fn handle_export_parquet(method: &str, path_and_query: &str, base_port: u16) -> 
             );
         };
         let ts_ms = crate::timeseries::unix_now_ms();
-        let rel_key = format!("obs/parquet/{}-{}.parquet", dataset, ts_ms);
+        let rel_key = format!("{}{}.parquet", s3_rel_key_prefix, ts_ms);
         let full_key = cfg.full_key(&rel_key);
         let bytes_len = payload.len();
         let upload_key = full_key.clone();
@@ -1477,7 +1537,7 @@ fn handle_export_parquet(method: &str, path_and_query: &str, base_port: u16) -> 
         return http_resp(200, "OK", "application/json", &json);
     }
 
-    http_resp_parquet(dataset, &payload)
+    http_resp_parquet(&file_stem, &payload)
 }
 
 fn maybe_gunzip_obs_body<'a>(

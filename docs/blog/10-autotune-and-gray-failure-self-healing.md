@@ -20,7 +20,7 @@ The non-negotiable rule for any self-monitoring or self-healing engine inside a 
 ```mermaid
 flowchart LR
     BOOT["Startup Probe (src/autoconfig.rs)<br/>SMT / NUMA / /proc/interrupts / cgroup v1&v2"] --> PIN["Pin Shards to Physical Cores<br/>MPOL_PREFERRED + Reserve IRQ Cores"]
-    TICK["Shard 0 1s Background Tick (src/autotune.rs)<br/>Ring Buffer (<512 KiB) + /proc/stat + IO PSI"] --> TS["Built-in TS.* Keys (src/timeseries.rs)<br/>+ Prometheus /metrics"]
+    TICK["Dedicated rudis-autotune OS Thread (1s Tick)<br/>Off Shard 0 io_uring · Ring Buffer (<512 KiB) + /proc/stat + IO PSI"] --> TS["Built-in TS.* Keys (src/timeseries.rs)<br/>+ Prometheus /metrics"]
     TICK --> LOOP["Closed-Loop AUTOTUNE<br/>off | observe | suggest | auto"]
     TICK --> GRAY["3 Gray-Failure Safeguards<br/>Slow Replica | CPU Steal | Slow Disk"]
     SLOW["Slow-Only Path (duration >= slowlog threshold)<br/>0 ns on Fast Commands"] --> DIAG["AUTOTUNE DIAGNOSE & REPORT JSON"]
@@ -51,16 +51,16 @@ Enabled by default (`--auto-configure`), `src/autoconfig.rs` probes the host and
 ## 3. Built-In `TS.*` Self-Monitoring, Closed-Loop `AUTOTUNE`, and Zero-Overhead Diagnosis
 
 ### 3.1 Built-In `TS.*` Self-Metrics (`src/timeseries.rs`)
-Operators shouldn't need to deploy Prometheus and Grafana just to answer *"what happened to hit ratio 10 minutes ago?"* Every second, Shard 0's background tick writes **10 live server metrics** (`rudis:metrics:ops_per_sec`, `mem_pressure_pct`, `evicted_per_sec`, `hit_ratio_pct`, `connected_clients`, `slowlog_delta`, `repl_max_obuf_pct`, `repl_max_ack_lag_s`, and more) directly into standard RedisTimeSeries keys (`TS.GET`, `TS.RANGE`, `TS.MGET`, `TS.MRANGE`, `TS.QUERYINDEX source=rudis`) while exporting the same gauges to Prometheus `/metrics`.
+Operators shouldn't need to deploy Prometheus and Grafana just to answer *"what happened to hit ratio 10 minutes ago?"* Self-monitoring and `AUTOTUNE` run on a dedicated low-priority background OS thread (**`rudis-autotune`**), completely off Shard 0's `io_uring` event loop so periodic telemetry sampling and `/proc` reads never perturb foreground latency. Every second, it writes **10 live server metrics** (`rudis:metrics:ops_per_sec`, `mem_pressure_pct`, `evicted_per_sec`, `hit_ratio_pct`, `connected_clients`, `slowlog_delta`, `repl_max_obuf_pct`, `repl_max_ack_lag_s`, and more) directly into standard RedisTimeSeries keys (`TS.GET`, `TS.RANGE`, `TS.MGET`, `TS.MRANGE`, `TS.QUERYINDEX source=rudis`) while exporting the same gauges to Prometheus `/metrics`.
 
 ### 3.2 Closed-Loop `AUTOTUNE` (`src/autotune.rs`)
-`AUTOTUNE` runs in one of four explicit safety levels — `off | observe | suggest | auto` (default `observe`) — with hysteresis, a **30 s cooldown**, automatic rollback if throughput or latency degrades, and a full audit log (`AUTOTUNE HISTORY`).
+`AUTOTUNE` runs in one of four explicit safety levels — `off | observe | suggest | auto` (default `observe`) — with hysteresis, a **30 s cooldown**, automatic rollback if throughput or latency degrades, and a full audit log (`AUTOTUNE HISTORY`). A **`USER_OVERRIDDEN_PARAMS`** bitmask tracks every parameter explicitly set via CLI flags or `CONFIG SET`, ensuring `AUTOTUNE` never overwrites explicit operator intent.
 
-In `auto` mode, it safely adapts five runtime controls:
+In `auto` mode, it adapts five runtime controls with **symmetric recovery** as load or pressure subsides:
 - **`hot-key-cache` & `hot-slot-rebalance`:** Engages skew protection only when hot-key/hot-slot imbalance persists.
-- **`cross-shard-spin`:** Adapts mailbox spin thresholds to actual cross-shard traffic.
+- **`cross-shard-spin`:** Adapts mailbox spin thresholds to actual cross-shard traffic, and symmetrically resets back to `0` once contention subsides.
 - **`string-compression`:** Automatically enables adaptive LZF compression when memory pressure reaches **`>= 80%`** of `maxmemory`.
-- **`tiered-offload-threshold`:** Adjusts NVMe spill aggressiveness as RAM tightens.
+- **`tiered-offload-threshold`:** Tightens NVMe spill aggressiveness as RAM pressure climbs and symmetrically relaxes it once memory headroom recovers.
 
 ### 3.3 Zero-Overhead `AUTOTUNE DIAGNOSE` & `AUTOTUNE REPORT`
 `AUTOTUNE DIAGNOSE` (a live command that classifies recent slow queries by root cause) and `AUTOTUNE REPORT` (a single-call JSON health dump) live in `src/slowlog.rs` + `src/autotune.rs`. Classification executes **strictly on the slow-only path** (`duration_us >= slowlog-log-slower-than`), adding **0 ns** to fast commands. Every slow entry is classified into a concrete root cause:
@@ -79,7 +79,7 @@ Running `AUTOTUNE REPORT` returns a single structured JSON snapshot containing h
 
 ## 4. Three Zero-Config Cloud Gray-Failure Safeguards
 
-Sampled once per second on Shard 0's background tick, three surgical safeguards protect live nodes from the most common cloud VM gray failures:
+Sampled once per second on the dedicated `rudis-autotune` background OS thread, three surgical safeguards protect live nodes from the most common cloud VM gray failures:
 
 ### 4.1 Slow Replica Backpressure → Protect-Master
 - **Telemetry:** `ReplicationHub::replica_health_snapshot()` (the replication hub's per-replica health aggregator) tracks the worst online replica's `obuf_pct` (output-buffer usage against `client-output-buffer-limit replica`) and `ack_lag_secs`, exporting `rudis:metrics:repl_max_obuf_pct` and `rudis:metrics:repl_max_ack_lag_s`.
@@ -94,7 +94,7 @@ Sampled once per second on Shard 0's background tick, three surgical safeguards 
 ### 4.3 Slow Disk / AOF `fsync` & IO PSI → Automatic Degradation
 **Linux PSI** (Pressure Stall Information, exposed at `/proc/pressure/io`) reports the percentage of time tasks are stalled waiting on disk I/O.
 - **Telemetry:** Tracks peak `file.sync_data()` duration in `src/aof.rs` (Rudis's Append-Only File durability writer, via `take_max_aof_fsync_ms`) alongside Linux `/proc/pressure/io` (`some avg10` IO PSI).
-- **Safeguard (`SLOW_DISK_IO`):** After **3 consecutive seconds** of `aof_fsync >= 100 ms` or `IO PSI >= 20%`, Rudis emits `SLOW_DISK_IO` and automatically enables `CONFIG SET no-appendfsync-on-rewrite yes` to shield foreground p99 latency during AOF rewrites.
+- **Safeguard (`SLOW_DISK_IO`):** After **3 consecutive seconds** of `aof_fsync >= 100 ms` or `IO PSI >= 20%`, Rudis emits `SLOW_DISK_IO` and automatically enables the end-to-end wired `no-appendfsync-on-rewrite yes` setting to shield foreground p99 latency during AOF rewrites. Once disk `fsync` latency and IO PSI remain healthy for **60 consecutive seconds**, `AUTOTUNE` automatically reverts `no-appendfsync-on-rewrite` back to its prior value (unless explicitly overridden by the user).
 
 All three gray-failure signals are pre-wired into `deploy/monitoring/prometheus-alerts.yaml`, the Helm `PrometheusRule`, and Panels 11–12 of `deploy/monitoring/grafana-dashboard.json`.
 
@@ -115,7 +115,7 @@ All three gray-failure signals are pre-wired into `deploy/monitoring/prometheus-
 |---|---|---|---:|
 | **Slow-Replica Protect-Master** | Healthy + stalled TCP replica, master RAM `>= 85%` | Disconnects only slow replica; healthy stays online | **0.20–0.40** |
 | **Per-Core CPU Steal Avoidance** | `>= 20%` steal on 1 shard, clean spare core available | Migrates affected shard via `sched_setaffinity(2)` (60 s cooldown) | **5.0** |
-| **Slow-Disk IO Degradation** | `aof_fsync >= 100 ms` or IO PSI `>= 20%` | Emits `SLOW_DISK_IO`; enables `no-appendfsync-on-rewrite yes` | **3.0** |
+| **Slow-Disk IO Degradation** | `aof_fsync >= 100 ms` or IO PSI `>= 20%` | Emits `SLOW_DISK_IO`; enables `no-appendfsync-on-rewrite yes` (auto-reverted after 60 s healthy disk) | **3.0** |
 
 ---
 
