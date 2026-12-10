@@ -712,6 +712,21 @@ pub fn run_shard_worker(
         );
         r.set_base_port(base_port);
         r.cluster_enabled = cluster_enabled;
+        // Slots moved between this node's shards stay where the AOFs put
+        // them. Without AOF the data comes from the RDB, which places every
+        // key on its default shard, so the recorded moves no longer apply.
+        if aof_config.enabled {
+            if let Some(owners) =
+                crate::router::load_slot_owner_overrides(&aof_config.dir, base_port, num_shards)
+            {
+                *r.slot_owners.borrow_mut() = owners;
+            }
+        } else if shard_id == 0 {
+            let _ = std::fs::remove_file(crate::router::slot_owner_overrides_path(
+                &aof_config.dir,
+                base_port,
+            ));
+        }
         // Judge maxmemory by allocator counts (see TieringStats::shard_real).
         r.tier_stats
             .real_accounting
