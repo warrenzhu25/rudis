@@ -75,6 +75,24 @@ In `auto` mode, it adapts five runtime controls with **symmetric recovery** as l
 
 Running `AUTOTUNE REPORT` returns a single structured JSON snapshot containing hardware topology, 60-second trends, active alerts, tuning history, and slow-query root-cause breakdowns — designed for human operators, dashboards, or automated triage agents.
 
+### 3.4 Natural-Language / AI Ops via Built-In MCP (`src/mcp.rs`)
+Structured telemetry is most useful when on-call engineers do not have to memorize dozens of `INFO`, `SLOWLOG`, and `AUTOTUNE` subcommands during an incident. Rudis embeds a native **Model Context Protocol (MCP)** server directly in the binary (`src/mcp.rs`; see the 3-minute setup guide in [`docs/ops-mcp-guide.md`](../ops-mcp-guide.md)), exposing **7 in-process Ops diagnostic & safe-remediation tools** with zero network hops:
+
+| Tool | What It Inspects / Does |
+|---|---|
+| `rudis_diagnose_all` | Full-system triage across AutoTune alerts, slowlog, hotkeys, TSDB cardinality, error traces, replication lag, and CDC (`HEALTHY` / `WARN` / `CRITICAL` + recommended actions) |
+| `rudis_inspect_hotspots` | Reports `hot-key-cache`, `hot-slot-rebalance`, and live `HOTKEYS` skew |
+| `rudis_inspect_slowlog` | Pairs recent `SLOWLOG` entries with AutoTune root-cause classifications |
+| `rudis_inspect_memory` | Combines `MEMORY DOCTOR`/`STATS`, allocator counters, and Top-K TSDB series/label cardinality diagnostics |
+| `rudis_inspect_observability` | Runs native 3-in-1 `trace_id` span + log + metric correlation or returns observability health summary |
+| `rudis_inspect_cdc_and_replication` | Reports online replicas, worst-replica ACK lag, `obuf_pct`, backpressure state, and active CDC subscriptions |
+| `rudis_safe_remediate` | **Human-in-the-loop remediation:** `dry_run: true` by default; strictly allowlisted to 9 reversible runtime parameters (including `hot-key-cache`, `string-compression`, `max-new-conns-per-sec`, `max-keys-scan-limit`, `obs-tail-sample-rate-pct`) while permanently blocking destructive/privileged ops (`FLUSHALL`, `SHUTDOWN`, `ACL`, `requirepass`, `maxmemory`) |
+
+Three zero-sidecar transports work out of the box:
+1. **Native RESP:** `MCP.TOOLS`, `MCP.CALL`, and `MCP.RPC` over any standard Redis client.
+2. **Standard MCP Streamable HTTP:** **`POST /mcp`** (JSON-RPC 2.0) on `--metrics-port` for Cursor, Gemini CLI, or custom chat/voice agents.
+3. **Zero-dependency `stdio` bridge:** **`scripts/rudis_mcp_stdio.py`** (Python stdlib only) for **Claude Desktop**, **Cursor**, **Windsurf**, and **Gemini CLI**.
+
 ---
 
 ## 4. Three Zero-Config Cloud Gray-Failure Safeguards
@@ -97,6 +115,12 @@ Sampled once per second on the dedicated `rudis-autotune` background OS thread, 
 - **Safeguard (`SLOW_DISK_IO`):** After **3 consecutive seconds** of `aof_fsync >= 100 ms` or `IO PSI >= 20%`, Rudis emits `SLOW_DISK_IO` and automatically enables the end-to-end wired `no-appendfsync-on-rewrite yes` setting to shield foreground p99 latency during AOF rewrites. Once disk `fsync` latency and IO PSI remain healthy for **60 consecutive seconds**, `AUTOTUNE` automatically reverts `no-appendfsync-on-rewrite` back to its prior value (unless explicitly overridden by the user).
 
 All three gray-failure signals are pre-wired into `deploy/monitoring/prometheus-alerts.yaml`, the Helm `PrometheusRule`, and Panels 11–12 of `deploy/monitoring/grafana-dashboard.json`.
+
+### 4.4 Connection Storm Rate Limiter & O(N) `KEYS` Scan Budget Guard
+Beyond infrastructure gray failures, two application-side accidents frequently blow up tail latency: microservice **reconnect storms** and accidental full-keyspace **`KEYS *`** scans in production. Rudis includes two live-tunable runtime guards (updatable via `CONFIG SET` or `rudis_safe_remediate`):
+
+- **Connection storm rate limiter (`max-new-conns-per-sec`):** Applies a token-bucket cap on newly accepted TCP connections per second (`0` = unlimited), keeping accept floods from starving established connections' event-loop CPU or exhausting file descriptors.
+- **O(N) `KEYS` scan budget guard (`max-keys-scan-limit`):** Caps the maximum number of keys a single `KEYS` command may scan (`0` = unlimited). Once the budget is exceeded, Rudis aborts immediately with `-ERR KEYS scan limit exceeded` instead of stalling the shard reactor, steering callers toward incremental `SCAN`.
 
 ---
 
@@ -132,6 +156,8 @@ cargo test --lib test_slow_replica_alert_and_master_protection
 cargo test --lib test_noisy_neighbor_steal_alert_and_core_avoidance
 cargo test --lib test_slow_disk_io_alert_and_auto_degradation
 cargo test --test e2e_replication test_slow_replica_protect_master_keeps_healthy_replica_e2e -- --exact
+# Verify 7-tool Ops MCP (RESP + HTTP POST /mcp) and connection/scan guards
+cargo test --test e2e_ops_mcp
 ```
 
 ---

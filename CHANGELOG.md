@@ -24,6 +24,16 @@ or the persistence format; such changes are called out under **Breaking**.
 - **AutoTune & Gray-Failure Self-Healing Hardening (`src/autotune.rs`)**:
   - Moved self-monitoring and `AUTOTUNE` ticks onto a dedicated low-priority **`rudis-autotune` background OS thread** completely off Shard 0's `io_uring` event loop.
   - Added **`USER_OVERRIDDEN_PARAMS`** bitmask so `AUTOTUNE` never overwrites explicit CLI or `CONFIG SET` overrides, and **symmetric recovery** (`tiered-offload-threshold`, `cross-shard-spin` back to `0`, and end-to-end wired `no-appendfsync-on-rewrite` auto-reverted after 60 s of healthy disk I/O).
+- **Native Database CDC (`src/cdc.rs`)**:
+  - Zero-middleware `CDC.CREATE` / `CDC.STATUS` / `CDC.LIST` / `CDC.PAUSE` / `CDC.RESUME` / `CDC.DROP` / `CDC.WAIT` engine supporting **PostgreSQL `pgoutput` v1** (with optional `SNAPSHOT yes` initial table snapshot) and **MySQL v10 Row-Based Binlog v4** (`mysql_native_password`, `COM_BINLOG_DUMP`, `TABLE_MAP_EVENT`, `WRITE/UPDATE/DELETE_ROWS_EVENT_V2`, `XID_EVENT`, optional `COLUMNS` mapping).
+  - Shared transport-agnostic `CdcChange` IR + `BufReader` + transaction-level pipelined loopback RESP apply (**90,840 rows/s** sustained), `MODE hash | invalidate`, `CDC.WAIT <name> <lsn> [timeout_ms]` read-your-writes consistency, and atomic LSN checkpoint persistence (`rudis_cdc_checkpoints_<port>.json`).
+- **Auto-Flushed GZIP Parquet Cold Log Tiering, Trace Tail Sampling & TSDB Cardinality Diagnostics (`src/observability/`, `src/parquet_export.rs`, `src/timeseries/`)**:
+  - Background cold log flush to standard **GZIP-compressed Apache Parquet v1** (**21.1×** compression vs. JSON, verified readable by `parquet-go v0.25.0`) with **512-bit 2-hash xxh3 token Bloom filter** + timestamp min/max pruning and transparent hot-RAM + cold-Parquet hybrid LogQL query merging.
+  - Live-tunable **Trace Tail-Based Sampling** (`GET/POST /api/v1/observability/sampling`, `obs-tail-sample-rate-pct`): retains 100% of error traces and slow traces over `slow_threshold_ms`, deterministically sampling healthy traces.
+  - **TSDB Top-K Cardinality Diagnostics** (`TsCardinalityReport`) ranking top metric names and label keys driving series explosion against `max_series`.
+- **7-Tool Ops MCP Server & Runtime Guards (`src/mcp.rs`, `scripts/rudis_mcp_stdio.py`, `docs/ops-mcp-guide.md`)**:
+  - Added 7 in-process Ops MCP tools (`rudis_diagnose_all`, `rudis_inspect_hotspots`, `rudis_inspect_slowlog`, `rudis_inspect_memory`, `rudis_inspect_observability`, `rudis_inspect_cdc_and_replication`, and allowlisted `dry_run`-by-default `rudis_safe_remediate`) exposed via RESP (`MCP.TOOLS`/`MCP.CALL`/`MCP.RPC`), standard Streamable HTTP (`POST /mcp` on `--metrics-port`), and zero-dependency `scripts/rudis_mcp_stdio.py` (Claude Desktop, Gemini CLI, Cursor, Windsurf).
+  - Added live-tunable **connection storm rate limiter** (`max-new-conns-per-sec`) and **O(N) `KEYS` scan budget guard** (`max-keys-scan-limit`) to protect foreground latency from reconnect floods and accidental `KEYS *` scans.
 
 ### Changed
 - Extracted the 2,086-line cross-shard mailbox dispatch loop out of `src/server.rs` into `src/server_mailbox.rs` (`src/server.rs` reduced from 4,246 to 2,163 lines, −49%).

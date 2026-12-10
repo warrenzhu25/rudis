@@ -78,10 +78,10 @@
 
 | 位置 | 符号 | 职责 |
 |---|---|---|
-| `src/resp.rs:L440-L1987` | `Command` | 统一命令中间表示枚举，编译期强制约束 `<= 128` 字节 |
-| `src/resp.rs:L2207-L2269` | `RawArgv` | 面向 `MONITOR`/`SLOWLOG` 的零拷贝延迟切分原始参数 |
-| `src/resp.rs:L2273-L2279` | `parse_command_with_argv` | 协议解析总入口（分流 RESP 数组、Memcached 与行内命令） |
-| `src/resp.rs:L2503-L2984` | `parse_resp_array` | RESP 两阶段扫描、防内存钉死零拷贝抉择与高频热命令直出 |
+| `src/resp.rs:L440-L1992` | `Command` | 统一命令中间表示枚举，编译期强制约束 `<= 128` 字节 |
+| `src/resp.rs:L2212-L2274` | `RawArgv` | 面向 `MONITOR`/`SLOWLOG` 的零拷贝延迟切分原始参数 |
+| `src/resp.rs:L2278-L2284` | `parse_command_with_argv` | 协议解析总入口（分流 RESP 数组、Memcached 与行内命令） |
+| `src/resp.rs:L2508-L2989` | `parse_resp_array` | RESP 两阶段扫描、防内存钉死零拷贝抉择与高频热命令直出 |
 | `src/connection/client_loop.rs:L53-L97` | `ClientScope` / `ClientThreadLocals` | 协程 `poll` 前后自动交换线程局部变量，防多连接状态串台 |
 | `src/connection/client_loop.rs:L122-L1149` | `handle_client_loop` | 主连接循环：缓冲借用、批量解析、大包预分配、分流执行与限流写回 |
 | `src/connection/client_loop.rs:L1151-L1278` | `ConnScratch` / `recycle_conn_scratch` | 连接级读写缓冲与 `BatchResponder` 线程局部池化及防膨胀缩容 |
@@ -148,7 +148,7 @@ pub enum RawArgv {
 
 ### 片段 2：RESP 两阶段解析、「防内存钉死」零拷贝与热命令直出
 
-**源码位置**：`src/resp.rs:L2597-L2678`
+**源码位置**：`src/resp.rs:L2602-L2683`
 
 ```rust
     // 进入此处前，Pass 1 已只读扫完完整帧，并把 <= 16 个参数的 (起始偏移, 长度) 存入栈数组 offsets。

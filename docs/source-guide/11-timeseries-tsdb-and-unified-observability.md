@@ -6,17 +6,18 @@
 > 2. Metrics、Logs、Traces 怎样在同一进程里存储、写 WAL、归档到 S3？
 > 3. 为什么按 `trace_id` 把 Span 和 Log 放进同一个分片？关联查询怎样只查一个分片？
 > 4. OTLP、Loki 推送、PromQL/LogQL/TraceQL 这些入口是怎样解析的？
+> 5. 热内存淘汰的日志怎样自动刷成 GZIP Parquet 冷段并用 512-bit Bloom 过滤器做透明混合 LogQL？Trace 尾部采样与 TSDB Top-K 基数诊断又是怎样实现的？
 >
 > **配套阅读**：建议先读[博客第 14 篇](../blog/zh-CN/14-time-series-engine-and-tsdb-protocols.md)、[博客第 15 篇](../blog/zh-CN/15-unified-observability-metrics-logs-traces.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
 > **涉及源码**：
 > - `src/timeseries/gorilla.rs`（343 行）：纯 Rust `BitWriter`/`BitReader`、Gorilla Delta-of-Delta 时间戳编码与 IEEE-754 `f64` XOR 有效位窗口压缩
-> - `src/timeseries/mod.rs`（1,858 行）：32 分片锁条带存储（`TsEngine`）、倒排标签索引（`InvertedLabelIndex`）、流式降采样聚合规则（`CompactionRule`）、二进制 `TSCH` WAL 持久化与 S3 冷块透明回源
+> - `src/timeseries/mod.rs`（约 2,480 行）：32 分片锁条带存储（`TsEngine`）、倒排标签索引（`InvertedLabelIndex`）、Top-K 基数诊断（`TsCardinalityReport`）、流式降采样聚合规则（`CompactionRule`）、二进制 `TSCH` WAL 持久化与 S3 冷块透明回源
 > - `src/timeseries/http.rs`（2,025 行）：零外部依赖 Snappy 解压、Prometheus Remote Write、InfluxDB Line Protocol 与递归下降 PromQL AST（`PromExpr`、`histogram_quantile`、二元运算、`by`/`without`、`topk`/`bottomk`、`offset` 与子查询，CNCF PromQL 类别覆盖 23/23）
-> - `src/observability/mod.rs`（1,196 行）：`hash(trace_id) % 32` Span+Log 同分片共置、日志词元倒排索引（`token_index`）、Span 写入自动派生 RED/服务依赖图指标（`record_span_red_metrics`）、64 KiB `BufWriter` 二进制 `OBSS`/`OBSL` WAL、TTL 保留期 GC、`OBSB` S3 冷 Trace 归档包与透明冷读回源、三合一关联查询 `correlate_by_trace_id_for_port`
+> - `src/observability/mod.rs`（约 2,300 行）：`hash(trace_id) % 32` Span+Log 同分片共置、日志词元倒排索引（`token_index`）、Trace 尾部采样（`should_keep_trace_tail`）、自动 GZIP Parquet 日志冷分层与 512-bit Bloom 混合 LogQL、Span 写入自动派生 RED/服务依赖图指标（`record_span_red_metrics`）、64 KiB `BufWriter` 二进制 `OBSS`/`OBSL` WAL、TTL 保留期 GC、`OBSB` S3 冷 Trace 归档包与透明冷读回源、三合一关联查询 `correlate_by_trace_id_for_port`
 > - `src/observability/http.rs`（1,694 行）& `src/telemetry.rs`（`Transfer-Encoding: chunked` 解码）：纯 Rust `OtlpPb` Protobuf 线协议解码、`flate2` gzip 解压、OTLP/HTTP、Loki Snappy Protobuf 推送（`ingest_loki_push_pb`）、LogQL 流水线、Tempo TraceQL（`parse_traceql`）与 `/api/v1/correlate` 接口
 > - `src/observability/grpc.rs`（约 980 行）：零外部 `tonic`/`h2`/`prost` 依赖的纯 Rust OTLP gRPC 服务器（HTTP/2 h2c 帧状态机、`HEADERS` + `CONTINUATION` 头块重组、RFC 7541 HPACK 动态表与 `OnceLock` Huffman Trie 解码 + gRPC 5 字节帧与 gzip 解压）
-> - `src/parquet_export.rs`（约 1,200 行）：零外部依赖的纯 Rust Parquet v1 列式导出器（手写 `PAR1` 魔数与 Thrift Compact Footer），支持将 Span、Log 与 Kafka 记录直接导出为标准 `.parquet` 文件
+> - `src/parquet_export.rs`（约 1,530 行）：零外部依赖的纯 Rust Parquet v1 读写引擎（手写 `PAR1` 魔数、GZIP/Uncompressed 列页与 Thrift Compact 编解码），支持将 Span、Log 与 Kafka 记录导出为 `.parquet` 并透明回读 GZIP 冷日志段
 
 ---
 
@@ -51,6 +52,7 @@ TSDB v2 同时服务三类用户：Redis 的 `TS.*` 命令、Rudis 自己的秒�
    - 按优先级计算的二元算术（`+`/`-`/`*`/`/`），支持标量与标量、向量与标量，以及按标签匹配的向量与向量。
 
    这套求值器覆盖了 CNCF PromQL 基准测试的全部 **23 类查询（23/23）**。
+7. **TSDB Top-K 基数诊断（`TsEngine::cardinality_report`）。** 当监控写入出现高基数标签爆炸（如误把 `user_id` 或 `request_id` 塞进标签）时，`cardinality_report_for_port` 直接持 `label_index` 读锁扫描 `InvertedLabelIndex::by_pair`：一方面统计 `__name__` 下每个指标对应的活跃时间线数，另一方面统计每个标签名下不同取值的个数，按降序截断返回 `TsCardinalityReport`（`top_metrics` 与 `top_labels`），同时供 HTTP 诊断接口与第 10 章的 Ops MCP 工具消费。
 
 ### 2. `src/observability/`：Traces、Logs 与 Metrics 一体化
 
@@ -87,7 +89,12 @@ TSDB v2 同时服务三类用户：Redis 的 `TS.*` 命令、Rudis 自己的秒�
    3. 用 TSDB 的倒排索引一次取出这些服务在这个时间窗内的全部指标；
    4. 在一个 HTTP 响应里返回完整的调用链、日志和指标。
 
-   需要把历史观测数据或 Kafka 消息交给 DuckDB/Spark/ClickHouse 做离线分析时，`src/parquet_export.rs` 提供了零外部依赖的纯 Rust Parquet v1 导出器（`write_parquet`、`export_spans_to_parquet`、`export_logs_to_parquet`、`export_kafka_records_to_parquet`），手写 `PAR1` 魔数、PLAIN 列页与 Thrift Compact 协议 Footer，无需引入 `arrow`/`parquet` 重型依赖树。
+   需要把历史观测数据或 Kafka 消息交给 DuckDB/Spark/ClickHouse 做离线分析时，`src/parquet_export.rs` 提供了零外部依赖的纯 Rust Parquet v1 读写引擎（`write_parquet_with_codec`、`export_spans_to_parquet`、`export_logs_to_parquet_gzip`、`export_kafka_records_to_parquet` 与 `read_logs_from_parquet`），手写 `PAR1` 魔数、PLAIN 列页（支持 `Uncompressed` 与 `Gzip`）和 Thrift Compact 协议 Footer，无需引入 `arrow`/`parquet` 重型依赖树。
+8. **自动 GZIP Parquet 日志冷分层、512-bit Bloom 过滤器与透明混合 LogQL（`src/observability/mod.rs` & `src/parquet_export.rs`）。**
+   - **零空窗自动落盘**：当热分片 `recent_logs` 因容量或 TTL 淘汰旧日志时，`enqueue_evicted_logs_for_parquet` 先将淘汰批次缓存在 `pending_cold_logs`（保证淘汰后立即可查，无可见性空窗），攒满 `COLD_PARQUET_FLUSH_BATCH_SIZE`（128 条）后在后台线程调用 `flush_batch_to_parquet`（也可通过 `flush_cold_logs_to_parquet_for_port` 主动同步刷盘）。
+   - **512-bit 词元 Bloom 清单**：`flush_batch_to_parquet` 一边用 `export_logs_to_parquet_gzip` 生成 GZIP 压缩的 Parquet 文件并以 `.parquet.tmp` + `rename` 原子落盘，一边用 `bloom_insert` 将每条日志分词（含 `_`/`-` 拆分出的子词元）写入 512-bit 双哈希 `xxh3_128` 过滤器，登记为带 `[min_ts_ns, max_ts_ns]`、`services` 集合和 `token_bloom: [u64; 8]` 的 `ColdParquetLogSegment`（最多保留 `MAX_COLD_PARQUET_SEGMENTS = 1024` 段，超限滚动清理旧段）。
+   - **透明混合 LogQL**：执行 LogQL 查询时，先查热内存，再由 `append_matching_cold_logs` 扫描 `pending_cold_logs` 并对 `cold_log_segments` 做三级零 I/O 剪枝（时间区间相交、目标服务命中、512-bit `bloom_may_contain` 命中）；仅对通过剪枝的冷段调用 `read_logs_from_parquet` 解码合并，实现热内存与冷 Parquet 的透明统一查询。
+9. **Trace 尾部智能采样（`should_keep_trace_tail` & `apply_tail_sampling`）。** 传统头部随机采样容易在入口就丢掉慢请求或报错链路；Rudis 在同一 `ObsShard` 聚齐 Trace 的全部 Span 后由 `should_keep_trace_tail` 做尾部判定：只要链路上任一 Span 状态为 `ERROR`，或单 Span / 整条链路耗时达到 `obs-tail-slow-threshold-ms`（默认 500 ms），即 100% 保留；其余健康 Trace 按 `obs-tail-sample-rate-pct`（默认 100%，支持 `CONFIG SET` 或 Ops MCP 热调整）对 `xxh3_64(trace_id) % 100` 做确定性哈希采样，确保同一 Trace 的所有 Span 做出一致决策，`ObsShard::apply_tail_sampling` 同步回收被丢弃 Trace 关联的 `trace_logs`。
 
 ### 关键规格一览
 
@@ -109,16 +116,23 @@ TSDB v2 同时服务三类用户：Redis 的 `TS.*` 命令、Rudis 自己的秒�
 | `src/timeseries/mod.rs:L248-L377` | `Series::push` / `collect_range_with_port` | 活跃缓冲维护、256 点封块、保留期裁剪与 S3 冷块透明回源 |
 | `src/timeseries/mod.rs:L585-L646` | `InvertedLabelIndex::query` | 正向标签倒排交集 + 负向/正则二次过滤 |
 | `src/timeseries/mod.rs:L695-L744` | `TsEngine::upsert_sample` | 32 分片写入、新序列建倒排、WAL 持久化与降采样级联写入 |
+| `src/timeseries/mod.rs:L1057-L1089` | `TsEngine::cardinality_report` | 扫描 `InvertedLabelIndex::by_pair` 产出 Top-K 高基数指标与标签报告 |
 | `src/timeseries/http.rs:L505-L546` | `PromExpr` | 递归下降 PromQL AST（选择器、子查询、`by`/`without`、`topk`、`histogram_quantile`、二元运算） |
 | `src/timeseries/http.rs:L954-L1188` | `parse_promql_expr` | 按优先级递归解析 PromQL 表达式为 `PromExpr` AST |
 | `src/timeseries/http.rs:L1343-L1398` | `compute_histogram_quantile` | `+Inf` 边界校验、累计单调修正与桶内线性插值分位数计算 |
-| `src/observability/mod.rs:L265-L355` | `ObsShard::insert_log` / `evict_expired` | 日志写入同步构建 `token_index` 词元倒排与 TTL 过期裁剪 |
-| `src/observability/mod.rs:L749-L850` | `record_span_red_metrics` | Span 写入自动派生 RED 计数/直方图桶与 Service Graph 边指标入 TSDB |
-| `src/observability/mod.rs:L1200-L1281` | `query_logs`（词元倒排加速） | 单词元查 `token_index` 并用 `seq - first_seq` O(1) 定位日志 |
+| `src/observability/mod.rs:L172-L199` | `should_keep_trace_tail` | Trace 尾部采样判定：100% 保错/保慢，其余按 `xxh3_64(trace_id)` 确定性采样 |
+| `src/observability/mod.rs:L262-L272` | `bloom_insert` / `bloom_may_contain` | 512-bit 双哈希 `xxh3_128` 词元 Bloom 过滤器，用于冷 Parquet 段零 I/O 剪枝 |
+| `src/observability/mod.rs:L451-L545` | `ObsShard::insert_log` / `evict_expired` | 日志写入同步构建 `token_index` 词元倒排与 TTL 过期裁剪 |
+| `src/observability/mod.rs:L619-L679` | `flush_batch_to_parquet` | 将淘汰日志批量压缩为 GZIP Parquet 原子落盘并登记 `ColdParquetLogSegment` |
+| `src/observability/mod.rs:L1104-L1205` | `record_span_red_metrics` | Span 写入自动派生 RED 计数/直方图桶与 Service Graph 边指标入 TSDB |
+| `src/observability/mod.rs:L1629-L1637` | `query_logs`（词元倒排加速） | 单词元查 `token_index` 并用 `seq - first_seq` O(1) 定位日志 |
+| `src/observability/mod.rs:L1748-L1815` | `append_matching_cold_logs` | 混合 LogQL 冷读：扫描待刷队列 + 时间/服务/512-bit Bloom 剪枝后回读 Parquet |
+| `src/parquet_export.rs:L423-L480` | `write_parquet_with_codec` | 纯 Rust Parquet v1 编码器，支持 `Uncompressed` 与 `Gzip` 列页压缩 |
+| `src/parquet_export.rs:L1137-L1222` | `read_logs_from_parquet` | 纯 Rust Parquet v1 解码器：解析 Thrift Footer、GZIP 解压列页并还原 `LogRecord` |
 | `src/observability/http.rs:L30-L102` | `OtlpPb` | 零外部依赖的 Protobuf 线协议解码器（Varint/Fixed64/Bytes/Skip） |
 | `src/observability/http.rs:L747-L846` | `ingest_loki_push_pb` | Loki Snappy 压缩 `logproto.PushRequest` Protobuf 零依赖解析 |
 | `src/observability/http.rs:L1118-L1220` | LogQL 流水线解析 | `count_over_time`/`rate`、`\|=`/`!=`、`\| json`/`\| logfmt` 与字段过滤 |
-| `src/observability/http.rs:L1216-L1281` | `parse_traceql` | Tempo TraceQL 多条件合取过滤（服务/操作/状态/时长区间/Span 属性） |
+| `src/observability/http.rs:L1217-L1282` | `parse_traceql` | Tempo TraceQL 多条件合取过滤（服务/操作/状态/时长区间/Span 属性） |
 | `src/observability/grpc.rs:L208-L469` | `handle_h2_connection` / `dispatch_grpc_request` | 纯 Rust HTTP/2 h2c 帧状态机、流控窗口维护与 gRPC 5B 帧/gzip 分发 |
 | `src/observability/grpc.rs:L776-L826` | `huffman_trie` / `hpack_huffman_decode` | `OnceLock` 懒构建 RFC 7541 HPACK Huffman Trie 与逐位解码 |
 | `src/telemetry.rs:L637-L695` | HTTP `chunked` 解码循环 | 增量读取十六进制分块帧并附 16 MiB 防打爆上限 |
@@ -342,7 +356,7 @@ pub fn collect_range_with_port(&self, base_port: u16, from_ms: u64, to_ms: u64) 
 
 ### 片段 3：64 KiB `BufWriter` 观测 WAL 与 `OBSB` S3 冷归档淘汰
 
-**源码位置**：`src/observability/mod.rs:L399-L422`, `L280-L305` & `L429-L441`
+**源码位置**：`src/observability/mod.rs:L754-L777`, `L280-L305` & `L429-L441`
 
 ```rust
 // --- 1. 持久 64 KiB BufWriter 二进制 WAL（src/observability/mod.rs） ---
@@ -415,7 +429,7 @@ pub fn encode_trace_bundle(spans: &[SpanRecord], logs: &[LogRecord]) -> Vec<u8> 
 
 ### 片段 4：单分片零跳查询、S3 透明冷读与三合一关联查询
 
-**源码位置**：`src/observability/mod.rs:L1334-L1414` & `L884-L948`
+**源码位置**：`src/observability/mod.rs:L1868-L1948` & `L884-L948`
 
 ```rust
 // --- 1. 单分片同时取出 Span + Log，未命中时透明回源 S3（src/observability/mod.rs） ---
@@ -588,7 +602,7 @@ pub fn try_handle_obs_http(
 
 ### 片段 6：HTTP `Transfer-Encoding: chunked` 流式分块解码
 
-**源码位置**：`src/telemetry.rs:L638-L723`
+**源码位置**：`src/telemetry.rs:L761-L836`
 
 ```rust
         // 生产环境 OTel Collector 常以 HTTP/1.1 Transfer-Encoding: chunked 推送压缩批次，
@@ -994,16 +1008,100 @@ fn record_span_red_metrics(base_port: u16, span: &SpanRecord, parent_service: Op
 }
 ```
 
+### 片段 10：`should_keep_trace_tail` 与 `append_matching_cold_logs` — Trace 尾部采样与 512-bit Bloom 混合冷热 LogQL
+
+**源码位置**：`src/observability/mod.rs:L172-L198`
+
+```rust
+pub fn should_keep_trace_tail(trace_id: &str, spans: &[SpanRecord]) -> bool {
+    let rate_pct = obs_tail_sample_rate_pct();
+    if rate_pct >= 100 {
+        return true;
+    }
+    let slow_threshold_ns = obs_tail_slow_threshold_ms().saturating_mul(1_000_000);
+    let mut min_start = u64::MAX;
+    let mut max_end = 0u64;
+    for s in spans {
+        // 只要整条链路上出现任意 ERROR Span 或慢 Span，即刻 100% 保留。
+        if s.status.eq_ignore_ascii_case("ERROR") {
+            return true;
+        }
+        if s.duration_ns() >= slow_threshold_ns {
+            return true;
+        }
+        if s.start_ns > 0 {
+            min_start = min_start.min(s.start_ns);
+        }
+        max_end = max_end.max(s.end_ns);
+    }
+    if min_start != u64::MAX && max_end.saturating_sub(min_start) >= slow_threshold_ns {
+        return true;
+    }
+    if rate_pct == 0 {
+        return false;
+    }
+    // 健康 Trace 按 trace_id 确定性哈希采样，保证同链路所有 Span 决策一致。
+    (xxhash_rust::xxh3::xxh3_64(trace_id.as_bytes()) % 100) < rate_pct as u64
+}
+```
+
+**源码位置**：`src/observability/mod.rs:L1775-L1811`
+
+```rust
+    let matching_paths: Vec<PathBuf> = {
+        let segs = eng.cold_log_segments.read();
+        if segs.is_empty() {
+            return;
+        }
+        segs.iter()
+            .filter(|seg| {
+                // 三级零 I/O 剪枝：时间窗 -> 服务集合 -> 512-bit 词元 Bloom 过滤器。
+                if seg.max_ts_ns < start_ns || seg.min_ts_ns > end_ns {
+                    return false;
+                }
+                if let Some(svc) = req_service
+                    && !seg.services.contains(svc)
+                {
+                    return false;
+                }
+                if let Some(tok) = index_tok
+                    && !bloom_may_contain(&seg.token_bloom, tok)
+                {
+                    return false;
+                }
+                true
+            })
+            .map(|seg| seg.path.clone())
+            .collect()
+    };
+
+    for path in matching_paths {
+        let Ok(raw) = std::fs::read(&path) else {
+            continue;
+        };
+        OBS_COLD_PARQUET_READS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        let Ok(decoded) = crate::parquet_export::read_logs_from_parquet(&raw) else {
+            continue;
+        };
+        for l in decoded {
+            if log_matches(&l, filters, needle_lower, start_ns, end_ns) {
+                out.push(l);
+            }
+        }
+    }
+```
+
 ---
 
 ## 三、动手验证
 
 ```bash
-# 1. 运行 TSDB v2 单元测试（Gorilla 位压缩往返、倒排标签索引、流式降采样规则、WAL 恢复、Snappy/PromQL/InfluxDB）
+# 1. 运行 TSDB v2 单元测试（Gorilla 位压缩往返、倒排标签索引、Top-K 基数诊断、流式降采样规则、WAL 恢复、Snappy/PromQL/InfluxDB）
 cargo test --lib timeseries::
 
-# 2. 运行统一可观测性单元测试（Span+Log 同分片共置、64 KiB WAL 恢复、OBSB 归档编解码、TTL GC、三合一关联、OTLP Protobuf/Gzip）
+# 2. 运行统一可观测性单元测试（Span+Log 同分片共置、64 KiB WAL 恢复、OBSB 归档、GZIP Parquet 冷分层与 Bloom 剪枝、Trace 尾部采样、OTLP Protobuf/Gzip）
 cargo test --lib observability::
+cargo test --lib parquet_export::tests
 
 # 3. 运行 TSDB v2 与统一可观测性端到端集成测试
 cargo test --test e2e_timeseries

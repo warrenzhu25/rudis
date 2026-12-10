@@ -246,4 +246,55 @@ cargo test --release --test e2e_replication -- --test-threads=1
 
 ---
 
+## 6. 原生数据库 CDC：零中间件直连 PostgreSQL 与 MySQL（`src/cdc.rs`）
+
+前面讨论的都是 Redis / Valkey 与 Rudis 之间的数据同步，但生产环境里另一大高频需求是**把上游关系型数据库（PostgreSQL / MySQL）的变更实时同步到缓存层**。
+
+### 6.1 传统 CDC 缓存同步链路的痛点
+
+传统做法通常要串联一套笨重的链路：**数据库 → Debezium / Canal → Kafka → 业务消费服务 → Redis**。这套架构至少带来三个现实问题：
+
+1. **运维栈沉重**：仅仅为了维护“数据库行变更 → 缓存更新 / 失效”，就必须额外部署并值守 Debezium Connect、Kafka 集群以及独立消费者进程；
+2. **端到端延迟放大与一致性脆弱**：每多一跳中间件就多一次序列化与刷盘延迟，业务写入数据库后立刻读缓存时，很难判断是否已经同步到最新事务位点（LSN / Binlog Position）；
+3. **重启与补数复杂**：消费者宕机后需要手工对齐位点，首次建表接入还要额外写离线刷缓存脚本。
+
+### 6.2 Rudis 原生 CDC 架构设计
+
+Rudis 直接把轻量级 CDC 客户端内建在主进程中（`src/cdc.rs`），通过 `CDC.CREATE` / `CDC.STATUS` / `CDC.LIST` / `CDC.PAUSE` / `CDC.RESUME` / `CDC.DROP` / `CDC.WAIT` 一组 RESP 命令完成全生命周期管理，彻底省掉 Debezium 与 Kafka 中间层：
+
+```text
+  PostgreSQL (pgoutput v1 + 可选 SNAPSHOT yes) ──┐
+                                                  ├──► 统一传输无关 IR (CdcChange)
+  MySQL (v10 Row-Based Binlog v4) ───────────────┘          │
+                                                            ▼
+                                            BufReader + 事务级 Pipelined 环回 RESP 写入
+                                               （本地实测 90,840 rows/s 持续吞吐）
+                                                            │
+                                      ┌─────────────────────┴─────────────────────┐
+                                      ▼                                           ▼
+                            MODE hash | invalidate                   原子 LSN 检查点落盘
+                          + CDC.WAIT <name> <lsn>             (rudis_cdc_checkpoints_<port>.json)
+```
+
+核心工程设计包括四点：
+
+1. **双源原生协议解析，零外部驱动依赖**：
+   - **PostgreSQL `pgoutput` 逻辑复制**（v1 协议）：原生解析 `Relation`、`Insert`、`Update`、`Delete`、`Commit` 消息，支持可选 **`SNAPSHOT yes`** 在建立逻辑复制槽时自动执行首轮全量表快照，随后无缝衔接增量流；
+   - **MySQL v10 行级 Binlog v4**：纯 Rust 实现 `mysql_native_password` 握手与 `COM_BINLOG_DUMP`，解析 `TABLE_MAP_EVENT`、`WRITE_ROWS_EVENT_V2`、`UPDATE_ROWS_EVENT_V2`、`DELETE_ROWS_EVENT_V2` 与 `XID_EVENT`，并支持通过可选 **`COLUMNS`** 参数显式映射列名。
+2. **统一 `CdcChange` 中间表示与事务级 Pipelined 写入**：
+   - PostgreSQL 与 MySQL 两个协议适配器在解码后都输出统一的、传输无关的 **`CdcChange`** 中间表示（IR），复用同一套下游缓存写入管线；
+   - 读取端使用 **`BufReader`** 减少系统调用，应用端按事务边界将整批变更打包为 **Pipelined 环回 RESP 命令**一次性提交。本地压测中，单订阅持续写入吞吐达到 **90,840 rows/s**。
+3. **双缓存模式与读己之写一致性**（`CDC.WAIT`）：
+   - 支持 **`MODE hash`**（将数据库行字段实时物化为 Redis Hash，删行自动 `DEL`）与 **`MODE invalidate`**（任意行变更自动精准 `DEL` 对应缓存键，适配 Cache-Aside 模式）；
+   - 提供 **`CDC.WAIT <name> <lsn> [timeout_ms]`** 命令：业务向数据库提交事务拿到 LSN 后，可阻塞等待 Rudis CDC 追平到该位点再读取缓存，以极简方式提供 **Read-Your-Writes**（读己之写）语义。
+4. **原子检查点持久化与崩溃续传**：
+   - 每次事务提交位点推进后，引擎以写临时文件加原子重命名的方式持久化到 **`rudis_cdc_checkpoints_<port>.json`**；进程崩溃或滚动重启后自动从上次已落盘的 LSN 断点续传，避免丢数据或重复全量回放。
+
+```bash
+# 端到端验证 PostgreSQL pgoutput、MySQL Binlog v4、SNAPSHOT、CDC.WAIT 与断点续传
+cargo test --test e2e_cdc
+```
+
+---
+
 *上一篇：[第 3 篇：集合数据结构、位压缩小字符串与原生扩展](03-collection-data-structures-and-memory-packing.md) | 下一篇：[第 5 篇：内建 Sentinel 高可用、原子槽迁移与 250 ms 在线集群弹性扩缩容](05-cluster-ha-and-live-autoscaling.md) | [系列目录](README.md)*

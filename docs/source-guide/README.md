@@ -51,7 +51,7 @@
 | 1. 线程与请求路径 | [第 1 篇 Thread-per-Core](../blog/zh-CN/01-thread-per-core-and-io-uring.md) | [第 1 章](01-startup-and-thread-per-core.md) → [第 2 章](02-resp-parser-and-client-loop.md) → [第 3 章](03-router-and-cross-shard-mailbox.md) | 一条 `GET` 从网卡到回包经过了哪些函数？key 在别的核上时怎么办？ |
 | 2. 跨核一致性 | [第 6 篇 倾斜与分片事务](../blog/zh-CN/06-taming-skew-transactions-and-lua-sandbox.md)（前半） | 第 3 章片段 5 | 跨核 `MGET` 为什么不会读到半个 `MSET`？ |
 | 3. 存储引擎 | [第 2 篇 存储引擎](../blog/zh-CN/02-storage-engine-and-memory.md)、[第 3 篇 集合结构](../blog/zh-CN/03-collection-data-structures-and-memory-packing.md) | [第 4 章](04-compact-memory-and-dashtable.md) → [第 5 章](05-collections-and-streams.md) | 一条 KV 在内存里长什么样？哈希表怎么扩容？ |
-| 4. 持久化与复制 | [第 4 篇 持久化与复制](../blog/zh-CN/04-persistence-replication-and-zero-downtime-migration.md) | [第 6 章](06-persistence-and-replication.md) | 不用 `fork()` 怎么做一致快照？全量同步怎么按核并行？ |
+| 4. 持久化与复制 | [第 4 篇 持久化与复制](../blog/zh-CN/04-persistence-replication-and-zero-downtime-migration.md) | [第 6 章](06-persistence-and-replication.md) | 不用 `fork()` 怎么做一致快照？全量同步怎么按核并行？原生 PG/MySQL CDC 怎么工作？ |
 | 5. 集群 | [第 5 篇 高可用与扩缩容](../blog/zh-CN/05-cluster-ha-and-live-autoscaling.md) | [第 7 章](07-cluster-ha-and-autoscaling.md) | 主节点挂了怎么选新主？槽迁移最后一步怎么保证不丢写？ |
 | 6. 扩展功能（按兴趣选读） | 第 [7](../blog/zh-CN/07-nvme-tiering-and-ai-kv-cache.md)、[9](../blog/zh-CN/09-pubsub-streams-and-kafka-gateway.md)、[11](../blog/zh-CN/11-cloud-native-s3-k8s-operator-and-dx.md) 篇 | [第 8 章](08-nvme-tiering-s3-and-kafka-gateway.md) NVMe / S3 / Kafka | |
 | | 第 [8](../blog/zh-CN/08-search-and-hnsw-vector-engine.md) 篇、第 6 篇后半（Lua） | [第 9 章](09-search-vector-and-lua-sandbox.md) 检索 / 向量 / Lua | |
@@ -81,13 +81,16 @@
 
 **持久化与分布式**
 
-6. [无 `fork()` 持久化与主从复制](06-persistence-and-replication.md) — `src/redis_rdb.rs`、`src/aof.rs`、`src/replication.rs`
+6. [无 `fork()` 持久化、主从复制与原生 CDC](06-persistence-and-replication.md) — `src/redis_rdb.rs`、`src/aof.rs`、`src/replication.rs`、`src/cdc.rs`
+   无 `fork()` RDB/AOF、每核并行 `DFLY FLOW` 复制，以及原生 PostgreSQL `pgoutput` / MySQL Binlog v4 CDC、回环流水线写入、`CDC.WAIT` 与原子检查点。
 7. [集群、选主与原子槽迁移](07-cluster-ha-and-autoscaling.md) — `src/cluster.rs`、`src/asm.rs`
 
 **扩展功能**
 
 8. [NVMe 分层、S3 与 Kafka 网关](08-nvme-tiering-s3-and-kafka-gateway.md) — `src/tiering.rs`、`src/s3.rs`、`src/kafka/`
 9. [全文检索、HNSW 向量与 Lua 沙箱](09-search-vector-and-lua-sandbox.md) — `src/search.rs`、`src/vector.rs`、`src/scripting.rs`
-10. [硬件自动配置、自愈与诊断](10-autoconfig-autotune-and-ops.md) — `src/autoconfig.rs`、`src/autotune.rs`、`src/doctor.rs`
-11. [时序引擎与三合一可观测性](11-timeseries-tsdb-and-unified-observability.md) — `src/timeseries/`、`src/observability/`、`src/telemetry.rs`
+10. [硬件自动配置、自愈、Ops MCP 与防雪崩护栏](10-autoconfig-autotune-and-ops.md) — `src/autoconfig.rs`、`src/autotune.rs`、`src/doctor.rs`、`src/mcp.rs`、`src/telemetry.rs`、`scripts/rudis_mcp_stdio.py`
+    硬件拓扑绑核与灰故障自愈、7 工具 Ops MCP + Streamable HTTP `POST /mcp` + `stdio` 桥接，以及连接风暴限流与 O(N) `KEYS` 扫描预算护栏。
+11. [时序引擎与三合一可观测性](11-timeseries-tsdb-and-unified-observability.md) — `src/timeseries/`、`src/observability/`、`src/parquet_export.rs`、`src/telemetry.rs`
+    TSDB v2（含 Top-K 基数诊断）、OTLP/Loki/Tempo/PromQL，以及自动 GZIP Parquet 日志冷分层、512-bit Bloom 混合 LogQL 与 Trace 尾部采样。
 12. [跨核事务、Pub/Sub、零自旋阻塞与安全治理](12-transactions-pubsub-blocking-and-security.md) — `src/connection/tx.rs`、`src/connection/watch.rs`、`src/connection/tracking.rs`、`src/pubsub.rs`、`src/block.rs`、`src/acl.rs`、`src/tls.rs`、`src/shutdown.rs`

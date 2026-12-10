@@ -72,6 +72,20 @@ In a shared-nothing engine, partition-key selection determines both correlation 
 - **Tempo:** `GET /api/traces/{id}` (with S3 cold fallback), **TraceQL** `GET /api/search?q={...}`, and automatic **RED** (`traces_spanmetrics_*`) + **Service Graph** (`traces_service_graph_request_total`) metric generation into TSDB.
 - **Upstream-aligned `/metrics` (`src/telemetry.rs`):** Exposes `kafka_server_*`, `prometheus_tsdb_*`, and `otelcol_*` metric names for drop-in Grafana dashboard compatibility.
 
+### 3.4 Auto-Flushed GZIP Parquet Cold Log Tiering, Trace Tail-Based Sampling & TSDB Cardinality Diagnostics
+
+For long-running production clusters, three additional mechanisms bound storage cost while preserving full diagnostic fidelity (`src/observability/mod.rs`, `src/parquet_export.rs`, `src/timeseries/mod.rs`):
+
+1. **Auto-Flushed GZIP Parquet Cold Log Tiering + Transparent Hybrid LogQL:**
+   - Cold log chunks are automatically flushed in the background to standard **Apache Parquet v1 with GZIP compression**, achieving **21.1×** compression over raw JSON and verified readable by upstream **`parquet-go v0.25.0`**.
+   - Each cold segment keeps a tiny in-memory manifest containing timestamp min/max bounds, service set, and a **512-bit 2-hash xxh3 token Bloom filter**.
+   - On `GET /loki/api/v1/query_range`, Rudis prunes non-matching cold segments with zero disk I/O via timestamp and Bloom-filter checks, then transparently merges matching cold Parquet rows with hot in-RAM logs through the same LogQL pipeline.
+2. **Trace Tail-Based Sampling:**
+   - Head-based sampling randomly drops requests at ingress and frequently discards the exact error or slow traces needed for incident triage.
+   - Rudis implements live-tunable tail-based sampling (`GET/POST /api/v1/observability/sampling` for `rate_pct` and `slow_threshold_ms`, plus `obs-tail-sample-rate-pct` via `rudis_safe_remediate`): it **always retains 100% of error traces (`status == "ERROR"`) and slow traces exceeding `slow_threshold_ms`**, while deterministically sampling healthy traces at `rate_pct` (`0..=100`).
+3. **TSDB Top-K Cardinality Diagnostics:**
+   - Unbounded labels (e.g., accidentally putting `user_id` or `request_id` into metric labels) are the #1 cause of TSDB memory blowups. Rudis computes a **`TsCardinalityReport`** ranking the **Top-K metric names (`top_metrics`)** and **Top-K high-cardinality label keys (`top_labels`)** against `max_series`, surfaced through `/api/v1/observability/health` and the Ops MCP tools (`rudis_inspect_memory` / `rudis_diagnose_all`).
+
 ---
 
 ## 4. Endpoints, Benchmarks, and Reproduction

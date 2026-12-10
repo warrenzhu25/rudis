@@ -98,6 +98,32 @@
 3. **慢磁盘与 Linux IO PSI → 自动降级**：
    - **Linux PSI（Pressure Stall Information）**是内核提供的指标，表示任务因为等待磁盘 I/O 而停顿的时间比例。后台同时看 AOF 的 `fsync` 最长耗时和 `/proc/pressure/io`。确认磁盘持续变慢后，Rudis 发出告警，并自动打开端到端生效的 `no-appendfsync-on-rewrite`，在后台重写 AOF 期间保护前台请求的尾延迟；待磁盘连续健康 **60 秒**后，自动将该开关恢复原状。
 
+### 3.4 连接风暴限流与 `O(N)` `KEYS` 扫描预算护栏
+
+除了云基础设施层的灰故障，业务侧的两类突发事故同样容易瞬间打爆延迟：客户端集群闪断后的**重连风暴**（Connection Storm），以及误在生产大库上执行的 **`KEYS *`** 全表扫描。Rudis 在连接接入层与分片扫描路径内置了两道可热更新的运行期护栏（支持 `CONFIG SET` 动态生效）：
+
+- **连接风暴限流**（`max-new-conns-per-sec`）：在 `accept` 入口对每秒新建 TCP 连接数做令牌桶限速（默认 `0` 表示不限制），防止上游微服务重启风暴把事件循环 CPU 和文件描述符瞬间打满，保障已建立长连接的前台读写延迟稳定。
+- **`O(N)` `KEYS` 扫描预算护栏**（`max-keys-scan-limit`）：为 `KEYS` 命令设置单次最大扫描键数上限（默认 `0` 表示不限制）。一旦遍历计数越过预算，命令立即中止并返回 `-ERR KEYS scan limit exceeded`，避免单条误操作阻塞整个分片事件循环，同时引导调用方改用增量 `SCAN`。
+
+### 3.5 自然语言 / AI 智能运维：内置 MCP 服务端（`src/mcp.rs`）
+
+有了结构化的自监控与诊断数据后，下一步是让值班工程师无需背诵几十条 `INFO` / `SLOWLOG` / `AUTOTUNE` 子命令，直接用自然语言排查线上问题。Rudis 在主进程内建了原生 **Model Context Protocol**（MCP）服务端（`src/mcp.rs`，完整接入指南见 [`docs/ops-mcp-guide.md`](../../ops-mcp-guide.md)），除数据面工具外专门暴露 **7 大智能运维排障工具**：
+
+| 工具名 | 职责与零跳诊断能力 |
+|---|---|
+| `rudis_diagnose_all` | 一键全链路体检（AutoTune 告警、慢日志、热点、TSDB 基数、错误链路、复制延迟与 CDC），输出 `HEALTHY` / `WARN` / `CRITICAL` 与处置建议 |
+| `rudis_inspect_hotspots` | 查看 `hot-key-cache`、`hot-slot-rebalance` 状态与实时 `HOTKEYS` 热点分布 |
+| `rudis_inspect_slowlog` | 返回近期慢日志并附带 AutoTune 慢查询根因分类与优化建议 |
+| `rudis_inspect_memory` | 汇总 `MEMORY DOCTOR` / `MEMORY STATS`、分配器水位与 TSDB Top-K 基数爆炸排障 |
+| `rudis_inspect_observability` | 传入 `trace_id` 时直接执行三合一 Span + Log + Metric 关联，否则返回可观测性健康概览 |
+| `rudis_inspect_cdc_and_replication` | 检查在线副本延迟、输出缓冲压力（`obuf_pct`）、背压状态与原生 CDC 订阅进度 |
+| `rudis_safe_remediate` | **人机协同安全调优**：默认 `dry_run: true` 仅返回变更预览，严格限定 9 个可逆运行参数白名单（含 `hot-key-cache`、`string-compression`、`max-new-conns-per-sec`、`max-keys-scan-limit`、`obs-tail-sample-rate-pct` 等），永久拦截 `FLUSHALL`、`SHUTDOWN`、`ACL`、`requirepass`、`maxmemory` 等高危操作 |
+
+整套运维 MCP 零外部 Sidecar，开箱支持三种接入方式：
+1. **原生 RESP 协议**：通过 `MCP.TOOLS`、`MCP.CALL`、`MCP.RPC` 直接在 `redis-cli` 或任意 Redis 客户端调用；
+2. **标准 MCP Streamable HTTP**：开启 `--metrics-port` 后直接暴露 **`POST /mcp`**（JSON-RPC 2.0），可供 Cursor、Gemini CLI、语音或聊天机器人后端直连；
+3. **零依赖 stdio 桥接脚本**：仓库内置纯 Python 标准库脚本 **`scripts/rudis_mcp_stdio.py`**，三分钟即可接入 **Claude Desktop**、**Cursor**、**Windsurf** 或 **Gemini CLI**。
+
 ---
 
 ## 4. 坦诚权衡与适用边界
@@ -136,6 +162,8 @@ cargo test --lib test_slow_replica_alert_and_master_protection
 cargo test --lib test_noisy_neighbor_steal_alert_and_core_avoidance
 cargo test --lib test_slow_disk_io_alert_and_auto_degradation
 cargo test --test e2e_replication test_slow_replica_protect_master_keeps_healthy_replica_e2e -- --exact
+# 验证 7 大运维 MCP 工具（RESP + HTTP POST /mcp）与限流/扫描护栏
+cargo test --test e2e_ops_mcp
 ```
 
 ---

@@ -12,7 +12,7 @@
 > **涉及源码**：
 > - `src/mailbox.rs`（约 1,890 行）：全互联 `N × N` 单生产者单消费者无锁队列（`SpscQueue`）、按需唤醒门铃（`Doorbell`）、多等一信号（`AsyncToken`）及共享内存回包描述符（`FastGetDescriptor`、`ScatterMgetDescriptor`、`BatchResponder`）
 > - `src/server_mailbox.rs`（约 2,800 行）：从 `src/server.rs` 抽离的每核跨核邮箱消费者 `spawn_mailbox_worker`，隔离全部 `ShardMessage` 分发逻辑并缩小主事件循环异步状态机
-> - `src/router.rs`（约 5,140 行）+ `src/router_tiering.rs`（858 行）+ `src/router_pubsub_search.rs`（869 行）+ `src/router_persistence.rs`（1,357 行）：Key 到分片路由、本地直通快路径、跨核单键 / 多键 Scatter-Gather 扇出汇聚、Key 级条带 Seqlock 防撕裂读、非阻塞 VLL 分片事务锁、每核本地对象池，以及通过 `#[path = "..."]` 拆分的分层/PubSub/检索/持久化子模块
+> - `src/router.rs`（约 5,320 行）+ `src/router_tiering.rs`（858 行）+ `src/router_pubsub_search.rs`（869 行）+ `src/router_persistence.rs`（1,357 行）：Key 到分片路由、本地直通快路径、跨核单键 / 多键 Scatter-Gather 扇出汇聚、Key 级条带 Seqlock 防撕裂读、非阻塞 VLL 分片事务锁、每核本地对象池，以及通过 `#[path = "..."]` 拆分的分层/PubSub/检索/持久化子模块
 
 ---
 
@@ -95,14 +95,14 @@
 | `src/mailbox.rs:L653-L671` | `BatchResponder` | 批量跨核命令直写回槽与可取消三态 `claim` 状态机 |
 | `src/mailbox.rs:L885-L897` | `SpscQueue<T>` | 无锁单生产者单消费者环形队列 + 严格 FIFO 溢出兜底 |
 | `src/mailbox.rs:L1061-L1243` | `ShardSender` / `ShardReceiver` / `create_shard_mesh` | `N × N` 全互联网格构建、Dekker 按需唤醒与 Round-Robin 消费 |
-| `src/server_mailbox.rs:L21-L2800` | `spawn_mailbox_worker` | 每核跨核邮箱消费者：复制批合并、Lua 挂起门控与 `ShardMessage` 分发 |
+| `src/server_mailbox.rs:L21-L2817` | `spawn_mailbox_worker` | 每核跨核邮箱消费者：复制批合并、Lua 挂起门控与 `ShardMessage` 分发 |
 | `src/router.rs:L1-L6` | `#[path = "..."] mod ...` | 无侵入挂载 `router_persistence` / `router_pubsub_search` / `router_tiering` 三个子模块 |
 | `src/router.rs:L454-L589` | `ShardTxLock` | 非阻塞 VLL 分片事务锁（无竞争单 CAS，冲突 FIFO 异步交接） |
-| `src/router.rs:L1000-L1059` | `Router` | 单核路由中枢、本地数据库句柄、发件箱与全套跨核对象池 |
-| `src/router.rs:L1262-L1399` | `XShardKeyWriteGuard` / `XShardKeyReadSnap` | 65,536 条带 Key 级 Seqlock 防跨核撕裂读写守卫 |
-| `src/router.rs:L2296-L2321` | `Router::get_checked` | 单键本地直通 vs 跨核 `FastGetDescriptor` 投递与回收 |
-| `src/router.rs:L2877-L2979` | `Router::begin_mget_resp` | 跨核 `MGET` 分桶并发派发 + 本地 Key 重叠执行 |
-| `src/router.rs:L3031-L3087` | `Router::write_mget_resp_atomic` | 8 次乐观 Seqlock 无锁读 + 冲突降级 VLL 锁防撕裂 |
+| `src/router.rs:L1031-L1090` | `Router` | 单核路由中枢、本地数据库句柄、发件箱与全套跨核对象池 |
+| `src/router.rs:L1293-L1430` | `XShardKeyWriteGuard` / `XShardKeyReadSnap` | 65,536 条带 Key 级 Seqlock 防跨核撕裂读写守卫 |
+| `src/router.rs:L2390-L2415` | `Router::get_checked` | 单键本地直通 vs 跨核 `FastGetDescriptor` 投递与回收 |
+| `src/router.rs:L2971-L3073` | `Router::begin_mget_resp` | 跨核 `MGET` 分桶并发派发 + 本地 Key 重叠执行 |
+| `src/router.rs:L3125-L3181` | `Router::write_mget_resp_atomic` | 8 次乐观 Seqlock 无锁读 + 冲突降级 VLL 锁防撕裂 |
 
 ---
 
@@ -185,7 +185,7 @@ pub fn send(&self, msg: crate::shard::ShardMessage) -> Result<(), SendError> {
 
 ### 片段 2：单键跨核直通 `Router::get_checked` 与 `FastGetDescriptor`
 
-**源码位置**：`src/router.rs:L2296-L2318` & `src/mailbox.rs:L559-L587`
+**源码位置**：`src/router.rs:L2390-L2412` & `src/mailbox.rs:L559-L587`
 
 ```rust
 pub async fn get_checked(&self, key: Bytes) -> Result<Option<Bytes>, &'static str> {
@@ -245,7 +245,7 @@ pub fn finish(&self, val: Option<Bytes>) {
 
 ### 片段 3：跨核 `MGET` Scatter-Gather 分发与本地并行重叠
 
-**源码位置**：`src/router.rs:L2893-L3001`
+**源码位置**：`src/router.rs:L2987-L3095`
 
 ```rust
         // 第 1 步：把所有 Key 按目标分片分桶，同时顺手保留本地 Key 的预计算 key_hash。
@@ -369,7 +369,7 @@ pub async fn wait_completed(&self, spin_iters: usize, notify_rx: &flume::Receive
 
 ### 片段 5：跨核 `MGET` 防撕裂读（65,536 槽 Key-Striped Seqlock + VLL 降级）
 
-**源码位置**：`src/router.rs:L3021-L3085`
+**源码位置**：`src/router.rs:L3115-L3179`
 
 ```rust
 pub async fn write_mget_resp_atomic(&self, keys: Vec<Bytes>, out: &mut Vec<u8>) {

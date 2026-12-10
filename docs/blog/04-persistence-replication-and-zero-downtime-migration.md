@@ -253,4 +253,55 @@ cargo test --release --test e2e_replication -- --test-threads=1
 
 ---
 
+## 6. Native Database CDC: Zero-Middleware PostgreSQL & MySQL Sync (`src/cdc.rs`)
+
+Everything above moves data between Redis/Valkey and Rudis, but another ubiquitous production requirement is **keeping the cache layer synchronized with upstream relational databases (PostgreSQL and MySQL)**.
+
+### 6.1 Why Traditional CDC-to-Cache Pipelines Hurt
+
+The conventional pipeline strings together four separate systems: **Database → Debezium / Canal → Kafka → Custom Consumer → Redis**. In practice, this creates three recurring pain points:
+
+1. **Heavy operational footprint:** Maintaining a simple "row mutation → cache update or invalidation" flow requires running and monitoring Debezium Connect, a Kafka cluster, and a dedicated consumer fleet.
+2. **Latency amplification and fragile read-your-writes:** Every extra hop adds serialization and broker latency, and after a service commits a SQL transaction there is no built-in way to wait until the cache reflects that exact LSN before reading.
+3. **Painful bootstrap and crash recovery:** Initial cache warming usually demands a separate backfill script, and consumer crashes require careful offset alignment to avoid stale or missed keys.
+
+### 6.2 Rudis Native CDC Architecture
+
+Rudis embeds a zero-dependency native CDC engine directly in the server (`src/cdc.rs`), managed via standard RESP commands (`CDC.CREATE`, `CDC.STATUS`, `CDC.LIST`, `CDC.PAUSE`, `CDC.RESUME`, `CDC.DROP`, `CDC.WAIT`) with no Debezium or Kafka middleware:
+
+```text
+  PostgreSQL (pgoutput v1 + optional SNAPSHOT yes) ──┐
+                                                     ├──► Shared Transport-Agnostic IR (CdcChange)
+  MySQL (v10 Row-Based Binlog v4) ───────────────────┘               │
+                                                                     ▼
+                                                      BufReader + Tx-Level Pipelined Loopback RESP
+                                                         (90,840 rows/s sustained in local bench)
+                                                                     │
+                                               ┌─────────────────────┴─────────────────────┐
+                                               ▼                                           ▼
+                                     MODE hash | invalidate                 Atomic LSN Checkpoint Persistence
+                                   + CDC.WAIT <name> <lsn>                 (rudis_cdc_checkpoints_<port>.json)
+```
+
+Four design choices power the subsystem:
+
+1. **Dual-Engine Native Wire Protocols (Zero External Drivers):**
+   - **PostgreSQL `pgoutput` logical replication (v1):** Natively decodes `Relation`, `Insert`, `Update`, `Delete`, and `Commit` messages, with optional **`SNAPSHOT yes`** to run an initial consistent table snapshot before streaming live changes.
+   - **MySQL v10 Row-Based Binlog v4:** Pure-Rust `mysql_native_password` handshake and `COM_BINLOG_DUMP` stream decoding `TABLE_MAP_EVENT`, `WRITE_ROWS_EVENT_V2`, `UPDATE_ROWS_EVENT_V2`, `DELETE_ROWS_EVENT_V2`, and `XID_EVENT`, plus optional **`COLUMNS`** mapping for explicit hash field names.
+2. **Shared `CdcChange` IR & Transaction-Level Pipelined Apply:**
+   - Both PostgreSQL and MySQL decoders emit a single transport-agnostic **`CdcChange`** intermediate representation, sharing one downstream cache-apply pipeline.
+   - Stream reads use **`BufReader`** to amortize syscalls, and each committed transaction is applied as a **transaction-level pipelined loopback RESP batch**, sustaining **90,840 rows/s** in local benchmarks.
+3. **Cache Modes & Read-Your-Writes (`CDC.WAIT`):**
+   - Supports **`MODE hash`** (materializes each row into a Redis Hash and `DEL`s on delete) and **`MODE invalidate`** (precisely `DEL`s the target key on any mutation for cache-aside workloads).
+   - **`CDC.WAIT <name> <lsn> [timeout_ms]`** blocks until the subscription's applied LSN reaches or passes `<lsn>`, giving applications lightweight **read-your-writes** consistency without polling.
+4. **Crash-Safe Atomic LSN Checkpoints:**
+   - Committed LSN checkpoints are atomically persisted to **`rudis_cdc_checkpoints_<port>.json`** (write-temp + rename), enabling exact crash-safe resume across restarts without data loss or full re-scans.
+
+```bash
+# Run end-to-end CDC tests (PG pgoutput, MySQL Binlog v4, SNAPSHOT, CDC.WAIT, checkpoints)
+cargo test --test e2e_cdc
+```
+
+---
+
 *Previous: [Part 3: Collection Data Structures and Memory Packing](03-collection-data-structures-and-memory-packing.md) | Next: [Part 5: Built-in Sentinel HA, Atomic Slot Migration, and 250 ms Live Cluster Autoscaling](05-cluster-ha-and-live-autoscaling.md) | [Series Index](README.md)*

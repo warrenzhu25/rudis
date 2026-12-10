@@ -11,7 +11,7 @@
 >
 > **涉及源码**：
 > - `src/main.rs`（约 1,090 行）：进程入口、参数与配置合并、硬件拓扑探测、全局子系统初始化、Shard 线程编排与退出监督
-> - `src/server.rs`（约 2,180 行）：单个 Shard 核的完整生命周期、异步运行时构建、启动期数据加载、连接接入与均衡、优雅停机
+> - `src/server.rs`（约 2,360 行）：单个 Shard 核的完整生命周期、异步运行时构建、启动期数据加载、连接接入与均衡、优雅停机
 > - `src/server_mailbox.rs`（约 2,800 行）：跨核邮箱消费循环 `spawn_mailbox_worker`，按消息类型分发执行（原先写在 `run_shard_worker` 里，现已拆成独立文件）
 
 ---
@@ -81,12 +81,12 @@ Rudis 的整体架构是“每核一线程、互不共享数据”（Thread-per-
 | `src/main.rs:L265-L1053` | `main` | 进程初始化、硬件探测、端口预检、创建邮箱网格、派生并监督所有 Shard 线程 |
 | `src/server.rs:L13-L17` | `CatchUnwind` | 捕获单连接异步任务内的 panic，隔离故障不拖垮整核 |
 | `src/server.rs:L49-L62` | `supervise_shard` | 监控单核异常退出，触发进程级 Fail-Fast 重启 |
-| `src/server.rs:L216-L249` | `LoadedDb` / `StartupLoaded` | 将加载线程构建的 `ShardDb` 与内存记账安全移交给 Shard 线程 |
-| `src/server.rs:L491-L506` | `shard_uring_builder` | 探测 Linux 5.19+ `io_uring` 协作任务标志并缓存结果 |
-| `src/server.rs:L508-L1364` | `run_shard_worker` | 单个 Shard 核的完整生命周期入口 |
-| `src/server_mailbox.rs:L21-L2800` | `spawn_mailbox_worker` | 跨核邮箱消费循环：批量排空、防饥饿让步、脚本挂起时只放行控制面消息 |
-| `src/server.rs:L1576-L1590` | `accept_polling` | 固定 `accept()` Future 轮询停机，避免 `io_uring` 取消竞态丢连接 |
-| `src/server.rs:L1593-L1736` | `accept_loop` | 接收连接、保护模式拦截、TCP 调优、跨核连接再均衡与任务派发 |
+| `src/server.rs:L298-L331` | `LoadedDb` / `StartupLoaded` | 将加载线程构建的 `ShardDb` 与内存记账安全移交给 Shard 线程 |
+| `src/server.rs:L573-L588` | `shard_uring_builder` | 探测 Linux 5.19+ `io_uring` 协作任务标志并缓存结果 |
+| `src/server.rs:L590-L1469` | `run_shard_worker` | 单个 Shard 核的完整生命周期入口 |
+| `src/server_mailbox.rs:L21-L2817` | `spawn_mailbox_worker` | 跨核邮箱消费循环：批量排空、防饥饿让步、脚本挂起时只放行控制面消息 |
+| `src/server.rs:L1681-L1695` | `accept_polling` | 固定 `accept()` Future 轮询停机，避免 `io_uring` 取消竞态丢连接 |
+| `src/server.rs:L1698-L1863` | `accept_loop` | 接收连接、保护模式拦截、TCP 调优、跨核连接再均衡与任务派发 |
 
 ---
 
@@ -162,7 +162,7 @@ Rudis 的整体架构是“每核一线程、互不共享数据”（Thread-per-
 
 ### 片段 2：安全跨线程移交非 `Send` 的 `ShardDb` 与单连接 Panic 隔离
 
-**源码位置**：`src/server.rs:L13-L16` & `src/server.rs:L216-L248`
+**源码位置**：`src/server.rs:L13-L16` & `src/server.rs:L298-L330`
 
 ```rust
 // --- 单连接 Panic 隔离包装器 ---
@@ -201,7 +201,7 @@ struct StartupLoaded {
 
 ### 片段 3：`io_uring` 特性探测与 `epoll` 自动降级
 
-**源码位置**：`src/server.rs:L491-L503` & `src/server.rs:L532-L553`
+**源码位置**：`src/server.rs:L573-L585` & `src/server.rs:L614-L635`
 
 ```rust
 fn shard_uring_builder() -> io_uring::Builder {
@@ -254,7 +254,7 @@ fn shard_uring_builder() -> io_uring::Builder {
 
 ### 片段 4：`accept_polling` 防 `io_uring` 丢连接与跨核连接移交
 
-**源码位置**：`src/server.rs:L1576-L1587` & `src/server.rs:L1658-L1700`
+**源码位置**：`src/server.rs:L1681-L1692` & `src/server.rs:L1785-L1827`
 
 ```rust
 async fn accept_polling(
@@ -324,7 +324,7 @@ async fn accept_polling(
 
 ### 片段 5：跨核邮箱的批处理、防饥饿让步与脚本原子性保护
 
-**源码位置**：`src/server_mailbox.rs:L44-L73, L2779-L2793`
+**源码位置**：`src/server_mailbox.rs:L44-L73, L2796-L2810`
 
 ```rust
         // 每个 Shard 核常驻一个跨核邮箱消费协程；

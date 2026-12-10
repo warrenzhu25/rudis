@@ -6,6 +6,7 @@
 > 2. `appendfsync always` 下 AOF 怎样做组提交？AOF 重写怎样不阻塞服务？
 > 3. 主从全量同步怎样按核并行？之后的增量复制（`PSYNC2`）怎样衔接？
 > 4. 从 Valkey/Redis 在线迁移时，收到的 RDB 怎样边收边分发给各个核？
+> 5. 不用外部同步组件，怎样原生直连 PostgreSQL `pgoutput` 与 MySQL Binlog v4 并按事务流水线回环写入？
 >
 > **配套阅读**：建议先读[博客第 4 篇](../blog/zh-CN/04-persistence-replication-and-zero-downtime-migration.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
@@ -14,6 +15,7 @@
 > - `src/aof.rs`（约 3,400 行）：每核 `AofWriter` 双缓冲与 `pwrite` 写穿、`appendfsync always` 组提交、`MappedFile` 零拷贝 `mmap` 回放、无阻塞增量重写与后台截断关闭
 > - `src/replication.rs`（约 4,900 行）：`ReplicationHub`、`ReplicationBacklog` 环形积压缓冲、`FullSyncCut` 无 Fork 每核切点与 `psync_holes`、`RdbSpool` 四后端落盘、双通道复制与每核并行 `DFLY FLOW`
 > - `src/replication/sync.rs`：全量同步数据的接收与装载，包括 `RdbSpool`（含 `memfd_create` 内存文件）与每核并行的 `DFLY FLOW`（原在 `src/replication.rs`，已拆出）
+> - `src/cdc.rs`（约 3,220 行）：原生数据库 CDC 引擎，内置 PostgreSQL v3 `pgoutput` 逻辑复制、MySQL v10 行级 Binlog v4 解码、统一 `PgOutputMsg` 变更中间表示、`BufReader` 流水线回环写入、`CDC.WAIT` 零自旋 LSN 屏障与原子检查点持久化
 
 ---
 
@@ -80,6 +82,15 @@ Rudis 完全不用 `fork()`，把持久化和复制拆成三条在用户态运�
      - `File`：写到临时文件后 `mmap`，并立即 `unlink`；
      - `Memory`：以上都不可用时的回退方案。
 
+### 4. `src/cdc.rs`：原生数据库 CDC（PostgreSQL `pgoutput` 与 MySQL Binlog v4）
+
+除了 Redis/Valkey 主从复制，Rudis 还把数据库变更捕获（CDC）直接做进了内核，通过 `CDC.CREATE` / `STATUS` / `LIST` / `PAUSE` / `RESUME` / `DROP` / `WAIT` 管理订阅，无需额外部署 Debezium 或 Kafka Connect：
+
+1. **PostgreSQL v3 `pgoutput` 逻辑复制与初始快照。** `run_single_session` 建立 TCP 连接并完成明文或 MD5 认证（`pg_md5_password`）后，若配置了 `SNAPSHOT yes` 且当前 `resume_lsn == 0`，先由 `run_pg_initial_snapshot` 发送 `SELECT * FROM <table>`，解析 `RowDescription`（`T`）与 `DataRow`（`D`）并以每 256 行一批刷入流水线；随后发送 `START_REPLICATION SLOT ... LOGICAL ... (proto_version '1', publication_names '...')`，在 `CopyBoth` 循环中消费 `XLogData`（`w`）与 `PrimaryKeepalive`（`k`），由 `parse_pgoutput_message` 解析表结构与行变更，并在服务端要求回执时发送 `StandbyStatusUpdate` 推进槽位。
+2. **MySQL v10 线协议与行级 Binlog v4。** `run_mysql_session` 读取 v10 握手包，使用 `mysql_native_password_scramble` 完成 `HandshakeResponse41` 认证，随后通过 `build_mysql_binlog_dump` 发送 `COM_BINLOG_DUMP` 拉取二进制日志流。在事件循环中，它根据 `FORMAT_DESCRIPTION_EVENT` 自动检测 4 字节 CRC32 校验尾部，用 `parse_mysql_table_map_event` 维护 `table_id` 到列类型的映射，并用 `parse_mysql_rows_event` 解析 V1/V2 版本的 `WRITE_ROWS_EVENT`、`UPDATE_ROWS_EVENT`、`DELETE_ROWS_EVENT`，直至收到 `XID_EVENT` 提交事务。
+3. **统一 `PgOutputMsg` 中间表示与回环流水线落盘。** PostgreSQL 与 MySQL 两条解码路径在事务内都将变更归一为 `Vec<PgOutputMsg>`（`Insert` / `Update` / `Delete` / `Truncate`）。事务提交时，`apply_tx_ops` 按键模板插值（`interpolate_key` / `interpolate_key_with_fallback`）与目标格式 `CdcFormat`（`Hash`、`Json`、`Invalidate`、`UpdateExisting`），经 `RespClient::queue` 拼装 RESP2 命令，再由 `RespClient::flush_pipeline` 通过带 16 KiB `io::BufReader<TcpStream>` 的本地回环连接一次 `write_all` 批量发出并读回全部响应，断线时自动重连重试一次。
+4. **零自旋 `CDC.WAIT` 与原子 LSN 检查点。** 事务应用完成后，`CdcSubscription::advance_lsn` 用 CAS 推进 `applied_lsn` 并唤醒所有目标 LSN 已满足的 `flume::bounded(1)` 等待者，支撑 `wait_for_lsn` 实现读己之写（Read-Your-Writes）屏障；同时 `persist_checkpoints` 以 1 秒节流（支持强制刷盘）将 `{订阅名 -> applied_lsn}` 写入 `.json.tmp` 后原子 `rename` 到 `rudis_cdc_checkpoints_{port}.json`，重启后由 `load_checkpoint_lsn` 续传。
+
 ### 核心函数定位表
 
 | 位置 | 符号 | 职责 |
@@ -97,6 +108,16 @@ Rudis 完全不用 `fork()`，把持久化和复制拆成三条在用户态运�
 | `src/replication.rs:L2730-L2952` | `deliver` / `append_locked` | 主节点复制分发核心：锁内定序写 backlog 与副本缓冲，锁外唤醒写协程 |
 | `src/replication/sync.rs:L116-L469` | `RdbSpool` | 全量同步 RDB 接收器：统一封装 `Streaming`/`Memfd`/`File`/`Memory` 四种后端 |
 | `src/replication/sync.rs:L1034-L1247` | `run_shard_dfly_flow` | 单核原生 `DFLY FLOW` 协程：在本核 `io_uring` 建连、收块、装载并消费增量流 |
+| `src/cdc.rs:L281-L395` | `parse_pgoutput_message` | 解码 PostgreSQL `pgoutput` 逻辑复制帧为统一 `PgOutputMsg` 中间表示 |
+| `src/cdc.rs:L800-L835` | `RespClient::flush_pipeline` | 通过 `BufReader<TcpStream>` 将事务内排队的 RESP2 命令一次写出并批量读回 |
+| `src/cdc.rs:L1078-L1116` | `persist_checkpoints` | 1 秒节流原子持久化各订阅 `applied_lsn`（`.json.tmp` + `rename`） |
+| `src/cdc.rs:L1124-L1159` | `wait_for_lsn` | `CDC.WAIT` 零自旋 LSN 屏障：原子快路径 + `flume::bounded(1)` 超时等待 |
+| `src/cdc.rs:L1299-L1381` | `apply_tx_ops` | 消费统一 `PgOutputMsg` 事务批次，插值键名并按 `CdcFormat` 排队刷入回环 |
+| `src/cdc.rs:L1506-L1560` | `run_pg_initial_snapshot` | PG `SNAPSHOT yes` 初始全量表扫描，每 256 行刷新一次回环流水线 |
+| `src/cdc.rs:L1562-L1776` | `run_single_session` | PG v3 流式复制主循环：认证、可选快照、`START_REPLICATION` 与心跳回执 |
+| `src/cdc.rs:L1956-L2020` | `parse_mysql_table_map_event` | 解析 MySQL Binlog v4 `TABLE_MAP_EVENT`（表 ID、库表名、列类型与元数据） |
+| `src/cdc.rs:L2109-L2176` | `parse_mysql_rows_event` | 解析 MySQL V1/V2 行变更事件并归一为 `Vec<PgOutputMsg>` |
+| `src/cdc.rs:L2178-L2356` | `run_mysql_session` | MySQL v10 握手认证、`COM_BINLOG_DUMP` 与 Binlog v4 事件消费主循环 |
 
 ---
 
@@ -376,6 +397,93 @@ Rudis 完全不用 `fork()`，把持久化和复制拆成三条在用户态运�
         };
 ```
 
+### 片段 6：`RespClient::flush_pipeline` 与 `wait_for_lsn` — 事务流水线回环落盘与零自旋 LSN 屏障
+
+**源码位置**：`src/cdc.rs:L800-L857`
+
+```rust
+    fn flush_pipeline(&mut self) -> Result<(), String> {
+        if self.pipe_count == 0 {
+            return Ok(());
+        }
+        let count = self.pipe_count;
+        for attempt in 0..2 {
+            self.ensure_connected()?;
+            let res = {
+                let r = self.reader.as_mut().unwrap();
+                // 事务内所有 HSET/SET/DEL 已在 pipe_buf 中排好，一次 write_all 发出，
+                // 再由 16 KiB BufReader 连续消费 count 条 RESP 响应，把每行一次 RTT 压缩为每事务一次 RTT。
+                r.get_mut().write_all(&self.pipe_buf).and_then(|_| {
+                    for _ in 0..count {
+                        let _ = read_resp_reply(r)?;
+                    }
+                    Ok(())
+                })
+            };
+            match res {
+                Ok(()) => {
+                    self.pipe_buf.clear();
+                    self.pipe_count = 0;
+                    return Ok(());
+                }
+                Err(e) => {
+                    // 回环连接断开时丢弃旧句柄，下一轮自动重连并重放当前事务缓冲。
+                    self.reader = None;
+                    if attempt == 1 {
+                        self.pipe_buf.clear();
+                        self.pipe_count = 0;
+                        return Err(format!("CDC loopback pipeline RESP error: {}", e));
+                    }
+                }
+            }
+        }
+        self.pipe_buf.clear();
+        self.pipe_count = 0;
+        Err("CDC loopback pipeline RESP failed".into())
+    }
+```
+
+**源码位置**：`src/cdc.rs:L1124-L1157`
+
+```rust
+pub async fn wait_for_lsn(
+    port: u16,
+    name: &str,
+    target_lsn: u64,
+    timeout_ms: u64,
+) -> Result<bool, String> {
+    let sub = {
+        let map = registry().lock();
+        map.get(&(port, name.to_string())).cloned()
+    }
+    .ok_or_else(|| format!("ERR CDC subscription '{}' not found", name))?;
+
+    // 快路径：原子读取 applied_lsn，已追平直接零分配返回。
+    if sub.applied_lsn.load(Ordering::Acquire) >= target_lsn {
+        return Ok(true);
+    }
+    if timeout_ms == 0 {
+        return Ok(false);
+    }
+
+    // 慢路径：持锁登记等待通道后再次复查 applied_lsn，防止与 advance_lsn 交错导致丢唤醒。
+    let (tx, rx) = flume::bounded::<()>(1);
+    {
+        let mut waiters = sub.waiters.lock();
+        if sub.applied_lsn.load(Ordering::Acquire) >= target_lsn {
+            return Ok(true);
+        }
+        waiters.push((target_lsn, tx));
+    }
+
+    match monoio::time::timeout(Duration::from_millis(timeout_ms), rx.recv_async()).await {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(_)) => Ok(sub.applied_lsn.load(Ordering::Acquire) >= target_lsn),
+        Err(_) => Ok(sub.applied_lsn.load(Ordering::Acquire) >= target_lsn),
+    }
+}
+```
+
 ---
 
 ## 三、动手验证
@@ -392,6 +500,10 @@ cargo test --lib replication::tests
 
 # 4. 聚焦流式 RDB 与不支持模块跳过测试
 cargo test --lib rdb_skip_unsupported_modules_flag_controls_module2_and_aux
+
+# 5. 原生 CDC（PG pgoutput / MySQL Binlog v4 / 检查点 / CDC.WAIT）单元与端到端测试
+cargo test --lib cdc::tests
+cargo test --test e2e_cdc
 ```
 
 ---

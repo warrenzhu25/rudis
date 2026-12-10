@@ -67,13 +67,28 @@ table on the request path, and no `fork()` for snapshots.
   zero-dependency AWS SigV4 S3 backup/archival (`--s3-snapshot-uri`).
 - **Built-in TSDB v2 & 3-in-1 Observability (Metrics + Logs + Traces).** 32-shard Gorilla-compressed
   TSDB (11.8× compression, 2-level label index, reverse single-chunk instant lookup, cardinality
-  limits with HTTP `429`, idle-series GC) + `hash(trace_id)` colocated Spans & Logs speaking native
-  **OTLP** (HTTP JSON/Protobuf+gzip/chunked + pure-Rust gRPC `:4317` with RFC 7541 HPACK & HTTP/2
-  `CONTINUATION`, verified with official OpenTelemetry Go SDK), **Prometheus Remote Write /
-  PromQL**, **Grafana Loki**, **Grafana Tempo**, and single-call `/api/v1/correlate`, backed by a
-  **2.25M events/s** binary WAL, TTL GC + async S3 cold-trace offload, zero-dependency pure-Rust
-  **Apache Parquet v1** export (`/api/v1/export/parquet` for DuckDB / ClickHouse), and a
-  one-command Grafana 3-in-1 demo stack (`deploy/observability/`).
+  limits with HTTP `429`, **Top-K cardinality diagnostics**, idle-series GC) + `hash(trace_id)`
+  colocated Spans & Logs speaking native **OTLP** (HTTP JSON/Protobuf+gzip/chunked + pure-Rust gRPC
+  `:4317` with RFC 7541 HPACK & HTTP/2 `CONTINUATION`, verified with official OpenTelemetry Go SDK),
+  **Prometheus Remote Write / PromQL**, **Grafana Loki**, **Grafana Tempo**, and single-call
+  `/api/v1/correlate`, backed by a **2.25M events/s** binary WAL, **Trace Tail-Based Sampling**
+  (100% error/slow retention + tunable healthy rate), TTL GC + async S3 cold-trace offload,
+  **auto-flushed GZIP Apache Parquet v1 cold log tiering** (**21.1×** vs JSON, `parquet-go`
+  verified, 512-bit token Bloom filter + transparent hybrid hot-RAM/cold-Parquet LogQL), Parquet
+  OLAP export (`/api/v1/export/parquet` for DuckDB / ClickHouse), and a one-command Grafana 3-in-1
+  demo stack (`deploy/observability/`).
+- **Native Database CDC (PostgreSQL & MySQL).** Zero-middleware `CDC.*` engine (`src/cdc.rs`)
+  speaking PostgreSQL `pgoutput` v1 (with optional `SNAPSHOT yes`) and MySQL v10 Row-Based Binlog
+  v4 (`mysql_native_password`, `COM_BINLOG_DUMP`, `COLUMNS` mapping) over a shared `CdcChange` IR
+  with transaction-level pipelined loopback apply (**90,840 rows/s** sustained), `MODE hash |
+  invalidate`, `CDC.WAIT` read-your-writes consistency, and atomic LSN checkpoint resume.
+- **Built-in Ops MCP & Runtime Guards.** Native 7-tool Ops Model Context Protocol server
+  (`src/mcp.rs`; [3-Minute Ops MCP Guide](docs/ops-mcp-guide.md)) exposing zero-hop diagnostics and
+  allowlisted `dry_run`-by-default remediation via RESP (`MCP.TOOLS`/`MCP.CALL`/`MCP.RPC`),
+  Streamable HTTP (`POST /mcp` on `--metrics-port`), and zero-dependency
+  `scripts/rudis_mcp_stdio.py` (Claude Desktop, Gemini CLI, Cursor, Windsurf), alongside
+  `max-new-conns-per-sec` connection-storm rate limiting and `max-keys-scan-limit` O(N) `KEYS`
+  scan guards.
 - **One-command DX & K8s Operator.** Built-in `rudis doctor` / `rudis support-bundle`, one-command
   `docker compose -f docker-compose.dev.yml up` (Rudis + Kafka + MinIO S3 + Prometheus + Grafana),
   Homebrew formula (`deploy/homebrew/rudis.rb`), and a minimalist single-CRD Kubernetes Operator
@@ -203,6 +218,7 @@ without a global lock.
 | **[Zero-Downtime Migration from Redis / Valkey](docs/migration-from-redis.md)** | Step-by-step live replication cutover and verification |
 | **[Configuration, Deployment & Feature Matrix](docs/reference.md)** | Full CLI flags, `rudis.conf`, systemd/Docker/K8s/Helm, design decisions, and TCL compatibility |
 | **[Operations & Built-in HA](docs/operations.md)** | 1M+2R Sentinel-compatible HA (`scripts/setup_ha.sh`), TLS reload, Prometheus & Grafana (`deploy/monitoring/`) |
+| **[Ops MCP Quickstart Guide](docs/ops-mcp-guide.md)** | 3-minute setup for Claude Desktop, Gemini CLI, Cursor & HTTP `POST /mcp` with 7 Ops diagnostic tools |
 | **[AI / LLM Examples](examples/)** | Runnable HNSW semantic cache and vLLM / LMCache KV-cache benchmarks |
 | **[Contributor's Map](docs/blog/13-contributing-guide-and-codebase-map.md)** | Codebase layout, adding a command end-to-end, and engineering invariants |
 

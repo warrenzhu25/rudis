@@ -6,6 +6,8 @@
 > 2. 每秒一次的自动调优循环怎样采集、判断、执行动作，又为什么不在持锁时执行副作用？
 > 3. 慢副本、CPU steal、慢磁盘三种灰故障分别怎样检测和处理？
 > 4. `rudis doctor` 怎样探测实例，又怎样对输出的配置脱敏？
+> 5. AI 运维客户端怎样通过内置 7 工具 Ops MCP、Streamable HTTP `POST /mcp` 与零依赖 `stdio` 桥接安全诊断并执行白名单修复？
+> 6. 面对连接风暴与全库 `KEYS` 扫描，Rudis 怎样在 `accept` 路径与平铺哈希表扫描层实施无锁限流与预算保护？
 >
 > **配套阅读**：建议先读[博客第 10 篇](../blog/zh-CN/10-autotune-and-gray-failure-self-healing.md)、[博客第 11 篇](../blog/zh-CN/11-cloud-native-s3-k8s-operator-and-dx.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
@@ -13,6 +15,8 @@
 > - `src/autoconfig.rs`（约 850 行）：`/sys`、`/proc` 与 cgroup v1/v2 硬件探测、SMT 物理核去重与 NUMA 紧凑绑核规划、`MPOL_PREFERRED` 本地内存策略与运行期 `sched_setaffinity` 在线迁核
 > - `src/autotune.rs`（约 2,990 行）：1 秒/1 分钟有界环形缓冲区、10+ 类迟滞告警、`off/observe/suggest/auto` 闭环调优、慢查询零热路径根因分类、三类灰故障自愈与 `AUTOTUNE` 命令族 / Prometheus 导出
 > - `src/doctor.rs`（约 360 行）：`rudis doctor` 宿主机与在线实例体检、`rudis support-bundle` 诊断信息收集与敏感字段脱敏
+> - `src/mcp.rs`（约 2,030 行）、`src/telemetry.rs`、`scripts/rudis_mcp_stdio.py`：内置 7 工具 Ops MCP 诊断与白名单自愈套件、Streamable HTTP `POST /mcp` 端点与零依赖 `stdio` 桥接
+> - `src/server.rs`、`src/connection/mod.rs`、`src/connection/config.rs`、`src/table/flat.rs`：连接风暴无锁秒窗限流（`max-new-conns-per-sec`）与 O(N) `KEYS` 扫描预算护栏（`max-keys-scan-limit`）
 
 ---
 
@@ -60,6 +64,24 @@
 1. **`rudis doctor`：检查环境和在线实例。** 检查操作系统和 CPU、内核是否支持 `io_uring`、`RLIMIT_NOFILE` 的软上限、`vm.overcommit_memory` 和透明大页（THP）的设置。除非指定 `--no-connect`，还会用标准库的 `TcpStream` 发送 RESP2 的 `PING`、`INFO`、`SLOWLOG LEN`，检查在线实例的健康状况。
 2. **`rudis support-bundle`：一键导出诊断包。** 收集宿主机信息、`INFO ALL`、`SLOWLOG GET 20`、`LATENCY LATEST` 和 `CONFIG GET *`，经过 `redact_config_output` 把密码和 S3 URI 脱敏后，写进一个诊断文件，便于离线排查。
 
+### 4. `src/mcp.rs`、`src/telemetry.rs` 与 `scripts/rudis_mcp_stdio.py`：Ops MCP 7 工具套件与多传输接入
+
+为了把上述诊断与调优能力直接暴露给 AI 运维助手，Rudis 在内置 MCP 引擎中加入了 7 个专用 Ops 工具（与 11 个数据面工具合计 18 个，由 `builtin_mcp_tools` 统一声明）：
+
+1. **7 个运维工具与进程内零跳执行。** `try_execute_ops_tool` 在进程内直接聚合各子系统状态，无需额外网络往返：
+   - `rudis_diagnose_all`：一站式体检，支持按 `all` / `latency` / `memory` / `hotspots` / `replication` / `observability` 聚焦，汇总 AutoTune 告警、慢日志、热点键、TSDB 基数、观测健康度与复制状态，生成结构化结论与建议；
+   - `rudis_inspect_hotspots`、`rudis_inspect_slowlog`、`rudis_inspect_memory`、`rudis_inspect_observability`、`rudis_inspect_cdc_and_replication`：分域深查工具；
+   - `rudis_safe_remediate`：受严格白名单 `SAFE_REMEDIATE_ALLOWLIST` 约束的在线修复工具，仅放行 9 个可逆运行时参数（`hot-key-cache`、`hot-slot-rebalance`、`string-compression`、`autotune-mode`、`no-appendfsync-on-rewrite`、`cross-shard-spin`、`max-new-conns-per-sec`、`max-keys-scan-limit`、`obs-tail-sample-rate-pct`），支持 `dry_run` 预演，永久拒绝 `FLUSHALL`、`SHUTDOWN`、`ACL`、`requirepass` 等破坏性或高危操作。
+2. **Streamable HTTP `POST /mcp` 端点。** `src/telemetry.rs` 的 `serve_metrics_conn` 在监控端口上直接挂载 `POST /mcp`（限制请求体不超过 1 MiB，同时兼容 `Content-Length` 与 `Transfer-Encoding: chunked`），调用 `handle_mcp_jsonrpc_http_async`。内部分发器 `dispatch_mcp_jsonrpc_http` 会就地响应 `initialize`、`ping`、`tools/list` 以及全部 7 个 Ops 工具；对于 11 个数据面工具或非 `dry_run` 的 `CONFIG SET` 修复请求，则通过 `forward_mcp_rpc_loopback_async` 封装为 RESP2 `MCP.RPC` 经本地回环送入分片执行路径。
+3. **零依赖 `stdio` 桥接。** 针对仅支持本地 `stdio` 传输的桌面或终端 MCP 客户端，`scripts/rudis_mcp_stdio.py` 提供纯 Python 标准库桥接：逐行读取 stdin 的 JSON-RPC 2.0 请求，编码为 RESP2 `MCP.RPC <json>` 发往 Rudis，并把返回结果写回 stdout（按规范自动静默无 `id` 的 JSON-RPC 通知）。
+
+### 5. 连接风暴限流与 O(N) `KEYS` 扫描预算保护
+
+针对生产环境两类高频雪崩场景，Rudis 在接入层与存储扫描层加入了两个默认关闭（值为 `0`）、可随时通过 `CONFIG SET` 或 `rudis_safe_remediate` 热开启的轻量护栏：
+
+1. **连接风暴无锁秒窗限流（`src/server.rs`）。** 全局原子阈值 `MAX_NEW_CONNS_PER_SEC`（配置项 `max-new-conns-per-sec`）配合单调时钟秒窗口 `CONN_RATE_WINDOW_SEC` 与计数器 `CONN_RATE_WINDOW_COUNT`，在 `try_admit_new_connection_at` 中用一次 CAS 完成跨秒滚窗和原子递增。明文与 TLS 的 `accept` 协程在 `try_admit_new_connection()` 返回 `false` 时，先异步退避 1 毫秒再调用 `try_admit_new_connection_retry()` 复检（不重复累加 `CONN_STORM_THROTTLED_TOTAL`），仍超限则直接丢弃连接，防止短连接风暴耗尽文件描述符与事件循环预算。
+2. **O(N) `KEYS` 扫描预算护栏（`src/table/flat.rs`、`src/connection/mod.rs`、`src/connection/config.rs`）。** 全局原子上限 `MAX_KEYS_SCAN_LIMIT`（配置项 `max-keys-scan-limit`）约束单次 `KEYS <pattern>` 访问的条目数。`RudisFlatTable::keys_matching_bounded` 遍历各段条目时累计 `scanned`，一旦 `limit > 0 && scanned >= limit` 立即提前返回 `(res, true)`，由 `RudisFlatTable::keys_matching` 累加 `KEYS_SCAN_GUARD_TRIPS` 指标，避免误执行 `KEYS *` 造成单分片长尾抖动。
+
 ### 核心函数定位表
 
 | 位置 | 符号 | 职责 |
@@ -76,6 +98,12 @@
 | `src/autotune.rs:L1831-L2136` | `render_json_report` / `run` | `AUTOTUNE REPORT` JSON 导出与 7 个 `AUTOTUNE` RESP2 子命令 |
 | `src/doctor.rs:L9-L227` | `run_doctor` / `run_support_bundle` | `rudis doctor` 宿主机/实例体检与 `rudis support-bundle` 导出 |
 | `src/doctor.rs:L273-L342` | `send_resp_command` / `redact_config_output` | 极简同步 TCP RESP2 探测与 `CONFIG GET *` 敏感配置脱敏 |
+| `src/mcp.rs:L18-L28` | `SAFE_REMEDIATE_ALLOWLIST` | AI 安全自愈白名单：仅允许 9 个可逆运行时参数，封锁破坏性命令 |
+| `src/mcp.rs:L697-L1226` | `try_execute_ops_tool` | 7 个 Ops MCP 工具进程内零跳执行引擎（全量体检、分域巡检与白名单修复） |
+| `src/mcp.rs:L1345-L1429` | `dispatch_mcp_jsonrpc_http` | Streamable HTTP JSON-RPC 2.0 分发：就地响应协议/Ops 工具，回环转发数据面工具 |
+| `src/mcp.rs:L1568-L1575` | `handle_mcp_jsonrpc_http_async` | 供 `src/telemetry.rs` `POST /mcp` 调用的异步 MCP HTTP 处理入口 |
+| `src/server.rs:L104-L127` | `try_admit_new_connection_at` | 连接风暴无锁秒窗限流核心：CAS 滚窗、原子计数与限流指标统计 |
+| `src/table/flat.rs:L1295-L1328` | `keys_matching_bounded` / `keys_matching` | 平铺哈希表有界 `KEYS` 扫描与 `KEYS_SCAN_GUARD_TRIPS` 触发统计 |
 
 ---
 
@@ -423,6 +451,76 @@ pub fn redact_config_output(raw: &str) -> String {
 }
 ```
 
+### 片段 6：`try_admit_new_connection_at` 与 `keys_matching_bounded` — 连接风暴无锁限流与 `KEYS` 扫描预算护栏
+
+**源码位置**：`src/server.rs:L104-L149`
+
+```rust
+#[inline]
+fn try_admit_new_connection_at(now_sec: u64, count_throttle: bool) -> bool {
+    let limit = MAX_NEW_CONNS_PER_SEC.load(Ordering::Relaxed);
+    if limit == 0 {
+        return true;
+    }
+    let prev_sec = CONN_RATE_WINDOW_SEC.load(Ordering::Relaxed);
+    // 跨秒时仅由胜出 CAS 的线程重置窗口计数为 1，其余并发 accept 继续累加。
+    if now_sec != prev_sec
+        && CONN_RATE_WINDOW_SEC
+            .compare_exchange(prev_sec, now_sec, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        CONN_RATE_WINDOW_COUNT.store(1, Ordering::Relaxed);
+        return true;
+    }
+    let count = CONN_RATE_WINDOW_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= limit {
+        true
+    } else {
+        // 1ms 退避后的重试调用会传 count_throttle = false，避免同一连接被重复计入限流次数。
+        if count_throttle {
+            CONN_STORM_THROTTLED_TOTAL.fetch_add(1, Ordering::Relaxed);
+        }
+        false
+    }
+}
+```
+
+**源码位置**：`src/table/flat.rs:L1295-L1325`
+
+```rust
+    pub fn keys_matching_bounded(&self, pattern: &[u8], limit: usize) -> (Vec<Bytes>, bool) {
+        let mut res = Vec::new();
+        let mut scanned = 0usize;
+        for seg in &self.segments {
+            if Self::is_hole(seg) {
+                continue;
+            }
+            for entry in seg.iter_entries() {
+                if limit > 0 && scanned >= limit {
+                    return (res, true);
+                }
+                scanned += 1;
+                if !crate::asm::is_importing_key(&entry.key)
+                    && crate::pubsub::glob_match(pattern, &entry.key)
+                {
+                    res.push(entry.key.to_bytes());
+                }
+            }
+        }
+        (res, false)
+    }
+
+    pub fn keys_matching(&self, pattern: &[u8]) -> Vec<Bytes> {
+        let limit = crate::connection::max_keys_scan_limit();
+        let (res, truncated) = self.keys_matching_bounded(pattern, limit);
+        if truncated {
+            crate::connection::KEYS_SCAN_GUARD_TRIPS
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        res
+    }
+```
+
 ---
 
 ## 三、动手验证
@@ -444,6 +542,11 @@ cargo test --lib autotune::tests::test_slow_replica_alert_and_master_protection
 cargo test --lib autotune::tests::test_noisy_neighbor_steal_alert_and_core_avoidance
 cargo test --lib autotune::tests::test_slow_disk_io_alert_and_auto_degradation
 cargo test --lib doctor::tests::test_redact_config_output
+
+# 5. 运行 Ops MCP 7 工具、Streamable HTTP POST /mcp 与连接/扫描护栏测试
+cargo test --lib mcp::tests
+cargo test --test e2e_ops_mcp
+cargo test --lib test_flat_table_keys_matching_budget_guard
 ```
 
 ---

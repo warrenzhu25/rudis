@@ -85,7 +85,7 @@
 | `src/table.rs:L49-L309` | `RudisValue` / `RudisEntry` | 嵌套 Niche 16 字节值枚举与严格 40 字节 KV 条目 |
 | `src/table.rs:L434-L442` | `probe_group_match_or_empty` | 零 `unsafe` 自动向量化 16B 控制组探测 |
 | `src/table/flat.rs:L367-L412` | `find_entry` | 段内控制组探测与 4 槽 Stash 查找 |
-| `src/table/flat.rs:L17-L39, L692-L1480` | `RawSegment` / `RudisFlatTable` | 分离式 Arena（空槽仅 3B）与 DashTable 目录结构 |
+| `src/table/flat.rs:L17-L39, L692-L1517` | `RawSegment` / `RudisFlatTable` | 分离式 Arena（空槽仅 3B）与 DashTable 目录结构 |
 | `src/table/flat.rs:L855-L955` | `RudisFlatTable::split_or_grow_segment` | 单段微秒级分裂、墓碑清理与目录翻倍 |
 | `src/table/string.rs:L13-L57` | `RudisTable::get_with_hash` | 字符串读热路径、惰性过期、大串读时共享升级与 LRU/LFU 更新 |
 | `src/table.rs:L1739-L1778, L3413-L3450` | `set_extended_with_hash` / `active_expire_cycle` | 原地覆写写路径与时间片受限的主动过期抽样循环 |
