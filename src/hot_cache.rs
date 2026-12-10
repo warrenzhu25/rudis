@@ -96,7 +96,12 @@ struct TlsSlot {
     epoch: u64,
     db: usize,
     key_hash: u64,
-    key: Bytes,
+    /// Thread-private copy of the key (never shares an `Arc` refcount across cores).
+    key: Box<[u8]>,
+    /// Thread-private `Bytes` copy of the pre-encoded RESP bulk reply.
+    /// Because this `Bytes` is allocated exclusively for this shard thread via
+    /// `Bytes::copy_from_slice`, cloning it on a hit only touches this core's
+    /// private L1 cache line (zero cross-core MESI refcount ping-pong).
     resp: Bytes,
     expire_at_ms: u64,
 }
@@ -174,8 +179,10 @@ pub fn lookup_resp(port: u16, db: usize, key: &[u8], key_hash: u64) -> Option<By
         return None;
     }
     let epoch_after = bucket.epoch.load(Ordering::Acquire);
-    let resp = entry.resp.clone();
-    let key_clone = entry.key.clone();
+    // Deep-copy into a thread-private `Bytes` and `Box<[u8]>` so subsequent L1 hits
+    // never touch the shared `HotEntry`'s `Bytes` atomic refcount across cores.
+    let resp = Bytes::copy_from_slice(&entry.resp);
+    let key_box: Box<[u8]> = entry.key.as_ref().into();
     let exp = entry.expire_at_ms;
     drop(guard);
     if epoch_after == cur_epoch {
@@ -186,13 +193,59 @@ pub fn lookup_resp(port: u16, db: usize, key: &[u8], key_hash: u64) -> Option<By
                 epoch: cur_epoch,
                 db,
                 key_hash,
-                key: key_clone,
+                key: key_box,
                 resp: resp.clone(),
                 expire_at_ms: exp,
             };
         });
     }
     Some(resp)
+}
+
+/// Zero-allocation, zero-atomic-RMW lookup that appends the pre-encoded RESP bulk reply
+/// directly into `out`. Used by the non-pipelined `Command::Get` fast path.
+#[inline(always)]
+pub fn lookup_resp_into(
+    port: u16,
+    db: usize,
+    key: &[u8],
+    key_hash: u64,
+    out: &mut Vec<u8>,
+) -> bool {
+    if !HOT_KEY_CACHE_ANY.load(Ordering::Relaxed) || !HOT_KEY_CACHE_ENABLED.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+    let idx = (key_hash as usize) & BUCKET_MASK;
+    let bucket = &BUCKETS[idx];
+    if !bucket.occupied.load(Ordering::Acquire) {
+        return false;
+    }
+    let cur_epoch = bucket.epoch.load(Ordering::Acquire);
+    let tls_hit = TLS_CACHE.with(|c| {
+        let slot = &c.borrow()[idx];
+        if slot.epoch == cur_epoch
+            && slot.key_hash == key_hash
+            && slot.db == db
+            && slot.port == port
+            && slot.key.as_ref() == key
+            && (slot.expire_at_ms == 0 || now_unix_ms() < slot.expire_at_ms)
+        {
+            out.extend_from_slice(&slot.resp);
+            true
+        } else {
+            false
+        }
+    });
+    if tls_hit {
+        return true;
+    }
+    if let Some(resp) = lookup_resp(port, db, key, key_hash) {
+        out.extend_from_slice(&resp);
+        true
+    } else {
+        false
+    }
 }
 
 /// Samples a remote `GET` on a non-owner shard. Returns `true` when `key_hash`
@@ -316,14 +369,17 @@ pub fn finish_promote(
     bucket.promoting.store(false, Ordering::Release);
     HOT_KEY_CACHE_ANY.store(true, Ordering::Release);
     drop(guard);
+    // Keep TLS_CACHE's `Bytes` strictly thread-private (never sharing refcount with HotEntry).
+    let tls_resp = Bytes::copy_from_slice(&encoded);
+    let tls_key: Box<[u8]> = key.as_ref().into();
     TLS_CACHE.with(|c| {
         c.borrow_mut()[idx] = TlsSlot {
             port,
             epoch: new_epoch,
             db,
             key_hash,
-            key,
-            resp: encoded,
+            key: tls_key,
+            resp: tls_resp,
             expire_at_ms: 0,
         };
     });
