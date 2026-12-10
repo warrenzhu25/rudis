@@ -530,3 +530,357 @@ fn test_cdc_hash_invalidate_wait_and_lifecycle() {
     );
     assert_eq!(send_and_read(&mut conn, b"CDC.LIST\r\n"), "*0\r\n");
 }
+
+// ---------------------------------------------------------------------------
+// Mock MySQL v10 + Binlog v4 E2E Test
+// ---------------------------------------------------------------------------
+
+fn mysql_write_packet(stream: &mut TcpStream, seq_id: u8, payload: &[u8]) -> std::io::Result<()> {
+    let len = payload.len();
+    let hdr = [
+        (len & 0xff) as u8,
+        ((len >> 8) & 0xff) as u8,
+        ((len >> 16) & 0xff) as u8,
+        seq_id,
+    ];
+    stream.write_all(&hdr)?;
+    stream.write_all(payload)?;
+    stream.flush()
+}
+
+fn mysql_read_packet(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr)?;
+    let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+    let seq = hdr[3];
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        stream.read_exact(&mut payload)?;
+    }
+    Ok((seq, payload))
+}
+
+fn mysql_binlog_event_packet(event_type: u8, next_pos: u32, body: &[u8]) -> Vec<u8> {
+    let event_size = (19 + body.len()) as u32;
+    let mut pkt = Vec::with_capacity(20 + body.len());
+    pkt.push(0x00); // OK prefix
+    pkt.extend_from_slice(&0u32.to_le_bytes()); // timestamp
+    pkt.push(event_type);
+    pkt.extend_from_slice(&1u32.to_le_bytes()); // server_id
+    pkt.extend_from_slice(&event_size.to_le_bytes());
+    pkt.extend_from_slice(&next_pos.to_le_bytes());
+    pkt.extend_from_slice(&0u16.to_le_bytes()); // flags
+    pkt.extend_from_slice(body);
+    pkt
+}
+
+fn spawn_mock_mysql_server() -> (u16, mpsc::Sender<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock MySQL");
+    let mysql_port = listener.local_addr().unwrap().port();
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+
+    thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_nodelay(true);
+
+        // 1. Send MySQL v10 Initial Handshake Packet.
+        let mut hs = Vec::new();
+        hs.push(10u8); // protocol v10
+        hs.extend_from_slice(b"8.0.36-rudis-mock\0");
+        hs.extend_from_slice(&1u32.to_le_bytes()); // connection_id
+        hs.extend_from_slice(b"12345678"); // auth_plugin_data_part_1 (8B)
+        hs.push(0x00); // filler
+        hs.extend_from_slice(&0x8201u16.to_le_bytes()); // cap_lo: LONG_PW | PROTOCOL_41 | SECURE_CONN
+        hs.push(45u8); // charset utf8mb4
+        hs.extend_from_slice(&0x0002u16.to_le_bytes()); // status_flags
+        hs.extend_from_slice(&0x0000u16.to_le_bytes()); // cap_hi
+        hs.push(21u8); // auth_plugin_data_len
+        hs.extend_from_slice(&[0u8; 10]); // reserved
+        hs.extend_from_slice(b"abcdefghijkl\0"); // auth_plugin_data_part_2 (12B + NUL)
+        if mysql_write_packet(&mut stream, 0, &hs).is_err() {
+            return;
+        }
+
+        // 2. Read HandshakeResponse41 and send OK (0x00).
+        let Ok((seq, resp41)) = mysql_read_packet(&mut stream) else {
+            return;
+        };
+        assert!(resp41.len() >= 32, "truncated HandshakeResponse41");
+        let client_flags = u32::from_le_bytes(resp41[0..4].try_into().unwrap());
+        assert_ne!(client_flags & 0x0200, 0, "expected CLIENT_PROTOCOL_41");
+        assert_ne!(
+            client_flags & 0x8000,
+            0,
+            "expected CLIENT_SECURE_CONNECTION"
+        );
+        let ok_pkt = [0x00u8, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00];
+        if mysql_write_packet(&mut stream, seq.wrapping_add(1), &ok_pkt).is_err() {
+            return;
+        }
+
+        // 3. Read COM_BINLOG_DUMP (0x12).
+        let Ok((_cmd_seq, dump_req)) = mysql_read_packet(&mut stream) else {
+            return;
+        };
+        assert_eq!(
+            dump_req.first().copied(),
+            Some(0x12),
+            "expected COM_BINLOG_DUMP"
+        );
+
+        // 4. Stream Binlog v4 event packets until channel closes.
+        let mut out_seq = 1u8;
+        for event_pkt in rx {
+            if mysql_write_packet(&mut stream, out_seq, &event_pkt).is_err() {
+                break;
+            }
+            out_seq = out_seq.wrapping_add(1);
+        }
+        thread::sleep(Duration::from_millis(500));
+    });
+
+    (mysql_port, tx)
+}
+
+#[test]
+fn test_cdc_mysql_binlog_v4_hash_insert_and_delete() {
+    let port = 16962;
+    start_test_server(port, 2);
+
+    let mut conn = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    let (mysql_port, mysql_tx) = spawn_mock_mysql_server();
+    let create_cmd = format!(
+        "CDC.CREATE mysql_users SOURCE mysql://u:p@127.0.0.1:{}/app TABLE users KEY user:{{id}} COLUMNS id,name,tier FORMAT HASH\r\n",
+        mysql_port
+    );
+    assert_eq!(send_and_read(&mut conn, create_cmd.as_bytes()), "+OK\r\n");
+
+    // TABLE_MAP_EVENT (19): table_id=77, schema="app", table="users",
+    // cols: [LONG (3), VARCHAR (15, meta=200), VARCHAR (15, meta=100)]
+    let mut tm = Vec::new();
+    tm.extend_from_slice(&77u64.to_le_bytes()[..6]);
+    tm.extend_from_slice(&0u16.to_le_bytes());
+    tm.push(3);
+    tm.extend_from_slice(b"app");
+    tm.push(0);
+    tm.push(5);
+    tm.extend_from_slice(b"users");
+    tm.push(0);
+    tm.push(3); // 3 columns
+    tm.extend_from_slice(&[3u8, 15u8, 15u8]); // LONG, VARCHAR, VARCHAR
+    tm.push(4); // metadata_len = 2 + 2
+    tm.extend_from_slice(&200u16.to_le_bytes());
+    tm.extend_from_slice(&100u16.to_le_bytes());
+    tm.push(0x07); // null bitmap
+
+    // WRITE_ROWS_EVENT_V2 (30): insert (7, "Ada", "enterprise")
+    let mut wr = Vec::new();
+    wr.extend_from_slice(&77u64.to_le_bytes()[..6]);
+    wr.extend_from_slice(&0u16.to_le_bytes());
+    wr.extend_from_slice(&2u16.to_le_bytes()); // extra_data_len
+    wr.push(3); // num_cols
+    wr.push(0x07); // all 3 columns present
+    wr.push(0x00); // none NULL
+    wr.extend_from_slice(&7i32.to_le_bytes());
+    wr.push(3);
+    wr.extend_from_slice(b"Ada");
+    wr.push(10);
+    wr.extend_from_slice(b"enterprise");
+
+    // Tx 1: TABLE_MAP + WRITE_ROWS_V2 + XID (next_pos = 0x100)
+    mysql_tx
+        .send(mysql_binlog_event_packet(19, 0x80, &tm))
+        .unwrap();
+    mysql_tx
+        .send(mysql_binlog_event_packet(30, 0xC0, &wr))
+        .unwrap();
+    mysql_tx
+        .send(mysql_binlog_event_packet(16, 0x100, &1u64.to_le_bytes()))
+        .unwrap();
+
+    assert_eq!(
+        send_and_read(&mut conn, b"CDC.WAIT mysql_users 0/100 3000\r\n"),
+        ":1\r\n"
+    );
+
+    let hgetall = send_and_read(&mut conn, b"HGETALL user:7\r\n");
+    assert!(
+        hgetall.contains("id") && hgetall.contains("7"),
+        "got {}",
+        hgetall
+    );
+    assert!(
+        hgetall.contains("name") && hgetall.contains("Ada"),
+        "got {}",
+        hgetall
+    );
+    assert!(
+        hgetall.contains("tier") && hgetall.contains("enterprise"),
+        "got {}",
+        hgetall
+    );
+
+    // Tx 2: DELETE_ROWS_EVENT_V2 (32) deleting user:7 + XID (next_pos = 0x180)
+    let mut dr = Vec::new();
+    dr.extend_from_slice(&77u64.to_le_bytes()[..6]);
+    dr.extend_from_slice(&0u16.to_le_bytes());
+    dr.extend_from_slice(&2u16.to_le_bytes());
+    dr.push(3);
+    dr.push(0x01); // id column present
+    dr.push(0x00); // not null
+    dr.extend_from_slice(&7i32.to_le_bytes());
+
+    mysql_tx
+        .send(mysql_binlog_event_packet(32, 0x140, &dr))
+        .unwrap();
+    mysql_tx
+        .send(mysql_binlog_event_packet(16, 0x180, &2u64.to_le_bytes()))
+        .unwrap();
+
+    assert_eq!(
+        send_and_read(&mut conn, b"CDC.WAIT mysql_users 0/180 3000\r\n"),
+        ":1\r\n"
+    );
+    assert_eq!(send_and_read(&mut conn, b"EXISTS user:7\r\n"), ":0\r\n");
+    assert_eq!(
+        send_and_read(&mut conn, b"CDC.DROP mysql_users\r\n"),
+        "+OK\r\n"
+    );
+}
+
+#[test]
+fn test_cdc_pg_initial_snapshot_and_checkpoint_resume() {
+    let port = 16963;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let ckpt_dir = std::env::temp_dir().join(format!("rudis_cdc_e2e_ckpt_{}", unique));
+    rudis::cdc::set_cdc_checkpoint_dir(port, ckpt_dir.clone());
+
+    start_test_server(port, 2);
+
+    // Mock PG server that handles initial `SELECT * FROM items` snapshot before `START_REPLICATION`.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock PG snapshot");
+    let pg_port = listener.local_addr().unwrap().port();
+
+    thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_nodelay(true);
+
+        // Read StartupMessage
+        let mut len_buf = [0u8; 4];
+        if stream.read_exact(&mut len_buf).is_err() {
+            return;
+        }
+        let startup_len = i32::from_be_bytes(len_buf) as usize;
+        let mut startup_body = vec![0u8; startup_len.saturating_sub(4)];
+        if stream.read_exact(&mut startup_body).is_err() {
+            return;
+        }
+        let _ = stream.write_all(&pg_frame(b'R', &0i32.to_be_bytes()));
+        let _ = stream.write_all(&pg_frame(b'Z', b"I"));
+        let _ = stream.flush();
+
+        // Read Simple Query 1: SELECT * FROM items
+        let mut qhdr = [0u8; 5];
+        if stream.read_exact(&mut qhdr).is_err() {
+            return;
+        }
+        assert_eq!(qhdr[0], b'Q');
+        let qlen = i32::from_be_bytes([qhdr[1], qhdr[2], qhdr[3], qhdr[4]]) as usize;
+        let mut qbody = vec![0u8; qlen.saturating_sub(4)];
+        if stream.read_exact(&mut qbody).is_err() {
+            return;
+        }
+        let sql = String::from_utf8_lossy(&qbody);
+        assert!(
+            sql.starts_with("SELECT * FROM items"),
+            "expected snapshot SELECT, got {}",
+            sql
+        );
+
+        // Send RowDescription ('T') for (id, name)
+        let mut rd = Vec::new();
+        rd.extend_from_slice(&2u16.to_be_bytes());
+        for (cname, oid) in [("id", 23u32), ("name", 25u32)] {
+            rd.extend_from_slice(cname.as_bytes());
+            rd.push(0);
+            rd.extend_from_slice(&0u32.to_be_bytes()); // table_oid
+            rd.extend_from_slice(&0i16.to_be_bytes()); // attr_num
+            rd.extend_from_slice(&oid.to_be_bytes()); // type_oid
+            rd.extend_from_slice(&(-1i16).to_be_bytes()); // type_size
+            rd.extend_from_slice(&(-1i32).to_be_bytes()); // type_mod
+            rd.extend_from_slice(&0i16.to_be_bytes()); // format_code
+        }
+        let _ = stream.write_all(&pg_frame(b'T', &rd));
+
+        // Send DataRow ('D'): ("1", "Widget")
+        let mut dr = Vec::new();
+        dr.extend_from_slice(&2u16.to_be_bytes());
+        for val in ["1", "Widget"] {
+            dr.extend_from_slice(&(val.len() as i32).to_be_bytes());
+            dr.extend_from_slice(val.as_bytes());
+        }
+        let _ = stream.write_all(&pg_frame(b'D', &dr));
+        let _ = stream.write_all(&pg_frame(b'C', b"SELECT 1\0"));
+        let _ = stream.write_all(&pg_frame(b'Z', b"I"));
+        let _ = stream.flush();
+
+        // Read Simple Query 2: START_REPLICATION
+        if stream.read_exact(&mut qhdr).is_err() {
+            return;
+        }
+        assert_eq!(qhdr[0], b'Q');
+        let qlen = i32::from_be_bytes([qhdr[1], qhdr[2], qhdr[3], qhdr[4]]) as usize;
+        let mut qbody = vec![0u8; qlen.saturating_sub(4)];
+        if stream.read_exact(&mut qbody).is_err() {
+            return;
+        }
+        let sql = String::from_utf8_lossy(&qbody);
+        assert!(sql.starts_with("START_REPLICATION SLOT "));
+        let _ = stream.write_all(&pg_frame(b'W', &[0u8, 0, 0]));
+
+        // Stream 1 WAL commit to advance LSN to 0/50
+        let _ = stream.write_all(&pg_copy_xlog_data(0x40, 0x50, &encode_begin(0x50, 1)));
+        let _ = stream.write_all(&pg_copy_xlog_data(0x41, 0x50, &encode_commit(0x50, 0x50)));
+        let _ = stream.flush();
+        thread::sleep(Duration::from_millis(500));
+    });
+
+    let mut conn = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    let create_cmd = format!(
+        "CDC.CREATE snap_items SOURCE postgres://postgres@127.0.0.1:{}/app SLOT s1 PUBLICATION p1 TABLE items KEY item:{{id}} FORMAT HASH SNAPSHOT yes\r\n",
+        pg_port
+    );
+    assert_eq!(send_and_read(&mut conn, create_cmd.as_bytes()), "+OK\r\n");
+
+    assert_eq!(
+        send_and_read(&mut conn, b"CDC.WAIT snap_items 0/50 3000\r\n"),
+        ":1\r\n"
+    );
+    assert_eq!(
+        send_and_read(&mut conn, b"HGET item:1 name\r\n"),
+        "$6\r\nWidget\r\n"
+    );
+
+    // Drop persists checkpoint LSN 0/50 to disk.
+    assert_eq!(
+        send_and_read(&mut conn, b"CDC.DROP snap_items\r\n"),
+        "+OK\r\n"
+    );
+    assert_eq!(
+        rudis::cdc::load_checkpoint_lsn(port, "snap_items"),
+        Some(0x50)
+    );
+
+    let _ = std::fs::remove_dir_all(&ckpt_dir);
+}

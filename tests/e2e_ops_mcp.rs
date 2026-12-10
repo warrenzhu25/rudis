@@ -245,3 +245,167 @@ fn test_e2e_ops_mcp_suite() {
     assert_eq!(rpc["result"]["isError"], false);
     assert_eq!(rpc["result"]["structuredContent"]["focus"], "memory");
 }
+
+fn post_mcp_http(http_port: u16, req_json: &str) -> Value {
+    let raw = http_call_json(http_port, "POST", "/mcp", Some(req_json));
+    assert!(
+        raw.starts_with("HTTP/1.1 200 OK\r\n"),
+        "expected HTTP 200 OK from POST /mcp, got: {}",
+        raw
+    );
+    assert!(
+        raw.to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "expected application/json Content-Type, got: {}",
+        raw
+    );
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&raw);
+    serde_json::from_str(body)
+        .unwrap_or_else(|e| panic!("failed to parse JSON from HTTP /mcp ({}): {}", e, raw))
+}
+
+#[test]
+fn test_e2e_ops_mcp_http_jsonrpc_endpoint() {
+    let port = 19278;
+    let http_port = 19279;
+    rudis::telemetry::bind_metrics_listener(
+        port,
+        format!("127.0.0.1:{}", http_port).parse().unwrap(),
+    )
+    .expect("bind metrics listener");
+    start_test_server(port, 2);
+
+    for _ in 0..40 {
+        if TcpStream::connect(format!("127.0.0.1:{}", http_port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 1. initialize
+    let init = post_mcp_http(
+        http_port,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    );
+    assert_eq!(init["jsonrpc"], "2.0");
+    assert_eq!(init["id"], 1);
+    assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+    assert!(init["result"]["capabilities"]["tools"].is_object());
+    assert_eq!(init["result"]["serverInfo"]["name"], "rudis");
+
+    // 2. notifications/initialized & ping
+    let notif = post_mcp_http(
+        http_port,
+        r#"{"jsonrpc":"2.0","id":2,"method":"notifications/initialized"}"#,
+    );
+    assert_eq!(notif["result"], serde_json::json!({}));
+    let ping = post_mcp_http(http_port, r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#);
+    assert_eq!(ping["result"], serde_json::json!({}));
+
+    // 3. tools/list returns all 18 tools (11 data-plane + 7 Ops)
+    let list = post_mcp_http(
+        http_port,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#,
+    );
+    let tools = list["result"]["tools"]
+        .as_array()
+        .expect("tools/list must return tools array");
+    assert_eq!(
+        tools.len(),
+        18,
+        "expected 18 MCP tools, got {}",
+        tools.len()
+    );
+    for expected in [
+        "rudis_kv_get",
+        "rudis_diagnose_all",
+        "rudis_inspect_hotspots",
+        "rudis_inspect_slowlog",
+        "rudis_inspect_memory",
+        "rudis_inspect_observability",
+        "rudis_inspect_cdc_and_replication",
+        "rudis_safe_remediate",
+    ] {
+        assert!(
+            tools.iter().any(|t| t["name"] == expected),
+            "tools/list missing '{}'",
+            expected
+        );
+    }
+
+    // 4. tools/call rudis_diagnose_all (zero-hop in-process)
+    let diag = post_mcp_http(
+        http_port,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rudis_diagnose_all","arguments":{"focus":"all"}}}"#,
+    );
+    assert_eq!(diag["id"], 5);
+    assert_eq!(diag["result"]["isError"], false, "diag error: {}", diag);
+    let sc = &diag["result"]["structuredContent"];
+    assert!(matches!(
+        sc["status"].as_str(),
+        Some("HEALTHY" | "WARN" | "CRITICAL")
+    ));
+    assert_eq!(sc["focus"], "all");
+    assert!(sc["signals"]["autotune"].is_object());
+
+    // 5. tools/call rudis_safe_remediate dry-run preview
+    let dry = post_mcp_http(
+        http_port,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rudis_safe_remediate","arguments":{"parameter":"hot-key-cache","value":"yes","dry_run":true}}}"#,
+    );
+    assert_eq!(dry["id"], 6);
+    assert_eq!(dry["result"]["isError"], false, "dry_run error: {}", dry);
+    assert_eq!(dry["result"]["structuredContent"]["dry_run"], true);
+    assert_eq!(
+        dry["result"]["structuredContent"]["would_apply"]["parameter"],
+        "hot-key-cache"
+    );
+    assert_eq!(
+        dry["result"]["structuredContent"]["would_apply"]["value"],
+        "yes"
+    );
+
+    // 6. tools/call rudis_safe_remediate blocks FLUSHALL
+    let deny = post_mcp_http(
+        http_port,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rudis_safe_remediate","arguments":{"parameter":"FLUSHALL","value":"now","dry_run":false}}}"#,
+    );
+    assert_eq!(deny["id"], 7);
+    assert_eq!(
+        deny["result"]["isError"], true,
+        "FLUSHALL must be blocked: {}",
+        deny
+    );
+    assert!(
+        deny["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("allowlist"),
+        "expected allowlist denial error: {}",
+        deny
+    );
+
+    // 7. tools/call data-plane loopback forward (rudis_kv_set + rudis_kv_get)
+    let set_res = post_mcp_http(
+        http_port,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"rudis_kv_set","arguments":{"key":"mcp:http:k","value":"hello-mcp"}}}"#,
+    );
+    assert_eq!(set_res["id"], 8);
+    assert_eq!(
+        set_res["result"]["isError"], false,
+        "set error: {}",
+        set_res
+    );
+
+    let get_res = post_mcp_http(
+        http_port,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"rudis_kv_get","arguments":{"key":"mcp:http:k"}}}"#,
+    );
+    assert_eq!(get_res["id"], 9);
+    assert_eq!(
+        get_res["result"]["isError"], false,
+        "get error: {}",
+        get_res
+    );
+    assert_eq!(get_res["result"]["structuredContent"], "hello-mcp");
+}

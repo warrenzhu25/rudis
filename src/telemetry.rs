@@ -614,6 +614,129 @@ async fn serve_metrics_conn(router: &crate::router::Router, mut stream: monoio::
     // Check if this is a TSDB or Unified Observability HTTP API request
     // (Prometheus / InfluxDB / OTLP Metrics+Logs+Traces / Loki / Tempo / Correlate).
     let path_only = path_and_query.split('?').next().unwrap_or("");
+
+    #[cfg(feature = "mcp")]
+    if (method, path_only) == ("POST", "/mcp") {
+        const MAX_MCP_BODY: usize = 1024 * 1024;
+        let is_chunked = headers_str.lines().any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+            })
+        });
+        let body = if is_chunked {
+            let mut raw = request[hdr_end..].to_vec();
+            let mut decoded = Vec::new();
+            let mut cursor = 0usize;
+            loop {
+                let line_end = loop {
+                    if let Some(pos) = raw[cursor..].windows(2).position(|w| w == b"\r\n") {
+                        break cursor + pos;
+                    }
+                    let (res, b) = stream.read(buf).await;
+                    buf = b;
+                    match res {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                    if raw.len() > MAX_MCP_BODY + 65_536 {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_vec(),
+                            )
+                            .await;
+                        return;
+                    }
+                };
+                let size_str = std::str::from_utf8(&raw[cursor..line_end])
+                    .unwrap_or("")
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let Ok(chunk_len) = usize::from_str_radix(size_str, 16) else {
+                    return;
+                };
+                cursor = line_end + 2;
+                if chunk_len == 0 {
+                    break;
+                }
+                if decoded.len().saturating_add(chunk_len) > MAX_MCP_BODY {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_vec(),
+                        )
+                        .await;
+                    return;
+                }
+                let needed = cursor + chunk_len + 2;
+                while raw.len() < needed {
+                    let (res, b) = stream.read(buf).await;
+                    buf = b;
+                    match res {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+                decoded.extend_from_slice(&raw[cursor..cursor + chunk_len]);
+                cursor += chunk_len + 2;
+            }
+            decoded
+        } else {
+            let content_len: usize = headers_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            if content_len > MAX_MCP_BODY {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec(),
+                    )
+                    .await;
+                return;
+            }
+            let mut body = request[hdr_end..].to_vec();
+            while body.len() < content_len {
+                let (res, b) = stream.read(buf).await;
+                buf = b;
+                match res {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => body.extend_from_slice(&buf[..n]),
+                }
+            }
+            body.truncate(content_len);
+            body
+        };
+
+        let (status, resp_body) =
+            crate::mcp::handle_mcp_jsonrpc_http_async(router.base_port, &body).await;
+        let status_line = match status {
+            200 => "200 OK",
+            400 => "400 Bad Request",
+            413 => "413 Payload Too Large",
+            502 => "502 Bad Gateway",
+            _ => "500 Internal Server Error",
+        };
+        let mut out = format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            resp_body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(resp_body.as_bytes());
+        let _ = stream.write_all(out).await;
+        return;
+    }
+
     let is_obs_or_ts_route = matches!(
         (method, path_only),
         ("POST", "/api/v1/write")

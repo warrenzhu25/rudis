@@ -1,17 +1,24 @@
-//! Native built-in PostgreSQL CDC (Logical Replication / `pgoutput`) self-maintaining cache.
+//! Native built-in PostgreSQL & MySQL CDC self-maintaining cache.
 //!
-//! Connects directly to PostgreSQL over the v3 streaming replication wire protocol
-//! (`replication=database`), decodes `pgoutput` binary WAL messages, and applies
-//! committed transactions atomically to Rudis via local loopback RESP commands.
+//! - PostgreSQL: connects directly over the v3 streaming replication wire protocol
+//!   (`replication=database`), supports optional initial `SELECT *` snapshot, decodes
+//!   `pgoutput` binary WAL messages, and applies committed transactions atomically to
+//!   Rudis via local loopback RESP commands.
+//! - MySQL: connects directly over the v10 wire protocol (`mysql_native_password`),
+//!   sends `COM_BINLOG_DUMP`, decodes Binlog v4 row events (`TABLE_MAP_EVENT`,
+//!   `WRITE_ROWS_EVENT_V2`, `UPDATE_ROWS_EVENT_V2`, `DELETE_ROWS_EVENT_V2`, `XID_EVENT`),
+//!   and applies committed transactions atomically to Rudis.
 
 use bytes::Bytes;
 use parking_lot::Mutex;
+use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// PostgreSQL epoch (2000-01-01 00:00:00 UTC) offset from Unix epoch in microseconds.
 const PG_EPOCH_UNIX_US: i64 = 946_684_800_000_000;
@@ -107,6 +114,10 @@ impl<'a> Cursor<'a> {
         Self { buf, pos: 0 }
     }
 
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
     fn read_u8(&mut self) -> Result<u8, String> {
         if self.pos >= self.buf.len() {
             return Err("unexpected EOF reading u8".into());
@@ -123,6 +134,62 @@ impl<'a> Cursor<'a> {
         let v = u16::from_be_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);
         self.pos += 2;
         Ok(v)
+    }
+
+    fn read_i16(&mut self) -> Result<i16, String> {
+        Ok(self.read_u16()? as i16)
+    }
+
+    fn read_u16_le(&mut self) -> Result<u16, String> {
+        if self.pos + 2 > self.buf.len() {
+            return Err("unexpected EOF reading u16 LE".into());
+        }
+        let v = u16::from_le_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);
+        self.pos += 2;
+        Ok(v)
+    }
+
+    fn read_u32_le(&mut self) -> Result<u32, String> {
+        if self.pos + 4 > self.buf.len() {
+            return Err("unexpected EOF reading u32 LE".into());
+        }
+        let v = u32::from_le_bytes([
+            self.buf[self.pos],
+            self.buf[self.pos + 1],
+            self.buf[self.pos + 2],
+            self.buf[self.pos + 3],
+        ]);
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn read_u48_le(&mut self) -> Result<u64, String> {
+        let b = self.read_bytes(6)?;
+        Ok((b[0] as u64)
+            | ((b[1] as u64) << 8)
+            | ((b[2] as u64) << 16)
+            | ((b[3] as u64) << 24)
+            | ((b[4] as u64) << 32)
+            | ((b[5] as u64) << 40))
+    }
+
+    fn read_u64_le(&mut self) -> Result<u64, String> {
+        let b = self.read_bytes(8)?;
+        Ok(u64::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn read_lenenc_int(&mut self) -> Result<u64, String> {
+        let first = self.read_u8()?;
+        match first {
+            0..=0xfa => Ok(first as u64),
+            0xfc => Ok(self.read_u16_le()? as u64),
+            0xfd => {
+                let b = self.read_bytes(3)?;
+                Ok((b[0] as u64) | ((b[1] as u64) << 8) | ((b[2] as u64) << 16))
+            }
+            0xfe => self.read_u64_le(),
+            other => Err(format!("invalid MySQL lenenc int prefix 0x{:02X}", other)),
+        }
     }
 
     fn read_u32(&mut self) -> Result<u32, String> {
@@ -485,11 +552,18 @@ pub fn interpolate_key(
 }
 
 // ---------------------------------------------------------------------------
-// PostgreSQL connection URL parser & minimal pure-Rust MD5 (RFC 1321)
+// Source URL parser (PostgreSQL & MySQL) & authentication helpers
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CdcDialect {
+    Postgres,
+    Mysql,
+}
+
 #[derive(Debug, Clone)]
-struct PgConnInfo {
+struct CdcConnInfo {
+    dialect: CdcDialect,
     user: String,
     password: String,
     host: String,
@@ -497,26 +571,30 @@ struct PgConnInfo {
     database: String,
 }
 
-fn parse_postgres_url(url: &str) -> Result<PgConnInfo, String> {
-    let rest = url
+fn parse_source_url(url: &str) -> Result<CdcConnInfo, String> {
+    let (dialect, rest, default_user, default_port, default_db) = if let Some(r) = url
         .strip_prefix("postgres://")
         .or_else(|| url.strip_prefix("postgresql://"))
-        .ok_or_else(|| {
-            format!(
-                "invalid PostgreSQL URL '{}': must start with postgres://",
-                url
-            )
-        })?;
+    {
+        (CdcDialect::Postgres, r, "postgres", 5432u16, "postgres")
+    } else if let Some(r) = url.strip_prefix("mysql://") {
+        (CdcDialect::Mysql, r, "root", 3306u16, "")
+    } else {
+        return Err(format!(
+            "invalid CDC source URL '{}': must start with postgres://, postgresql://, or mysql://",
+            url
+        ));
+    };
 
     let (authority, path_and_query) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx + 1..]),
-        None => (rest, "postgres"),
+        None => (rest, default_db),
     };
     let database = path_and_query
         .split('?')
         .next()
         .filter(|s| !s.is_empty())
-        .unwrap_or("postgres")
+        .unwrap_or(default_db)
         .to_string();
 
     let (userinfo, hostport) = match authority.rsplit_once('@') {
@@ -529,11 +607,10 @@ fn parse_postgres_url(url: &str) -> Result<PgConnInfo, String> {
             Some((usr, pwd)) => (usr.to_string(), pwd.to_string()),
             None => (u.to_string(), String::new()),
         },
-        None => ("postgres".to_string(), String::new()),
+        None => (default_user.to_string(), String::new()),
     };
 
     let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
-        // IPv6 literal `[::1]:5432`
         let (h, p) = stripped
             .split_once(']')
             .ok_or_else(|| format!("invalid IPv6 host in '{}'", url))?;
@@ -542,7 +619,7 @@ fn parse_postgres_url(url: &str) -> Result<PgConnInfo, String> {
                 .parse::<u16>()
                 .map_err(|_| format!("invalid port '{}'", p_str))?
         } else {
-            5432
+            default_port
         };
         (h.to_string(), port)
     } else if let Some((h, p_str)) = hostport.rsplit_once(':') {
@@ -551,20 +628,30 @@ fn parse_postgres_url(url: &str) -> Result<PgConnInfo, String> {
             .map_err(|_| format!("invalid port '{}'", p_str))?;
         (h.to_string(), port)
     } else {
-        (hostport.to_string(), 5432)
+        (hostport.to_string(), default_port)
     };
 
     if host.is_empty() {
-        return Err(format!("missing host in PostgreSQL URL '{}'", url));
+        return Err(format!("missing host in CDC source URL '{}'", url));
     }
 
-    Ok(PgConnInfo {
+    Ok(CdcConnInfo {
+        dialect,
         user,
         password,
         host,
         port,
         database,
     })
+}
+
+#[cfg(test)]
+fn parse_postgres_url(url: &str) -> Result<CdcConnInfo, String> {
+    let info = parse_source_url(url)?;
+    if info.dialect != CdcDialect::Postgres {
+        return Err(format!("expected postgres:// URL, got '{}'", url));
+    }
+    Ok(info)
 }
 
 /// Minimal pure-Rust RFC 1321 MD5 for PostgreSQL `AuthenticationMD5Password`.
@@ -858,6 +945,8 @@ pub struct CdcConfig {
     pub format: CdcFormat,
     pub start_lsn: u64,
     pub consistency: CdcConsistency,
+    pub columns: Vec<String>,
+    pub snapshot: bool,
 }
 
 struct CdcSubscription {
@@ -869,6 +958,7 @@ struct CdcSubscription {
     lag_ms: AtomicI64,
     paused: AtomicBool,
     stopped: AtomicBool,
+    snapshot_done: AtomicBool,
     waiters: Mutex<Vec<(u64, flume::Sender<()>)>>,
 }
 
@@ -884,6 +974,7 @@ impl CdcSubscription {
             lag_ms: AtomicI64::new(0),
             paused: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            snapshot_done: AtomicBool::new(false),
             waiters: Mutex::new(Vec::new()),
         }
     }
@@ -943,6 +1034,88 @@ fn registry() -> &'static Mutex<HashMap<(u16, String), Arc<CdcSubscription>>> {
 }
 
 // ---------------------------------------------------------------------------
+// LSN Checkpoint Persistence
+// ---------------------------------------------------------------------------
+
+static CHECKPOINT_DIRS: OnceLock<Mutex<HashMap<u16, PathBuf>>> = OnceLock::new();
+static CHECKPOINT_LAST_FLUSH: OnceLock<Mutex<HashMap<u16, Instant>>> = OnceLock::new();
+
+fn checkpoint_dirs() -> &'static Mutex<HashMap<u16, PathBuf>> {
+    CHECKPOINT_DIRS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn checkpoint_last_flush() -> &'static Mutex<HashMap<u16, Instant>> {
+    CHECKPOINT_LAST_FLUSH.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Configures the directory where `{dir}/rudis_cdc_checkpoints_{port}.json` is persisted.
+pub fn set_cdc_checkpoint_dir(port: u16, dir: PathBuf) {
+    checkpoint_dirs().lock().insert(port, dir);
+}
+
+fn checkpoint_file_path(port: u16) -> Option<PathBuf> {
+    if let Some(dir) = checkpoint_dirs().lock().get(&port).cloned() {
+        return Some(dir.join(format!("rudis_cdc_checkpoints_{}.json", port)));
+    }
+    if let Some(env_dir) = std::env::var_os("RUDIS_CDC_CHECKPOINT_DIR")
+        && !env_dir.is_empty()
+    {
+        return Some(PathBuf::from(env_dir).join(format!("rudis_cdc_checkpoints_{}.json", port)));
+    }
+    None
+}
+
+/// Loads the persisted checkpoint LSN for subscription `name` on `port`, if configured and present.
+pub fn load_checkpoint_lsn(port: u16, name: &str) -> Option<u64> {
+    let path = checkpoint_file_path(port)?;
+    let data = std::fs::read(&path).ok()?;
+    let map: HashMap<String, u64> = serde_json::from_slice(&data).ok()?;
+    map.get(name).copied()
+}
+
+/// Persists `{ name -> applied_lsn }` atomically via `.tmp` + `rename`.
+/// When `force` is `false`, writes are throttled to at most once per second per port.
+fn persist_checkpoints(port: u16, extra: Option<(&str, u64)>, force: bool) {
+    let Some(path) = checkpoint_file_path(port) else {
+        return;
+    };
+    let mut last_flush = checkpoint_last_flush().lock();
+    if !force
+        && let Some(prev) = last_flush.get(&port)
+        && prev.elapsed() < Duration::from_secs(1)
+    {
+        return;
+    }
+
+    let mut map: HashMap<String, u64> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+
+    {
+        let reg = registry().lock();
+        for ((p, name), sub) in reg.iter() {
+            if *p == port {
+                map.insert(name.clone(), sub.applied_lsn.load(Ordering::Acquire));
+            }
+        }
+    }
+    if let Some((name, lsn)) = extra {
+        map.insert(name.to_string(), lsn);
+    }
+
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_vec_pretty(&map) {
+        let tmp_path = path.with_extension("json.tmp");
+        if std::fs::write(&tmp_path, &json).is_ok() && std::fs::rename(&tmp_path, &path).is_ok() {
+            last_flush.insert(port, Instant::now());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Zero-spin MINLSN read-your-writes barrier
 // ---------------------------------------------------------------------------
 
@@ -997,7 +1170,7 @@ fn pg_now_us() -> i64 {
     unix_us - PG_EPOCH_UNIX_US
 }
 
-fn write_startup_message(stream: &mut TcpStream, conn: &PgConnInfo) -> io::Result<()> {
+fn write_startup_message(stream: &mut TcpStream, conn: &CdcConnInfo) -> io::Result<()> {
     let mut body = Vec::with_capacity(128);
     // Protocol 3.0 = 196608 (0x0003_0000)
     body.extend_from_slice(&196608_i32.to_be_bytes());
@@ -1291,7 +1464,102 @@ fn apply_hash_upsert(
     Ok(())
 }
 
-fn run_single_session(port: u16, sub: &CdcSubscription, conn: &PgConnInfo) -> Result<(), String> {
+fn parse_pg_row_description(payload: &[u8]) -> Result<Vec<PgColumn>, String> {
+    let mut c = Cursor::new(payload);
+    let ncols = c.read_u16()? as usize;
+    let mut cols = Vec::with_capacity(ncols);
+    for _ in 0..ncols {
+        let name = c.read_cstring()?;
+        let _table_oid = c.read_u32()?;
+        let _attr_num = c.read_i16()?;
+        let type_oid = c.read_u32()?;
+        let _type_size = c.read_i16()?;
+        let _type_mod = c.read_i32()?;
+        let _format_code = c.read_i16()?;
+        cols.push(PgColumn {
+            name,
+            type_oid,
+            is_key: false,
+        });
+    }
+    Ok(cols)
+}
+
+fn parse_pg_data_row(payload: &[u8]) -> Result<Vec<PgTupleValue>, String> {
+    let mut c = Cursor::new(payload);
+    let ncols = c.read_u16()? as usize;
+    let mut vals = Vec::with_capacity(ncols);
+    for _ in 0..ncols {
+        let len = c.read_i32()?;
+        if len < 0 {
+            vals.push(PgTupleValue::Null);
+        } else {
+            let raw = c.read_bytes(len as usize)?;
+            vals.push(PgTupleValue::Text(
+                String::from_utf8_lossy(raw).into_owned(),
+            ));
+        }
+    }
+    Ok(vals)
+}
+
+fn run_pg_initial_snapshot(
+    stream: &mut TcpStream,
+    sub: &CdcSubscription,
+    resp: &mut RespClient,
+) -> Result<(), String> {
+    if sub.config.table == "*" {
+        sub.snapshot_done.store(true, Ordering::Release);
+        return Ok(());
+    }
+    let sql = format!("SELECT * FROM {}", sub.config.table);
+    write_simple_query(stream, &sql)
+        .map_err(|e| format!("PG snapshot query write failed: {}", e))?;
+
+    let mut columns: Vec<PgColumn> = Vec::new();
+    let mut applied = 0u64;
+    let mut pending = 0usize;
+
+    loop {
+        let (tag, payload) =
+            read_pg_message(stream).map_err(|e| format!("PG snapshot read failed: {}", e))?;
+        match tag {
+            b'T' => {
+                columns = parse_pg_row_description(&payload)?;
+            }
+            b'D' => {
+                let values = parse_pg_data_row(&payload)?;
+                let key = interpolate_key(&sub.config.key_template, &columns, &values)?;
+                apply_upsert(sub.config.format, &key, &columns, &values, None, resp)?;
+                applied += 1;
+                pending += 1;
+                if pending >= 256 {
+                    resp.flush_pipeline()?;
+                    pending = 0;
+                }
+            }
+            b'C' => {
+                resp.flush_pipeline()?;
+                pending = 0;
+            }
+            b'Z' => {
+                resp.flush_pipeline()?;
+                break;
+            }
+            b'E' => return Err(parse_pg_error_response(&payload)),
+            b'N' | b'S' | b'I' => {}
+            _ => {}
+        }
+    }
+
+    if applied > 0 {
+        sub.events_applied.fetch_add(applied, Ordering::Relaxed);
+    }
+    sub.snapshot_done.store(true, Ordering::Release);
+    Ok(())
+}
+
+fn run_single_session(port: u16, sub: &CdcSubscription, conn: &CdcConnInfo) -> Result<(), String> {
     let addr = format!("{}:{}", conn.host, conn.port);
     let mut stream =
         TcpStream::connect(&addr).map_err(|e| format!("PG connect to {} failed: {}", addr, e))?;
@@ -1342,7 +1610,13 @@ fn run_single_session(port: u16, sub: &CdcSubscription, conn: &PgConnInfo) -> Re
         }
     }
 
+    let mut resp = RespClient::new(port);
+
     let resume_lsn = sub.applied_lsn.load(Ordering::Acquire);
+    if sub.config.snapshot && resume_lsn == 0 && !sub.snapshot_done.load(Ordering::Acquire) {
+        run_pg_initial_snapshot(&mut stream, sub, &mut resp)?;
+    }
+
     let start_sql = format!(
         "START_REPLICATION SLOT {} LOGICAL {} (proto_version '1', publication_names '{}')",
         sub.config.slot,
@@ -1379,7 +1653,6 @@ fn run_single_session(port: u16, sub: &CdcSubscription, conn: &PgConnInfo) -> Re
 
     let mut relations: HashMap<u32, RelationMeta> = HashMap::new();
     let mut tx_ops: Vec<PgOutputMsg> = Vec::new();
-    let mut resp = RespClient::new(port);
 
     while !sub.stopped.load(Ordering::Acquire) {
         if sub.paused.load(Ordering::Acquire) {
@@ -1469,6 +1742,7 @@ fn run_single_session(port: u16, sub: &CdcSubscription, conn: &PgConnInfo) -> Re
                                     sub.lag_ms.store(lag_us / 1000, Ordering::Relaxed);
                                 }
                                 sub.advance_lsn(new_lsn);
+                                persist_checkpoints(port, None, false);
                             }
                         }
                     }
@@ -1501,14 +1775,598 @@ fn run_single_session(port: u16, sub: &CdcSubscription, conn: &PgConnInfo) -> Re
     Ok(())
 }
 
-fn spawn_cdc_worker(port: u16, sub: Arc<CdcSubscription>, conn: PgConnInfo) {
+// ---------------------------------------------------------------------------
+// MySQL v10 Wire Protocol & Binlog v4 Row-Based Replication Decoder
+// ---------------------------------------------------------------------------
+
+const MYSQL_CLIENT_LONG_PASSWORD: u32 = 0x0000_0001;
+const MYSQL_CLIENT_CONNECT_WITH_DB: u32 = 0x0000_0008;
+const MYSQL_CLIENT_PROTOCOL_41: u32 = 0x0000_0200;
+const MYSQL_CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000;
+
+const MYSQL_COM_BINLOG_DUMP: u8 = 0x12;
+
+const BINLOG_QUERY_EVENT: u8 = 2;
+const BINLOG_FORMAT_DESCRIPTION_EVENT: u8 = 15;
+const BINLOG_XID_EVENT: u8 = 16;
+const BINLOG_TABLE_MAP_EVENT: u8 = 19;
+const BINLOG_WRITE_ROWS_EVENT_V1: u8 = 23;
+const BINLOG_UPDATE_ROWS_EVENT_V1: u8 = 24;
+const BINLOG_DELETE_ROWS_EVENT_V1: u8 = 25;
+const BINLOG_WRITE_ROWS_EVENT_V2: u8 = 30;
+const BINLOG_UPDATE_ROWS_EVENT_V2: u8 = 31;
+const BINLOG_DELETE_ROWS_EVENT_V2: u8 = 32;
+
+const MYSQL_TYPE_TINY: u8 = 1;
+const MYSQL_TYPE_SHORT: u8 = 2;
+const MYSQL_TYPE_LONG: u8 = 3;
+const MYSQL_TYPE_FLOAT: u8 = 4;
+const MYSQL_TYPE_DOUBLE: u8 = 5;
+const MYSQL_TYPE_TIMESTAMP: u8 = 7;
+const MYSQL_TYPE_LONGLONG: u8 = 8;
+const MYSQL_TYPE_INT24: u8 = 9;
+const MYSQL_TYPE_VARCHAR: u8 = 15;
+const MYSQL_TYPE_BIT: u8 = 16;
+const MYSQL_TYPE_TIMESTAMP2: u8 = 17;
+const MYSQL_TYPE_DATETIME2: u8 = 18;
+const MYSQL_TYPE_TIME2: u8 = 19;
+const MYSQL_TYPE_JSON: u8 = 245;
+const MYSQL_TYPE_NEWDECIMAL: u8 = 246;
+const MYSQL_TYPE_BLOB: u8 = 252;
+const MYSQL_TYPE_VAR_STRING: u8 = 253;
+const MYSQL_TYPE_STRING: u8 = 254;
+
+/// Computes the MySQL `mysql_native_password` authentication token:
+/// `SHA1(password) XOR SHA1(scramble || SHA1(SHA1(password)))`.
+pub fn mysql_native_password_scramble(password: &str, scramble: &[u8]) -> Vec<u8> {
+    if password.is_empty() {
+        return Vec::new();
+    }
+    let stage1 = Sha1::digest(password.as_bytes());
+    let stage2 = Sha1::digest(stage1);
+    let mut hasher = Sha1::new();
+    hasher.update(scramble);
+    hasher.update(stage2);
+    let stage3 = hasher.finalize();
+    stage1
+        .iter()
+        .zip(stage3.iter())
+        .map(|(a, b)| a ^ b)
+        .collect()
+}
+
+fn read_mysql_packet(stream: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr)?;
+    let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+    let seq_id = hdr[3];
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        stream.read_exact(&mut payload)?;
+    }
+    Ok((seq_id, payload))
+}
+
+fn write_mysql_packet(stream: &mut TcpStream, seq_id: u8, payload: &[u8]) -> io::Result<()> {
+    let len = payload.len();
+    let hdr = [
+        (len & 0xff) as u8,
+        ((len >> 8) & 0xff) as u8,
+        ((len >> 16) & 0xff) as u8,
+        seq_id,
+    ];
+    stream.write_all(&hdr)?;
+    stream.write_all(payload)?;
+    stream.flush()
+}
+
+fn parse_mysql_err_packet(payload: &[u8]) -> String {
+    if payload.len() < 3 {
+        return "MySQL ERR packet".to_string();
+    }
+    let code = u16::from_le_bytes([payload[1], payload[2]]);
+    let msg_start = if payload.len() >= 9 && payload[3] == b'#' {
+        9
+    } else {
+        3
+    };
+    let msg = String::from_utf8_lossy(&payload[msg_start..]);
+    format!("MySQL error {}: {}", code, msg)
+}
+
+/// Parses a MySQL v10 Initial Handshake Packet and extracts the 20-byte auth scramble.
+fn parse_mysql_handshake_v10(payload: &[u8]) -> Result<Vec<u8>, String> {
+    let mut c = Cursor::new(payload);
+    let proto = c.read_u8()?;
+    if proto != 10 {
+        return Err(format!("unsupported MySQL protocol version {}", proto));
+    }
+    let _server_version = c.read_cstring()?;
+    let _conn_id = c.read_u32_le()?;
+    let part1 = c.read_bytes(8)?;
+    let _filler = c.read_u8()?;
+    let cap_lo = c.read_u16_le()? as u32;
+
+    let mut scramble = Vec::with_capacity(20);
+    scramble.extend_from_slice(part1);
+
+    if c.remaining() >= 16 {
+        let _charset = c.read_u8()?;
+        let _status = c.read_u16_le()?;
+        let cap_hi = c.read_u16_le()? as u32;
+        let cap = cap_lo | (cap_hi << 16);
+        let auth_len = c.read_u8()? as usize;
+        let _reserved = c.read_bytes(10)?;
+        if (cap & MYSQL_CLIENT_SECURE_CONNECTION) != 0 && c.remaining() > 0 {
+            let part2_len = auth_len.saturating_sub(8).max(13).min(c.remaining());
+            let part2 = c.read_bytes(part2_len)?;
+            let trimmed = part2.strip_suffix(&[0]).unwrap_or(part2);
+            let take = trimmed.len().min(12);
+            scramble.extend_from_slice(&trimmed[..take]);
+        }
+    }
+    Ok(scramble)
+}
+
+fn build_mysql_handshake_response41(conn: &CdcConnInfo, scramble: &[u8]) -> Vec<u8> {
+    let mut flags =
+        MYSQL_CLIENT_LONG_PASSWORD | MYSQL_CLIENT_PROTOCOL_41 | MYSQL_CLIENT_SECURE_CONNECTION;
+    if !conn.database.is_empty() {
+        flags |= MYSQL_CLIENT_CONNECT_WITH_DB;
+    }
+
+    let auth = mysql_native_password_scramble(&conn.password, scramble);
+    let mut buf = Vec::with_capacity(64 + conn.user.len() + conn.database.len() + auth.len());
+    buf.extend_from_slice(&flags.to_le_bytes());
+    buf.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes()); // max_packet_size
+    buf.push(45); // utf8mb4_general_ci
+    buf.extend_from_slice(&[0u8; 23]); // reserved
+    buf.extend_from_slice(conn.user.as_bytes());
+    buf.push(0);
+    buf.push(auth.len() as u8);
+    buf.extend_from_slice(&auth);
+    if !conn.database.is_empty() {
+        buf.extend_from_slice(conn.database.as_bytes());
+        buf.push(0);
+    }
+    buf
+}
+
+fn build_mysql_binlog_dump(binlog_pos: u32, server_id: u32, filename: &str) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(11 + filename.len());
+    buf.push(MYSQL_COM_BINLOG_DUMP);
+    buf.extend_from_slice(&binlog_pos.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes()); // flags
+    buf.extend_from_slice(&server_id.to_le_bytes());
+    buf.extend_from_slice(filename.as_bytes());
+    buf
+}
+
+/// Decoded MySQL Binlog v4 `TABLE_MAP_EVENT` (type 19).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MysqlTableMap {
+    pub table_id: u64,
+    pub schema: String,
+    pub table: String,
+    pub column_types: Vec<u8>,
+    pub column_meta: Vec<u16>,
+}
+
+/// Parses the body of a MySQL Binlog v4 `TABLE_MAP_EVENT` (after the 19-byte event header).
+pub fn parse_mysql_table_map_event(body: &[u8]) -> Result<MysqlTableMap, String> {
+    let mut c = Cursor::new(body);
+    let table_id = c.read_u48_le()?;
+    let _flags = c.read_u16_le()?;
+
+    let schema_len = c.read_u8()? as usize;
+    let schema = String::from_utf8_lossy(c.read_bytes(schema_len)?).into_owned();
+    let _nul1 = c.read_u8()?;
+
+    let table_len = c.read_u8()? as usize;
+    let table = String::from_utf8_lossy(c.read_bytes(table_len)?).into_owned();
+    let _nul2 = c.read_u8()?;
+
+    let col_count = c.read_lenenc_int()? as usize;
+    let column_types = c.read_bytes(col_count)?.to_vec();
+    let mut column_meta = vec![0u16; col_count];
+
+    if c.remaining() > 0 {
+        let meta_len = c.read_lenenc_int()? as usize;
+        if meta_len > 0 && c.remaining() >= meta_len {
+            let meta_slice = c.read_bytes(meta_len)?;
+            let mut mc = Cursor::new(meta_slice);
+            for (i, &col_type) in column_types.iter().enumerate() {
+                if mc.remaining() == 0 {
+                    break;
+                }
+                match col_type {
+                    MYSQL_TYPE_FLOAT
+                    | MYSQL_TYPE_DOUBLE
+                    | MYSQL_TYPE_BLOB
+                    | MYSQL_TYPE_JSON
+                    | MYSQL_TYPE_TIMESTAMP2
+                    | MYSQL_TYPE_DATETIME2
+                    | MYSQL_TYPE_TIME2 => {
+                        column_meta[i] = mc.read_u8()? as u16;
+                    }
+                    MYSQL_TYPE_VARCHAR | MYSQL_TYPE_VAR_STRING => {
+                        column_meta[i] = mc.read_u16_le()?;
+                    }
+                    MYSQL_TYPE_STRING => {
+                        let b0 = mc.read_u8()?;
+                        let b1 = mc.read_u8()?;
+                        column_meta[i] = if b0 >= 0x30 {
+                            ((((b0 as u16) & 0x30) ^ 0x30) << 4) | (b1 as u16)
+                        } else {
+                            u16::from_le_bytes([b0, b1])
+                        };
+                    }
+                    MYSQL_TYPE_BIT | MYSQL_TYPE_NEWDECIMAL => {
+                        column_meta[i] = mc.read_u16_le()?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(MysqlTableMap {
+        table_id,
+        schema,
+        table,
+        column_types,
+        column_meta,
+    })
+}
+
+fn bitmap_get(bitmap: &[u8], idx: usize) -> bool {
+    let byte = idx / 8;
+    let bit = idx % 8;
+    bitmap.get(byte).is_some_and(|b| (b & (1u8 << bit)) != 0)
+}
+
+fn decode_mysql_row(
+    c: &mut Cursor<'_>,
+    table_map: &MysqlTableMap,
+    cols_present: &[u8],
+) -> Result<Vec<PgTupleValue>, String> {
+    let num_cols = table_map.column_types.len();
+    let present_count = (0..num_cols)
+        .filter(|&i| bitmap_get(cols_present, i))
+        .count();
+    let null_bitmap_len = present_count.div_ceil(8);
+    let null_bitmap = c.read_bytes(null_bitmap_len)?;
+
+    let mut values = Vec::with_capacity(num_cols);
+    let mut null_idx = 0usize;
+
+    for col_idx in 0..num_cols {
+        if !bitmap_get(cols_present, col_idx) {
+            values.push(PgTupleValue::Unchanged);
+            continue;
+        }
+        let is_null = bitmap_get(null_bitmap, null_idx);
+        null_idx += 1;
+        if is_null {
+            values.push(PgTupleValue::Null);
+            continue;
+        }
+
+        let col_type = table_map.column_types[col_idx];
+        let meta = table_map.column_meta.get(col_idx).copied().unwrap_or(0);
+        let text = match col_type {
+            MYSQL_TYPE_TINY => (c.read_u8()? as i8).to_string(),
+            MYSQL_TYPE_SHORT => (c.read_u16_le()? as i16).to_string(),
+            MYSQL_TYPE_INT24 => {
+                let b = c.read_bytes(3)?;
+                let raw = (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16);
+                let signed = if (raw & 0x0080_0000) != 0 {
+                    (raw | 0xff00_0000) as i32
+                } else {
+                    raw as i32
+                };
+                signed.to_string()
+            }
+            MYSQL_TYPE_LONG => (c.read_u32_le()? as i32).to_string(),
+            MYSQL_TYPE_LONGLONG => (c.read_u64_le()? as i64).to_string(),
+            MYSQL_TYPE_TIMESTAMP => c.read_u32_le()?.to_string(),
+            MYSQL_TYPE_FLOAT => f32::from_bits(c.read_u32_le()?).to_string(),
+            MYSQL_TYPE_DOUBLE => f64::from_bits(c.read_u64_le()?).to_string(),
+            MYSQL_TYPE_VARCHAR | MYSQL_TYPE_VAR_STRING | MYSQL_TYPE_STRING => {
+                let len = if meta >= 256 {
+                    c.read_u16_le()? as usize
+                } else {
+                    c.read_u8()? as usize
+                };
+                let raw = c.read_bytes(len)?;
+                String::from_utf8_lossy(raw).into_owned()
+            }
+            MYSQL_TYPE_BLOB | MYSQL_TYPE_JSON => {
+                let len_bytes = (meta as usize).clamp(1, 4);
+                let raw_len = c.read_bytes(len_bytes)?;
+                let mut len = 0usize;
+                for (shift, &b) in raw_len.iter().enumerate() {
+                    len |= (b as usize) << (shift * 8);
+                }
+                let raw = c.read_bytes(len)?;
+                String::from_utf8_lossy(raw).into_owned()
+            }
+            other => {
+                return Err(format!(
+                    "unsupported MySQL binlog column type {} at index {}",
+                    other, col_idx
+                ));
+            }
+        };
+        values.push(PgTupleValue::Text(text));
+    }
+
+    Ok(values)
+}
+
+/// Parses a MySQL Binlog v4 `WRITE_ROWS_EVENT_V2` (30), `UPDATE_ROWS_EVENT_V2` (31),
+/// or `DELETE_ROWS_EVENT_V2` (32) (and V1 equivalents 23/24/25) into unified `PgOutputMsg` ops.
+pub fn parse_mysql_rows_event(
+    event_type: u8,
+    body: &[u8],
+    table_maps: &HashMap<u64, MysqlTableMap>,
+) -> Result<Vec<PgOutputMsg>, String> {
+    let mut c = Cursor::new(body);
+    let table_id = c.read_u48_le()?;
+    let _flags = c.read_u16_le()?;
+
+    // V2 rows events include a 2-byte extra_data_len (including itself).
+    if matches!(
+        event_type,
+        BINLOG_WRITE_ROWS_EVENT_V2 | BINLOG_UPDATE_ROWS_EVENT_V2 | BINLOG_DELETE_ROWS_EVENT_V2
+    ) {
+        let extra_len = c.read_u16_le()? as usize;
+        let skip = extra_len.saturating_sub(2);
+        if skip > 0 {
+            let _ = c.read_bytes(skip)?;
+        }
+    }
+
+    let Some(table_map) = table_maps.get(&table_id) else {
+        return Ok(Vec::new());
+    };
+
+    let num_cols = c.read_lenenc_int()? as usize;
+    let bitmap_len = num_cols.div_ceil(8);
+    let cols_present_1 = c.read_bytes(bitmap_len)?;
+    let is_update = matches!(
+        event_type,
+        BINLOG_UPDATE_ROWS_EVENT_V1 | BINLOG_UPDATE_ROWS_EVENT_V2
+    );
+    let cols_present_2 = if is_update {
+        Some(c.read_bytes(bitmap_len)?)
+    } else {
+        None
+    };
+
+    let rel_id = table_id as u32;
+    let mut ops = Vec::new();
+    while c.remaining() > 0 {
+        let row1 = decode_mysql_row(&mut c, table_map, cols_present_1)?;
+        match event_type {
+            BINLOG_WRITE_ROWS_EVENT_V1 | BINLOG_WRITE_ROWS_EVENT_V2 => {
+                ops.push(PgOutputMsg::Insert {
+                    rel_id,
+                    values: row1,
+                });
+            }
+            BINLOG_DELETE_ROWS_EVENT_V1 | BINLOG_DELETE_ROWS_EVENT_V2 => {
+                ops.push(PgOutputMsg::Delete {
+                    rel_id,
+                    old_values: row1,
+                });
+            }
+            BINLOG_UPDATE_ROWS_EVENT_V1 | BINLOG_UPDATE_ROWS_EVENT_V2 => {
+                let row2 = decode_mysql_row(&mut c, table_map, cols_present_2.unwrap())?;
+                ops.push(PgOutputMsg::Update {
+                    rel_id,
+                    old_values: Some(row1),
+                    new_values: row2,
+                });
+            }
+            _ => break,
+        }
+    }
+    Ok(ops)
+}
+
+fn run_mysql_session(port: u16, sub: &CdcSubscription, conn: &CdcConnInfo) -> Result<(), String> {
+    let addr = format!("{}:{}", conn.host, conn.port);
+    let mut stream = TcpStream::connect(&addr)
+        .map_err(|e| format!("MySQL connect to {} failed: {}", addr, e))?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    // 1. Read Initial Handshake Packet (v10).
+    let (seq, handshake_payload) = read_mysql_packet(&mut stream)
+        .map_err(|e| format!("MySQL handshake read failed: {}", e))?;
+    if handshake_payload.first() == Some(&0xff) {
+        return Err(parse_mysql_err_packet(&handshake_payload));
+    }
+    let scramble = parse_mysql_handshake_v10(&handshake_payload)?;
+
+    // 2. Send HandshakeResponse41.
+    let resp41 = build_mysql_handshake_response41(conn, &scramble);
+    write_mysql_packet(&mut stream, seq.wrapping_add(1), &resp41)
+        .map_err(|e| format!("MySQL handshake response write failed: {}", e))?;
+
+    // 3. Read auth response (expect 0x00 OK).
+    let (_, auth_resp) =
+        read_mysql_packet(&mut stream).map_err(|e| format!("MySQL auth read failed: {}", e))?;
+    match auth_resp.first().copied() {
+        Some(0x00) => {}
+        Some(0xff) => return Err(parse_mysql_err_packet(&auth_resp)),
+        other => {
+            return Err(format!(
+                "unexpected MySQL auth response packet header {:?}",
+                other
+            ));
+        }
+    }
+
+    // 4. Send COM_BINLOG_DUMP.
+    let resume_pos = sub.applied_lsn.load(Ordering::Acquire) as u32;
+    let server_id = 10_000u32 + (port as u32);
+    let dump_pkt = build_mysql_binlog_dump(resume_pos, server_id, &sub.config.slot);
+    write_mysql_packet(&mut stream, 0, &dump_pkt)
+        .map_err(|e| format!("MySQL COM_BINLOG_DUMP write failed: {}", e))?;
+
+    // 5. Stream Binlog v4 events.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    if sub.paused.load(Ordering::Acquire) {
+        sub.set_state(CdcState::Paused);
+    } else {
+        sub.set_state(CdcState::Streaming);
+    }
+
+    let mut table_maps: HashMap<u64, MysqlTableMap> = HashMap::new();
+    let mut relations: HashMap<u32, RelationMeta> = HashMap::new();
+    let mut tx_ops: Vec<PgOutputMsg> = Vec::new();
+    let mut resp = RespClient::new(port);
+    let mut checksum_len: usize = 0;
+
+    while !sub.stopped.load(Ordering::Acquire) {
+        if sub.paused.load(Ordering::Acquire) {
+            sub.set_state(CdcState::Paused);
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        if sub.get_state() == CdcState::Paused {
+            sub.set_state(CdcState::Streaming);
+        }
+
+        let (_, payload) = match read_mysql_packet(&mut stream) {
+            Ok(pkt) => pkt,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => {
+                if sub.stopped.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                return Err(format!("MySQL binlog read failed: {}", e));
+            }
+        };
+
+        if payload.is_empty() {
+            continue;
+        }
+        match payload[0] {
+            0xfe => return Ok(()), // EOF
+            0xff => return Err(parse_mysql_err_packet(&payload)),
+            0x00 => {} // OK prefix before 19-byte binlog event header
+            _ => continue,
+        }
+
+        if payload.len() < 20 {
+            return Err("truncated MySQL binlog v4 event header".into());
+        }
+        let hdr = &payload[1..20];
+        let timestamp = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let event_type = hdr[4];
+        let _event_server_id = u32::from_le_bytes(hdr[5..9].try_into().unwrap());
+        let _event_size = u32::from_le_bytes(hdr[9..13].try_into().unwrap());
+        let next_pos = u32::from_le_bytes(hdr[13..17].try_into().unwrap());
+        let _flags = u16::from_le_bytes(hdr[17..19].try_into().unwrap());
+
+        let raw_body = &payload[20..];
+        let body = if event_type != BINLOG_FORMAT_DESCRIPTION_EVENT
+            && checksum_len > 0
+            && raw_body.len() >= checksum_len
+        {
+            &raw_body[..raw_body.len() - checksum_len]
+        } else {
+            raw_body
+        };
+
+        match event_type {
+            BINLOG_FORMAT_DESCRIPTION_EVENT => {
+                // If MySQL 5.6+/8.0 CRC32 checksums are enabled, byte at len-5 is 1.
+                if raw_body.len() >= 5 && raw_body[raw_body.len() - 5] == 1 {
+                    checksum_len = 4;
+                }
+            }
+            BINLOG_QUERY_EVENT => {
+                // Ignore BEGIN / DDL statements.
+            }
+            BINLOG_TABLE_MAP_EVENT => {
+                let tm = parse_mysql_table_map_event(body)?;
+                let columns: Vec<PgColumn> = (0..tm.column_types.len())
+                    .map(|idx| {
+                        let col_name = sub
+                            .config
+                            .columns
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_else(|| format!("c{}", idx));
+                        PgColumn {
+                            name: col_name,
+                            type_oid: tm.column_types[idx] as u32,
+                            is_key: idx == 0,
+                        }
+                    })
+                    .collect();
+                relations.insert(
+                    tm.table_id as u32,
+                    RelationMeta {
+                        namespace: tm.schema.clone(),
+                        name: tm.table.clone(),
+                        columns,
+                    },
+                );
+                table_maps.insert(tm.table_id, tm);
+            }
+            BINLOG_WRITE_ROWS_EVENT_V1
+            | BINLOG_UPDATE_ROWS_EVENT_V1
+            | BINLOG_DELETE_ROWS_EVENT_V1
+            | BINLOG_WRITE_ROWS_EVENT_V2
+            | BINLOG_UPDATE_ROWS_EVENT_V2
+            | BINLOG_DELETE_ROWS_EVENT_V2 => {
+                let mut ops = parse_mysql_rows_event(event_type, body, &table_maps)?;
+                tx_ops.append(&mut ops);
+            }
+            BINLOG_XID_EVENT => {
+                let count = apply_tx_ops(sub, &relations, &tx_ops, &mut resp)?;
+                tx_ops.clear();
+                sub.events_applied.fetch_add(count, Ordering::Relaxed);
+                if timestamp > 0 {
+                    let now_secs = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let lag_ms = (now_secs - timestamp as i64).max(0) * 1000;
+                    sub.lag_ms.store(lag_ms, Ordering::Relaxed);
+                }
+                sub.advance_lsn(next_pos as u64);
+                persist_checkpoints(port, None, false);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn spawn_cdc_worker(port: u16, sub: Arc<CdcSubscription>, conn: CdcConnInfo) {
     let thread_name = format!("rudis-cdc-{}", sub.config.name);
     let _ = std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
             let mut backoff_ms = 50u64;
             while !sub.stopped.load(Ordering::Acquire) {
-                match run_single_session(port, &sub, &conn) {
+                let res = match conn.dialect {
+                    CdcDialect::Postgres => run_single_session(port, &sub, &conn),
+                    CdcDialect::Mysql => run_mysql_session(port, &sub, &conn),
+                };
+                match res {
                     Ok(()) => {
                         backoff_ms = 50;
                         if sub.stopped.load(Ordering::Acquire) {
@@ -1534,6 +2392,11 @@ fn spawn_cdc_worker(port: u16, sub: Arc<CdcSubscription>, conn: PgConnInfo) {
                 }
                 backoff_ms = (backoff_ms * 2).min(2000);
             }
+            persist_checkpoints(
+                port,
+                Some((&sub.config.name, sub.applied_lsn.load(Ordering::Acquire))),
+                true,
+            );
             sub.set_state(CdcState::Stopped);
         });
 }
@@ -1590,7 +2453,10 @@ fn exec_create(port: u16, args: &[Bytes], out: &mut Vec<u8>) {
     let mut key_template: Option<String> = None;
     let mut format = CdcFormat::Hash;
     let mut start_lsn = 0u64;
+    let mut start_lsn_explicit = false;
     let mut consistency = CdcConsistency::Eventual;
+    let mut columns: Vec<String> = Vec::new();
+    let mut snapshot = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -1657,7 +2523,37 @@ fn exec_create(port: u16, args: &[Bytes], out: &mut Vec<u8>) {
                 }
             },
             "STARTLSN" => match next_str(&mut i).and_then(|v| parse_lsn(&v)) {
-                Ok(lsn) => start_lsn = lsn,
+                Ok(lsn) => {
+                    start_lsn = lsn;
+                    start_lsn_explicit = true;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "COLUMNS" => match next_str(&mut i) {
+                Ok(v) => {
+                    columns = v
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "SNAPSHOT" => match next_str(&mut i) {
+                Ok(v) => match v.to_ascii_uppercase().as_str() {
+                    "YES" | "TRUE" | "1" => snapshot = true,
+                    "NO" | "FALSE" | "0" => snapshot = false,
+                    _ => {
+                        write_err(out, &format!("invalid SNAPSHOT '{}': expected YES|NO", v));
+                        return;
+                    }
+                },
                 Err(e) => {
                     write_err(out, &e);
                     return;
@@ -1700,23 +2596,37 @@ fn exec_create(port: u16, args: &[Bytes], out: &mut Vec<u8>) {
         }
     }
 
-    let (Some(source_url), Some(slot), Some(publication), Some(table), Some(key_template)) =
-        (source_url, slot, publication, table, key_template)
+    let (Some(source_url), Some(table), Some(key_template)) = (source_url, table, key_template)
     else {
-        write_err(
-            out,
-            "CDC.CREATE requires SOURCE, SLOT, PUBLICATION, TABLE, and KEY",
-        );
+        write_err(out, "CDC.CREATE requires SOURCE, TABLE, and KEY");
         return;
     };
 
-    let conn_info = match parse_postgres_url(&source_url) {
+    let conn_info = match parse_source_url(&source_url) {
         Ok(c) => c,
         Err(e) => {
             write_err(out, &e);
             return;
         }
     };
+
+    let (slot, publication) = match conn_info.dialect {
+        CdcDialect::Postgres => {
+            let (Some(s), Some(p)) = (slot, publication) else {
+                write_err(
+                    out,
+                    "CDC.CREATE requires SOURCE, SLOT, PUBLICATION, TABLE, and KEY",
+                );
+                return;
+            };
+            (s, p)
+        }
+        CdcDialect::Mysql => (slot.unwrap_or_default(), publication.unwrap_or_default()),
+    };
+
+    if !start_lsn_explicit && let Some(saved_lsn) = load_checkpoint_lsn(port, &name) {
+        start_lsn = saved_lsn;
+    }
 
     let config = CdcConfig {
         name: name.clone(),
@@ -1728,6 +2638,8 @@ fn exec_create(port: u16, args: &[Bytes], out: &mut Vec<u8>) {
         format,
         start_lsn,
         consistency,
+        columns,
+        snapshot,
     };
     let sub = Arc::new(CdcSubscription::new(config));
 
@@ -1827,6 +2739,11 @@ fn exec_pause(port: u16, args: &[Bytes], out: &mut Vec<u8>) {
     };
     sub.paused.store(true, Ordering::Release);
     sub.set_state(CdcState::Paused);
+    persist_checkpoints(
+        port,
+        Some((name, sub.applied_lsn.load(Ordering::Acquire))),
+        true,
+    );
     out.extend_from_slice(b"+OK\r\n");
 }
 
@@ -1871,7 +2788,9 @@ fn exec_drop(port: u16, args: &[Bytes], out: &mut Vec<u8>) {
         write_err(out, &format!("CDC subscription '{}' not found", name));
         return;
     };
+    let last_lsn = sub.applied_lsn.load(Ordering::Acquire);
     sub.stop();
+    persist_checkpoints(port, Some((name, last_lsn)), true);
     out.extend_from_slice(b"+OK\r\n");
 }
 
@@ -2135,5 +3054,171 @@ mod tests {
         assert_eq!(info.host, "127.0.0.1");
         assert_eq!(info.port, 5433);
         assert_eq!(info.database, "appdb");
+
+        let my = parse_source_url("mysql://u:p@127.0.0.1:3307/shop").unwrap();
+        assert_eq!(my.dialect, CdcDialect::Mysql);
+        assert_eq!(my.user, "u");
+        assert_eq!(my.password, "p");
+        assert_eq!(my.host, "127.0.0.1");
+        assert_eq!(my.port, 3307);
+        assert_eq!(my.database, "shop");
+    }
+
+    #[test]
+    fn test_mysql_native_password_scramble() {
+        assert!(mysql_native_password_scramble("", &[1u8; 20]).is_empty());
+
+        let scramble = b"12345678901234567890";
+        let token = mysql_native_password_scramble("secret", scramble);
+        assert_eq!(token.len(), 20);
+
+        // Verify algebraically: token XOR SHA1(scramble || SHA1(SHA1(pw))) == SHA1(pw).
+        let s1 = Sha1::digest(b"secret");
+        let s2 = Sha1::digest(s1);
+        let mut h = Sha1::new();
+        h.update(scramble);
+        h.update(s2);
+        let s3 = h.finalize();
+        let recovered: Vec<u8> = token.iter().zip(s3.iter()).map(|(a, b)| a ^ b).collect();
+        assert_eq!(recovered.as_slice(), s1.as_slice());
+    }
+
+    #[test]
+    fn test_mysql_table_map_and_rows_v2_decode() {
+        // Build TABLE_MAP_EVENT body: table_id=42, schema="app", table="users",
+        // cols: [LONG, VARCHAR(200), VAR_STRING(100), DOUBLE]
+        let mut tm_body = Vec::new();
+        tm_body.extend_from_slice(&42u64.to_le_bytes()[..6]); // table_id (6B)
+        tm_body.extend_from_slice(&0u16.to_le_bytes()); // flags
+        tm_body.push(3);
+        tm_body.extend_from_slice(b"app");
+        tm_body.push(0);
+        tm_body.push(5);
+        tm_body.extend_from_slice(b"users");
+        tm_body.push(0);
+        tm_body.push(4); // col_count
+        tm_body.extend_from_slice(&[
+            MYSQL_TYPE_LONG,
+            MYSQL_TYPE_VARCHAR,
+            MYSQL_TYPE_VAR_STRING,
+            MYSQL_TYPE_DOUBLE,
+        ]);
+        // Metadata: LONG (0B), VARCHAR (2B LE = 200), VAR_STRING (2B LE = 100), DOUBLE (1B = 8)
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&200u16.to_le_bytes());
+        meta.extend_from_slice(&100u16.to_le_bytes());
+        meta.push(8u8);
+        tm_body.push(meta.len() as u8);
+        tm_body.extend_from_slice(&meta);
+        tm_body.push(0x0f); // nullable bitmap
+
+        let tm = parse_mysql_table_map_event(&tm_body).unwrap();
+        assert_eq!(tm.table_id, 42);
+        assert_eq!(tm.schema, "app");
+        assert_eq!(tm.table, "users");
+        assert_eq!(tm.column_types.len(), 4);
+        assert_eq!(tm.column_meta, vec![0, 200, 100, 8]);
+
+        let mut table_maps = HashMap::new();
+        table_maps.insert(tm.table_id, tm);
+
+        // Build WRITE_ROWS_EVENT_V2 body with 2 rows:
+        // Row 1: (7, "Alice", "pro", 9.5)
+        // Row 2: (8, "Bob", NULL, 1.25)
+        let mut wr = Vec::new();
+        wr.extend_from_slice(&42u64.to_le_bytes()[..6]);
+        wr.extend_from_slice(&0u16.to_le_bytes()); // flags
+        wr.extend_from_slice(&2u16.to_le_bytes()); // extra_data_len = 2 (empty)
+        wr.push(4); // num_cols
+        wr.push(0x0f); // cols_present: all 4 columns
+        // Row 1
+        wr.push(0x00); // null_bitmap: none NULL
+        wr.extend_from_slice(&7i32.to_le_bytes());
+        wr.push(5);
+        wr.extend_from_slice(b"Alice");
+        wr.push(3);
+        wr.extend_from_slice(b"pro");
+        wr.extend_from_slice(&9.5f64.to_le_bytes());
+        // Row 2
+        wr.push(0x04); // null_bitmap: col 2 (tier) is NULL
+        wr.extend_from_slice(&8i32.to_le_bytes());
+        wr.push(3);
+        wr.extend_from_slice(b"Bob");
+        wr.extend_from_slice(&1.25f64.to_le_bytes());
+
+        let inserts = parse_mysql_rows_event(BINLOG_WRITE_ROWS_EVENT_V2, &wr, &table_maps).unwrap();
+        assert_eq!(
+            inserts,
+            vec![
+                PgOutputMsg::Insert {
+                    rel_id: 42,
+                    values: vec![
+                        PgTupleValue::Text("7".into()),
+                        PgTupleValue::Text("Alice".into()),
+                        PgTupleValue::Text("pro".into()),
+                        PgTupleValue::Text("9.5".into()),
+                    ],
+                },
+                PgOutputMsg::Insert {
+                    rel_id: 42,
+                    values: vec![
+                        PgTupleValue::Text("8".into()),
+                        PgTupleValue::Text("Bob".into()),
+                        PgTupleValue::Null,
+                        PgTupleValue::Text("1.25".into()),
+                    ],
+                },
+            ]
+        );
+
+        // Build DELETE_ROWS_EVENT_V2 body deleting row 7
+        let mut dr = Vec::new();
+        dr.extend_from_slice(&42u64.to_le_bytes()[..6]);
+        dr.extend_from_slice(&0u16.to_le_bytes());
+        dr.extend_from_slice(&2u16.to_le_bytes());
+        dr.push(4);
+        dr.push(0x01); // only col 0 (id) present
+        dr.push(0x00); // not null
+        dr.extend_from_slice(&7i32.to_le_bytes());
+
+        let deletes =
+            parse_mysql_rows_event(BINLOG_DELETE_ROWS_EVENT_V2, &dr, &table_maps).unwrap();
+        assert_eq!(
+            deletes,
+            vec![PgOutputMsg::Delete {
+                rel_id: 42,
+                old_values: vec![
+                    PgTupleValue::Text("7".into()),
+                    PgTupleValue::Unchanged,
+                    PgTupleValue::Unchanged,
+                    PgTupleValue::Unchanged,
+                ],
+            }]
+        );
+    }
+
+    #[test]
+    fn test_checkpoint_save_and_load_roundtrip() {
+        let port = 61234u16;
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rudis_cdc_ckpt_test_{}", unique));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        set_cdc_checkpoint_dir(port, dir.clone());
+        assert_eq!(load_checkpoint_lsn(port, "orders"), None);
+
+        persist_checkpoints(port, Some(("orders", 0x0001_ABCD)), true);
+        assert_eq!(load_checkpoint_lsn(port, "orders"), Some(0x0001_ABCD));
+        assert_eq!(load_checkpoint_lsn(port, "missing"), None);
+
+        // Updating a second subscription preserves the first.
+        persist_checkpoints(port, Some(("users", 0x42)), true);
+        assert_eq!(load_checkpoint_lsn(port, "orders"), Some(0x0001_ABCD));
+        assert_eq!(load_checkpoint_lsn(port, "users"), Some(0x42));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

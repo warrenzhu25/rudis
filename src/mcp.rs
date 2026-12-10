@@ -1334,6 +1334,246 @@ pub fn format_mcp_call_result(val: Value, is_error: bool) -> Value {
     })
 }
 
+const MCP_LOOPBACK_TIMEOUT: Duration = Duration::from_secs(5);
+const MCP_LOOPBACK_MAX_REPLY: usize = 4 * 1024 * 1024;
+
+enum McpHttpDispatch {
+    Immediate(u16, String),
+    ForwardRpc { id: Value, raw_body: String },
+}
+
+fn dispatch_mcp_jsonrpc_http(base_port: u16, body: &[u8]) -> McpHttpDispatch {
+    let req: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            let err_rpc = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": format!("Parse error: {}", e) }
+            });
+            return McpHttpDispatch::Immediate(
+                200,
+                serde_json::to_string(&err_rpc).unwrap_or_default(),
+            );
+        }
+    };
+
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+
+    match method {
+        "initialize" => {
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "rudis",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            });
+            McpHttpDispatch::Immediate(200, serde_json::to_string(&resp).unwrap_or_default())
+        }
+        "notifications/initialized" | "ping" => {
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
+            });
+            McpHttpDispatch::Immediate(200, serde_json::to_string(&resp).unwrap_or_default())
+        }
+        "tools/list" => {
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": tools_list_json()
+            });
+            McpHttpDispatch::Immediate(200, serde_json::to_string(&resp).unwrap_or_default())
+        }
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let tool_args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            if let Some((val, is_err)) = try_execute_ops_tool(base_port, tool_name, &tool_args) {
+                let call_res = format_mcp_call_result(val, is_err);
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": call_res
+                });
+                return McpHttpDispatch::Immediate(
+                    200,
+                    serde_json::to_string(&resp).unwrap_or_default(),
+                );
+            }
+
+            let raw_body = String::from_utf8_lossy(body).into_owned();
+            McpHttpDispatch::ForwardRpc { id, raw_body }
+        }
+        _ => {
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method not found: {}", method) }
+            });
+            McpHttpDispatch::Immediate(200, serde_json::to_string(&resp).unwrap_or_default())
+        }
+    }
+}
+
+fn encode_mcp_rpc_resp2(raw_body: &str) -> Vec<u8> {
+    let body_bytes = raw_body.as_bytes();
+    let header = format!("*2\r\n$7\r\nMCP.RPC\r\n${}\r\n", body_bytes.len());
+    let mut cmd = Vec::with_capacity(header.len() + body_bytes.len() + 2);
+    cmd.extend_from_slice(header.as_bytes());
+    cmd.extend_from_slice(body_bytes);
+    cmd.extend_from_slice(b"\r\n");
+    cmd
+}
+
+fn mcp_loopback_error(id: &Value, msg: impl std::fmt::Display) -> (u16, String) {
+    let err_rpc = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": -32000, "message": format!("{}", msg) }
+    });
+    (200, serde_json::to_string(&err_rpc).unwrap_or_default())
+}
+
+fn finalize_loopback_resp(id: &Value, val: Value, is_err: bool) -> (u16, String) {
+    if !is_err && let Value::String(s) = val {
+        return (200, s);
+    }
+    mcp_loopback_error(id, val)
+}
+
+fn forward_mcp_rpc_loopback_sync(base_port: u16, id: &Value, raw_body: &str) -> (u16, String) {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+
+    if base_port == 0 {
+        return mcp_loopback_error(id, "MCP loopback forward unavailable (base_port is 0)");
+    }
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, base_port));
+    let mut stream = match TcpStream::connect_timeout(&addr, MCP_LOOPBACK_TIMEOUT) {
+        Ok(s) => s,
+        Err(e) => return mcp_loopback_error(id, format!("MCP loopback connect failed: {}", e)),
+    };
+    let _ = stream.set_read_timeout(Some(MCP_LOOPBACK_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(MCP_LOOPBACK_TIMEOUT));
+
+    let cmd = encode_mcp_rpc_resp2(raw_body);
+    if let Err(e) = stream.write_all(&cmd) {
+        return mcp_loopback_error(id, format!("MCP loopback write failed: {}", e));
+    }
+
+    let mut reply = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                reply.extend_from_slice(&chunk[..n]);
+                if let Some((val, _, is_err)) = parse_resp_frame(&reply, 0) {
+                    return finalize_loopback_resp(id, val, is_err);
+                }
+                if reply.len() > MCP_LOOPBACK_MAX_REPLY {
+                    return mcp_loopback_error(id, "MCP loopback reply exceeded 4 MiB limit");
+                }
+            }
+            Err(e) => return mcp_loopback_error(id, format!("MCP loopback read failed: {}", e)),
+        }
+    }
+    mcp_loopback_error(
+        id,
+        "MCP loopback connection closed before complete RESP reply",
+    )
+}
+
+async fn forward_mcp_rpc_loopback_async(
+    base_port: u16,
+    id: &Value,
+    raw_body: &str,
+) -> (u16, String) {
+    use monoio::io::{AsyncReadRent, AsyncWriteRentExt};
+
+    if base_port == 0 {
+        return mcp_loopback_error(id, "MCP loopback forward unavailable (base_port is 0)");
+    }
+    let addr = format!("127.0.0.1:{}", base_port);
+    let fut = async move {
+        let mut stream = monoio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("MCP loopback connect failed: {}", e))?;
+        let cmd = encode_mcp_rpc_resp2(raw_body);
+        let (res, _) = stream.write_all(cmd).await;
+        res.map_err(|e| format!("MCP loopback write failed: {}", e))?;
+
+        let mut reply = Vec::new();
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let (res, b) = stream.read(buf).await;
+            buf = b;
+            match res {
+                Ok(0) => {
+                    return Err(
+                        "MCP loopback connection closed before complete RESP reply".to_string()
+                    );
+                }
+                Ok(n) => {
+                    reply.extend_from_slice(&buf[..n]);
+                    if let Some((val, _, is_err)) = parse_resp_frame(&reply, 0) {
+                        return Ok((val, is_err));
+                    }
+                    if reply.len() > MCP_LOOPBACK_MAX_REPLY {
+                        return Err("MCP loopback reply exceeded 4 MiB limit".to_string());
+                    }
+                }
+                Err(e) => return Err(format!("MCP loopback read failed: {}", e)),
+            }
+        }
+    };
+
+    match monoio::time::timeout(MCP_LOOPBACK_TIMEOUT, fut).await {
+        Ok(Ok((val, is_err))) => finalize_loopback_resp(id, val, is_err),
+        Ok(Err(e)) => mcp_loopback_error(id, e),
+        Err(_) => mcp_loopback_error(id, "MCP loopback forward timed out after 5s"),
+    }
+}
+
+/// Handles a standard MCP Streamable HTTP JSON-RPC 2.0 request (`POST /mcp`).
+///
+/// Ops tools (`try_execute_ops_tool`) and protocol methods (`initialize`, `ping`,
+/// `notifications/initialized`, `tools/list`) execute directly in-process with zero network hops.
+/// Data-plane tools and `CONFIG SET` remediations forward `MCP.RPC` over a bounded 5s loopback
+/// RESP connection to `127.0.0.1:<base_port>`.
+pub fn handle_mcp_jsonrpc_http(base_port: u16, body: &[u8]) -> (u16, String) {
+    match dispatch_mcp_jsonrpc_http(base_port, body) {
+        McpHttpDispatch::Immediate(status, resp) => (status, resp),
+        McpHttpDispatch::ForwardRpc { id, raw_body } => {
+            forward_mcp_rpc_loopback_sync(base_port, &id, &raw_body)
+        }
+    }
+}
+
+/// Async variant of [`handle_mcp_jsonrpc_http`] for the monoio metrics HTTP server,
+/// avoiding blocking shard 0's event loop when forwarding data-plane `MCP.RPC` calls.
+pub async fn handle_mcp_jsonrpc_http_async(base_port: u16, body: &[u8]) -> (u16, String) {
+    match dispatch_mcp_jsonrpc_http(base_port, body) {
+        McpHttpDispatch::Immediate(status, resp) => (status, resp),
+        McpHttpDispatch::ForwardRpc { id, raw_body } => {
+            forward_mcp_rpc_loopback_async(base_port, &id, &raw_body).await
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1733,5 +1973,59 @@ mod tests {
         assert!(!is_err);
         assert!(rep["replication"]["online_replicas"].is_u64());
         assert!(rep["cdc_subscriptions"].is_array());
+    }
+
+    #[test]
+    fn test_handle_mcp_jsonrpc_http_protocol_and_ops() {
+        // 1. initialize
+        let (status, body) = handle_mcp_jsonrpc_http(
+            0,
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        );
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["id"], 1);
+        assert_eq!(v["result"]["protocolVersion"], "2024-11-05");
+        assert!(v["result"]["capabilities"]["tools"].is_object());
+        assert_eq!(v["result"]["serverInfo"]["name"], "rudis");
+
+        // 2. notifications/initialized & ping
+        for method in ["notifications/initialized", "ping"] {
+            let req = json!({"jsonrpc": "2.0", "id": 2, "method": method}).to_string();
+            let (status, body) = handle_mcp_jsonrpc_http(0, req.as_bytes());
+            assert_eq!(status, 200);
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["result"], json!({}));
+        }
+
+        // 3. tools/list returns all 18 tools
+        let (status, body) =
+            handle_mcp_jsonrpc_http(0, br#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 18);
+
+        // 4. tools/call rudis_diagnose_all (zero-hop in-process)
+        let (status, body) = handle_mcp_jsonrpc_http(
+            0,
+            br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rudis_diagnose_all","arguments":{"focus":"all"}}}"#,
+        );
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["id"], 4);
+        assert_eq!(v["result"]["isError"], false);
+        assert_eq!(v["result"]["structuredContent"]["focus"], "all");
+
+        // 5. Parse error and unknown method
+        let (status, body) = handle_mcp_jsonrpc_http(0, b"{not json");
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error"]["code"], -32700);
+
+        let (status, body) =
+            handle_mcp_jsonrpc_http(0, br#"{"jsonrpc":"2.0","id":9,"method":"no/such/method"}"#);
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error"]["code"], -32601);
     }
 }
