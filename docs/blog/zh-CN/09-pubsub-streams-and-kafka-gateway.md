@@ -172,17 +172,19 @@ fn kafka_partition_shard(key: &[u8], num_shards: usize) -> Option<usize> {
 
 ### 3.4 生产级加固：幂等去重、O(log N) 时间戳索引、多副本 HA、S3 冷段缓存与日志压缩
 
-为了满足真实生产链路对可靠性、延迟与磁盘成本的要求，我们在近期版本中补齐了六项关键能力：
+为了满足真实生产链路对可靠性、延迟与磁盘成本的要求，我们在近期版本中补齐了八项关键能力：
 
 1. **幂等生产者的去重与重启恢复（`producer_states`）**：每个分区按 `(producer_id, producer_epoch)` 记录已经写入的最大序列号（`last_end_seq`）。客户端因网络抖动重发同一批数据时，服务端认出序列号重复，直接返回当初分配的 `base_offset`，不会重复写入。进程重启回放 WAL 时同时重建 `producer_states`，所以重启后幂等性依然有效。
 2. **`O(log N)` 时间戳索引（`ListOffsets`）**：每个分区在写入批次时维护单调时间戳索引，消费者按时间点回溯消费位点（`ListOffsets`）从线性扫描降为 `O(log N)` 二分查找。
 3. **零清零复用的读缓冲（`slice_mut`）**：Kafka 协议连接循环复用同一块接收缓冲区，每次调用 `io_uring` 读入时通过 `slice_mut` 精确传递有效切片，彻底消除了每帧分配前对缓冲区的整块零填充（zero-fill）开销。
 4. **多副本（通过 `PSYNC2` 支持 `acks=-1`）**：复用 Rudis 已有的 `PSYNC2` 主从复制通道。主节点写完本地后，向从节点发送内部的 `KAFKA.REPLICATE` 帧。客户端指定 `acks=-1`（等待副本确认）、而超时前没有收到足够的副本确认时，服务端返回 Kafka 标准错误码 **`ERR_REQUEST_TIMED_OUT (7)`**，客户端按标准流程安全重试。
 5. **S3 冷数据的 LRU 缓存与本地磁盘回收（`--kafka-local-wal-segments`）**：用 `--kafka-local-wal-segments` 限制本地 NVMe 上保留最新的几个 WAL 段；已经归档到 S3 的更早的段会被自动删除，回收本地磁盘。回看历史数据读到 S3 上的段时，通过本地的 LRU 缓存拉取和复用，既省磁盘，冷读也不至于太慢。
-6. **Kafka 日志压缩（`cleanup.policy=compact`）**：`CreateTopics` 请求里的 `cleanup.policy=compact` 会被识别（也可以用环境变量 `RUDIS_KAFKA_COMPACT_TOPICS` 静态指定）。分区的“脏批次”（dirty batches）数超过阈值时，分区所在的核会调用 `compact_partition_on_shard()` 在本地无锁地压缩，结果写进一个新的 WAL 段，旧段自动回收，计数器 `KAFKA_COMPACTIONS_TOTAL` 加一。压缩规则是：
+6. **Kafka 异步日志压缩与原子 `KCMP` 帧（`cleanup.policy=compact`）**：`CreateTopics` 请求里的 `cleanup.policy=compact` 会被识别（也可以用环境变量 `RUDIS_KAFKA_COMPACT_TOPICS` 静态指定）。分区的“脏批次”数超过阈值时，不再阻塞分片热循环，而是采用**三阶段后台异步卸载**（由独立的 `rudis-kafka-compact` 后台线程执行快照、压缩与切回），并将压缩结果以原子 **`KCMP` WAL 帧**落盘（避免崩溃清库或 `next_offset` 回退），同时更新 `KAFKA_COMPACTIONS_TOTAL`。压缩规则如下：
    - 带 key 的消息，每个 key 只保留 offset 最大的那条；
-   - 删除标记（墓碑，`value == None`）连同它的 key 一起清除；
-   - 没有 key 的消息原样保留，分区的高水位（High Watermark）也保持不变，保证之后写入的 offset 继续递增。
+   - 删除标记（墓碑，`value == None`）遵守 **`delete.retention.ms`**（默认 24 小时）宽限期，确保下游消费者在宽限期内能看到删除事件，期满后再随 key 一起清除；
+   - 没有 key 的消息原样保留，分区的高水位（High Watermark）保持不变，保证后续写入的 offset 严格递增。
+7. **`READ_COMMITTED` 隔离与持久化 `KTXN` 标记**：实现了真实的 `READ_COMMITTED` 读取隔离——通过 **LSO（Last Stable Offset）屏障**截断未决事务之后的数据，在 `Fetch` 响应中携带 `aborted_transactions` 列表，并将事务控制标记以持久化 **`KTXN` WAL 帧**落盘，进程重启后事务边界依然准确。
+8. **严格 KIP-848 成员纪元栅栏（Epoch Fencing）**：消费组心跳与协调路径严格校验成员纪元，对过期纪元请求直接返回 Kafka 标准错误码 **`ERR_FENCED_MEMBER_EPOCH (110)`**，防止旧成员在重平衡后继续误提交消费位移。
 
 ---
 
@@ -234,6 +236,15 @@ fn kafka_partition_shard(key: &[u8], num_shards: usize) -> Option<usize> {
 | **Rudis 8 核单端口 `9092`（粘性迁移 + `slice_mut`）** | — | **10.90** | **+59%（相对迁移前）** |
 | **Rudis 8 核（`--kafka-per-shard-ports`，`wal=write`）** | **7.05** | **11.06** | **1.49×（相对旧单端口）** |
 | **Rudis 8 核（`--kafka-per-shard-ports`，`wal=none`）** | **9.03** | **12.34** | **1.80×（相对旧单端口）** |
+
+**官方 Go 客户端 `franz-go v1.18.1` 实测（8 核，8 并发协程，256 B，200,000 条消息，消除 `publish_cold_wal_snapshot` 全量克隆后）：**
+
+| WAL 模式 | Produce 吞吐 | Produce 带宽 | Fetch 吞吐 | Fetch 带宽 |
+|---|---:|---:|---:|---:|
+| `wal=none`（纯内存） | **881K msg/s** | 215 MB/s | **1.84M msg/s** | 450 MB/s |
+| **`wal=os-cache`（写穿 WAL 落盘）** | **917K msg/s** | **224 MB/s** | **2.00M msg/s** | **489 MB/s** |
+
+*注：移除每次 `Produce` 的 O(N) 全量 WAL 历史克隆与全局写锁后，开启 `wal=os-cache` 持久化与纯内存模式吞吐完全持平，零性能回退；同套 `franz-go` 客户端同步验证了 EOS `Commit`/`Abort` 与 `ReadCommitted` 精准过滤。*
 
 ### 5.4 Pub/Sub、持久化 Pub/Sub 与 Redis Streams 对比
 
@@ -302,9 +313,9 @@ python3 scripts/benchmark_pubsub.py
 
 | 优先级 | 能力 Gap | 当前现状 | 影响场景 |
 |---|---|---|---|
-| **P1** | **精准一次事务（EOS）** | 尚未实现 `AddPartitionsToTxn` / `EndTxn` / `TxnOffsetCommit` | 跨分区原子写入、Kafka Streams 事务流处理 |
-| **已实现** | **日志压缩（Log Compaction）** | **已实现**（`cleanup.policy=compact`、`compact_partition_on_shard()`、墓碑清理与自动脏批次阈值压缩） | 按 key 保留最新状态的变更日志（CDC / 状态表） |
-| **P1** | **完整 KIP-848 服务端重平衡状态机** | 消费组以经典 `JoinGroup` / `SyncGroup` 为主（仅提供基础心跳兼容） | 超大规模消费组零停顿渐进式重平衡 |
+| **P1** | **精准一次事务（EOS）** | 已实现 `READ_COMMITTED` LSO 屏障、`aborted_transactions` 与持久化 `KTXN` WAL 标记；完整跨分区事务协调持续补齐中 | 跨分区原子写入、Kafka Streams 事务流处理 |
+| **已实现** | **日志压缩（Log Compaction）** | **已实现**（`cleanup.policy=compact`、`rudis-kafka-compact` 三阶段后台异步压缩、原子 `KCMP` WAL 帧与 `delete.retention.ms` 24h 墓碑宽限期） | 按 key 保留最新状态的变更日志（CDC / 状态表） |
+| **P1** | **完整 KIP-848 服务端重平衡状态机** | 已实现严格纪元栅栏（`ERR_FENCED_MEMBER_EPOCH = 110`），消费组仍以经典 `JoinGroup` / `SyncGroup` 为主 | 超大规模消费组零停顿渐进式重平衡 |
 | **P2** | **SASL/SCRAM、Kafka ACL 与 Schema Registry** | 当前依赖网络隔离与 TLS 传输加密 | 多租户细粒度权限管控与强 Schema 演进 |
 | **P2** | **多 Broker Raft 分区领导权迁移** | 当前采用 Primary + Replica `PSYNC2` `acks=-1` | 跨可用区自动多主分区漂移与百 TB 集群扩展 |
 

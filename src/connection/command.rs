@@ -96,6 +96,14 @@ pub(super) async fn execute_command_inner(
         crate::asm::wait_write_pause(router.base_port, &cmd).await;
     }
     let _write_running = wait_if_client_paused(router.port, client_id, &cmd).await;
+    let _rb_guard = if should_guard_rebalance(&cmd) {
+        Some(crate::router::acquire_rebalance_inflight(router.shard_id).await)
+    } else {
+        if !is_rebalance_slot_cmd(&cmd) {
+            crate::router::wait_if_rebalance_paused().await;
+        }
+        None
+    };
     if !allowed_while_busy(&cmd)
         && let Some(busy) = crate::scripting::busy_script_reply(router.port)
     {

@@ -51,22 +51,29 @@ table on the request path, and no `fork()` for snapshots.
   16 B) with pure-Rust adaptive LZF string compression (**−80.8% `used_memory`**, **−66.0% RSS** on
   1 KiB JSON).
 - **Zero-config gray-failure self-healing.** Hardware-aware Auto-Config (`SMT`/NUMA/IRQ/cgroup) and
-  zero-hot-path `AUTOTUNE` + `TS.*` self-monitoring protecting against slow replicas
-  (protect-master), per-core hypervisor CPU steal (`sched_setaffinity` avoidance), and slow disk/AOF
-  `fsync` jitter.
+  zero-hot-path `AUTOTUNE` + `TS.*` self-monitoring running on a dedicated low-priority
+  `rudis-autotune` OS thread (off Shard 0's `io_uring` loop), with `USER_OVERRIDDEN_PARAMS`
+  override protection and symmetric recovery (protect-master slow-replica disconnect, per-core
+  hypervisor CPU steal `sched_setaffinity` avoidance, and slow-disk `no-appendfsync-on-rewrite`
+  auto-reverted after 60 s healthy disk).
 - **Unified Kafka gateway + Chunked NVMe/S3 Tiering.** Native Kafka wire-protocol gateway
   (`--kafka-port 9092`, `--kafka-per-shard-ports`, RecordBatch v2 + CRC32C + LZ4, Idempotent
-  Producer dedup, Multi-Replica `acks=-1`, Consumer Groups, zero-spin `BlockHub` long-poll,
-  live Redis Stream & Durable Pub/Sub interop) with immutable chunked `O_DIRECT` NVMe tiering
-  (**4.35M msgs/s Produce** / **5.74M msgs/s Fetch** on 4 cores — **3.08× / 5.74×** vs. official
-  Apache Iggy `v0.10.0`; **10.90M msgs/s Fetch** on 8 cores; **1.63×–2.83×** vs. Dragonfly
-  `v2.1` on NVMe tiered KV) and zero-dependency AWS SigV4 S3 backup/archival (`--s3-snapshot-uri`).
+  Producer dedup, EOS transactions with `READ_COMMITTED` LSO barrier + `KTXN` WAL, Multi-Replica
+  `acks=-1`, KIP-848 two-phase sticky rebalance + epoch fencing, 3-phase async log compaction with
+  atomic `KCMP` WAL & `delete.retention.ms`, zero-spin `BlockHub` long-poll, live Redis Stream &
+  Durable Pub/Sub interop) with immutable chunked `O_DIRECT` NVMe tiering (**4.35M msgs/s Produce**
+  / **5.74M msgs/s Fetch** on 4 cores — **3.08× / 5.74×** vs. official Apache Iggy `v0.10.0`;
+  **10.90M msgs/s Fetch** on 8 cores; **1.63×–2.83×** vs. Dragonfly `v2.1` on NVMe tiered KV) and
+  zero-dependency AWS SigV4 S3 backup/archival (`--s3-snapshot-uri`).
 - **Built-in TSDB v2 & 3-in-1 Observability (Metrics + Logs + Traces).** 32-shard Gorilla-compressed
-  TSDB (11.8× compression) + `hash(trace_id)` colocated Spans & Logs speaking native **OTLP**
-  (JSON + Protobuf + gzip/chunked, verified with official OpenTelemetry Go SDK), **Prometheus
-  Remote Write / PromQL**, **Grafana Loki**, **Grafana Tempo**, and single-call `/api/v1/correlate`,
-  backed by a **2.25M events/s** binary WAL, TTL GC + S3 cold trace archival, and a one-command
-  Grafana 3-in-1 demo stack (`deploy/observability/`).
+  TSDB (11.8× compression, 2-level label index, reverse single-chunk instant lookup, cardinality
+  limits with HTTP `429`, idle-series GC) + `hash(trace_id)` colocated Spans & Logs speaking native
+  **OTLP** (HTTP JSON/Protobuf+gzip/chunked + pure-Rust gRPC `:4317` with RFC 7541 HPACK & HTTP/2
+  `CONTINUATION`, verified with official OpenTelemetry Go SDK), **Prometheus Remote Write /
+  PromQL**, **Grafana Loki**, **Grafana Tempo**, and single-call `/api/v1/correlate`, backed by a
+  **2.25M events/s** binary WAL, TTL GC + async S3 cold-trace offload, zero-dependency pure-Rust
+  **Apache Parquet v1** export (`/api/v1/export/parquet` for DuckDB / ClickHouse), and a
+  one-command Grafana 3-in-1 demo stack (`deploy/observability/`).
 - **One-command DX & K8s Operator.** Built-in `rudis doctor` / `rudis support-bundle`, one-command
   `docker compose -f docker-compose.dev.yml up` (Rudis + Kafka + MinIO S3 + Prometheus + Grafana),
   Homebrew formula (`deploy/homebrew/rudis.rb`), and a minimalist single-CRD Kubernetes Operator

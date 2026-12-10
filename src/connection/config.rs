@@ -1866,6 +1866,11 @@ pub(super) fn apply_config_set_pairs(router: &Router, pairs: &[(Bytes, Bytes)], 
             evict_clients(router.base_port, limit);
         }
     }
+    for (name, _) in &applied {
+        if let Some(bit) = crate::autotune::param_override_bit(name) {
+            crate::autotune::mark_user_override(bit);
+        }
+    }
     out.extend_from_slice(b"+OK\r\n");
 }
 

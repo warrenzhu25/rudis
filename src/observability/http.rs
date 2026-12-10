@@ -9,6 +9,7 @@
 //! - `GET  /api/traces/{trace_id}`— Grafana Tempo Trace Lookup
 //! - `GET  /api/search`           — Grafana Tempo Trace Search (`?service=...&minDuration=...`)
 //! - `GET  /api/v1/correlate`     — Rudis Native 3-in-1 Correlation (`?trace_id=...` or `?service=...`)
+//! - `GET/POST /api/v1/export/parquet` — Apache Parquet v1 export (`?dataset=spans|logs|kafka[&topic=t&partition=0]&limit=10000[&dest=s3]`)
 
 use std::collections::BTreeMap;
 
@@ -17,8 +18,9 @@ use serde_json::Value;
 use crate::timeseries::http::{http_resp, parse_query_params, snappy_decompress};
 
 use super::{
-    LogRecord, SpanRecord, TraceQlFilter, correlate_by_trace_id_for_port, get_trace_spans_for_port,
-    ingest_log_for_port, ingest_span_for_port, query_logs, search_traces_traceql,
+    LogRecord, SpanRecord, TraceQlFilter, correlate_by_trace_id_for_port_async,
+    get_trace_spans_for_port_async, ingest_log_for_port, ingest_span_for_port, query_logs,
+    search_traces_traceql,
 };
 
 // ---------------------------------------------------------------------------
@@ -1322,7 +1324,7 @@ fn format_logs_json(logs: &[LogRecord]) -> String {
 }
 
 /// `GET /api/v1/correlate?trace_id=...` — Unified 3-in-1 Trace + Logs + Metrics correlation!
-fn handle_correlate(path_and_query: &str, base_port: u16) -> Result<String, String> {
+async fn handle_correlate(path_and_query: &str, base_port: u16) -> Result<String, String> {
     let qs = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
     let params = parse_query_params(qs);
     let trace_id = params
@@ -1332,7 +1334,7 @@ fn handle_correlate(path_and_query: &str, base_port: u16) -> Result<String, Stri
         .get("window_pad_ms")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(30_000);
-    let corr = correlate_by_trace_id_for_port(base_port, trace_id, pad_ms);
+    let corr = correlate_by_trace_id_for_port_async(base_port, trace_id, pad_ms).await;
 
     let mut metrics_json = String::from("[");
     for (i, (key, labels, samples)) in corr.metrics.iter().enumerate() {
@@ -1382,6 +1384,162 @@ fn handle_correlate(path_and_query: &str, base_port: u16) -> Result<String, Stri
     ))
 }
 
+fn sanitize_filename_segment(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn http_resp_parquet(file_stem: &str, body: &[u8]) -> Vec<u8> {
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: application/vnd.apache.parquet\r\n\
+         Content-Disposition: attachment; filename=\"{}.parquet\"\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        file_stem,
+        body.len()
+    );
+    let mut out = Vec::with_capacity(header.len() + body.len());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn handle_export_parquet(method: &str, path_and_query: &str, base_port: u16) -> Vec<u8> {
+    let qs = path_and_query.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let params = parse_query_params(qs);
+    let dataset = params.get("dataset").map(String::as_str).unwrap_or("");
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(10_000)
+        .clamp(1, 10_000);
+
+    let (rows, payload, file_stem, s3_rel_key_prefix) = match dataset {
+        "spans" => {
+            let spans: Vec<SpanRecord> = search_traces_traceql(&TraceQlFilter::default(), limit)
+                .into_iter()
+                .flat_map(|(_, s)| s)
+                .take(limit)
+                .collect();
+            let n = spans.len();
+            (
+                n,
+                crate::parquet_export::export_spans_to_parquet(&spans),
+                "spans".to_string(),
+                "obs/parquet/spans-".to_string(),
+            )
+        }
+        "logs" => {
+            let logs = query_logs(&[], None, 0, u64::MAX, limit);
+            let n = logs.len();
+            (
+                n,
+                crate::parquet_export::export_logs_to_parquet(&logs),
+                "logs".to_string(),
+                "obs/parquet/logs-".to_string(),
+            )
+        }
+        "kafka" => {
+            let topic = params.get("topic").map(|s| s.trim()).unwrap_or("");
+            if topic.is_empty() {
+                return http_resp(
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    "{\"error\":\"missing or empty 'topic' parameter for dataset=kafka\"}",
+                );
+            }
+            let partition = match params.get("partition").map(|s| s.trim()) {
+                None | Some("") => 0i32,
+                Some(p) => match p.parse::<i32>() {
+                    Ok(v) if v >= 0 => v,
+                    _ => {
+                        return http_resp(
+                            400,
+                            "Bad Request",
+                            "application/json",
+                            "{\"error\":\"invalid 'partition' parameter; expected non-negative integer\"}",
+                        );
+                    }
+                },
+            };
+            let records = crate::kafka::log::read_partition_records_for_parquet(
+                base_port, topic, partition, limit,
+            );
+            let n = records.len();
+            let safe_topic = sanitize_filename_segment(topic);
+            let stem = format!("kafka_{}_p{}", safe_topic, partition);
+            let s3_prefix = format!("obs/parquet/kafka_{}_p{}_", safe_topic, partition);
+            (
+                n,
+                crate::parquet_export::export_kafka_records_to_parquet(topic, partition, &records),
+                stem,
+                s3_prefix,
+            )
+        }
+        _ => {
+            return http_resp(
+                400,
+                "Bad Request",
+                "application/json",
+                "{\"error\":\"unknown dataset; expected 'spans', 'logs', or 'kafka'\"}",
+            );
+        }
+    };
+
+    if method == "POST"
+        && let Some(dest) = params.get("dest").map(String::as_str)
+    {
+        if dest != "s3" {
+            return http_resp(
+                400,
+                "Bad Request",
+                "application/json",
+                "{\"error\":\"unsupported dest; expected 's3'\"}",
+            );
+        }
+        let Some(cfg) = crate::s3::get_s3_config(base_port) else {
+            return http_resp(
+                400,
+                "Bad Request",
+                "application/json",
+                "{\"error\":\"S3 is not configured\"}",
+            );
+        };
+        let ts_ms = crate::timeseries::unix_now_ms();
+        let rel_key = format!("{}{}.parquet", s3_rel_key_prefix, ts_ms);
+        let full_key = cfg.full_key(&rel_key);
+        let bytes_len = payload.len();
+        let upload_key = full_key.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = crate::s3::S3Client::new(cfg).put_object(&upload_key, &payload) {
+                crate::log_warning!(
+                    "Observability Parquet S3 upload failed for '{}': {}",
+                    upload_key,
+                    e
+                );
+            }
+        });
+        let json = format!(
+            "{{\"status\":\"ok\",\"key\":{},\"rows\":{},\"bytes\":{}}}",
+            json_escape(&full_key),
+            rows,
+            bytes_len
+        );
+        return http_resp(200, "OK", "application/json", &json);
+    }
+
+    http_resp_parquet(&file_stem, &payload)
+}
+
 fn maybe_gunzip_obs_body<'a>(
     body: &'a [u8],
     is_gzip: bool,
@@ -1417,7 +1575,7 @@ fn maybe_gunzip_obs_body<'a>(
 }
 
 /// Dispatches OTLP (JSON + Protobuf, raw or `Content-Encoding: gzip`) / Loki / Tempo / Unified Correlation HTTP routes.
-pub fn try_handle_obs_http(
+pub async fn try_handle_obs_http(
     method: &str,
     path_and_query: &str,
     headers: &str,
@@ -1428,7 +1586,7 @@ pub fn try_handle_obs_http(
     if method == "GET"
         && let Some(tid) = path.strip_prefix("/api/traces/")
     {
-        let spans = get_trace_spans_for_port(base_port, tid);
+        let spans = get_trace_spans_for_port_async(base_port, tid).await;
         if spans.is_empty() {
             return Some(http_resp(
                 404,
@@ -1559,10 +1717,13 @@ pub fn try_handle_obs_http(
             out.push_str("]}");
             Some(http_resp(200, "OK", "application/json", &out))
         }
-        ("GET", "/api/v1/correlate") => match handle_correlate(path_and_query, base_port) {
+        ("GET", "/api/v1/correlate") => match handle_correlate(path_and_query, base_port).await {
             Ok(json) => Some(http_resp(200, "OK", "application/json", &json)),
             Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
         },
+        ("GET" | "POST", "/api/v1/export/parquet") => {
+            Some(handle_export_parquet(method, path_and_query, base_port))
+        }
         _ => None,
     }
 }

@@ -403,6 +403,16 @@ fn main() {
     if let Some(bytes) = server_config.maxmemory_bytes {
         rudis::tiering::set_max_memory(port, bytes);
     }
+    if args.tiered_offload_threshold.is_some() {
+        rudis::autotune::mark_user_override(rudis::autotune::PARAM_TIERED_OFFLOAD_THRESHOLD);
+    }
+    for line in extra_directives.lines() {
+        if let Some(key) = line.split_whitespace().next()
+            && let Some(bit) = rudis::autotune::param_override_bit(&key.to_ascii_lowercase())
+        {
+            rudis::autotune::mark_user_override(bit);
+        }
+    }
     rudis::tiering::set_offload_threshold_pct(port, server_config.tiered_offload_threshold);
     rudis::tiering::set_upload_threshold_pct(port, server_config.tiered_upload_threshold);
     rudis::connection::set_max_clients(server_config.maxclients);
@@ -660,7 +670,11 @@ fn main() {
             std::process::exit(1);
         }
         match rudis::connection::apply_config_value(port, port, name, value) {
-            Ok(true) => {}
+            Ok(true) => {
+                if let Some(bit) = rudis::autotune::param_override_bit(name) {
+                    rudis::autotune::mark_user_override(bit);
+                }
+            }
             Ok(false) => {
                 if !ignored_directives.contains(&name.as_str()) {
                     ignored_directives.push(name);

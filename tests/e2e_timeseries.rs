@@ -11,8 +11,23 @@ mod common;
 use common::*;
 
 use std::net::TcpStream;
+use std::sync::RwLock as StdRwLock;
 use std::thread;
 use std::time::Duration;
+
+static E2E_LIMIT_GUARD: StdRwLock<()> = StdRwLock::new(());
+
+struct RestoreTsLimits {
+    orig_series: usize,
+    orig_labels: usize,
+}
+
+impl Drop for RestoreTsLimits {
+    fn drop(&mut self) {
+        rudis::timeseries::set_ts_max_series(self.orig_series);
+        rudis::timeseries::set_ts_max_labels_per_series(self.orig_labels);
+    }
+}
 
 fn http_roundtrip(port: u16, req: &[u8]) -> String {
     http_roundtrip_bytes(port, req)
@@ -40,6 +55,7 @@ fn encode_prom_write_request_snappy(metric: &str, host: &str, ts_ms: u64, value:
 
 #[test]
 fn test_tsdb_gorilla_wal_recovery_rules_and_http_protocols() {
+    let _limit_guard = E2E_LIMIT_GUARD.read().unwrap();
     let port = 16931;
     let metrics_port = 19931;
     let tmp_dir = std::env::temp_dir().join(format!("rudis_ts_e2e_{}", std::process::id()));
@@ -284,6 +300,7 @@ fn prom_query_body(metrics_port: u16, path_and_query: &str) -> String {
 
 #[test]
 fn test_promql_p0_p1_queries() {
+    let _limit_guard = E2E_LIMIT_GUARD.read().unwrap();
     let port = 16935;
     let metrics_port = 19935;
     let tmp_dir = std::env::temp_dir().join(format!("rudis_ts_pql_{}", std::process::id()));
@@ -662,6 +679,222 @@ fn test_promql_p0_p1_queries() {
     assert!(body.contains("\"100\""), "body: {}", body);
     assert!(body.contains("\"200\""), "body: {}", body);
     assert!(body.contains("\"300\""), "body: {}", body);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_cardinality_limits_idle_eviction_and_two_level_labels() {
+    let _limit_guard = E2E_LIMIT_GUARD.write().unwrap();
+    let _restore = RestoreTsLimits {
+        orig_series: rudis::timeseries::max_series(),
+        orig_labels: rudis::timeseries::max_labels_per_series(),
+    };
+
+    let port = 16939;
+    let metrics_port = 19939;
+    let tmp_dir = std::env::temp_dir().join(format!("rudis_ts_card_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    rudis::config::set_data_dir(port, tmp_dir.clone());
+    rudis::telemetry::bind_metrics_listener(
+        port,
+        format!("127.0.0.1:{}", metrics_port).parse().unwrap(),
+    )
+    .expect("bind metrics listener");
+    start_test_server(port, 4);
+
+    for _ in 0..40 {
+        if TcpStream::connect(format!("127.0.0.1:{}", metrics_port)).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let mut conn = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    // -----------------------------------------------------------------------
+    // 1. 2-level by_pair label-values & PromQL regex matchers
+    // -----------------------------------------------------------------------
+    let base_ts: u64 = 1_720_000_000_000;
+    for (tier, val) in [("gold", 10.0), ("silver", 20.0), ("bronze", 30.0)] {
+        prom_write_http(
+            metrics_port,
+            &[
+                ("__name__", "card_tier_metric"),
+                ("card_tier", tier),
+                ("region", "us-east"),
+            ],
+            &[(base_ts, val)],
+        );
+    }
+
+    let vals_body = prom_query_body(metrics_port, "/api/v1/label/card_tier/values");
+    assert_eq!(
+        vals_body,
+        "{\"status\":\"success\",\"data\":[\"bronze\",\"gold\",\"silver\"]}"
+    );
+
+    let q_re = url_encode_query("card_tier_metric{card_tier=~\"gold|silver\"}");
+    let body_re = prom_query_body(metrics_port, &format!("/api/v1/query?query={}", q_re));
+    assert!(body_re.contains("\"gold\""), "body: {}", body_re);
+    assert!(body_re.contains("\"silver\""), "body: {}", body_re);
+    assert!(!body_re.contains("\"bronze\""), "body: {}", body_re);
+
+    let q_nre = url_encode_query("card_tier_metric{card_tier!~\"bronze|silver\"}");
+    let body_nre = prom_query_body(metrics_port, &format!("/api/v1/query?query={}", q_nre));
+    assert!(body_nre.contains("\"gold\""), "body: {}", body_nre);
+    assert!(!body_nre.contains("\"silver\""), "body: {}", body_nre);
+    assert!(!body_nre.contains("\"bronze\""), "body: {}", body_nre);
+
+    // -----------------------------------------------------------------------
+    // 2. Idle-series retention GC + stale label cleanup in HTTP label APIs
+    // -----------------------------------------------------------------------
+    assert_eq!(
+        send_and_read(
+            &mut conn,
+            b"TS.CREATE e2e:idle:expired RETENTION 1000 LABELS e2e_stale_lbl stale_val_1\r\n"
+        ),
+        "+OK\r\n"
+    );
+    // Add a sample with an old timestamp (far in the past vs unix_now_ms)
+    let add_resp = send_and_read(&mut conn, b"TS.ADD e2e:idle:expired 1000 42.0\r\n");
+    assert_eq!(add_resp, ":1000\r\n");
+
+    let labels_before = prom_query_body(metrics_port, "/api/v1/labels");
+    assert!(
+        labels_before.contains("\"e2e_stale_lbl\""),
+        "expected stale label before eviction: {}",
+        labels_before
+    );
+    let stale_vals_before = prom_query_body(metrics_port, "/api/v1/label/e2e_stale_lbl/values");
+    assert!(
+        stale_vals_before.contains("\"stale_val_1\""),
+        "expected stale label value before eviction: {}",
+        stale_vals_before
+    );
+
+    let evicted = rudis::timeseries::evict_expired_idle_series_for_port(port);
+    assert!(
+        evicted >= 1,
+        "expected >= 1 evicted series, got {}",
+        evicted
+    );
+
+    let labels_after = prom_query_body(metrics_port, "/api/v1/labels");
+    assert!(
+        !labels_after.contains("\"e2e_stale_lbl\""),
+        "stale label should be removed from /api/v1/labels: {}",
+        labels_after
+    );
+    let stale_vals_after = prom_query_body(metrics_port, "/api/v1/label/e2e_stale_lbl/values");
+    assert_eq!(
+        stale_vals_after, "{\"status\":\"success\",\"data\":[]}",
+        "stale label values should be empty after eviction"
+    );
+    let get_evicted = send_and_read(&mut conn, b"TS.GET e2e:idle:expired\r\n");
+    assert!(
+        get_evicted.contains("does not exist"),
+        "expected evicted series to be removed, got: {}",
+        get_evicted
+    );
+
+    // -----------------------------------------------------------------------
+    // 3. Cardinality limits: max_labels_per_series & max_series (RESP + HTTP 429)
+    // -----------------------------------------------------------------------
+    rudis::timeseries::set_ts_max_labels_per_series(2);
+    let too_many_lbl_create = send_and_read(
+        &mut conn,
+        b"TS.CREATE e2e:card:lbl_err LABELS a 1 b 2 c 3\r\n",
+    );
+    assert_eq!(
+        too_many_lbl_create,
+        "-ERR TSDB: max labels per series exceeded\r\n"
+    );
+
+    assert_eq!(
+        send_and_read(&mut conn, b"TS.CREATE e2e:card:lbl_ok LABELS a 1 b 2\r\n"),
+        "+OK\r\n"
+    );
+    let too_many_lbl_alter = send_and_read(
+        &mut conn,
+        b"TS.ALTER e2e:card:lbl_ok LABELS a 1 b 2 c 3\r\n",
+    );
+    assert_eq!(
+        too_many_lbl_alter,
+        "-ERR TSDB: max labels per series exceeded\r\n"
+    );
+
+    // HTTP remote-write with 3 labels exceeds max_labels_per_series(2) -> 429
+    let prom_body_lbl = encode_prom_write_labeled(
+        &[("__name__", "card_lbl_http"), ("k1", "v1"), ("k2", "v2")],
+        &[(base_ts, 1.0)],
+    );
+    let mut req_lbl = format!(
+        "POST /api/v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: snappy\r\nContent-Length: {}\r\n\r\n",
+        prom_body_lbl.len()
+    )
+    .into_bytes();
+    req_lbl.extend_from_slice(&prom_body_lbl);
+    let resp_lbl = http_roundtrip(metrics_port, &req_lbl);
+    assert!(
+        resp_lbl.starts_with("HTTP/1.1 429"),
+        "expected 429 for excess labels, got: {}",
+        resp_lbl
+    );
+
+    // Restore label limit before testing max_series
+    rudis::timeseries::set_ts_max_labels_per_series(64);
+    let current = rudis::timeseries::total_series();
+    rudis::timeseries::set_ts_max_series(current + 1);
+
+    assert_eq!(
+        send_and_read(&mut conn, b"TS.CREATE e2e:card:s1 LABELS k v1\r\n"),
+        "+OK\r\n"
+    );
+    let over_create = send_and_read(&mut conn, b"TS.CREATE e2e:card:s2 LABELS k v2\r\n");
+    assert_eq!(over_create, "-ERR TSDB: max series limit reached\r\n");
+
+    let over_add = send_and_read(&mut conn, b"TS.ADD e2e:card:s3 1000 1.5\r\n");
+    assert_eq!(over_add, "-ERR TSDB: max series limit reached\r\n");
+
+    // Existing series still accepts samples when at max_series cap
+    let existing_add = send_and_read(&mut conn, b"TS.ADD e2e:card:s1 2000 9.5\r\n");
+    assert_eq!(existing_add, ":2000\r\n");
+
+    // HTTP Prometheus remote-write new series at cap -> 429 Too Many Requests
+    let prom_body_cap = encode_prom_write_labeled(
+        &[("__name__", "card_over_cap"), ("host", "h9")],
+        &[(base_ts, 5.0)],
+    );
+    let mut req_cap = format!(
+        "POST /api/v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: snappy\r\nContent-Length: {}\r\n\r\n",
+        prom_body_cap.len()
+    )
+    .into_bytes();
+    req_cap.extend_from_slice(&prom_body_cap);
+    let resp_cap = http_roundtrip(metrics_port, &req_cap);
+    assert!(
+        resp_cap.starts_with("HTTP/1.1 429"),
+        "expected 429 for max_series, got: {}",
+        resp_cap
+    );
+
+    // HTTP InfluxDB line protocol new series at cap -> 429 Too Many Requests
+    let influx_cap = "card_influx_cap,host=h9 v=1.0 1720000000000\n";
+    let req_influx_cap = format!(
+        "POST /api/v2/write?precision=ms HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        influx_cap.len(),
+        influx_cap
+    );
+    let resp_influx_cap = http_roundtrip(metrics_port, req_influx_cap.as_bytes());
+    assert!(
+        resp_influx_cap.starts_with("HTTP/1.1 429"),
+        "expected 429 for influx max_series, got: {}",
+        resp_influx_cap
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

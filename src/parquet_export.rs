@@ -1,0 +1,1201 @@
+//! Zero-dependency, spec-compliant pure-Rust Apache Parquet v1 exporter.
+//!
+//! Produces standard `.parquet` files readable by DuckDB (`read_parquet(...)`),
+//! ClickHouse, PyArrow, and Apache Spark:
+//! - 4-byte `PAR1` header magic
+//! - Uncompressed `PLAIN` DataPage v1 (`PageHeader` + `DataPageHeader` in Thrift Compact Protocol)
+//! - Thrift Compact Protocol `FileMetaData` footer (`version = 1`, `REQUIRED` leaf columns,
+//!   `ColumnChunk` + `ColumnMetaData` with exact offsets/sizes, `created_by = "rudis"`)
+//! - 4-byte little-endian `footer_len` + trailing `PAR1` magic.
+
+use crate::observability::{LogRecord, SpanRecord};
+
+const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
+
+// Parquet physical `Type` enum values (parquet.thrift)
+const PARQUET_TYPE_INT64: i32 = 2;
+const PARQUET_TYPE_DOUBLE: i32 = 5;
+const PARQUET_TYPE_BYTE_ARRAY: i32 = 6;
+
+// Parquet `ConvertedType` enum values
+const CONVERTED_TYPE_UTF8: i32 = 0;
+
+// Parquet `FieldRepetitionType` enum values
+const REPETITION_REQUIRED: i32 = 0;
+
+// Parquet `Encoding` enum values
+const ENCODING_PLAIN: i32 = 0;
+const ENCODING_RLE: i32 = 3;
+
+// Parquet `CompressionCodec` enum values
+const CODEC_UNCOMPRESSED: i32 = 0;
+
+// Parquet `PageType` enum values
+const PAGE_TYPE_DATA_PAGE: i32 = 0;
+
+// Thrift Compact Protocol type IDs
+const CT_STOP: u8 = 0;
+const CT_I32: u8 = 5;
+const CT_I64: u8 = 6;
+const CT_BINARY: u8 = 8;
+const CT_LIST: u8 = 9;
+const CT_STRUCT: u8 = 12;
+
+/// Typed column payload for the Parquet v1 writer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColumnData {
+    Int64(Vec<i64>),
+    Double(Vec<f64>),
+    Utf8(Vec<String>),
+}
+
+impl ColumnData {
+    pub fn len(&self) -> usize {
+        match self {
+            ColumnData::Int64(v) => v.len(),
+            ColumnData::Double(v) => v.len(),
+            ColumnData::Utf8(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn physical_type(&self) -> i32 {
+        match self {
+            ColumnData::Int64(_) => PARQUET_TYPE_INT64,
+            ColumnData::Double(_) => PARQUET_TYPE_DOUBLE,
+            ColumnData::Utf8(_) => PARQUET_TYPE_BYTE_ARRAY,
+        }
+    }
+
+    fn converted_type(&self) -> Option<i32> {
+        match self {
+            ColumnData::Utf8(_) => Some(CONVERTED_TYPE_UTF8),
+            ColumnData::Int64(_) | ColumnData::Double(_) => None,
+        }
+    }
+
+    /// Encodes all values using Parquet `PLAIN` encoding (no def/rep levels for `REQUIRED` columns).
+    fn encode_plain(&self) -> Vec<u8> {
+        match self {
+            ColumnData::Int64(vals) => {
+                let mut buf = Vec::with_capacity(vals.len() * 8);
+                for &v in vals {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                buf
+            }
+            ColumnData::Double(vals) => {
+                let mut buf = Vec::with_capacity(vals.len() * 8);
+                for &v in vals {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                buf
+            }
+            ColumnData::Utf8(vals) => {
+                let total_bytes: usize = vals.iter().map(|s| 4 + s.len()).sum();
+                let mut buf = Vec::with_capacity(total_bytes);
+                for s in vals {
+                    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(s.as_bytes());
+                }
+                buf
+            }
+        }
+    }
+}
+
+/// Named column for [`write_parquet`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParquetColumn {
+    pub name: String,
+    pub data: ColumnData,
+}
+
+impl ParquetColumn {
+    pub fn int64(name: impl Into<String>, values: Vec<i64>) -> Self {
+        Self {
+            name: name.into(),
+            data: ColumnData::Int64(values),
+        }
+    }
+
+    pub fn double(name: impl Into<String>, values: Vec<f64>) -> Self {
+        Self {
+            name: name.into(),
+            data: ColumnData::Double(values),
+        }
+    }
+
+    pub fn utf8(name: impl Into<String>, values: Vec<String>) -> Self {
+        Self {
+            name: name.into(),
+            data: ColumnData::Utf8(values),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Thrift Compact Protocol Writer
+// ---------------------------------------------------------------------------
+
+struct CompactWriter {
+    buf: Vec<u8>,
+}
+
+impl CompactWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(256),
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+
+    fn write_varint_u64(&mut self, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            self.buf.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn write_varint_u32(&mut self, v: u32) {
+        self.write_varint_u64(v as u64);
+    }
+
+    fn write_zigzag_i32(&mut self, v: i32) {
+        let zz = ((v << 1) ^ (v >> 31)) as u32;
+        self.write_varint_u32(zz);
+    }
+
+    fn write_zigzag_i64(&mut self, v: i64) {
+        let zz = ((v << 1) ^ (v >> 63)) as u64;
+        self.write_varint_u64(zz);
+    }
+
+    fn write_field_header(&mut self, last_field_id: &mut i16, field_id: i16, compact_type: u8) {
+        let delta = field_id - *last_field_id;
+        if delta > 0 && delta <= 15 {
+            self.buf.push(((delta as u8) << 4) | (compact_type & 0x0f));
+        } else {
+            self.buf.push(compact_type & 0x0f);
+            self.write_zigzag_i32(field_id as i32);
+        }
+        *last_field_id = field_id;
+    }
+
+    fn write_stop(&mut self) {
+        self.buf.push(CT_STOP);
+    }
+
+    fn write_i32_field(&mut self, last: &mut i16, field_id: i16, v: i32) {
+        self.write_field_header(last, field_id, CT_I32);
+        self.write_zigzag_i32(v);
+    }
+
+    fn write_i64_field(&mut self, last: &mut i16, field_id: i16, v: i64) {
+        self.write_field_header(last, field_id, CT_I64);
+        self.write_zigzag_i64(v);
+    }
+
+    fn write_str(&mut self, s: &str) {
+        self.write_varint_u32(s.len() as u32);
+        self.buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_str_field(&mut self, last: &mut i16, field_id: i16, s: &str) {
+        self.write_field_header(last, field_id, CT_BINARY);
+        self.write_str(s);
+    }
+
+    fn write_list_header(&mut self, elem_type: u8, len: usize) {
+        if len < 15 {
+            self.buf.push(((len as u8) << 4) | (elem_type & 0x0f));
+        } else {
+            self.buf.push(0xf0 | (elem_type & 0x0f));
+            self.write_varint_u32(len as u32);
+        }
+    }
+
+    fn write_list_field_header(
+        &mut self,
+        last: &mut i16,
+        field_id: i16,
+        elem_type: u8,
+        len: usize,
+    ) {
+        self.write_field_header(last, field_id, CT_LIST);
+        self.write_list_header(elem_type, len);
+    }
+
+    fn write_struct_field<F>(&mut self, last: &mut i16, field_id: i16, f: F)
+    where
+        F: FnOnce(&mut CompactWriter),
+    {
+        self.write_field_header(last, field_id, CT_STRUCT);
+        f(self);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parquet Struct Encoders
+// ---------------------------------------------------------------------------
+
+struct WrittenChunk {
+    col_name: String,
+    physical_type: i32,
+    num_values: i64,
+    data_page_offset: i64,
+    total_size: i64,
+}
+
+fn encode_data_page_header(uncompressed_size: i32, num_values: i32) -> Vec<u8> {
+    let mut w = CompactWriter::new();
+    let mut last = 0i16;
+    // PageHeader
+    w.write_i32_field(&mut last, 1, PAGE_TYPE_DATA_PAGE);
+    w.write_i32_field(&mut last, 2, uncompressed_size);
+    w.write_i32_field(&mut last, 3, uncompressed_size);
+    w.write_struct_field(&mut last, 5, |sw| {
+        // DataPageHeader
+        let mut dlast = 0i16;
+        sw.write_i32_field(&mut dlast, 1, num_values);
+        sw.write_i32_field(&mut dlast, 2, ENCODING_PLAIN);
+        sw.write_i32_field(&mut dlast, 3, ENCODING_RLE);
+        sw.write_i32_field(&mut dlast, 4, ENCODING_RLE);
+        sw.write_stop();
+    });
+    w.write_stop();
+    w.into_bytes()
+}
+
+fn write_schema_root(w: &mut CompactWriter, num_children: i32) {
+    let mut last = 0i16;
+    w.write_str_field(&mut last, 4, "schema");
+    w.write_i32_field(&mut last, 5, num_children);
+    w.write_stop();
+}
+
+fn write_schema_leaf(w: &mut CompactWriter, col: &ParquetColumn) {
+    let mut last = 0i16;
+    w.write_i32_field(&mut last, 1, col.data.physical_type());
+    w.write_i32_field(&mut last, 3, REPETITION_REQUIRED);
+    w.write_str_field(&mut last, 4, &col.name);
+    if let Some(ct) = col.data.converted_type() {
+        w.write_i32_field(&mut last, 6, ct);
+        if ct == CONVERTED_TYPE_UTF8 {
+            // LogicalType { 1: StringType {} }
+            w.write_struct_field(&mut last, 10, |lw| {
+                let mut llast = 0i16;
+                lw.write_struct_field(&mut llast, 1, |stw| {
+                    stw.write_stop();
+                });
+                lw.write_stop();
+            });
+        }
+    }
+    w.write_stop();
+}
+
+fn write_column_chunk(w: &mut CompactWriter, chunk: &WrittenChunk) {
+    let mut last = 0i16;
+    // ColumnChunk.file_offset (field 2)
+    w.write_i64_field(&mut last, 2, chunk.data_page_offset);
+    // ColumnChunk.meta_data (field 3)
+    w.write_struct_field(&mut last, 3, |mw| {
+        let mut mlast = 0i16;
+        // 1: type
+        mw.write_i32_field(&mut mlast, 1, chunk.physical_type);
+        // 2: encodings = [PLAIN]
+        mw.write_list_field_header(&mut mlast, 2, CT_I32, 1);
+        mw.write_zigzag_i32(ENCODING_PLAIN);
+        // 3: path_in_schema = [col_name]
+        mw.write_list_field_header(&mut mlast, 3, CT_BINARY, 1);
+        mw.write_str(&chunk.col_name);
+        // 4: codec = UNCOMPRESSED
+        mw.write_i32_field(&mut mlast, 4, CODEC_UNCOMPRESSED);
+        // 5: num_values
+        mw.write_i64_field(&mut mlast, 5, chunk.num_values);
+        // 6: total_uncompressed_size
+        mw.write_i64_field(&mut mlast, 6, chunk.total_size);
+        // 7: total_compressed_size
+        mw.write_i64_field(&mut mlast, 7, chunk.total_size);
+        // 9: data_page_offset
+        mw.write_i64_field(&mut mlast, 9, chunk.data_page_offset);
+        mw.write_stop();
+    });
+    w.write_stop();
+}
+
+fn encode_file_metadata(
+    columns: &[ParquetColumn],
+    num_rows: i64,
+    chunks: &[WrittenChunk],
+) -> Vec<u8> {
+    let mut w = CompactWriter::new();
+    let mut last = 0i16;
+
+    // 1: version = 1
+    w.write_i32_field(&mut last, 1, 1);
+
+    // 2: schema = [root, leaf_0, leaf_1, ...]
+    w.write_list_field_header(&mut last, 2, CT_STRUCT, 1 + columns.len());
+    write_schema_root(&mut w, columns.len() as i32);
+    for col in columns {
+        write_schema_leaf(&mut w, col);
+    }
+
+    // 3: num_rows
+    w.write_i64_field(&mut last, 3, num_rows);
+
+    // 4: row_groups (empty when num_rows == 0)
+    if num_rows == 0 || chunks.is_empty() {
+        w.write_list_field_header(&mut last, 4, CT_STRUCT, 0);
+    } else {
+        w.write_list_field_header(&mut last, 4, CT_STRUCT, 1);
+        let mut rglast = 0i16;
+        // 1: columns
+        w.write_list_field_header(&mut rglast, 1, CT_STRUCT, chunks.len());
+        for c in chunks {
+            write_column_chunk(&mut w, c);
+        }
+        // 2: total_byte_size
+        let total_byte_size: i64 = chunks.iter().map(|c| c.total_size).sum();
+        w.write_i64_field(&mut rglast, 2, total_byte_size);
+        // 3: num_rows
+        w.write_i64_field(&mut rglast, 3, num_rows);
+        // 5: file_offset
+        if let Some(first) = chunks.first() {
+            w.write_i64_field(&mut rglast, 5, first.data_page_offset);
+        }
+        // 6: total_compressed_size
+        w.write_i64_field(&mut rglast, 6, total_byte_size);
+        w.write_stop();
+    }
+
+    // 6: created_by
+    w.write_str_field(&mut last, 6, "rudis");
+
+    w.write_stop();
+    w.into_bytes()
+}
+
+/// Writes a columnar table into an uncompressed Apache Parquet v1 `.parquet` byte buffer.
+///
+/// All columns must have the same number of rows. Empty row sets produce a valid
+/// Parquet file with `num_rows = 0`, full schema, and empty `row_groups`.
+pub fn write_parquet(columns: &[ParquetColumn]) -> Vec<u8> {
+    let num_rows = columns.first().map(|c| c.data.len()).unwrap_or(0);
+    debug_assert!(
+        columns.iter().all(|c| c.data.len() == num_rows),
+        "all Parquet columns must have equal row count"
+    );
+
+    let mut out = Vec::with_capacity(256 + num_rows * columns.len() * 16);
+    out.extend_from_slice(PARQUET_MAGIC);
+
+    let mut chunks = Vec::new();
+    if num_rows > 0 && !columns.is_empty() {
+        chunks.reserve(columns.len());
+        for col in columns {
+            let data_page_offset = out.len() as i64;
+            let payload = col.data.encode_plain();
+            let page_header = encode_data_page_header(payload.len() as i32, num_rows as i32);
+            out.extend_from_slice(&page_header);
+            out.extend_from_slice(&payload);
+            let total_size = (out.len() as i64) - data_page_offset;
+            chunks.push(WrittenChunk {
+                col_name: col.name.clone(),
+                physical_type: col.data.physical_type(),
+                num_values: num_rows as i64,
+                data_page_offset,
+                total_size,
+            });
+        }
+    }
+
+    let footer = encode_file_metadata(columns, num_rows as i64, &chunks);
+    out.extend_from_slice(&footer);
+    out.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+    out.extend_from_slice(PARQUET_MAGIC);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Exporters for Rudis Observability & Kafka
+// ---------------------------------------------------------------------------
+
+/// Exports Rudis Observability [`SpanRecord`]s to Apache Parquet v1 bytes.
+///
+/// Columns: `trace_id`, `span_id`, `parent_span_id`, `service`, `operation`,
+/// `start_ns`, `end_ns`, `duration_ms`, `status`, `attrs_json`.
+pub fn export_spans_to_parquet(spans: &[SpanRecord]) -> Vec<u8> {
+    let n = spans.len();
+    let mut trace_id = Vec::with_capacity(n);
+    let mut span_id = Vec::with_capacity(n);
+    let mut parent_span_id = Vec::with_capacity(n);
+    let mut service = Vec::with_capacity(n);
+    let mut operation = Vec::with_capacity(n);
+    let mut start_ns = Vec::with_capacity(n);
+    let mut end_ns = Vec::with_capacity(n);
+    let mut duration_ms = Vec::with_capacity(n);
+    let mut status = Vec::with_capacity(n);
+    let mut attrs_json = Vec::with_capacity(n);
+
+    for s in spans {
+        trace_id.push(s.trace_id.clone());
+        span_id.push(s.span_id.clone());
+        parent_span_id.push(s.parent_span_id.clone());
+        service.push(s.service.clone());
+        operation.push(s.operation.clone());
+        start_ns.push(s.start_ns as i64);
+        end_ns.push(s.end_ns as i64);
+        duration_ms.push((s.duration_ns() as f64) / 1_000_000.0);
+        status.push(s.status.clone());
+        attrs_json.push(serde_json::to_string(&s.attrs).unwrap_or_else(|_| "{}".to_string()));
+    }
+
+    let cols = [
+        ParquetColumn::utf8("trace_id", trace_id),
+        ParquetColumn::utf8("span_id", span_id),
+        ParquetColumn::utf8("parent_span_id", parent_span_id),
+        ParquetColumn::utf8("service", service),
+        ParquetColumn::utf8("operation", operation),
+        ParquetColumn::int64("start_ns", start_ns),
+        ParquetColumn::int64("end_ns", end_ns),
+        ParquetColumn::double("duration_ms", duration_ms),
+        ParquetColumn::utf8("status", status),
+        ParquetColumn::utf8("attrs_json", attrs_json),
+    ];
+    write_parquet(&cols)
+}
+
+/// Exports Rudis Observability [`LogRecord`]s to Apache Parquet v1 bytes.
+///
+/// Columns: `ts_ns`, `service`, `severity`, `trace_id`, `span_id`, `body`, `attrs_json`.
+pub fn export_logs_to_parquet(logs: &[LogRecord]) -> Vec<u8> {
+    let n = logs.len();
+    let mut ts_ns = Vec::with_capacity(n);
+    let mut service = Vec::with_capacity(n);
+    let mut severity = Vec::with_capacity(n);
+    let mut trace_id = Vec::with_capacity(n);
+    let mut span_id = Vec::with_capacity(n);
+    let mut body = Vec::with_capacity(n);
+    let mut attrs_json = Vec::with_capacity(n);
+
+    for l in logs {
+        ts_ns.push(l.ts_ns as i64);
+        service.push(l.service.clone());
+        severity.push(l.severity.clone());
+        trace_id.push(l.trace_id.clone());
+        span_id.push(l.span_id.clone());
+        body.push(l.body.clone());
+        attrs_json.push(serde_json::to_string(&l.attrs).unwrap_or_else(|_| "{}".to_string()));
+    }
+
+    let cols = [
+        ParquetColumn::int64("ts_ns", ts_ns),
+        ParquetColumn::utf8("service", service),
+        ParquetColumn::utf8("severity", severity),
+        ParquetColumn::utf8("trace_id", trace_id),
+        ParquetColumn::utf8("span_id", span_id),
+        ParquetColumn::utf8("body", body),
+        ParquetColumn::utf8("attrs_json", attrs_json),
+    ];
+    write_parquet(&cols)
+}
+
+/// Exports Kafka partition records `(offset, timestamp_ms, key, value)` to Apache Parquet v1 bytes.
+///
+/// Columns: `topic`, `partition`, `offset`, `timestamp_ms`, `key`, `value`.
+pub fn export_kafka_records_to_parquet(
+    topic: &str,
+    partition: i32,
+    records: &[(i64, i64, Vec<u8>, Vec<u8>)],
+) -> Vec<u8> {
+    let n = records.len();
+    let mut topics = Vec::with_capacity(n);
+    let mut partitions = Vec::with_capacity(n);
+    let mut offsets = Vec::with_capacity(n);
+    let mut timestamps_ms = Vec::with_capacity(n);
+    let mut keys = Vec::with_capacity(n);
+    let mut values = Vec::with_capacity(n);
+
+    for (offset, ts_ms, k, v) in records {
+        topics.push(topic.to_string());
+        partitions.push(partition as i64);
+        offsets.push(*offset);
+        timestamps_ms.push(*ts_ms);
+        keys.push(String::from_utf8_lossy(k).into_owned());
+        values.push(String::from_utf8_lossy(v).into_owned());
+    }
+
+    let cols = [
+        ParquetColumn::utf8("topic", topics),
+        ParquetColumn::int64("partition", partitions),
+        ParquetColumn::int64("offset", offsets),
+        ParquetColumn::int64("timestamp_ms", timestamps_ms),
+        ParquetColumn::utf8("key", keys),
+        ParquetColumn::utf8("value", values),
+    ];
+    write_parquet(&cols)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    // -----------------------------------------------------------------------
+    // Thrift Compact Protocol Reader (for strict Parquet spec verification)
+    // -----------------------------------------------------------------------
+
+    struct CompactReader<'a> {
+        buf: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> CompactReader<'a> {
+        fn new(buf: &'a [u8]) -> Self {
+            Self { buf, pos: 0 }
+        }
+
+        fn read_u8(&mut self) -> Result<u8, String> {
+            if self.pos >= self.buf.len() {
+                return Err("unexpected EOF".to_string());
+            }
+            let b = self.buf[self.pos];
+            self.pos += 1;
+            Ok(b)
+        }
+
+        fn read_varint_u64(&mut self) -> Result<u64, String> {
+            let (mut out, mut shift) = (0u64, 0u32);
+            loop {
+                let b = self.read_u8()?;
+                out |= ((b & 0x7f) as u64) << shift;
+                if (b & 0x80) == 0 {
+                    return Ok(out);
+                }
+                shift += 7;
+                if shift >= 64 {
+                    return Err("varint overflow".to_string());
+                }
+            }
+        }
+
+        fn read_zigzag_i32(&mut self) -> Result<i32, String> {
+            let u = self.read_varint_u64()? as u32;
+            Ok(((u >> 1) as i32) ^ -((u & 1) as i32))
+        }
+
+        fn read_zigzag_i64(&mut self) -> Result<i64, String> {
+            let u = self.read_varint_u64()?;
+            Ok(((u >> 1) as i64) ^ -((u & 1) as i64))
+        }
+
+        fn read_str(&mut self) -> Result<String, String> {
+            let len = self.read_varint_u64()? as usize;
+            if self.pos + len > self.buf.len() {
+                return Err("truncated string".to_string());
+            }
+            let s = std::str::from_utf8(&self.buf[self.pos..self.pos + len])
+                .map_err(|e| format!("invalid utf8: {}", e))?
+                .to_string();
+            self.pos += len;
+            Ok(s)
+        }
+
+        fn read_field_header(
+            &mut self,
+            last_field_id: &mut i16,
+        ) -> Result<Option<(i16, u8)>, String> {
+            let b = self.read_u8()?;
+            if b == CT_STOP {
+                return Ok(None);
+            }
+            let delta = (b >> 4) as i16;
+            let ty = b & 0x0f;
+            let fid = if delta == 0 {
+                self.read_zigzag_i32()? as i16
+            } else {
+                *last_field_id + delta
+            };
+            *last_field_id = fid;
+            Ok(Some((fid, ty)))
+        }
+
+        fn read_list_header(&mut self) -> Result<(u8, usize), String> {
+            let b = self.read_u8()?;
+            let elem_ty = b & 0x0f;
+            let hi = (b >> 4) as usize;
+            let len = if hi < 15 {
+                hi
+            } else {
+                self.read_varint_u64()? as usize
+            };
+            Ok((elem_ty, len))
+        }
+
+        fn skip_value(&mut self, ty: u8) -> Result<(), String> {
+            match ty {
+                1 | 2 => Ok(()), // bool in field header
+                3 => {
+                    let _ = self.read_u8()?;
+                    Ok(())
+                }
+                4 | 5 => {
+                    let _ = self.read_zigzag_i32()?;
+                    Ok(())
+                }
+                6 => {
+                    let _ = self.read_zigzag_i64()?;
+                    Ok(())
+                }
+                7 => {
+                    if self.pos + 8 > self.buf.len() {
+                        return Err("truncated double".to_string());
+                    }
+                    self.pos += 8;
+                    Ok(())
+                }
+                8 => {
+                    let len = self.read_varint_u64()? as usize;
+                    if self.pos + len > self.buf.len() {
+                        return Err("truncated binary".to_string());
+                    }
+                    self.pos += len;
+                    Ok(())
+                }
+                9 | 10 => {
+                    let (et, len) = self.read_list_header()?;
+                    for _ in 0..len {
+                        self.skip_value(et)?;
+                    }
+                    Ok(())
+                }
+                12 => {
+                    let mut last = 0i16;
+                    while let Some((_, fty)) = self.read_field_header(&mut last)? {
+                        self.skip_value(fty)?;
+                    }
+                    Ok(())
+                }
+                other => Err(format!("unsupported compact type {}", other)),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct ParsedSchemaElem {
+        name: String,
+        physical_type: Option<i32>,
+        repetition_type: Option<i32>,
+        num_children: Option<i32>,
+        converted_type: Option<i32>,
+    }
+
+    #[derive(Debug)]
+    struct ParsedColumnMeta {
+        physical_type: i32,
+        encodings: Vec<i32>,
+        path_in_schema: Vec<String>,
+        codec: i32,
+        num_values: i64,
+        total_uncompressed_size: i64,
+        total_compressed_size: i64,
+        data_page_offset: i64,
+    }
+
+    #[derive(Debug)]
+    struct ParsedRowGroup {
+        columns: Vec<ParsedColumnMeta>,
+        total_byte_size: i64,
+        num_rows: i64,
+    }
+
+    #[derive(Debug)]
+    struct ParsedFileMeta {
+        version: i32,
+        schema: Vec<ParsedSchemaElem>,
+        num_rows: i64,
+        row_groups: Vec<ParsedRowGroup>,
+        created_by: Option<String>,
+    }
+
+    #[derive(Debug)]
+    struct ParsedPageHeader {
+        page_type: i32,
+        uncompressed_page_size: i32,
+        compressed_page_size: i32,
+        num_values: i32,
+        encoding: i32,
+        def_level_encoding: i32,
+        rep_level_encoding: i32,
+    }
+
+    fn parse_parquet_footer(data: &[u8]) -> Result<ParsedFileMeta, String> {
+        if data.len() < 12 {
+            return Err("parquet file too small".to_string());
+        }
+        if &data[0..4] != PARQUET_MAGIC {
+            return Err("missing leading PAR1 magic".to_string());
+        }
+        if &data[data.len() - 4..] != PARQUET_MAGIC {
+            return Err("missing trailing PAR1 magic".to_string());
+        }
+        let footer_len =
+            u32::from_le_bytes(data[data.len() - 8..data.len() - 4].try_into().unwrap()) as usize;
+        if footer_len + 12 > data.len() {
+            return Err("footer_len out of bounds".to_string());
+        }
+        let footer = &data[data.len() - 8 - footer_len..data.len() - 8];
+        let mut r = CompactReader::new(footer);
+        let mut last = 0i16;
+        let mut version = 0i32;
+        let mut schema = Vec::new();
+        let mut num_rows = 0i64;
+        let mut row_groups = Vec::new();
+        let mut created_by = None;
+
+        while let Some((fid, fty)) = r.read_field_header(&mut last)? {
+            match (fid, fty) {
+                (1, CT_I32) => version = r.read_zigzag_i32()?,
+                (2, CT_LIST) => {
+                    let (et, len) = r.read_list_header()?;
+                    assert_eq!(et, CT_STRUCT);
+                    for _ in 0..len {
+                        let mut slast = 0i16;
+                        let mut elem = ParsedSchemaElem {
+                            name: String::new(),
+                            physical_type: None,
+                            repetition_type: None,
+                            num_children: None,
+                            converted_type: None,
+                        };
+                        while let Some((sfid, sfty)) = r.read_field_header(&mut slast)? {
+                            match (sfid, sfty) {
+                                (1, CT_I32) => elem.physical_type = Some(r.read_zigzag_i32()?),
+                                (3, CT_I32) => elem.repetition_type = Some(r.read_zigzag_i32()?),
+                                (4, CT_BINARY) => elem.name = r.read_str()?,
+                                (5, CT_I32) => elem.num_children = Some(r.read_zigzag_i32()?),
+                                (6, CT_I32) => elem.converted_type = Some(r.read_zigzag_i32()?),
+                                (_, t) => r.skip_value(t)?,
+                            }
+                        }
+                        schema.push(elem);
+                    }
+                }
+                (3, CT_I64) => num_rows = r.read_zigzag_i64()?,
+                (4, CT_LIST) => {
+                    let (et, len) = r.read_list_header()?;
+                    assert_eq!(et, CT_STRUCT);
+                    for _ in 0..len {
+                        let mut rglast = 0i16;
+                        let mut cols = Vec::new();
+                        let mut total_byte_size = 0i64;
+                        let mut rg_num_rows = 0i64;
+                        while let Some((rgfid, rgfty)) = r.read_field_header(&mut rglast)? {
+                            match (rgfid, rgfty) {
+                                (1, CT_LIST) => {
+                                    let (cet, clen) = r.read_list_header()?;
+                                    assert_eq!(cet, CT_STRUCT);
+                                    for _ in 0..clen {
+                                        let mut cclast = 0i16;
+                                        let mut meta_opt = None;
+                                        while let Some((ccfid, ccfty)) =
+                                            r.read_field_header(&mut cclast)?
+                                        {
+                                            if (ccfid, ccfty) == (3, CT_STRUCT) {
+                                                let mut mlast = 0i16;
+                                                let mut cm = ParsedColumnMeta {
+                                                    physical_type: -1,
+                                                    encodings: Vec::new(),
+                                                    path_in_schema: Vec::new(),
+                                                    codec: -1,
+                                                    num_values: 0,
+                                                    total_uncompressed_size: 0,
+                                                    total_compressed_size: 0,
+                                                    data_page_offset: 0,
+                                                };
+                                                while let Some((mfid, mfty)) =
+                                                    r.read_field_header(&mut mlast)?
+                                                {
+                                                    match (mfid, mfty) {
+                                                        (1, CT_I32) => {
+                                                            cm.physical_type =
+                                                                r.read_zigzag_i32()?
+                                                        }
+                                                        (2, CT_LIST) => {
+                                                            let (eet, elen) =
+                                                                r.read_list_header()?;
+                                                            assert_eq!(eet, CT_I32);
+                                                            for _ in 0..elen {
+                                                                cm.encodings
+                                                                    .push(r.read_zigzag_i32()?);
+                                                            }
+                                                        }
+                                                        (3, CT_LIST) => {
+                                                            let (pet, plen) =
+                                                                r.read_list_header()?;
+                                                            assert_eq!(pet, CT_BINARY);
+                                                            for _ in 0..plen {
+                                                                cm.path_in_schema
+                                                                    .push(r.read_str()?);
+                                                            }
+                                                        }
+                                                        (4, CT_I32) => {
+                                                            cm.codec = r.read_zigzag_i32()?
+                                                        }
+                                                        (5, CT_I64) => {
+                                                            cm.num_values = r.read_zigzag_i64()?
+                                                        }
+                                                        (6, CT_I64) => {
+                                                            cm.total_uncompressed_size =
+                                                                r.read_zigzag_i64()?
+                                                        }
+                                                        (7, CT_I64) => {
+                                                            cm.total_compressed_size =
+                                                                r.read_zigzag_i64()?
+                                                        }
+                                                        (9, CT_I64) => {
+                                                            cm.data_page_offset =
+                                                                r.read_zigzag_i64()?
+                                                        }
+                                                        (_, t) => r.skip_value(t)?,
+                                                    }
+                                                }
+                                                meta_opt = Some(cm);
+                                            } else {
+                                                r.skip_value(ccfty)?;
+                                            }
+                                        }
+                                        cols.push(meta_opt.expect("ColumnChunk missing meta_data"));
+                                    }
+                                }
+                                (2, CT_I64) => total_byte_size = r.read_zigzag_i64()?,
+                                (3, CT_I64) => rg_num_rows = r.read_zigzag_i64()?,
+                                (_, t) => r.skip_value(t)?,
+                            }
+                        }
+                        row_groups.push(ParsedRowGroup {
+                            columns: cols,
+                            total_byte_size,
+                            num_rows: rg_num_rows,
+                        });
+                    }
+                }
+                (6, CT_BINARY) => created_by = Some(r.read_str()?),
+                (_, t) => r.skip_value(t)?,
+            }
+        }
+        assert_eq!(r.pos, footer.len(), "footer had trailing unparsed bytes");
+        Ok(ParsedFileMeta {
+            version,
+            schema,
+            num_rows,
+            row_groups,
+            created_by,
+        })
+    }
+
+    fn read_column_page<'a>(
+        data: &'a [u8],
+        col: &ParsedColumnMeta,
+    ) -> Result<(ParsedPageHeader, &'a [u8]), String> {
+        let start = col.data_page_offset as usize;
+        let end = start + col.total_compressed_size as usize;
+        let slice = &data[start..end];
+        let mut r = CompactReader::new(slice);
+        let mut last = 0i16;
+        let mut ph = ParsedPageHeader {
+            page_type: -1,
+            uncompressed_page_size: 0,
+            compressed_page_size: 0,
+            num_values: 0,
+            encoding: -1,
+            def_level_encoding: -1,
+            rep_level_encoding: -1,
+        };
+        while let Some((fid, fty)) = r.read_field_header(&mut last)? {
+            match (fid, fty) {
+                (1, CT_I32) => ph.page_type = r.read_zigzag_i32()?,
+                (2, CT_I32) => ph.uncompressed_page_size = r.read_zigzag_i32()?,
+                (3, CT_I32) => ph.compressed_page_size = r.read_zigzag_i32()?,
+                (5, CT_STRUCT) => {
+                    let mut dlast = 0i16;
+                    while let Some((dfid, dfty)) = r.read_field_header(&mut dlast)? {
+                        match (dfid, dfty) {
+                            (1, CT_I32) => ph.num_values = r.read_zigzag_i32()?,
+                            (2, CT_I32) => ph.encoding = r.read_zigzag_i32()?,
+                            (3, CT_I32) => ph.def_level_encoding = r.read_zigzag_i32()?,
+                            (4, CT_I32) => ph.rep_level_encoding = r.read_zigzag_i32()?,
+                            (_, t) => r.skip_value(t)?,
+                        }
+                    }
+                }
+                (_, t) => r.skip_value(t)?,
+            }
+        }
+        let payload = &slice[r.pos..];
+        assert_eq!(payload.len(), ph.uncompressed_page_size as usize);
+        Ok((ph, payload))
+    }
+
+    fn decode_plain_i64(payload: &[u8], n: usize) -> Vec<i64> {
+        assert_eq!(payload.len(), n * 8);
+        payload
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_le_bytes(*c))
+            .collect()
+    }
+
+    fn decode_plain_f64(payload: &[u8], n: usize) -> Vec<f64> {
+        assert_eq!(payload.len(), n * 8);
+        payload
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
+            .collect()
+    }
+
+    fn decode_plain_utf8(payload: &[u8], n: usize) -> Vec<String> {
+        let mut out = Vec::with_capacity(n);
+        let mut pos = 0usize;
+        for _ in 0..n {
+            let len = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            out.push(
+                std::str::from_utf8(&payload[pos..pos + len])
+                    .unwrap()
+                    .to_string(),
+            );
+            pos += len;
+        }
+        assert_eq!(pos, payload.len());
+        out
+    }
+
+    #[test]
+    fn test_spans_parquet_roundtrip_and_footer_verification() {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("http.method".to_string(), "POST".to_string());
+        attrs.insert("region".to_string(), "us-east-1".to_string());
+        let spans = vec![
+            SpanRecord {
+                trace_id: "trace-001".to_string(),
+                span_id: "span-a".to_string(),
+                parent_span_id: String::new(),
+                service: "checkout".to_string(),
+                operation: "POST /pay".to_string(),
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_000_000_125_500_000,
+                status: "OK".to_string(),
+                attrs: attrs.clone(),
+            },
+            SpanRecord {
+                trace_id: "trace-001".to_string(),
+                span_id: "span-b".to_string(),
+                parent_span_id: "span-a".to_string(),
+                service: "ledger".to_string(),
+                operation: "INSERT tx".to_string(),
+                start_ns: 1_700_000_000_010_000_000,
+                end_ns: 1_700_000_000_110_000_000,
+                status: "ERROR".to_string(),
+                attrs: BTreeMap::new(),
+            },
+        ];
+
+        let bytes = export_spans_to_parquet(&spans);
+        let meta = parse_parquet_footer(&bytes).expect("valid parquet footer");
+        assert_eq!(meta.version, 1);
+        assert_eq!(meta.num_rows, 2);
+        assert_eq!(meta.created_by.as_deref(), Some("rudis"));
+        assert_eq!(meta.schema.len(), 11);
+        assert_eq!(meta.schema[0].name, "schema");
+        assert_eq!(meta.schema[0].num_children, Some(10));
+
+        let expected_cols = [
+            (
+                "trace_id",
+                PARQUET_TYPE_BYTE_ARRAY,
+                Some(CONVERTED_TYPE_UTF8),
+            ),
+            (
+                "span_id",
+                PARQUET_TYPE_BYTE_ARRAY,
+                Some(CONVERTED_TYPE_UTF8),
+            ),
+            (
+                "parent_span_id",
+                PARQUET_TYPE_BYTE_ARRAY,
+                Some(CONVERTED_TYPE_UTF8),
+            ),
+            (
+                "service",
+                PARQUET_TYPE_BYTE_ARRAY,
+                Some(CONVERTED_TYPE_UTF8),
+            ),
+            (
+                "operation",
+                PARQUET_TYPE_BYTE_ARRAY,
+                Some(CONVERTED_TYPE_UTF8),
+            ),
+            ("start_ns", PARQUET_TYPE_INT64, None),
+            ("end_ns", PARQUET_TYPE_INT64, None),
+            ("duration_ms", PARQUET_TYPE_DOUBLE, None),
+            ("status", PARQUET_TYPE_BYTE_ARRAY, Some(CONVERTED_TYPE_UTF8)),
+            (
+                "attrs_json",
+                PARQUET_TYPE_BYTE_ARRAY,
+                Some(CONVERTED_TYPE_UTF8),
+            ),
+        ];
+        for (i, (name, ptype, ctype)) in expected_cols.iter().enumerate() {
+            let elem = &meta.schema[i + 1];
+            assert_eq!(elem.name, *name);
+            assert_eq!(elem.physical_type, Some(*ptype));
+            assert_eq!(elem.repetition_type, Some(REPETITION_REQUIRED));
+            assert_eq!(elem.converted_type, *ctype);
+        }
+
+        assert_eq!(meta.row_groups.len(), 1);
+        let rg = &meta.row_groups[0];
+        assert_eq!(rg.num_rows, 2);
+        assert_eq!(rg.columns.len(), 10);
+        let sum_sizes: i64 = rg.columns.iter().map(|c| c.total_uncompressed_size).sum();
+        assert_eq!(rg.total_byte_size, sum_sizes);
+
+        // Verify each column chunk metadata & bit-exact PLAIN payload round-trip.
+        let (ph0, pl0) = read_column_page(&bytes, &rg.columns[0]).unwrap();
+        assert_eq!(ph0.page_type, PAGE_TYPE_DATA_PAGE);
+        assert_eq!(ph0.num_values, 2);
+        assert_eq!(ph0.encoding, ENCODING_PLAIN);
+        assert_eq!(ph0.def_level_encoding, ENCODING_RLE);
+        assert_eq!(ph0.rep_level_encoding, ENCODING_RLE);
+        assert_eq!(decode_plain_utf8(pl0, 2), vec!["trace-001", "trace-001"]);
+
+        let (_, pl_svc) = read_column_page(&bytes, &rg.columns[3]).unwrap();
+        assert_eq!(decode_plain_utf8(pl_svc, 2), vec!["checkout", "ledger"]);
+
+        let (_, pl_start) = read_column_page(&bytes, &rg.columns[5]).unwrap();
+        assert_eq!(
+            decode_plain_i64(pl_start, 2),
+            vec![1_700_000_000_000_000_000i64, 1_700_000_000_010_000_000i64]
+        );
+
+        let (_, pl_dur) = read_column_page(&bytes, &rg.columns[7]).unwrap();
+        assert_eq!(decode_plain_f64(pl_dur, 2), vec![125.5f64, 100.0f64]);
+
+        let (_, pl_attrs) = read_column_page(&bytes, &rg.columns[9]).unwrap();
+        assert_eq!(
+            decode_plain_utf8(pl_attrs, 2),
+            vec![
+                r#"{"http.method":"POST","region":"us-east-1"}"#.to_string(),
+                "{}".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_logs_and_kafka_parquet_roundtrip() {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("host".to_string(), "node-1".to_string());
+        let logs = vec![LogRecord {
+            ts_ns: 1_700_000_123_456_789_000,
+            service: "auth".to_string(),
+            severity: "WARN".to_string(),
+            trace_id: "tid-42".to_string(),
+            span_id: "sid-7".to_string(),
+            body: "token expired: café 🚀".to_string(),
+            attrs,
+        }];
+        let log_bytes = export_logs_to_parquet(&logs);
+        let log_meta = parse_parquet_footer(&log_bytes).expect("valid logs parquet");
+        assert_eq!(log_meta.num_rows, 1);
+        assert_eq!(log_meta.schema.len(), 8);
+        let rg = &log_meta.row_groups[0];
+        let (_, pl_ts) = read_column_page(&log_bytes, &rg.columns[0]).unwrap();
+        assert_eq!(
+            decode_plain_i64(pl_ts, 1),
+            vec![1_700_000_123_456_789_000i64]
+        );
+        let (_, pl_body) = read_column_page(&log_bytes, &rg.columns[5]).unwrap();
+        assert_eq!(
+            decode_plain_utf8(pl_body, 1),
+            vec!["token expired: café 🚀"]
+        );
+
+        let records = vec![
+            (0i64, 1_700_000_000_000i64, b"k0".to_vec(), b"v0".to_vec()),
+            (
+                1i64,
+                1_700_000_001_000i64,
+                Vec::new(),
+                b"{\"ok\":true}".to_vec(),
+            ),
+        ];
+        let kbytes = export_kafka_records_to_parquet("orders", 3, &records);
+        let kmeta = parse_parquet_footer(&kbytes).expect("valid kafka parquet");
+        assert_eq!(kmeta.num_rows, 2);
+        assert_eq!(kmeta.schema.len(), 7);
+        let krg = &kmeta.row_groups[0];
+        let (_, pl_topic) = read_column_page(&kbytes, &krg.columns[0]).unwrap();
+        assert_eq!(decode_plain_utf8(pl_topic, 2), vec!["orders", "orders"]);
+        let (_, pl_part) = read_column_page(&kbytes, &krg.columns[1]).unwrap();
+        assert_eq!(decode_plain_i64(pl_part, 2), vec![3, 3]);
+        let (_, pl_off) = read_column_page(&kbytes, &krg.columns[2]).unwrap();
+        assert_eq!(decode_plain_i64(pl_off, 2), vec![0, 1]);
+        let (_, pl_val) = read_column_page(&kbytes, &krg.columns[5]).unwrap();
+        assert_eq!(decode_plain_utf8(pl_val, 2), vec!["v0", "{\"ok\":true}"]);
+    }
+
+    #[test]
+    fn test_empty_parquet_files() {
+        for bytes in [
+            export_spans_to_parquet(&[]),
+            export_logs_to_parquet(&[]),
+            export_kafka_records_to_parquet("empty-topic", 0, &[]),
+        ] {
+            let meta = parse_parquet_footer(&bytes).expect("empty parquet should be valid");
+            assert_eq!(meta.version, 1);
+            assert_eq!(meta.num_rows, 0);
+            assert!(meta.row_groups.is_empty());
+            assert_eq!(meta.created_by.as_deref(), Some("rudis"));
+            assert!(meta.schema.len() > 1);
+        }
+    }
+
+    #[test]
+    fn test_wide_schema_over_15_columns_and_negative_values() {
+        let mut cols = Vec::new();
+        for i in 0..16 {
+            cols.push(ParquetColumn::int64(
+                format!("c{}", i),
+                vec![-(i as i64) - 1, i as i64 * 1000],
+            ));
+        }
+        let bytes = write_parquet(&cols);
+        let meta = parse_parquet_footer(&bytes).expect("wide schema parquet");
+        assert_eq!(meta.num_rows, 2);
+        assert_eq!(meta.schema.len(), 17);
+        assert_eq!(meta.schema[0].num_children, Some(16));
+        assert_eq!(meta.row_groups[0].columns.len(), 16);
+        let (_, pl15) = read_column_page(&bytes, &meta.row_groups[0].columns[15]).unwrap();
+        assert_eq!(decode_plain_i64(pl15, 2), vec![-16, 15000]);
+    }
+}

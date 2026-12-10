@@ -11,7 +11,7 @@
 >
 > **涉及源码**：
 > - `src/autoconfig.rs`（约 850 行）：`/sys`、`/proc` 与 cgroup v1/v2 硬件探测、SMT 物理核去重与 NUMA 紧凑绑核规划、`MPOL_PREFERRED` 本地内存策略与运行期 `sched_setaffinity` 在线迁核
-> - `src/autotune.rs`（约 2,070 行）：1 秒/1 分钟有界环形缓冲区、10+ 类迟滞告警、`off/observe/suggest/auto` 闭环调优、慢查询零热路径根因分类、三类灰故障自愈与 `AUTOTUNE` 命令族 / Prometheus 导出
+> - `src/autotune.rs`（约 2,990 行）：1 秒/1 分钟有界环形缓冲区、10+ 类迟滞告警、`off/observe/suggest/auto` 闭环调优、慢查询零热路径根因分类、三类灰故障自愈与 `AUTOTUNE` 命令族 / Prometheus 导出
 > - `src/doctor.rs`（约 360 行）：`rudis doctor` 宿主机与在线实例体检、`rudis support-bundle` 诊断信息收集与敏感字段脱敏
 
 ---
@@ -36,7 +36,7 @@
 
 ### 2. `src/autotune.rs`：自动调优与灰故障自愈
 
-运行在 Shard 0 的每秒定时任务里，提供四项能力：自监控、闭环调参、慢查询诊断、灰故障自愈。
+运行在独立的低优先级后台 OS 线程 `rudis-autotune` 里（与数据面事件循环完全解耦，避免读取 `/proc` 拖慢 Shard 0 请求），提供四项能力：自监控、闭环调参、慢查询诊断、灰故障自愈。
 
 1. **每秒一轮，分三步；历史数据有上限。**
    - 工作模式是 `Off` / `Observe` / `Suggest` / `Auto` 之一，存在一个全局的 `AtomicU8` 里。`Off` 时只做一次 `Relaxed` 原子读就返回。
@@ -46,8 +46,10 @@
    - **慢从库拖累主库**：平时只在从库输出缓冲达到上限的 75% 时告警。当主库内存使用 ≥ 85%，并且最慢的从库输出缓冲 ≥ 70%（或积压 ≥ 16 MiB 且 ACK 落后 ≥ 5 秒），这种状态持续 3 秒，就只断开这一个最慢的从库，保护主库和其他健康的从库。
    - **磁盘变慢**：同时看两个信号——AOF 单次 `fsync` ≥ 100 毫秒，以及内核 IO PSI 的 `avg10` ≥ 20%。持续 3 秒后，自动开启 `no-appendfsync-on-rewrite`，避免 AOF 重写时的刷盘拖慢前台写入。
    - **吵闹的邻居（CPU steal）**：从 `/proc/stat` 计算每个核的虚拟化 `steal%`。某个核连续 5 秒 ≥ 15% 时告警；≥ 20% 并且存在健康的空闲核（`steal <= 5%`，且比当前核至少低 10 个百分点）时，调用 `migrate_shard_to_cpu` 迁移。护栏是：每轮最多迁一个核，同一个核 60 秒内不再迁。
-3. **五项闭环调参，以及只在慢日志路径上运行的慢查询诊断。**
-   - 在 `Suggest`/`Auto` 模式下，带迟滞和冷却时间地调整五项参数：热点 key 缓存（`hot-key-cache`）、热点槽均衡（`hot-slot-rebalance`）、跨核自旋（`cross-shard-spin`）、字符串压缩（`string-compression`），以及分层存储的卸载阈值。
+3. **五项闭环调参、用户覆盖保护、对称恢复与慢查询诊断。**
+   - 在 `Suggest`/`Auto` 模式下，带迟滞和冷却时间地调整五项参数：热点 key 缓存（`hot-key-cache`）、热点槽均衡（`hot-slot-rebalance`）、跨核自旋（`cross-shard-spin`）、字符串压缩（`string-compression`），以及分层存储的卸载阈值（`tiered-offload-threshold`）。
+   - 全局 `USER_OVERRIDDEN_PARAMS`（`AtomicU32` 位图）记录用户显式配置过的参数：一旦通过 `CONFIG SET` 手动设定，对应位即被置位，Auto-Tune 会尊重用户选择而不再自动覆盖。
+   - 支持**对称恢复（symmetric recovery）**：当高内存压力、慢磁盘或跨核热点持续回落到安全区间并满足迟滞周期后，Auto-Tune 会把此前自动开启或调优的参数（如 `no-appendfsync-on-rewrite`、`tiered-offload-threshold`、`cross-shard-spin` 等）平滑回滚回常态配置，避免单向降级永久滞留。
    - 慢查询根因分类只在命令进入 `slowlog` 时才运行，不影响正常命令。它能归纳出 7 类常见原因并给出操作建议。
    - 对外提供 `AUTOTUNE` 命令族、JSON 报告，以及 Prometheus `/metrics` 指标。
 
@@ -67,11 +69,11 @@
 | `src/autoconfig.rs:L353-L531` | `compute_auto_config` | IRQ 核预留、三阶 NUMA 紧凑绑核、线程数与 `maxmemory` 预算规划 |
 | `src/autoconfig.rs:L556-L623` | `raise_nofile_limit` / `apply_numa_local_mempolicy` | 抬升 `RLIMIT_NOFILE`；为 Shard 设置 `MPOL_PREFERRED` NUMA 策略 |
 | `src/autoconfig.rs:L664-L745` | `register_shard_pin` / `migrate_shard_to_cpu` | `SYS_gettid` 登记 Shard 线程并支持 `sched_setaffinity` 在线迁核 |
-| `src/autotune.rs:L312-L421` | `tick_1s` | Shard 0 每秒闭环入口：锁外采集 → 锁内评估 → 锁外执行自愈与 TS 写入 |
-| `src/autotune.rs:L426-L893` | `ingest_and_evaluate` | 1s/1m 降采样、迟滞告警、慢副本/慢磁盘自愈与 5 项闭环调优 |
-| `src/autotune.rs:L897-L1073` | `parse_proc_stat_cpu_steal` / `evaluate_cpu_steal` | 解析 `/proc/stat` 计算每核 `steal%` 并触发吵闹邻居避让迁核 |
-| `src/autotune.rs:L1230-L1380` | `classify_slow_command` / `record_slow_diagnosis` | 挂在慢日志旁路的 7 类根因分类器（零热路径开销） |
-| `src/autotune.rs:L1415-L1720` | `render_json_report` / `run` | `AUTOTUNE REPORT` JSON 导出与 7 个 `AUTOTUNE` RESP2 子命令 |
+| `src/autotune.rs:L513-L641` | `tick_1s` | `rudis-autotune` 后台线程每秒闭环入口：锁外采集 → 锁内评估 → 锁外执行自愈与 TS 写入 |
+| `src/autotune.rs:L646-L1287` | `ingest_and_evaluate` | 1s/1m 降采样、迟滞告警、慢副本/慢磁盘自愈与 5 项闭环调优 |
+| `src/autotune.rs:L1291-L1489` | `parse_proc_stat_cpu_steal` / `evaluate_cpu_steal` | 解析 `/proc/stat` 计算每核 `steal%` 并触发吵闹邻居避让迁核 |
+| `src/autotune.rs:L1646-L1796` | `classify_slow_command` / `record_slow_diagnosis` | 挂在慢日志旁路的 7 类根因分类器（零热路径开销） |
+| `src/autotune.rs:L1831-L2136` | `render_json_report` / `run` | `AUTOTUNE REPORT` JSON 导出与 7 个 `AUTOTUNE` RESP2 子命令 |
 | `src/doctor.rs:L9-L227` | `run_doctor` / `run_support_bundle` | `rudis doctor` 宿主机/实例体检与 `rudis support-bundle` 导出 |
 | `src/doctor.rs:L273-L342` | `send_resp_command` / `redact_config_output` | 极简同步 TCP RESP2 探测与 `CONFIG GET *` 敏感配置脱敏 |
 
@@ -150,7 +152,7 @@
 
 ### 片段 2：`tick_1s` — 锁外采集、锁内评估、释放锁后执行副作用
 
-**源码位置**：`src/autotune.rs:L312-L344` & `src/autotune.rs:L399-L420`
+**源码位置**：`src/autotune.rs:L513-L558` & `src/autotune.rs:L613-L640`
 
 ```rust
 pub fn tick_1s(base_port: u16, num_shards: usize) {
@@ -206,7 +208,7 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
 
 ### 片段 3：`ingest_and_evaluate` — 慢副本保护主库与慢磁盘自动降级
 
-**源码位置**：`src/autotune.rs:L662-L745`
+**源码位置**：`src/autotune.rs:L903-L1005`（节选）
 
 ```rust
         // 灰故障 #1：慢副本外科手术式断连保护主库
@@ -273,7 +275,7 @@ pub fn tick_1s(base_port: u16, num_shards: usize) {
 
 ### 片段 4：`evaluate_cpu_steal` 与 `migrate_shard_to_cpu` — 吵闹邻居四重护栏与在线迁核
 
-**源码位置**：`src/autotune.rs:L1013-L1069` & `src/autoconfig.rs:L713-L735`
+**源码位置**：`src/autotune.rs:L1410-L1485` & `src/autoconfig.rs:L713-L735`
 
 ```rust
     // 灰故障 #3：吵闹邻居（虚拟化 CPU Steal）四重护栏检测

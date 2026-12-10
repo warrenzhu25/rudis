@@ -49,6 +49,7 @@ pub mod packedlist;
 pub mod packedset;
 pub mod packedzset;
 pub mod pagestore;
+pub mod parquet_export;
 pub mod probabilistic;
 pub mod pubsub;
 pub mod redis_rdb;

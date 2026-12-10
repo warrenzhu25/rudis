@@ -24,7 +24,7 @@
 
 > Rudis 给每个 CPU 核起一个线程（Shard），每个 Shard 独占一部分 key 和一个事件循环；key 不在本核时，通过核与核之间的无锁队列（Mailbox）转发。
 
-后面所有章节都是在回答这个模型下的具体问题：线程怎么起（第 1 章）、请求怎么进来（第 2 章）、跨核怎么转发（第 3 章）、数据怎么存（第 4、5 章）、怎么落盘和复制（第 6 章）、怎么组成集群（第 7 章），以及各种扩展功能（第 8–11 章）。
+后面所有章节都是在回答这个模型下的具体问题：线程怎么起（第 1 章）、请求怎么进来（第 2 章）、跨核怎么转发（第 3 章）、数据怎么存（第 4、5 章）、怎么落盘和复制（第 6 章）、怎么组成集群（第 7 章），以及各种扩展功能与安全治理（第 8–12 章）。
 
 **每章的结构**
 
@@ -57,6 +57,7 @@
 | | 第 [8](../blog/zh-CN/08-search-and-hnsw-vector-engine.md) 篇、第 6 篇后半（Lua） | [第 9 章](09-search-vector-and-lua-sandbox.md) 检索 / 向量 / Lua | |
 | | 第 [10](../blog/zh-CN/10-autotune-and-gray-failure-self-healing.md) 篇 | [第 10 章](10-autoconfig-autotune-and-ops.md) 自动配置与自愈 | |
 | | 第 [14](../blog/zh-CN/14-time-series-engine-and-tsdb-protocols.md)、[15](../blog/zh-CN/15-unified-observability-metrics-logs-traces.md) 篇 | [第 11 章](11-timeseries-tsdb-and-unified-observability.md) 时序与可观测性 | |
+| | 第 [6](../blog/zh-CN/06-taming-skew-transactions-and-lua-sandbox.md)、[9](../blog/zh-CN/09-pubsub-streams-and-kafka-gateway.md) 篇 | [第 12 章](12-transactions-pubsub-blocking-and-security.md) 事务 / PubSub / 阻塞 / 安全与关停 | 跨核 `MULTI/EXEC` 如何并行？`WATCH`/Tracking、Pub/Sub、`BlockHub`、ACL/TLS 与优雅关停怎么实现？ |
 | 7. 测试 | [第 12 篇 测试与混沌工程](../blog/zh-CN/12-testing-chaos-and-engineering-discipline.md) | 各章末的“动手验证” | 改了一个模块，该跑哪些测试？ |
 
 只想抓主干的话，阶段 0–3 就够了：读完就能看懂 Rudis 最核心的那部分代码。
@@ -89,3 +90,4 @@
 9. [全文检索、HNSW 向量与 Lua 沙箱](09-search-vector-and-lua-sandbox.md) — `src/search.rs`、`src/vector.rs`、`src/scripting.rs`
 10. [硬件自动配置、自愈与诊断](10-autoconfig-autotune-and-ops.md) — `src/autoconfig.rs`、`src/autotune.rs`、`src/doctor.rs`
 11. [时序引擎与三合一可观测性](11-timeseries-tsdb-and-unified-observability.md) — `src/timeseries/`、`src/observability/`、`src/telemetry.rs`
+12. [跨核事务、Pub/Sub、零自旋阻塞与安全治理](12-transactions-pubsub-blocking-and-security.md) — `src/connection/tx.rs`、`src/connection/watch.rs`、`src/connection/tracking.rs`、`src/pubsub.rs`、`src/block.rs`、`src/acl.rs`、`src/tls.rs`、`src/shutdown.rs`

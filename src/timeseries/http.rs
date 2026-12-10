@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{Aggregation, LabelFilter, ingest_labeled_sample, query_matching_series};
+use super::{Aggregation, LabelFilter, query_matching_series, try_ingest_labeled_sample};
 
 // ---------------------------------------------------------------------------
 // 1. Pure-Rust Snappy raw block decompressor (for Prometheus Remote Write)
@@ -331,7 +331,7 @@ fn ingest_prom_timeseries(buf: &[u8], base_port: u16) -> Result<usize, String> {
     let key = canonical_series_key(&labels);
     let count = samples.len();
     for (ts_ms, val) in samples {
-        ingest_labeled_sample(base_port, &key, ts_ms, val, 0, &labels);
+        try_ingest_labeled_sample(base_port, &key, ts_ms, val, 0, &labels)?;
     }
     Ok(count)
 }
@@ -429,7 +429,7 @@ pub fn ingest_influx_line_protocol(
             labels.insert("__name__".to_string(), format!("{}_{}", measurement, fname));
             labels.insert("field".to_string(), fname.to_string());
             let key = canonical_series_key(&labels);
-            ingest_labeled_sample(base_port, &key, ts_ms, val, 0, &labels);
+            try_ingest_labeled_sample(base_port, &key, ts_ms, val, 0, &labels)?;
             ingested += 1;
         }
     }
@@ -1982,6 +1982,9 @@ pub fn try_handle_ts_http(
                 .contains("content-encoding: identity");
             match ingest_prometheus_remote_write(body, is_snappy, base_port) {
                 Ok(_) => Some(http_resp(204, "No Content", "text/plain", "")),
+                Err(e) if is_cardinality_limit_err(&e) => {
+                    Some(http_resp(429, "Too Many Requests", "text/plain", &e))
+                }
                 Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
             }
         }
@@ -1992,6 +1995,9 @@ pub fn try_handle_ts_http(
             let text = String::from_utf8_lossy(body);
             match ingest_influx_line_protocol(&text, prec, base_port) {
                 Ok(_) => Some(http_resp(204, "No Content", "text/plain", "")),
+                Err(e) if is_cardinality_limit_err(&e) => {
+                    Some(http_resp(429, "Too Many Requests", "text/plain", &e))
+                }
                 Err(e) => Some(http_resp(400, "Bad Request", "text/plain", &e)),
             }
         }
@@ -2031,6 +2037,10 @@ pub fn try_handle_ts_http(
         }
         _ => None,
     }
+}
+
+fn is_cardinality_limit_err(err: &str) -> bool {
+    err.contains("max series limit reached") || err.contains("max labels per series exceeded")
 }
 
 pub(crate) fn http_resp(status: u16, reason: &str, content_type: &str, body: &str) -> Vec<u8> {

@@ -142,22 +142,24 @@ pub fn correlate_by_trace_id(trace_id: &str, metric_window_pad_ms: u64) -> Corre
 真实生产环境里的 OpenTelemetry SDK 与 Collector 通常通过 **gRPC（`:4317`）** 或 **HTTP Protobuf（`application/x-protobuf`）+ Gzip 压缩 + Chunked 分块传输**发送遥测数据：
 
 - **纯 Rust 的 OTLP HTTP（`src/observability/http.rs`）**：自己实现的 OTLP Protobuf 解码器，不依赖大型库，支持 `ExportTraceServiceRequest`、`ExportLogsServiceRequest` 和 `ExportMetricsServiceRequest`；也支持 `Content-Encoding: gzip`（用 `flate2` 解压）和 RFC 7230 的 `Transfer-Encoding: chunked`。
-- **纯 Rust 的 OTLP gRPC（`--otlp-grpc-port 4317`，`src/observability/grpc.rs`）**：**不依赖 gRPC/tonic/h2 等 crate**，自己实现了 **RFC 7540 HTTP/2 `h2c`** 的帧处理、**RFC 7541 HPACK** 头部压缩（静态表、动态表和 Huffman 解码）以及 `grpc-encoding: gzip` 解压，可以直接接收 Trace、日志、指标三类标准的 OTLP gRPC `Export` 调用。
+- **纯 Rust 的 OTLP gRPC（`--otlp-grpc-port 4317`，`src/observability/grpc.rs`）**：**不依赖 gRPC/tonic/h2 等 crate**，自己实现了 **RFC 7540 HTTP/2 `h2c`** 的帧处理（含多帧 `CONTINUATION` 头部重组）、严格遵循 **RFC 7541** 字节大小上限的 **HPACK** 动态表（含静态表和 Huffman 解码）以及 `grpc-encoding: gzip` 解压，可以直接接收 Trace、日志、指标三类标准的 OTLP gRPC `Export` 调用。
 
 整条 HTTP 与 gRPC 双写入链路均已通过官方 **OpenTelemetry Go SDK `v1.48.0`**（含 `otlptracegrpc v1.48.0` 及全部三类 HTTP Exporter）端到端实测验证，开箱即用。
 
-### 4.4 持久化 WAL 99.8× 加速、TTL 淘汰与 S3 冷 Trace 透明回读
+### 4.4 持久化 WAL 99.8× 加速、TTL 淘汰、S3 异步冷回读与纯 Rust Parquet 导出
 
-为了让三合一数据在进程重启和长周期保留场景下同样可靠，我们围绕持久化与冷热分层做了三项关键工程化设计（`src/observability/mod.rs`）：
+为了让三合一数据在进程重启、长周期保留与离线分析场景下同样顺手，我们围绕持久化、冷热分层与导出做了四项工程化设计（`src/observability/mod.rs`、`src/parquet_export.rs`）：
 
 1. **常驻 `64 KiB BufWriter<File>` 缓冲 WAL（99.8× 写入加速）**：
    - 初版 Observability WAL 在每次写入 Span/Log 时都会重新 `open()` + `write()` + `close()` 文件，高频写入下大量时间消耗在内核文件描述符开关上，吞吐停留在约 22.5K events/s；
    - 改成每个实例常驻一个 **64 KiB 的 `BufWriter<File>`**，按顺序追加 `OBSS`（Span）和 `OBSL`（日志）二进制记录，正常停机时调用 `flush_obs_wal` 统一写盘。持久化写入吞吐提高到 **2.25M events/s（快了 99.8 倍）**。重启时按顺序回放，恢复内存里的热数据。
 2. **TTL 过期淘汰（GC）与容量水位控制**：
    - 通过环境变量 **`RUDIS_OBS_RETENTION_SECS`**（默认 `86400` 秒，即 24 小时）以及每分片 Trace/Log 上限定期清理过期数据，防止长运行进程内存无限膨胀。
-3. **S3 `OBSB` 冷归档与透明回读**：
-   - 当配置了 S3 对象存储时，因 TTL 或容量水位被淘汰的 Trace 及其关联日志不会直接丢弃，而是自动打包成紧凑的 **`OBSB` 二进制归档包**异步上传至 S3（`obs/traces/{trace_id}.bin`），同时在分片内保留轻量的 `cold_trace_index` 索引；
+3. **S3 `OBSB` 异步冷归档与透明回读**：
+   - 当配置了 S3 对象存储时，因 TTL 或容量水位被淘汰的 Trace 及其关联日志不会直接丢弃，而是**脱离 Shard 0 事件循环**，由后台异步任务打包成紧凑的 **`OBSB` 二进制归档包**上传至 S3（`obs/traces/{trace_id}.bin`），不阻塞前台读写热路径，同时在分片内保留轻量的 `cold_trace_index` 索引；
    - 当用户通过 Tempo `GET /api/traces/{id}` 或三合一 `GET /api/v1/correlate` 查询已落冷的历史调用链时，引擎自动透明回源 S3 拉取并解码 `OBSB` 包返回，对前端 Grafana 面板完全无感。
+4. **零依赖纯 Rust Apache Parquet v1 导出（`src/parquet_export.rs`）**：
+   - 在不引入 Arrow/DataFusion 重依赖的前提下，内置了零依赖的纯 Rust **Apache Parquet v1** 导出器，提供 `GET/POST /api/v1/export/parquet?dataset=spans|logs` 端点，可直接把 Spans 或 Logs 导出为标准 `.parquet` 列存文件，供 **DuckDB**（`read_parquet(...)`）或 **ClickHouse** 等外部 OLAP 引擎直接分析。
 
 ### 4.5 零依赖对接 Grafana 全家桶与业界标准 `/metrics` 命名
 
@@ -187,6 +189,7 @@ pub fn correlate_by_trace_id(trace_id: &str, metric_window_pad_ms: u64) -> Corre
 | **Logs** | OTLP gRPC `:4317`、`POST /v1/logs`（JSON/Protobuf+Gzip）、`POST /loki/api/v1/push`（JSON & Snappy Protobuf） | `GET /loki/api/v1/query_range`（LogQL 管道、`count_over_time`/`rate`、Token 倒排索引） | OTel、Grafana Loki、Promtail、Grafana Alloy |
 | **Traces** | OTLP gRPC `:4317`、`POST /v1/traces`（JSON/Protobuf+Gzip） | `GET /api/traces/{id}`（含 S3 冷回读）、`GET /api/search?q={...}`（TraceQL）+ 自动 RED/Service Graph 指标 | OTel Go `otlptracegrpc v1.48.0`、Grafana Tempo |
 | **三合一联动** | 自动按 `trace_id` 归置 | `GET /api/v1/correlate?trace_id=...` | 单次请求返回 Spans + Logs + Metrics |
+| **Parquet OLAP 导出** | 复用已写入 Spans / Logs | `GET/POST /api/v1/export/parquet?dataset=spans\|logs` | 零依赖 Parquet v1，直连 DuckDB `read_parquet(...)` / ClickHouse |
 
 ### 5.2 Observability WAL 优化实测（`examples/obs_bench.rs`）
 
@@ -246,7 +249,7 @@ cargo run --release --example obs_bench
 | **P0** | **Loki Snappy Protobuf 写入** | **已实现** | 自动识别 JSON 与 `application/x-protobuf`（`logproto.PushRequest` + 纯 Rust Snappy），Promtail / Grafana Alloy 零配置直连 |
 | **P1** | **LogQL 管道与全文倒排索引** | **已实现** | 支持链式 `|=`、`!=`、`| json`、`| logfmt`、`| k="v"`、`count_over_time`/`rate` 矩阵查询及每分片 Token 倒排索引 |
 | **P1** | **TraceQL 与 Service Graph** | **已实现** | 支持 `GET /api/search?q={ ... }` TraceQL 检索，并自动向 TSDB 派生 RED 与 Service Graph 拓扑指标 |
-| **P2** | **长期 OLAP 自由分析** | 规划中（刻意暂不在主进程引入 DataFusion/Parquet） | 未来由独立解耦进程 `rudis-olap` 扫描 S3 归档，保持主进程极致轻量 |
+| **P2** | **长期 OLAP 自由分析** | **已支持零依赖 Parquet v1 导出**（`GET/POST /api/v1/export/parquet?dataset=spans\|logs`） | 导出文件可直接接入 DuckDB / ClickHouse；重型 SQL 引擎仍刻意与主进程解耦 |
 
 ---
 

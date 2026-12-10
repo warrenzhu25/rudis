@@ -7,7 +7,7 @@
 //! - **Gorilla compression** (Delta-of-Delta timestamps + XOR IEEE-754 `f64`)
 //!   sealing every 256 samples into immutable compressed chunks (~1.3–2.2 B/sample,
 //!   8×–12× smaller than raw 16 B/sample).
-//! - **Inverted Label Index** (`(label_k, label_v) -> BTreeSet<String>`) for
+//! - **Inverted Label Index** (2-level `label_name -> label_value -> BTreeSet<String>`) for
 //!   O(matched) `TS.MGET` / `TS.MRANGE` / `TS.QUERYINDEX` / PromQL queries.
 //! - **Streaming Compaction Rules** (`TS.CREATERULE` / `TS.DELETERULE`) for
 //!   automatic downsampling into rollup series.
@@ -24,7 +24,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const TS_SHARDS: usize = 32;
@@ -32,10 +32,51 @@ const CHUNK_SAMPLES: usize = 256;
 const MAX_CHUNKS_PER_SERIES: usize = 4_096; // >1M compressed samples per series in RAM
 const SELF_METRICS_RETENTION_MS: u64 = 3_600_000; // 1 hour at 1s resolution
 const TS_WAL_MAGIC: &[u8; 4] = b"TSCH";
+const DEFAULT_MAX_SERIES: usize = 100_000;
+const DEFAULT_MAX_LABELS_PER_SERIES: usize = 64;
 
 pub static TS_SAMPLES_INGESTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static TS_CHUNKS_SEALED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static TS_S3_COLD_READS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+static TS_MAX_SERIES: OnceLock<AtomicUsize> = OnceLock::new();
+static TS_MAX_LABELS_PER_SERIES: OnceLock<AtomicUsize> = OnceLock::new();
+
+fn max_series_cell() -> &'static AtomicUsize {
+    TS_MAX_SERIES.get_or_init(|| {
+        let v = std::env::var("RUDIS_TS_MAX_SERIES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_MAX_SERIES);
+        AtomicUsize::new(v)
+    })
+}
+
+pub fn max_series() -> usize {
+    max_series_cell().load(Ordering::Relaxed)
+}
+
+pub fn set_ts_max_series(limit: usize) {
+    max_series_cell().store(limit, Ordering::Relaxed);
+}
+
+fn max_labels_per_series_cell() -> &'static AtomicUsize {
+    TS_MAX_LABELS_PER_SERIES.get_or_init(|| {
+        let v = std::env::var("RUDIS_TS_MAX_LABELS_PER_SERIES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_MAX_LABELS_PER_SERIES);
+        AtomicUsize::new(v)
+    })
+}
+
+pub fn max_labels_per_series() -> usize {
+    max_labels_per_series_cell().load(Ordering::Relaxed)
+}
+
+pub fn set_ts_max_labels_per_series(limit: usize) {
+    max_labels_per_series_cell().store(limit, Ordering::Relaxed);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sample {
@@ -485,7 +526,7 @@ impl TsShard {
 #[derive(Default)]
 struct InvertedLabelIndex {
     all_keys: BTreeSet<String>,
-    by_pair: HashMap<(String, String), BTreeSet<String>>,
+    by_pair: HashMap<String, HashMap<String, BTreeSet<String>>>,
     by_key: HashMap<String, BTreeSet<String>>,
 }
 
@@ -494,7 +535,9 @@ impl InvertedLabelIndex {
         self.all_keys.insert(key.to_string());
         for (k, v) in labels {
             self.by_pair
-                .entry((k.clone(), v.clone()))
+                .entry(k.clone())
+                .or_default()
+                .entry(v.clone())
                 .or_default()
                 .insert(key.to_string());
             self.by_key
@@ -504,18 +547,18 @@ impl InvertedLabelIndex {
         }
     }
 
-    fn update_labels(
-        &mut self,
-        key: &str,
-        old_labels: &BTreeMap<String, String>,
-        new_labels: &BTreeMap<String, String>,
-    ) {
-        for (k, v) in old_labels {
-            let pair = (k.clone(), v.clone());
-            if let Some(set) = self.by_pair.get_mut(&pair) {
-                set.remove(key);
-                if set.is_empty() {
-                    self.by_pair.remove(&pair);
+    fn remove_series(&mut self, key: &str, labels: &BTreeMap<String, String>) {
+        self.all_keys.remove(key);
+        for (k, v) in labels {
+            if let Some(vals_map) = self.by_pair.get_mut(k) {
+                if let Some(set) = vals_map.get_mut(v) {
+                    set.remove(key);
+                    if set.is_empty() {
+                        vals_map.remove(v);
+                    }
+                }
+                if vals_map.is_empty() {
+                    self.by_pair.remove(k);
                 }
             }
             if let Some(set) = self.by_key.get_mut(k) {
@@ -525,6 +568,15 @@ impl InvertedLabelIndex {
                 }
             }
         }
+    }
+
+    fn update_labels(
+        &mut self,
+        key: &str,
+        old_labels: &BTreeMap<String, String>,
+        new_labels: &BTreeMap<String, String>,
+    ) {
+        self.remove_series(key, old_labels);
         self.index_series(key, new_labels);
     }
 
@@ -534,7 +586,7 @@ impl InvertedLabelIndex {
         let mut positive: Option<BTreeSet<String>> = None;
         for f in filters {
             let set_opt = match f {
-                LabelFilter::Eq(k, v) => self.by_pair.get(&(k.clone(), v.clone())),
+                LabelFilter::Eq(k, v) => self.by_pair.get(k).and_then(|vals| vals.get(v)),
                 LabelFilter::Exists(k) | LabelFilter::RegexMatch(k, _) => self.by_key.get(k),
                 LabelFilter::Neq(_, _)
                 | LabelFilter::NotExists(_)
@@ -556,7 +608,7 @@ impl InvertedLabelIndex {
         for f in filters {
             match f {
                 LabelFilter::Neq(k, v) => {
-                    if let Some(excluded) = self.by_pair.get(&(k.clone(), v.clone())) {
+                    if let Some(excluded) = self.by_pair.get(k).and_then(|vals| vals.get(v)) {
                         candidates.retain(|key| !excluded.contains(key));
                     }
                 }
@@ -567,18 +619,22 @@ impl InvertedLabelIndex {
                 }
                 LabelFilter::RegexMatch(k, pat) => {
                     let mut matched = BTreeSet::new();
-                    for ((lk, lv), keys) in &self.by_pair {
-                        if lk == k && prom_regex_matches(pat, lv) {
-                            matched.extend(keys.iter().cloned());
+                    if let Some(vals_map) = self.by_pair.get(k) {
+                        for (lv, keys) in vals_map {
+                            if prom_regex_matches(pat, lv) {
+                                matched.extend(keys.iter().cloned());
+                            }
                         }
                     }
                     candidates.retain(|key| matched.contains(key));
                 }
                 LabelFilter::RegexNotMatch(k, pat) => {
                     let mut excluded = BTreeSet::new();
-                    for ((lk, lv), keys) in &self.by_pair {
-                        if lk == k && prom_regex_matches(pat, lv) {
-                            excluded.extend(keys.iter().cloned());
+                    if let Some(vals_map) = self.by_pair.get(k) {
+                        for (lv, keys) in vals_map {
+                            if prom_regex_matches(pat, lv) {
+                                excluded.extend(keys.iter().cloned());
+                            }
                         }
                     }
                     candidates.retain(|key| !excluded.contains(key));
@@ -598,10 +654,9 @@ impl InvertedLabelIndex {
     fn label_values(&self, name: &str) -> Vec<String> {
         let mut vals: Vec<String> = self
             .by_pair
-            .keys()
-            .filter(|(k, _)| k == name)
-            .map(|(_, v)| v.clone())
-            .collect();
+            .get(name)
+            .map(|vals_map| vals_map.keys().cloned().collect())
+            .unwrap_or_default();
         vals.sort();
         vals
     }
@@ -610,6 +665,7 @@ impl InvertedLabelIndex {
 struct TsEngine {
     shards: [RwLock<TsShard>; TS_SHARDS],
     label_index: RwLock<InvertedLabelIndex>,
+    total_series: AtomicUsize,
 }
 
 impl TsEngine {
@@ -617,12 +673,23 @@ impl TsEngine {
         Self {
             shards: std::array::from_fn(|_| RwLock::new(TsShard::new())),
             label_index: RwLock::new(InvertedLabelIndex::default()),
+            total_series: AtomicUsize::new(0),
         }
     }
 
     #[inline]
     fn shard_idx(key: &str) -> usize {
         (crate::table::hash_key(key.as_bytes()) as usize) & (TS_SHARDS - 1)
+    }
+
+    fn try_reserve_series_slot(&self) -> Result<(), String> {
+        let limit = max_series();
+        self.total_series
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur < limit { Some(cur + 1) } else { None }
+            })
+            .map(|_| ())
+            .map_err(|_| "ERR TSDB: max series limit reached".to_string())
     }
 
     fn upsert_sample(
@@ -633,12 +700,17 @@ impl TsEngine {
         value: f64,
         retention_ms: u64,
         labels: &BTreeMap<String, String>,
-    ) {
-        TS_SAMPLES_INGESTED_TOTAL.fetch_add(1, Ordering::Relaxed);
+    ) -> Result<(), String> {
+        if labels.len() > max_labels_per_series() {
+            return Err("ERR TSDB: max labels per series exceeded".to_string());
+        }
         let idx = Self::shard_idx(key);
         let (newly_sealed, rollups, series_labels, series_ret) = {
             let mut sh = self.shards[idx].write();
             let is_new = !sh.series.contains_key(key);
+            if is_new {
+                self.try_reserve_series_slot()?;
+            }
             let s = sh
                 .series
                 .entry(key.to_string())
@@ -655,6 +727,7 @@ impl TsEngine {
             }
             (sealed, rollups, sl, ret)
         };
+        TS_SAMPLES_INGESTED_TOTAL.fetch_add(1, Ordering::Relaxed);
 
         if let Some(chunk) = newly_sealed
             && base_port > 0
@@ -665,8 +738,60 @@ impl TsEngine {
 
         for (dest_key, b_ts, b_val) in rollups {
             let empty = BTreeMap::new();
-            self.upsert_sample(base_port, &dest_key, b_ts, b_val, 0, &empty);
+            let _ = self.upsert_sample(base_port, &dest_key, b_ts, b_val, 0, &empty);
         }
+        Ok(())
+    }
+
+    /// Trims expired samples across all shards for series with `retention_ms > 0`,
+    /// and evicts any series that becomes empty, removing its labels from the inverted index.
+    /// Lock ordering: shard write lock -> `label_index.write()` (consistent with `upsert_sample` / `exec_alter`).
+    fn evict_expired_idle_series(&self, now_ms: u64) -> usize {
+        let mut evicted_total = 0usize;
+        for shard in &self.shards {
+            let mut sh = shard.write();
+            let mut empty_keys = Vec::new();
+            for (key, s) in sh.series.iter_mut() {
+                if s.retention_ms == 0 {
+                    continue;
+                }
+                let cutoff = now_ms.saturating_sub(s.retention_ms);
+                while let Some(front) = s.sealed_chunks.front() {
+                    if front.max_ts < cutoff {
+                        let removed = s.sealed_chunks.pop_front().unwrap();
+                        s.total_samples = s.total_samples.saturating_sub(removed.count);
+                    } else {
+                        break;
+                    }
+                }
+                if !s.active.is_empty() && s.active[0].ts_ms < cutoff {
+                    let before = s.active.len();
+                    s.active.retain(|smp| smp.ts_ms >= cutoff);
+                    s.total_samples = s.total_samples.saturating_sub(before - s.active.len());
+                }
+                if s.sealed_chunks.is_empty() && s.active.is_empty() {
+                    empty_keys.push(key.clone());
+                }
+            }
+            if !empty_keys.is_empty() {
+                let mut removed_series = Vec::with_capacity(empty_keys.len());
+                for k in empty_keys {
+                    if let Some(s) = sh.series.remove(&k) {
+                        removed_series.push((k, s.labels));
+                    }
+                }
+                let removed_count = removed_series.len();
+                if removed_count > 0 {
+                    let mut idx = self.label_index.write();
+                    for (k, labels) in &removed_series {
+                        idx.remove_series(k, labels);
+                    }
+                    self.total_series.fetch_sub(removed_count, Ordering::AcqRel);
+                    evicted_total += removed_count;
+                }
+            }
+        }
+        evicted_total
     }
 }
 
@@ -903,6 +1028,7 @@ pub fn recover_ts_wal(base_port: u16) -> usize {
             is_new
         };
         if is_new {
+            eng.total_series.fetch_add(1, Ordering::Relaxed);
             eng.label_index.write().index_series(&key, &labels);
         }
         recovered_chunks += 1;
@@ -918,6 +1044,25 @@ pub fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub fn total_series() -> usize {
+    engine().total_series.load(Ordering::Relaxed)
+}
+
+pub fn evict_expired_idle_series_for_port(_port: u16) -> usize {
+    engine().evict_expired_idle_series(unix_now_ms())
+}
+
+pub fn try_ingest_labeled_sample(
+    base_port: u16,
+    key: &str,
+    ts_ms: u64,
+    value: f64,
+    retention_ms: u64,
+    labels: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    engine().upsert_sample(base_port, key, ts_ms, value, retention_ms, labels)
+}
+
 pub fn ingest_labeled_sample(
     base_port: u16,
     key: &str,
@@ -926,7 +1071,7 @@ pub fn ingest_labeled_sample(
     retention_ms: u64,
     labels: &BTreeMap<String, String>,
 ) {
-    engine().upsert_sample(base_port, key, ts_ms, value, retention_ms, labels);
+    let _ = engine().upsert_sample(base_port, key, ts_ms, value, retention_ms, labels);
 }
 
 pub fn list_label_names() -> Vec<String> {
@@ -1101,7 +1246,7 @@ pub fn record_self_metrics(ts_ms: u64, sample: &crate::autotune::MetricSample) {
         labels.insert("source".to_string(), "rudis".to_string());
         labels.insert("category".to_string(), "self_metrics".to_string());
         labels.insert("metric".to_string(), metric_name.to_string());
-        eng.upsert_sample(0, key, ts_ms, val, SELF_METRICS_RETENTION_MS, &labels);
+        let _ = eng.upsert_sample(0, key, ts_ms, val, SELF_METRICS_RETENTION_MS, &labels);
     }
 }
 
@@ -1311,6 +1456,10 @@ fn exec_create(args: &[Bytes], out: &mut Vec<u8>) {
             return;
         }
     };
+    if labels.len() > max_labels_per_series() {
+        out.extend_from_slice(b"-ERR TSDB: max labels per series exceeded\r\n");
+        return;
+    }
     let eng = engine();
     let idx = TsEngine::shard_idx(&key);
     {
@@ -1319,10 +1468,14 @@ fn exec_create(args: &[Bytes], out: &mut Vec<u8>) {
             out.extend_from_slice(b"-ERR TSDB: key already exists\r\n");
             return;
         }
+        if let Err(e) = eng.try_reserve_series_slot() {
+            out.extend_from_slice(format!("-{}\r\n", e).as_bytes());
+            return;
+        }
         sh.series
             .insert(key.clone(), Series::new(retention_ms, labels.clone()));
+        eng.label_index.write().index_series(&key, &labels);
     }
-    eng.label_index.write().index_series(&key, &labels);
     out.extend_from_slice(b"+OK\r\n");
 }
 
@@ -1339,6 +1492,10 @@ fn exec_alter(args: &[Bytes], out: &mut Vec<u8>) {
             return;
         }
     };
+    if labels.len() > max_labels_per_series() {
+        out.extend_from_slice(b"-ERR TSDB: max labels per series exceeded\r\n");
+        return;
+    }
     let eng = engine();
     let idx = TsEngine::shard_idx(&key);
     {
@@ -1395,8 +1552,10 @@ fn exec_add(base_port: u16, args: &[Bytes], out: &mut Vec<u8>) {
         }
     };
 
-    engine().upsert_sample(base_port, &key, ts_ms, value, retention_ms, &labels);
-    out.extend_from_slice(format!(":{}\r\n", ts_ms).as_bytes());
+    match engine().upsert_sample(base_port, &key, ts_ms, value, retention_ms, &labels) {
+        Ok(()) => out.extend_from_slice(format!(":{}\r\n", ts_ms).as_bytes()),
+        Err(e) => out.extend_from_slice(format!("-{}\r\n", e).as_bytes()),
+    }
 }
 
 fn exec_madd(base_port: u16, args: &[Bytes], out: &mut Vec<u8>) {
@@ -1430,8 +1589,10 @@ fn exec_madd(base_port: u16, args: &[Bytes], out: &mut Vec<u8>) {
             out.extend_from_slice(b"-ERR TSDB: invalid value\r\n");
             continue;
         };
-        eng.upsert_sample(base_port, &key, ts_ms, value, 0, &empty);
-        out.extend_from_slice(format!(":{}\r\n", ts_ms).as_bytes());
+        match eng.upsert_sample(base_port, &key, ts_ms, value, 0, &empty) {
+            Ok(()) => out.extend_from_slice(format!(":{}\r\n", ts_ms).as_bytes()),
+            Err(e) => out.extend_from_slice(format!("-{}\r\n", e).as_bytes()),
+        }
     }
 }
 
@@ -1797,9 +1958,25 @@ fn exec_info(args: &[Bytes], out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::RwLock as StdRwLock;
+
+    static TEST_LIMIT_LOCK: StdRwLock<()> = StdRwLock::new(());
+
+    struct RestoreLimits {
+        orig_series: usize,
+        orig_labels: usize,
+    }
+
+    impl Drop for RestoreLimits {
+        fn drop(&mut self) {
+            set_ts_max_series(self.orig_series);
+            set_ts_max_labels_per_series(self.orig_labels);
+        }
+    }
 
     #[test]
     fn test_series_retention_and_aggregation() {
+        let _guard = TEST_LIMIT_LOCK.read().unwrap();
         let mut s = Series::new(10_000, BTreeMap::new());
         for i in 0..15u64 {
             s.push(1_000 + i * 1_000, (i * 10) as f64);
@@ -1821,6 +1998,7 @@ mod tests {
 
     #[test]
     fn test_self_metrics_ingestion_and_queryindex() {
+        let _guard = TEST_LIMIT_LOCK.read().unwrap();
         let sample = crate::autotune::MetricSample {
             ts_unix: 1_700_000_010,
             ops_per_sec: 123_456,
@@ -1858,6 +2036,7 @@ mod tests {
 
     #[test]
     fn test_compaction_rule_and_madd() {
+        let _guard = TEST_LIMIT_LOCK.read().unwrap();
         let mut out = Vec::new();
         run("TS.CREATE", &[Bytes::from_static(b"ts_rule_src")], &mut out);
         out.clear();
@@ -1911,6 +2090,7 @@ mod tests {
 
     #[test]
     fn test_prometheus_remote_write_and_influx_line_protocol() {
+        let _guard = TEST_LIMIT_LOCK.read().unwrap();
         // Build a minimal Prometheus WriteRequest protobuf:
         // TimeSeries { Label(__name__=cpu_usage), Label(host=node1), Sample(value=72.5, ts=1700000000000) }
         fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -1968,5 +2148,210 @@ mod tests {
         )
         .unwrap();
         assert!(json2.contains("\"512.5\""));
+    }
+
+    #[test]
+    fn test_two_level_inverted_label_index() {
+        let mut idx = InvertedLabelIndex::default();
+        let mut l1 = BTreeMap::new();
+        l1.insert("env".into(), "prod".into());
+        l1.insert("host".into(), "web-1".into());
+        l1.insert("only_one".into(), "v1".into());
+
+        let mut l2 = BTreeMap::new();
+        l2.insert("env".into(), "prod".into());
+        l2.insert("host".into(), "web-2".into());
+
+        let mut l3 = BTreeMap::new();
+        l3.insert("env".into(), "staging".into());
+        l3.insert("host".into(), "api-1".into());
+
+        idx.index_series("s1", &l1);
+        idx.index_series("s2", &l2);
+        idx.index_series("s3", &l3);
+
+        assert_eq!(idx.label_values("env"), vec!["prod", "staging"]);
+        assert_eq!(idx.label_values("host"), vec!["api-1", "web-1", "web-2"]);
+        assert!(idx.label_values("missing").is_empty());
+
+        // Eq + RegexMatch
+        assert_eq!(
+            idx.query(&[
+                LabelFilter::Eq("env".into(), "prod".into()),
+                LabelFilter::RegexMatch("host".into(), "web-.*".into()),
+            ]),
+            vec!["s1", "s2"]
+        );
+
+        // RegexNotMatch + Neq
+        assert_eq!(
+            idx.query(&[LabelFilter::RegexNotMatch("host".into(), "web-.*".into())]),
+            vec!["s3"]
+        );
+        assert_eq!(
+            idx.query(&[LabelFilter::Neq("env".into(), "prod".into())]),
+            vec!["s3"]
+        );
+
+        // update_labels prunes empty inner value sets AND empty outer label maps
+        let mut l1_new = BTreeMap::new();
+        l1_new.insert("env".into(), "canary".into());
+        l1_new.insert("host".into(), "web-1".into());
+        idx.update_labels("s1", &l1, &l1_new);
+        assert!(
+            !idx.by_pair.contains_key("only_one"),
+            "empty outer label map should be pruned"
+        );
+        assert!(!idx.by_key.contains_key("only_one"));
+        assert_eq!(idx.label_values("env"), vec!["canary", "prod", "staging"]);
+
+        // remove_series prunes both inner and outer maps
+        idx.remove_series("s3", &l3);
+        assert!(
+            !idx.by_pair["env"].contains_key("staging"),
+            "empty inner value set should be pruned"
+        );
+        assert_eq!(idx.label_values("env"), vec!["canary", "prod"]);
+        assert_eq!(idx.label_values("host"), vec!["web-1", "web-2"]);
+    }
+
+    #[test]
+    fn test_idle_series_eviction_and_label_cleanup() {
+        let _guard = TEST_LIMIT_LOCK.read().unwrap();
+        let eng = TsEngine::new();
+
+        let mut lbl_idle = BTreeMap::new();
+        lbl_idle.insert("env".into(), "ephemeral".into());
+        lbl_idle.insert("unique_idle".into(), "gone".into());
+        eng.upsert_sample(0, "idle_active", 1_000, 1.0, 10_000, &lbl_idle)
+            .unwrap();
+
+        // Series with sealed Gorilla chunk (>256 samples) that also expires completely
+        let mut lbl_sealed = BTreeMap::new();
+        lbl_sealed.insert("env".into(), "ephemeral_sealed".into());
+        for i in 0..260u64 {
+            eng.upsert_sample(0, "idle_sealed", 1_000 + i, i as f64, 10_000, &lbl_sealed)
+                .unwrap();
+        }
+
+        // Series with both expired and fresh samples -> trimmed, NOT evicted
+        let mut lbl_partial = BTreeMap::new();
+        lbl_partial.insert("env".into(), "active".into());
+        eng.upsert_sample(0, "partial", 1_000, 1.0, 10_000, &lbl_partial)
+            .unwrap();
+        eng.upsert_sample(0, "partial", 50_000, 2.0, 10_000, &lbl_partial)
+            .unwrap();
+
+        // Series with retention_ms == 0 -> never evicted
+        let mut lbl_forever = BTreeMap::new();
+        lbl_forever.insert("env".into(), "forever".into());
+        eng.upsert_sample(0, "forever", 1_000, 3.0, 0, &lbl_forever)
+            .unwrap();
+
+        assert_eq!(eng.total_series.load(Ordering::Relaxed), 4);
+
+        let evicted = eng.evict_expired_idle_series(55_000);
+        assert_eq!(evicted, 2);
+        assert_eq!(eng.total_series.load(Ordering::Relaxed), 2);
+
+        let idx = eng.label_index.read();
+        assert_eq!(idx.label_values("env"), vec!["active", "forever"]);
+        assert!(idx.label_values("unique_idle").is_empty());
+        assert!(!idx.label_names().contains(&"unique_idle".to_string()));
+    }
+
+    #[test]
+    fn test_cardinality_limits_max_series_and_max_labels() {
+        let _guard = TEST_LIMIT_LOCK.write().unwrap();
+        let _restore = RestoreLimits {
+            orig_series: max_series(),
+            orig_labels: max_labels_per_series(),
+        };
+
+        // 1. Test max_labels_per_series on isolated TsEngine and TS.CREATE / TS.ALTER
+        set_ts_max_labels_per_series(2);
+        let eng = TsEngine::new();
+        let mut ok_labels = BTreeMap::new();
+        ok_labels.insert("a".into(), "1".into());
+        ok_labels.insert("b".into(), "2".into());
+        assert!(
+            eng.upsert_sample(0, "s_ok", 1_000, 1.0, 0, &ok_labels)
+                .is_ok()
+        );
+
+        let mut too_many = ok_labels.clone();
+        too_many.insert("c".into(), "3".into());
+        let err = eng
+            .upsert_sample(0, "s_bad", 1_000, 1.0, 0, &too_many)
+            .unwrap_err();
+        assert_eq!(err, "ERR TSDB: max labels per series exceeded");
+        assert_eq!(eng.total_series.load(Ordering::Relaxed), 1);
+
+        // TS.CREATE & TS.ALTER via global command runner
+        let mut out = Vec::new();
+        run(
+            "TS.CREATE",
+            &[
+                Bytes::from_static(b"card_lbl_ok"),
+                Bytes::from_static(b"LABELS"),
+                Bytes::from_static(b"k1"),
+                Bytes::from_static(b"v1"),
+            ],
+            &mut out,
+        );
+        assert_eq!(out, b"+OK\r\n");
+
+        out.clear();
+        run(
+            "TS.CREATE",
+            &[
+                Bytes::from_static(b"card_lbl_fail"),
+                Bytes::from_static(b"LABELS"),
+                Bytes::from_static(b"k1"),
+                Bytes::from_static(b"v1"),
+                Bytes::from_static(b"k2"),
+                Bytes::from_static(b"v2"),
+                Bytes::from_static(b"k3"),
+                Bytes::from_static(b"v3"),
+            ],
+            &mut out,
+        );
+        assert_eq!(out, b"-ERR TSDB: max labels per series exceeded\r\n");
+
+        out.clear();
+        run(
+            "TS.ALTER",
+            &[
+                Bytes::from_static(b"card_lbl_ok"),
+                Bytes::from_static(b"LABELS"),
+                Bytes::from_static(b"k1"),
+                Bytes::from_static(b"v1"),
+                Bytes::from_static(b"k2"),
+                Bytes::from_static(b"v2"),
+                Bytes::from_static(b"k3"),
+                Bytes::from_static(b"v3"),
+            ],
+            &mut out,
+        );
+        assert_eq!(out, b"-ERR TSDB: max labels per series exceeded\r\n");
+
+        // 2. Test max_series on isolated TsEngine
+        set_ts_max_series(2);
+        assert!(
+            eng.upsert_sample(0, "s_ok_2", 1_000, 2.0, 0, &ok_labels)
+                .is_ok()
+        );
+        assert_eq!(eng.total_series.load(Ordering::Relaxed), 2);
+        // Existing series still accepts updates at capacity
+        assert!(
+            eng.upsert_sample(0, "s_ok_2", 2_000, 3.0, 0, &ok_labels)
+                .is_ok()
+        );
+        // New series is rejected
+        let err = eng
+            .upsert_sample(0, "s_over", 1_000, 4.0, 0, &ok_labels)
+            .unwrap_err();
+        assert_eq!(err, "ERR TSDB: max series limit reached");
+        assert_eq!(eng.total_series.load(Ordering::Relaxed), 2);
     }
 }

@@ -44,7 +44,7 @@
   └─────────────────────────────────────────────────────────────────────┘
 
   ┌─────────────────────────────────────────────────────────────────────┐
-  │ 阶段 B：Shard 0 后台每秒心跳（src/autotune.rs，固定小环形缓冲）     │
+  │ 阶段 B：独立低优先级后台线程 rudis-autotune（脱离 Shard 0 io_uring）│
   │   采集内部统计 + /proc/stat + Linux IO PSI                          │
   │   ├──► 写入内置 TS.* 指标键（src/timeseries.rs）与 Prometheus       │
   │   ├──► 闭环 AUTOTUNE（off | observe | suggest | auto）              │
@@ -81,12 +81,11 @@
 
 ### 3.2 内置 `TS.*` 自监控、闭环 `AUTOTUNE` 与慢查询诊断
 
-- **内置的时序自监控（`src/timeseries.rs`）**：想知道“十分钟前命中率为什么掉了”，不必先搭一套 Prometheus + Grafana。Shard 0 每秒的心跳会把吞吐、内存压力、淘汰速率、命中率、连接数、新增慢查询数、副本积压等指标写进内置的 RedisTimeSeries key（可以用 `TS.GET`、`TS.RANGE` 等标准命令查询），同时也暴露在 `/metrics` 上。
-- **分四档的自动调优 `AUTOTUNE`（`src/autotune.rs`）**：`off`、`observe`（默认，只观察）、`suggest`（给出建议）、`auto`（自动生效）。每次调整后有冷却期；吞吐或延迟变差会自动回滚；所有操作都记在 `AUTOTUNE HISTORY` 里。`auto` 模式下，它可以：
+- **内置的时序自监控（`src/timeseries.rs`）**：想知道“十分钟前命中率为什么掉了”，不必先搭一套 Prometheus + Grafana。监控与自动调优运行在独立的低优先级后台 OS 线程 **`rudis-autotune`** 上（完全脱离 Shard 0 的 `io_uring` 事件循环，避免周期性统计和 `/proc` 读取拖慢前台请求），每秒把吞吐、内存压力、淘汰速率、命中率、连接数、新增慢查询数、副本积压等指标写进内置的 RedisTimeSeries key（可用 `TS.GET`、`TS.RANGE` 查询），同时也暴露在 `/metrics` 上。
+- **分四档的自动调优 `AUTOTUNE`（`src/autotune.rs`）**：`off`、`observe`（默认，只观察）、`suggest`（给出建议）、`auto`（自动生效）。每次调整后有冷却期，吞吐或延迟变差会自动回滚，所有操作都记在 `AUTOTUNE HISTORY` 里；同时通过 **`USER_OVERRIDDEN_PARAMS` 位掩码**记录用户经由 CLI 或 `CONFIG SET` 显式配置过的参数，确保自动调优绝不覆盖人工意图。`auto` 模式下，它既能按需加压，也能在负载回落后做**对称恢复（Symmetric Recovery）**：
   - 出现热点倾斜时，启用热点缓存和热槽均衡；
-  - 动态调整跨分片邮箱的自旋阈值；
-  - 内存紧张时开启自适应的 **LZF 字符串压缩**；
-  - 根据内存水位调整写入 NVMe 的积极程度。
+  - 动态调整跨分片邮箱的自旋阈值（`cross-shard-spin`），竞争消失后对称恢复回 `0`；
+  - 内存紧张时开启自适应的 **LZF 字符串压缩**，并按内存水位动态收紧与回退 NVMe 下沉阈值（`tiered-offload-threshold`）。
 - **不影响热路径的慢查询诊断（`src/slowlog.rs`）**：正常的快命令完全不做分类；只有超过慢日志阈值的命令，才会被打上原因标签，例如全表扫描（`O_N_FULL_SCAN`）、载荷过大、Lua 脚本耗时、跨分片多 key、内存淘汰压力、高并发争用、事件循环停顿等。`AUTOTUNE REPORT` 会导出一份结构化的 JSON，包括硬件拓扑、近期趋势、当前告警和慢查询原因的分布，人可以看，自动诊断的 Agent 也可以直接读。
 
 ### 3.3 三大零配置云上灰故障自愈保护
@@ -97,7 +96,7 @@
    - **CPU Steal** 指云主机虚拟 CPU 因为宿主机虚拟化层把物理核分给了其他租户而被迫空等的时间比例。在 thread-per-core 引擎里，哪怕只有一个核遇到吵闹邻居，也会拖垮该分片上所有请求的长尾延迟。
    - 后台每秒读取 `/proc/stat` 里各个核的 steal 时间。如果某个分片所在的核持续被严重抢占，而容器允许使用的 `cpuset` 里还有空闲的干净核（不包括留给中断的核和其他分片的核），Rudis 就用 `sched_setaffinity` 把这个分片移到干净的核上，并设置冷却期，避免来回迁移。
 3. **慢磁盘与 Linux IO PSI → 自动降级**：
-   - **Linux PSI（Pressure Stall Information）**是内核提供的指标，表示任务因为等待磁盘 I/O 而停顿的时间比例。后台同时看 AOF 的 `fsync` 最长耗时和 `/proc/pressure/io`。确认磁盘持续变慢后，Rudis 发出告警，并自动打开 `no-appendfsync-on-rewrite`，在后台重写 AOF 期间保护前台请求的尾延迟。
+   - **Linux PSI（Pressure Stall Information）**是内核提供的指标，表示任务因为等待磁盘 I/O 而停顿的时间比例。后台同时看 AOF 的 `fsync` 最长耗时和 `/proc/pressure/io`。确认磁盘持续变慢后，Rudis 发出告警，并自动打开端到端生效的 `no-appendfsync-on-rewrite`，在后台重写 AOF 期间保护前台请求的尾延迟；待磁盘连续健康 **60 秒**后，自动将该开关恢复原状。
 
 ---
 
@@ -124,7 +123,7 @@
 |---|---|---|---:|---:|
 | **慢副本保主** | 主节点内存 >= 85%，健康副本 + 卡死 TCP 副本持续积压 3 s | 仅断开最慢副本；健康副本零影响 | **0.20–0.40** | 30 |
 | **单核 CPU Steal 避让** | 单分片核心持续 5 s `steal >= 20%`，且存在干净空闲核（`<= 5%`） | 通过 `sched_setaffinity(2)` 迁核 | **5.0** | 60 |
-| **慢磁盘自动降级** | 持续 3 s `aof_fsync >= 100 ms` 或 IO PSI `>= 20%` | 触发 `SLOW_DISK_IO`；开启 `no-appendfsync-on-rewrite yes` | **3.0** | — |
+| **慢磁盘自动降级** | 持续 3 s `aof_fsync >= 100 ms` 或 IO PSI `>= 20%` | 触发 `SLOW_DISK_IO`；开启 `no-appendfsync-on-rewrite yes`（磁盘健康 60 s 后自动恢复） | **3.0** | 60（恢复） |
 
 *注：内部自监控环形缓冲区总内存严格封顶在 `< 512 KiB`；三类灰故障指标均已预接入 `deploy/monitoring/prometheus-alerts.yaml` 与 Grafana 仪表盘。*
 

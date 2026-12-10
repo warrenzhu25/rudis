@@ -18,6 +18,8 @@ const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const MAX_H2_FRAME_SIZE: usize = 1024 * 1024;
 const MAX_H2_CONCURRENT_STREAMS: usize = 128;
 const MAX_H2_STREAM_DATA: usize = 16 * 1024 * 1024;
+const MAX_H2_HEADER_BLOCK_SIZE: usize = 256 * 1024;
+const HPACK_DEFAULT_MAX_TABLE_SIZE: usize = 4096;
 
 static OTLP_GRPC_LISTENERS: OnceLock<Mutex<HashMap<u16, TcpListener>>> = OnceLock::new();
 
@@ -55,6 +57,95 @@ pub async fn serve_otlp_grpc(base_port: u16, listener: monoio::net::TcpListener)
 struct H2Stream {
     path: String,
     data: Vec<u8>,
+}
+
+/// Buffers a `HEADERS` frame lacking `END_HEADERS` (`0x04`) and appends subsequent
+/// `CONTINUATION` (`0x09`) frames for the same stream (RFC 7540 §6.10).
+struct H2HeaderAssembler {
+    pending_headers_stream: Option<(u32, bool, Vec<u8>)>,
+    max_block_size: usize,
+}
+
+impl H2HeaderAssembler {
+    fn new(max_block_size: usize) -> Self {
+        Self {
+            pending_headers_stream: None,
+            max_block_size,
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        self.pending_headers_stream.is_some()
+    }
+
+    fn on_headers(
+        &mut self,
+        stream_id: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Result<Option<(u32, bool, Vec<u8>)>, &'static str> {
+        if self.pending_headers_stream.is_some() {
+            return Err("unexpected HEADERS while CONTINUATION is pending");
+        }
+        let mut slice = payload;
+        let pad_len = if (flags & 0x08) != 0 {
+            if slice.is_empty() {
+                return Err("padded HEADERS frame missing pad length");
+            }
+            let p = slice[0] as usize;
+            slice = &slice[1..];
+            p
+        } else {
+            0
+        };
+        if (flags & 0x20) != 0 {
+            if slice.len() < 5 {
+                return Err("priority HEADERS frame truncated");
+            }
+            slice = &slice[5..];
+        }
+        if pad_len > slice.len() {
+            return Err("HEADERS pad length exceeds payload");
+        }
+        if pad_len > 0 {
+            slice = &slice[..slice.len() - pad_len];
+        }
+        if slice.len() > self.max_block_size {
+            return Err("header block exceeds maximum size");
+        }
+        let end_stream = (flags & 0x01) != 0;
+        let end_headers = (flags & 0x04) != 0;
+        if end_headers {
+            Ok(Some((stream_id, end_stream, slice.to_vec())))
+        } else {
+            self.pending_headers_stream = Some((stream_id, end_stream, slice.to_vec()));
+            Ok(None)
+        }
+    }
+
+    fn on_continuation(
+        &mut self,
+        stream_id: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Result<Option<(u32, bool, Vec<u8>)>, &'static str> {
+        let Some((expected_sid, _, ref mut buf)) = self.pending_headers_stream else {
+            return Err("unexpected CONTINUATION without pending HEADERS");
+        };
+        if stream_id != expected_sid {
+            return Err("CONTINUATION stream_id mismatch");
+        }
+        if buf.len().saturating_add(payload.len()) > self.max_block_size {
+            self.pending_headers_stream = None;
+            return Err("reassembled header block exceeds maximum size");
+        }
+        buf.extend_from_slice(payload);
+        if (flags & 0x04) != 0 {
+            Ok(self.pending_headers_stream.take())
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 async fn read_exact_h2(
@@ -136,7 +227,8 @@ async fn handle_h2_connection(base_port: u16, mut stream: monoio::net::TcpStream
     let mut hdr_buf = Vec::with_capacity(9);
     let mut payload = Vec::with_capacity(4096);
     let mut streams: HashMap<u32, H2Stream> = HashMap::new();
-    let mut dyn_table: VecDeque<(String, String)> = VecDeque::new();
+    let mut dyn_table = HpackDynTable::new();
+    let mut header_assembler = H2HeaderAssembler::new(MAX_H2_HEADER_BLOCK_SIZE);
 
     loop {
         if read_exact_h2(&mut stream, 9, &mut hdr_buf).await.is_err() {
@@ -156,6 +248,13 @@ async fn handle_h2_connection(base_port: u16, mut stream: monoio::net::TcpStream
         }
         if len == 0 {
             payload.clear();
+        }
+
+        // RFC 7540 §6.10: while a header block is incomplete, only CONTINUATION frames are legal.
+        if header_assembler.is_pending() && ftype != 0x09 {
+            let goaway = build_h2_frame(0x07, 0x00, 0, &[0, 0, 0, 0, 0, 0, 0, 0x01]);
+            let _ = stream.write_all(goaway).await;
+            break;
         }
 
         match ftype {
@@ -183,31 +282,37 @@ async fn handle_h2_connection(base_port: u16, mut stream: monoio::net::TcpStream
             }
             // GOAWAY
             0x07 => break,
-            // HEADERS
-            0x01 if stream_id > 0 => {
-                let mut slice = payload.as_slice();
-                let pad_len = if (flags & 0x08) != 0 && !slice.is_empty() {
-                    let p = slice[0] as usize;
-                    slice = &slice[1..];
-                    p
+            // HEADERS (0x01) and CONTINUATION (0x09)
+            0x01 | 0x09 if stream_id > 0 => {
+                let assembled = if ftype == 0x01 {
+                    header_assembler.on_headers(stream_id, flags, &payload)
                 } else {
-                    0
+                    header_assembler.on_continuation(stream_id, flags, &payload)
                 };
-                if (flags & 0x20) != 0 && slice.len() >= 5 {
-                    slice = &slice[5..];
-                }
-                if pad_len > 0 && slice.len() >= pad_len {
-                    slice = &slice[..slice.len() - pad_len];
-                }
-                let headers = decode_hpack_headers(slice, &mut dyn_table);
-                if !streams.contains_key(&stream_id) && streams.len() >= MAX_H2_CONCURRENT_STREAMS {
-                    let rst = build_h2_frame(0x03, 0x00, stream_id, &7u32.to_be_bytes());
+                let completed = match assembled {
+                    Ok(Some(c)) => c,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        let goaway = build_h2_frame(0x07, 0x00, 0, &[0, 0, 0, 0, 0, 0, 0, 0x01]);
+                        let _ = stream.write_all(goaway).await;
+                        break;
+                    }
+                };
+                let (sid, end_stream, header_block) = completed;
+                let Ok(headers) = decode_hpack_headers(&header_block, &mut dyn_table) else {
+                    // RFC 7540 §4.3: COMPRESSION_ERROR (0x09)
+                    let goaway = build_h2_frame(0x07, 0x00, 0, &[0, 0, 0, 0, 0, 0, 0, 0x09]);
+                    let _ = stream.write_all(goaway).await;
+                    break;
+                };
+                if !streams.contains_key(&sid) && streams.len() >= MAX_H2_CONCURRENT_STREAMS {
+                    let rst = build_h2_frame(0x03, 0x00, sid, &7u32.to_be_bytes());
                     if stream.write_all(rst).await.0.is_err() {
                         break;
                     }
                     continue;
                 }
-                let entry = streams.entry(stream_id).or_insert_with(|| H2Stream {
+                let entry = streams.entry(sid).or_insert_with(|| H2Stream {
                     path: String::new(),
                     data: Vec::new(),
                 });
@@ -216,14 +321,17 @@ async fn handle_h2_connection(base_port: u16, mut stream: monoio::net::TcpStream
                         entry.path = v;
                     }
                 }
-                if (flags & 0x01) != 0
-                    && let Some(st) = streams.remove(&stream_id)
-                {
-                    let resp = dispatch_grpc_request(base_port, stream_id, &st.path, &st.data);
+                if end_stream && let Some(st) = streams.remove(&sid) {
+                    let resp = dispatch_grpc_request(base_port, sid, &st.path, &st.data);
                     if stream.write_all(resp).await.0.is_err() {
                         break;
                     }
                 }
+            }
+            0x09 => {
+                let goaway = build_h2_frame(0x07, 0x00, 0, &[0, 0, 0, 0, 0, 0, 0, 0x01]);
+                let _ = stream.write_all(goaway).await;
+                break;
             }
             // DATA
             0x00 if stream_id > 0 => {
@@ -422,7 +530,69 @@ fn hpack_read_str(buf: &[u8], pos: &mut usize) -> Option<String> {
     }
 }
 
-fn lookup_hpack_name(idx: usize, dyn_table: &VecDeque<(String, String)>) -> Option<String> {
+/// RFC 7541 §4 dynamic table with strict byte-size accounting (`name.len() + value.len() + 32`).
+struct HpackDynTable {
+    entries: VecDeque<(String, String)>,
+    dyn_table_size: usize,
+    dyn_table_max_size: usize,
+    protocol_max_size: usize,
+}
+
+impl HpackDynTable {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            dyn_table_size: 0,
+            dyn_table_max_size: HPACK_DEFAULT_MAX_TABLE_SIZE,
+            protocol_max_size: HPACK_DEFAULT_MAX_TABLE_SIZE,
+        }
+    }
+
+    #[inline]
+    fn entry_size(name: &str, value: &str) -> usize {
+        name.len().saturating_add(value.len()).saturating_add(32)
+    }
+
+    fn get(&self, dyn_idx: usize) -> Option<&(String, String)> {
+        self.entries.get(dyn_idx)
+    }
+
+    fn evict_to_fit(&mut self, target_max: usize) {
+        while self.dyn_table_size > target_max {
+            if let Some((n, v)) = self.entries.pop_back() {
+                self.dyn_table_size = self.dyn_table_size.saturating_sub(Self::entry_size(&n, &v));
+            } else {
+                self.dyn_table_size = 0;
+                break;
+            }
+        }
+    }
+
+    /// Inserts a header into the dynamic table per RFC 7541 §4.4.
+    fn insert(&mut self, name: String, value: String) {
+        let esize = Self::entry_size(&name, &value);
+        if esize > self.dyn_table_max_size {
+            self.entries.clear();
+            self.dyn_table_size = 0;
+            return;
+        }
+        self.evict_to_fit(self.dyn_table_max_size - esize);
+        self.entries.push_front((name, value));
+        self.dyn_table_size += esize;
+    }
+
+    /// Applies an HPACK Dynamic Table Size Update (`0x20..=0x3F`) per RFC 7541 §6.3.
+    fn update_max_size(&mut self, new_max: usize) -> Result<(), &'static str> {
+        if new_max > self.protocol_max_size {
+            return Err("HPACK dynamic table size update exceeds protocol maximum");
+        }
+        self.dyn_table_max_size = new_max;
+        self.evict_to_fit(new_max);
+        Ok(())
+    }
+}
+
+fn lookup_hpack_name(idx: usize, dyn_table: &HpackDynTable) -> Option<String> {
     if let Some((n, _)) = static_header(idx) {
         return Some(n.to_string());
     }
@@ -434,8 +604,8 @@ fn lookup_hpack_name(idx: usize, dyn_table: &VecDeque<(String, String)>) -> Opti
 
 fn decode_hpack_headers(
     buf: &[u8],
-    dyn_table: &mut VecDeque<(String, String)>,
-) -> Vec<(String, String)> {
+    dyn_table: &mut HpackDynTable,
+) -> Result<Vec<(String, String)>, &'static str> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < buf.len() {
@@ -468,19 +638,14 @@ fn decode_hpack_headers(
             let Some(val) = hpack_read_str(buf, &mut pos) else {
                 break;
             };
-            dyn_table.push_front((name.clone(), val.clone()));
-            if dyn_table.len() > 256 {
-                dyn_table.pop_back();
-            }
+            dyn_table.insert(name.clone(), val.clone());
             out.push((name, val));
         } else if (b & 0x20) != 0 {
-            // Dynamic Table Size Update
-            let Some(sz) = hpack_read_int(buf, &mut pos, 5) else {
+            // Dynamic Table Size Update (0x20..=0x3F)
+            let Some(new_max) = hpack_read_int(buf, &mut pos, 5) else {
                 break;
             };
-            if sz == 0 {
-                dyn_table.clear();
-            }
+            dyn_table.update_max_size(new_max)?;
         } else {
             // Literal Header Field without Indexing / Never Indexed
             let Some(idx) = hpack_read_int(buf, &mut pos, 4) else {
@@ -500,7 +665,7 @@ fn decode_hpack_headers(
             out.push((name, val));
         }
     }
-    out
+    Ok(out)
 }
 
 /// RFC 7541 Appendix B Huffman table for printable ASCII (0x20..=0x7e) — covers
@@ -658,4 +823,159 @@ fn hpack_huffman_decode(data: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_hpack_int(out: &mut Vec<u8>, first_byte_mask: u8, prefix_bits: u8, val: usize) {
+        let max_prefix = (1usize << prefix_bits) - 1;
+        if val < max_prefix {
+            out.push(first_byte_mask | (val as u8));
+        } else {
+            out.push(first_byte_mask | (max_prefix as u8));
+            let mut rem = val - max_prefix;
+            while rem >= 128 {
+                out.push(((rem & 0x7f) | 0x80) as u8);
+                rem >>= 7;
+            }
+            out.push(rem as u8);
+        }
+    }
+
+    fn encode_hpack_literal_incremental(name: &str, value: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(3 + name.len() + value.len());
+        out.push(0x40); // Literal Header Field with Incremental Indexing — New Name
+        encode_hpack_str(&mut out, name.as_bytes());
+        encode_hpack_str(&mut out, value.as_bytes());
+        out
+    }
+
+    #[test]
+    fn test_hpack_rfc7541_byte_size_eviction_and_size_update() {
+        let mut tbl = HpackDynTable::new();
+        // Each entry: name "k1" (2) + val (1000) + 32 = 1034 bytes.
+        // 3 entries = 3102 bytes <= 4096; 4th entry = 4136 > 4096 -> evicts oldest (k1).
+        let v = "x".repeat(1000);
+        let mut block = Vec::new();
+        for i in 1..=4 {
+            block.extend_from_slice(&encode_hpack_literal_incremental(&format!("k{}", i), &v));
+        }
+        let hdrs = decode_hpack_headers(&block, &mut tbl).expect("decode 4 headers");
+        assert_eq!(hdrs.len(), 4);
+        assert_eq!(tbl.entries.len(), 3);
+        assert_eq!(tbl.dyn_table_size, 3 * (2 + 1000 + 32));
+        // Most recent is at index 0 (k4), oldest retained is k2; k1 was evicted.
+        assert_eq!(tbl.get(0).map(|(k, _)| k.as_str()), Some("k4"));
+        assert_eq!(tbl.get(2).map(|(k, _)| k.as_str()), Some("k2"));
+
+        // Dynamic Table Size Update to 2100 bytes: 3102 -> evict k2 -> 2068 <= 2100 (2 entries left).
+        let mut shrink = Vec::new();
+        encode_hpack_int(&mut shrink, 0x20, 5, 2100);
+        decode_hpack_headers(&shrink, &mut tbl).expect("shrink dynamic table");
+        assert_eq!(tbl.dyn_table_max_size, 2100);
+        assert_eq!(tbl.entries.len(), 2);
+        assert_eq!(tbl.dyn_table_size, 2 * 1034);
+        assert_eq!(tbl.get(0).map(|(k, _)| k.as_str()), Some("k4"));
+        assert_eq!(tbl.get(1).map(|(k, _)| k.as_str()), Some("k3"));
+
+        // Dynamic Table Size Update > 4096 must be rejected per RFC 7541 §6.3.
+        let mut too_large = Vec::new();
+        encode_hpack_int(&mut too_large, 0x20, 5, 4097);
+        assert!(decode_hpack_headers(&too_large, &mut tbl).is_err());
+    }
+
+    #[test]
+    fn test_hpack_rfc7541_oversized_entry_clears_without_insert() {
+        let mut tbl = HpackDynTable::new();
+        // Seed table with a small entry first.
+        let seed = encode_hpack_literal_incremental("x-seed", "ok");
+        decode_hpack_headers(&seed, &mut tbl).expect("seed");
+        assert_eq!(tbl.entries.len(), 1);
+        assert_eq!(tbl.dyn_table_size, 6 + 2 + 32);
+
+        // Insert an entry larger than 4096 bytes (6 + 4060 + 32 = 4098 > 4096).
+        // Per RFC 7541 §4.4, the dynamic table must be cleared and the entry NOT inserted,
+        // while the header is still emitted in the decoded header list.
+        let big_val = "a".repeat(4060);
+        let big = encode_hpack_literal_incremental("x-huge", &big_val);
+        let decoded = decode_hpack_headers(&big, &mut tbl).expect("decode oversized header");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].0, "x-huge");
+        assert_eq!(decoded[0].1.len(), 4060);
+        assert!(tbl.entries.is_empty());
+        assert_eq!(tbl.dyn_table_size, 0);
+    }
+
+    #[test]
+    fn test_h2_headers_and_continuation_reassembly() {
+        let mut asm = H2HeaderAssembler::new(MAX_H2_HEADER_BLOCK_SIZE);
+        let mut dyn_table = HpackDynTable::new();
+
+        // Build a valid HPACK header block and split it across HEADERS + 2 CONTINUATION frames.
+        let mut full_hpack = Vec::new();
+        full_hpack.extend_from_slice(&encode_hpack_literal_incremental(
+            ":path",
+            "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+        ));
+        full_hpack.extend_from_slice(&encode_hpack_literal_incremental(
+            "content-type",
+            "application/grpc",
+        ));
+
+        let split1 = full_hpack.len() / 3;
+        let split2 = (full_hpack.len() * 2) / 3;
+
+        // Frame 1: HEADERS with END_STREAM (0x01) but NO END_HEADERS (0x04).
+        let r1 = asm
+            .on_headers(7, 0x01, &full_hpack[..split1])
+            .expect("HEADERS fragment");
+        assert!(r1.is_none());
+        assert!(asm.is_pending());
+
+        // Mismatched stream_id on CONTINUATION must fail.
+        assert!(asm.on_continuation(9, 0x04, b"bad").is_err());
+
+        // Frame 2: CONTINUATION without END_HEADERS.
+        let r2 = asm
+            .on_continuation(7, 0x00, &full_hpack[split1..split2])
+            .expect("CONTINUATION 1");
+        assert!(r2.is_none());
+        assert!(asm.is_pending());
+
+        // Frame 3: CONTINUATION with END_HEADERS (0x04).
+        let (sid, end_stream, block) = asm
+            .on_continuation(7, 0x04, &full_hpack[split2..])
+            .expect("CONTINUATION 2")
+            .expect("completed header block");
+        assert!(!asm.is_pending());
+        assert_eq!(sid, 7);
+        assert!(end_stream);
+
+        let headers = decode_hpack_headers(&block, &mut dyn_table).expect("decode reassembled");
+        assert_eq!(
+            headers,
+            vec![
+                (
+                    ":path".to_string(),
+                    "/opentelemetry.proto.collector.trace.v1.TraceService/Export".to_string()
+                ),
+                ("content-type".to_string(), "application/grpc".to_string()),
+            ]
+        );
+
+        // Stray CONTINUATION without pending HEADERS must fail.
+        assert!(asm.on_continuation(7, 0x04, &[]).is_err());
+
+        // Oversized CONTINUATION exceeding max_block_size must fail.
+        let mut small_asm = H2HeaderAssembler::new(16);
+        assert!(
+            small_asm
+                .on_headers(11, 0x00, &[0u8; 10])
+                .unwrap()
+                .is_none()
+        );
+        assert!(small_asm.on_continuation(11, 0x04, &[0u8; 10]).is_err());
+    }
 }

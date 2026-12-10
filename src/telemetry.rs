@@ -630,6 +630,8 @@ async fn serve_metrics_conn(router: &crate::router::Router, mut stream: monoio::
             | ("GET", "/api/v1/correlate")
             | ("GET", "/loki/api/v1/query_range")
             | ("GET", "/api/search")
+            | ("GET", "/api/v1/export/parquet")
+            | ("POST", "/api/v1/export/parquet")
     ) || (method == "GET"
         && (path_only.starts_with("/api/traces/") || path_only.starts_with("/api/v1/label/")));
     if is_obs_or_ts_route {
@@ -725,22 +727,26 @@ async fn serve_metrics_conn(router: &crate::router::Router, mut stream: monoio::
             body.truncate(content_len);
             body
         };
-        if let Some(resp) = crate::timeseries::http::try_handle_ts_http(
+        let resp = match crate::timeseries::http::try_handle_ts_http(
             method,
             path_and_query,
             &headers_str,
             &body,
             router.base_port,
-        )
-        .or_else(|| {
-            crate::observability::http::try_handle_obs_http(
-                method,
-                path_and_query,
-                &headers_str,
-                &body,
-                router.base_port,
-            )
-        }) {
+        ) {
+            Some(r) => Some(r),
+            None => {
+                crate::observability::http::try_handle_obs_http(
+                    method,
+                    path_and_query,
+                    &headers_str,
+                    &body,
+                    router.base_port,
+                )
+                .await
+            }
+        };
+        if let Some(resp) = resp {
             let _ = stream.write_all(resp).await;
             return;
         }

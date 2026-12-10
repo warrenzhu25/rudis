@@ -931,13 +931,64 @@ fn fetch_cold_trace_from_s3(
             cfg.full_key(&format!("obs/traces/{}.bin", trace_id))
         }
     };
-    if let Ok(Some(bytes)) = crate::s3::get_chunk_from_s3(base_port, &s3_key)
-        && let Some(bundle) = decode_trace_bundle(&bytes)
-    {
-        OBS_S3_COLD_READS_TOTAL.fetch_add(1, Ordering::Relaxed);
-        return Some(bundle);
+    match crate::s3::get_chunk_from_s3(base_port, &s3_key) {
+        Ok(Some(bytes)) => match decode_trace_bundle(&bytes) {
+            Some(bundle) => {
+                OBS_S3_COLD_READS_TOTAL.fetch_add(1, Ordering::Relaxed);
+                return Some(bundle);
+            }
+            None => {
+                crate::log_warning!(
+                    "Observability S3 cold-read decode failed for trace '{}' (key '{}', {} bytes)",
+                    trace_id,
+                    s3_key,
+                    bytes.len()
+                );
+            }
+        },
+        Ok(None) => {}
+        Err(e) => {
+            crate::log_warning!(
+                "Observability S3 cold-read failed for trace '{}' (key '{}'): {}",
+                trace_id,
+                s3_key,
+                e
+            );
+        }
     }
     None
+}
+
+/// Offloads a blocking S3 cold-trace read to a background OS thread so Shard 0's
+/// `monoio` event loop never blocks on S3 network I/O.
+pub async fn fetch_cold_trace_from_s3_async(
+    base_port: u16,
+    trace_id: &str,
+    indexed_key: Option<String>,
+) -> Option<(Vec<SpanRecord>, Vec<LogRecord>)> {
+    if base_port == 0 || !is_safe_trace_id(trace_id) {
+        return None;
+    }
+    if indexed_key.is_none() && crate::s3::get_s3_config(base_port).is_none() {
+        return None;
+    }
+    let tid = trace_id.to_string();
+    let (tx, rx) = flume::bounded(1);
+    std::thread::spawn(move || {
+        let res = fetch_cold_trace_from_s3(base_port, &tid, indexed_key);
+        let _ = tx.send(res);
+    });
+    match rx.recv_async().await {
+        Ok(res) => res,
+        Err(e) => {
+            crate::log_warning!(
+                "Observability async S3 cold-read channel failed for trace '{}': {}",
+                trace_id,
+                e
+            );
+            None
+        }
+    }
 }
 
 /// Single-shard zero-hop lookup of all Spans for a `trace_id` (hot RAM only).
@@ -959,6 +1010,26 @@ pub fn get_trace_spans_for_port(base_port: u16, trace_id: &str) -> Vec<SpanRecor
         return spans;
     }
     fetch_cold_trace_from_s3(base_port, trace_id, cold_key)
+        .map(|(s, _)| s)
+        .unwrap_or_default()
+}
+
+/// Async single-shard lookup of all Spans for a `trace_id`, offloading any S3 cold-storage
+/// fallback to a background OS thread so the caller's `monoio` loop never blocks.
+pub async fn get_trace_spans_for_port_async(base_port: u16, trace_id: &str) -> Vec<SpanRecord> {
+    let idx = ObsEngine::shard_idx(trace_id);
+    let (spans, cold_key) = {
+        let sh = obs_engine().shards[idx].read();
+        (
+            sh.traces.get(trace_id).cloned().unwrap_or_default(),
+            sh.cold_trace_index.get(trace_id).cloned(),
+        )
+    };
+    if !spans.is_empty() {
+        return spans;
+    }
+    fetch_cold_trace_from_s3_async(base_port, trace_id, cold_key)
+        .await
         .map(|(s, _)| s)
         .unwrap_or_default()
 }
@@ -986,6 +1057,29 @@ pub fn get_trace_and_logs_for_port(
         return (spans, logs);
     }
     fetch_cold_trace_from_s3(base_port, trace_id, cold_key).unwrap_or_default()
+}
+
+/// Async single-shard lookup of BOTH Spans AND correlated Logs, offloading any S3 cold-storage
+/// fallback to a background OS thread so the caller's `monoio` loop never blocks.
+pub async fn get_trace_and_logs_for_port_async(
+    base_port: u16,
+    trace_id: &str,
+) -> (Vec<SpanRecord>, Vec<LogRecord>) {
+    let idx = ObsEngine::shard_idx(trace_id);
+    let (spans, logs, cold_key) = {
+        let sh = obs_engine().shards[idx].read();
+        (
+            sh.traces.get(trace_id).cloned().unwrap_or_default(),
+            sh.trace_logs.get(trace_id).cloned().unwrap_or_default(),
+            sh.cold_trace_index.get(trace_id).cloned(),
+        )
+    };
+    if !spans.is_empty() || !logs.is_empty() {
+        return (spans, logs);
+    }
+    fetch_cold_trace_from_s3_async(base_port, trace_id, cold_key)
+        .await
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1244,6 +1338,25 @@ pub fn correlate_by_trace_id_for_port(
 ) -> CorrelatedTrace {
     OBS_CORRELATE_QUERIES_TOTAL.fetch_add(1, Ordering::Relaxed);
     let (spans, logs) = get_trace_and_logs_for_port(base_port, trace_id);
+    build_correlated_trace(trace_id, spans, logs, metric_window_pad_ms)
+}
+
+pub async fn correlate_by_trace_id_for_port_async(
+    base_port: u16,
+    trace_id: &str,
+    metric_window_pad_ms: u64,
+) -> CorrelatedTrace {
+    OBS_CORRELATE_QUERIES_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let (spans, logs) = get_trace_and_logs_for_port_async(base_port, trace_id).await;
+    build_correlated_trace(trace_id, spans, logs, metric_window_pad_ms)
+}
+
+fn build_correlated_trace(
+    trace_id: &str,
+    spans: Vec<SpanRecord>,
+    logs: Vec<LogRecord>,
+    metric_window_pad_ms: u64,
+) -> CorrelatedTrace {
     let mut services_set = BTreeSet::new();
     let mut min_ns = u64::MAX;
     let mut max_ns = 0u64;
