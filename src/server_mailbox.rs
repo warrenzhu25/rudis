@@ -2231,9 +2231,26 @@ pub(super) fn spawn_mailbox_worker(
                     }
                     ShardMessage::DrainSlotKeys { slot, responder } => {
                         let entries = cross_shard_db.borrow_mut().drain_slot_keys(slot);
+                        crate::router::log_slot_keys_moved(
+                            cross_shard_aof.as_deref(),
+                            &entries,
+                            false,
+                        );
+                        // On disk before the mover records the new owner.
+                        if let Some(aof) = cross_shard_aof.as_deref() {
+                            let _ = aof.borrow_mut().write_pending_sync();
+                        }
                         let _ = responder.send(entries);
                     }
                     ShardMessage::ImportSlotKeys { entries, responder } => {
+                        crate::router::log_slot_keys_moved(
+                            cross_shard_aof.as_deref(),
+                            &entries,
+                            true,
+                        );
+                        if let Some(aof) = cross_shard_aof.as_deref() {
+                            let _ = aof.borrow_mut().write_pending_sync();
+                        }
                         cross_shard_db.borrow_mut().import_slot_keys(entries);
                         let _ = responder.send(());
                     }

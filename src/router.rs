@@ -860,12 +860,44 @@ fn kafka_partition_shard(key: &[u8], num_shards: usize) -> Option<usize> {
     Some((base + part) % num_shards)
 }
 
+thread_local! {
+    /// This shard thread's slot table (`Router::slot_owners`), so the free
+    /// routing functions below follow intra-node slot moves the same way
+    /// `Router::target_shard` does. Unset on threads with no router (RDB
+    /// loader threads), which keep the default placement the RDB uses.
+    static THREAD_SLOT_OWNERS: RefCell<Option<Rc<RefCell<Vec<usize>>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Registers the shard thread's slot table (see [`THREAD_SLOT_OWNERS`]).
+pub fn set_thread_slot_owners(owners: Rc<RefCell<Vec<usize>>>) {
+    THREAD_SLOT_OWNERS.with(|c| *c.borrow_mut() = Some(owners));
+}
+
+/// Shard for `key` in a cluster-routed slot: this thread's slot table when
+/// it has entries (a moved or sub-sharded slot), else the default.
+#[inline(always)]
+fn cluster_slot_shard(key: &[u8], num_shards: usize) -> usize {
+    let slot = key_slot(key);
+    let owner = THREAD_SLOT_OWNERS.with(|c| {
+        c.borrow().as_ref().and_then(|o| {
+            o.try_borrow()
+                .ok()
+                .and_then(|o| o.get(slot as usize).copied())
+        })
+    });
+    match owner {
+        Some(SUBSHARDED_SLOT) => subshard_for_key(key, num_shards),
+        Some(o) if o < num_shards => o,
+        _ => slot_to_shard(slot, num_shards),
+    }
+}
+
 pub fn target_shard(key: &[u8], num_shards: usize) -> usize {
     if num_shards <= 1 {
         0
     } else if crate::cluster::HAS_ACTIVE_CLUSTER.load(atomic::Ordering::Relaxed) {
-        let slot = key_slot(key);
-        slot_to_shard(slot, num_shards)
+        cluster_slot_shard(key, num_shards)
     } else if let Some(s) = kafka_partition_shard(key, num_shards) {
         s
     } else {
@@ -880,8 +912,7 @@ pub fn target_shard_and_hash(key: &[u8], num_shards: usize) -> (usize, u64) {
     if num_shards <= 1 {
         (0, key_hash)
     } else if crate::cluster::HAS_ACTIVE_CLUSTER.load(atomic::Ordering::Relaxed) {
-        let slot = key_slot(key);
-        (slot_to_shard(slot, num_shards), key_hash)
+        (cluster_slot_shard(key, num_shards), key_hash)
     } else if let Some(s) = kafka_partition_shard(key, num_shards) {
         (s, key_hash)
     } else {
@@ -2060,6 +2091,51 @@ impl Router {
         }
     }
 
+    /// Persists the slots this node keeps off their default shard (see
+    /// [`load_slot_owner_overrides`]); removes the file when there are none.
+    pub fn save_slot_owner_overrides(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        let path = slot_owner_overrides_path(&self.db_dir, self.base_port);
+        let owners = self.slot_owners.borrow();
+        let mut body = format!("shards {}\n", self.num_shards);
+        let mut any = false;
+        for (slot, &owner) in owners.iter().enumerate() {
+            if owner == slot_to_shard(slot as u16, self.num_shards) {
+                continue;
+            }
+            any = true;
+            if owner == SUBSHARDED_SLOT {
+                body.push_str(&format!("{} sub\n", slot));
+            } else {
+                body.push_str(&format!("{} {}\n", slot, owner));
+            }
+        }
+        drop(owners);
+        if !any {
+            return match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
+        }
+        let tmp = path.with_extension("conf.tmp");
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        if let Some(parent) = path.parent()
+            && let Ok(dir) = std::fs::File::open(if parent.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                parent
+            })
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+
     /// Atomically moves all keys in `slot` inside this node to `dst_owner` (either a
     /// concrete shard `0..num_shards` for intra-node rebalancing, or `SUBSHARDED_SLOT`
     /// to fan a hot slot out across all local cores via full-key hashing).
@@ -2071,6 +2147,12 @@ impl Router {
     ) -> Result<usize, String> {
         if slot as usize >= NUM_SLOTS {
             return Err("ERR invalid slot".to_string());
+        }
+        // Only cluster mode routes keys by slot. Standalone routes by key
+        // hash, and filling the slot table there would switch every key to
+        // slot routing, away from where it is stored.
+        if !(self.cluster_enabled || crate::cluster::has_active_cluster(self.base_port)) {
+            return Err("ERR intra-node slot rebalancing needs cluster mode".to_string());
         }
         if dst_owner != SUBSHARDED_SLOT && dst_owner >= self.num_shards {
             return Err(format!(
@@ -2128,6 +2210,7 @@ impl Router {
         for &src in &src_shards {
             if src == self.shard_id {
                 let drained = self.local_db.borrow_mut().drain_slot_keys(slot);
+                log_slot_keys_moved(self.aof().as_deref(), &drained, false);
                 all_entries.extend(drained);
             } else {
                 let (tx, rx) = flume::bounded(1);
@@ -2150,6 +2233,7 @@ impl Router {
         if dst_owner == SUBSHARDED_SLOT && moved < 2 {
             if moved == 1 {
                 if cur_owner == self.shard_id {
+                    log_slot_keys_moved(self.aof().as_deref(), &all_entries, true);
                     self.local_db.borrow_mut().import_slot_keys(all_entries);
                 } else {
                     let (tx, rx) = flume::bounded(1);
@@ -2185,6 +2269,7 @@ impl Router {
                     continue;
                 }
                 if dst == self.shard_id {
+                    log_slot_keys_moved(self.aof().as_deref(), &entries, true);
                     self.local_db.borrow_mut().import_slot_keys(entries);
                 } else {
                     let (tx, rx) = flume::bounded(1);
@@ -2207,6 +2292,15 @@ impl Router {
         // 3. Atomically switch `slot_owners[slot]` across all shards before releasing locks.
         self.set_slot_owner(slot, dst_owner);
         self.sync_slot_tables().await;
+        // The moves are in every involved shard's AOF (remote shards flush
+        // theirs before acking); record where the slot now lives so a
+        // restart that replays those AOFs routes to the same shards.
+        if let Some(aof) = self.aof() {
+            let _ = aof.borrow_mut().write_pending_sync();
+        }
+        if let Err(e) = self.save_slot_owner_overrides() {
+            crate::log_warning!("[HotSlot] could not persist slot owners: {}", e);
+        }
         Ok(moved)
     }
 
@@ -5061,6 +5155,101 @@ impl Router {
 
 #[cfg(test)]
 mod tests;
+
+/// Writes a slot move's effect on one shard into that shard's AOF: a DEL
+/// for each key it gave up, a RESTORE (absolute TTL) for each key it took.
+/// Without this the AOFs keep each key on the shard that held it first, and
+/// a restart brings back old values and loses writes made after the move.
+/// Replication is left alone: replicas route every command by key with
+/// their own slot table, so they never see this node's placement.
+pub(crate) fn log_slot_keys_moved(
+    aof: Option<&RefCell<crate::aof::AofWriter>>,
+    entries: &[(usize, Bytes, Vec<u8>, u64)],
+    imported: bool,
+) {
+    let Some(aof) = aof else {
+        return;
+    };
+    if entries.is_empty() {
+        return;
+    }
+    let saved_db = crate::connection::CURRENT_DB.get();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let mut w = aof.borrow_mut();
+    for (db_id, key, payload, ttl_ms) in entries {
+        crate::connection::CURRENT_DB.set(*db_id);
+        let cmd = if imported {
+            Command::Restore {
+                key: key.clone(),
+                ttl_ms: if *ttl_ms > 0 { now_ms + ttl_ms } else { 0 },
+                serialized: Bytes::copy_from_slice(payload),
+                replace: true,
+                absttl: *ttl_ms > 0,
+                asking: false,
+                idletime: None,
+                freq: None,
+            }
+        } else {
+            Command::Del(smallvec::smallvec![key.clone()])
+        };
+        if let Some(bytes) = crate::aof::command_to_resp(&cmd) {
+            w.append(&bytes);
+        }
+    }
+    crate::connection::CURRENT_DB.set(saved_db);
+}
+
+/// File (in the data directory) holding the slots this node keeps on a
+/// shard other than the default one, one `<slot> <shard|sub>` per line.
+pub(crate) fn slot_owner_overrides_path(
+    dir: &std::path::Path,
+    base_port: u16,
+) -> std::path::PathBuf {
+    dir.join(format!("rudis-slot-owners-{}.conf", base_port))
+}
+
+/// Reads the overrides written by [`Router::save_slot_owner_overrides`].
+/// Returns the full slot table, or None when there is no (valid) file.
+pub(crate) fn load_slot_owner_overrides(
+    dir: &std::path::Path,
+    base_port: u16,
+    num_shards: usize,
+) -> Option<Vec<usize>> {
+    let text = std::fs::read_to_string(slot_owner_overrides_path(dir, base_port)).ok()?;
+    let mut lines = text.lines();
+    // The shard count is recorded: placement from another count is meaningless.
+    let header = lines.next()?;
+    if header.trim() != format!("shards {}", num_shards) {
+        return None;
+    }
+    let mut owners: Vec<usize> = (0..NUM_SLOTS)
+        .map(|s| slot_to_shard(s as u16, num_shards))
+        .collect();
+    for line in lines {
+        let mut it = line.split_whitespace();
+        let (Some(slot), Some(owner)) = (it.next(), it.next()) else {
+            continue;
+        };
+        let Ok(slot) = slot.parse::<usize>() else {
+            return None;
+        };
+        let owner = if owner == "sub" {
+            SUBSHARDED_SLOT
+        } else {
+            match owner.parse::<usize>() {
+                Ok(o) if o < num_shards => o,
+                _ => return None,
+            }
+        };
+        if slot >= NUM_SLOTS {
+            return None;
+        }
+        owners[slot] = owner;
+    }
+    Some(owners)
+}
 
 #[cfg(test)]
 mod tests_rebalance_barrier {
