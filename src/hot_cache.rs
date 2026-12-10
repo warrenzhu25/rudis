@@ -395,6 +395,12 @@ pub fn invalidate_hash(key_hash: u64) {
     {
         *guard = None;
         bucket.occupied.store(false, Ordering::Release);
+        // Put the bucket on write-heavy cooldown so non-SET mutations
+        // (INCR, APPEND, DEL, EXPIRE, etc.) cannot thrash promote -> evict.
+        bucket.cooldown_until_ms.store(
+            now_unix_ms().saturating_add(WRITE_DEMOTE_COOLDOWN_MS),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -516,6 +522,44 @@ mod tests {
         }
 
         // Clean up cooldown so other tests are unaffected.
+        BUCKETS[idx].cooldown_until_ms.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn test_invalidate_hash_sets_cooldown_for_non_set_writes() {
+        let port = 61997;
+        let key = Bytes::from_static(b"hot_incr_cooldown_key");
+        let h = crate::table::hash_key(&key);
+        let idx = (h as usize) & BUCKET_MASK;
+        BUCKETS[idx].cooldown_until_ms.store(0, Ordering::Relaxed);
+        invalidate_hash(h);
+
+        let ep = begin_promote(h);
+        finish_promote(
+            port,
+            0,
+            key.clone(),
+            h,
+            &CompactResp::Bulk(Bytes::from_static(b"42")),
+            ep,
+        );
+        assert!(lookup_resp(port, 0, &key, h).is_some());
+
+        // Non-SET mutation (e.g. INCR / DEL / APPEND) calls invalidate_hash
+        invalidate_hash(h);
+        assert!(lookup_resp(port, 0, &key, h).is_none());
+        assert!(
+            BUCKETS[idx].cooldown_until_ms.load(Ordering::Relaxed) > now_unix_ms(),
+            "expected cooldown after invalidate_hash evicts a cached hot key"
+        );
+        for _ in 0..(PROMOTE_THRESHOLD * (SAMPLE_MASK + 1) * 2) {
+            assert!(
+                !sample_remote_get(h),
+                "must not re-promote immediately after non-SET invalidation"
+            );
+        }
+
+        // Clean up cooldown
         BUCKETS[idx].cooldown_until_ms.store(0, Ordering::Relaxed);
     }
 }
