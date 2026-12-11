@@ -835,3 +835,193 @@ fn test_e2e_serverless_scale_to_zero_and_lazy_hydration() {
 
     let _ = std::fs::remove_dir_all(&snap_base);
 }
+
+#[test]
+fn test_e2e_serverless_shared_wal_fencing_and_cross_node_failover() {
+    let (port_a, http_port_a) = (19853, 29853);
+    let (port_b, http_port_b) = (19855, 29855);
+    start_serverless_server(port_a, http_port_a, 2);
+    start_serverless_server(port_b, http_port_b, 2);
+
+    let mut conn_a = TcpStream::connect(format!("127.0.0.1:{}", port_a)).unwrap();
+    conn_a
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut conn_b = TcpStream::connect(format!("127.0.0.1:{}", port_b)).unwrap();
+    conn_b
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+
+    let shared_dir = std::env::temp_dir().join(format!("rudis_e2e_ha_wal_{}", port_a));
+    let _ = std::fs::remove_dir_all(&shared_dir);
+
+    // 1. Create tenant_ha on Node A with SYNC_WAL yes (RPO = 0) and shared SNAPSHOT_DIR
+    assert_eq!(
+        send_and_read(
+            &mut conn_a,
+            &format_resp_cmd(&[
+                "TENANT.CREATE",
+                "tenant_ha",
+                "TOKEN",
+                "tok-ha-rw",
+                "SNAPSHOT_DIR",
+                shared_dir.to_str().unwrap(),
+                "SYNC_WAL",
+                "yes",
+            ]),
+        ),
+        "+OK\r\n"
+    );
+
+    // 2. Write 50 keys (30 SET + 10 HSET + 10 INCR) via Node A's HTTP REST API
+    let mut pipe_cmds = Vec::with_capacity(50);
+    for i in 0..30 {
+        pipe_cmds.push(json!(["SET", format!("str:{}", i), format!("val-{}", i)]));
+    }
+    for i in 0..10 {
+        pipe_cmds.push(json!([
+            "HSET",
+            format!("hash:{}", i),
+            "f1",
+            format!("hv1-{}", i),
+            "f2",
+            format!("hv2-{}", i)
+        ]));
+    }
+    for i in 0..10 {
+        pipe_cmds.push(json!(["INCR", format!("cnt:{}", i)]));
+    }
+    let payload = Value::Array(pipe_cmds).to_string();
+    let (st, _, res) = http_post_json(http_port_a, "/pipeline", Some("tok-ha-rw"), &payload);
+    assert_eq!(st, 200);
+    assert_eq!(res.as_array().unwrap().len(), 50);
+
+    // Bump cnt:0 two more times via single POST / to verify multi-segment WAL ordering
+    for expected in 2..=3 {
+        let (st, _, body) =
+            http_post_json(http_port_a, "/", Some("tok-ha-rw"), r#"["INCR", "cnt:0"]"#);
+        assert_eq!(st, 200);
+        assert_eq!(body["result"], expected);
+    }
+
+    // Verify WAL metrics on Node A
+    let meter_a = parse_resp_bulk_json(&send_and_read(
+        &mut conn_a,
+        &format_resp_cmd(&["TENANT.METER", "tenant_ha"]),
+    ));
+    assert_eq!(meter_a["sync_wal"], true);
+    assert_eq!(meter_a["wal_records_written"], 52);
+    assert_eq!(meter_a["wal_segments_written"], 3);
+
+    // 3. Simulate Node A failure/partition: execute TENANT.TAKEOVER on fresh Node B!
+    let t_failover = Instant::now();
+    let takeover_resp = parse_resp_bulk_json(&send_and_read(
+        &mut conn_b,
+        &format_resp_cmd(&[
+            "TENANT.TAKEOVER",
+            "tenant_ha",
+            "DIR",
+            shared_dir.to_str().unwrap(),
+            "TOKEN",
+            "tok-ha-rw",
+            "SYNC_WAL",
+            "yes",
+        ]),
+    ));
+    let rto_ms = t_failover.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[SERVERLESS PHASE 3 CROSS-NODE FAILOVER] TENANT.TAKEOVER RTO = {:.2} ms (takeover_us={}, replayed_records={}, new_epoch={})",
+        rto_ms,
+        takeover_resp["takeover_us"],
+        takeover_resp["replayed_records"],
+        takeover_resp["epoch"]
+    );
+    assert_eq!(takeover_resp["status"], "OK");
+    assert_eq!(takeover_resp["epoch"], 2);
+    assert_eq!(takeover_resp["replayed_records"], 52);
+    assert!(
+        rto_ms < 1000.0,
+        "sub-second failover RTO SLA breached: {:.2}ms",
+        rto_ms
+    );
+
+    // 4. Verify ALL 50 keys exist with exact values on Node B (RPO = 0!)
+    let mut verify_cmds = Vec::with_capacity(50);
+    for i in 0..30 {
+        verify_cmds.push(json!(["GET", format!("str:{}", i)]));
+    }
+    for i in 0..10 {
+        verify_cmds.push(json!(["HGET", format!("hash:{}", i), "f2"]));
+    }
+    for i in 0..10 {
+        verify_cmds.push(json!(["GET", format!("cnt:{}", i)]));
+    }
+    let (st, _, verify_res) = http_post_json(
+        http_port_b,
+        "/pipeline",
+        Some("tok-ha-rw"),
+        &Value::Array(verify_cmds).to_string(),
+    );
+    assert_eq!(st, 200);
+    let results = verify_res.as_array().unwrap();
+    assert_eq!(results.len(), 50);
+    for (i, item) in results.iter().enumerate().take(30) {
+        assert_eq!(item["result"], format!("val-{}", i));
+    }
+    for i in 0..10 {
+        assert_eq!(results[30 + i]["result"], format!("hv2-{}", i));
+    }
+    assert_eq!(
+        results[40]["result"], "3",
+        "cnt:0 must equal 3 after replay"
+    );
+    for i in 1..10 {
+        assert_eq!(results[40 + i]["result"], "1");
+    }
+
+    // Verify Node B metering reflects WAL replay
+    let meter_b = parse_resp_bulk_json(&send_and_read(
+        &mut conn_b,
+        &format_resp_cmd(&["TENANT.METER", "tenant_ha"]),
+    ));
+    assert_eq!(meter_b["wal_replayed_records"], 52);
+    assert_eq!(meter_b["epoch"], 2);
+
+    // 5. Split-Brain Prevention: send a stale write to Node A -> must self-demote & return HTTP 409!
+    let (st, _, stale_body) = http_post_json(
+        http_port_a,
+        "/",
+        Some("tok-ha-rw"),
+        r#"["SET", "str:0", "split-brain-stale-write"]"#,
+    );
+    assert_eq!(
+        st, 409,
+        "expected HTTP 409 Conflict from fenced Node A, got {}: {}",
+        st, stale_body
+    );
+    assert!(
+        stale_body["error"]
+            .as_str()
+            .unwrap()
+            .contains("FENCED_EPOCH"),
+        "expected FENCED_EPOCH error, got: {}",
+        stale_body
+    );
+
+    // Verify Node A self-demoted to FENCED and incremented fenced_rejects
+    let info_a = parse_resp_bulk_json(&send_and_read(
+        &mut conn_a,
+        &format_resp_cmd(&["TENANT.INFO", "tenant_ha"]),
+    ));
+    assert_eq!(info_a["state"], "FENCED");
+    assert_eq!(info_a["fenced_rejects"], 1);
+    assert_eq!(info_a["meter"]["fenced_rejects"], 1);
+
+    // Confirm Node B's value for str:0 was completely untouched (zero split-brain!)
+    let (st, _, check_b) =
+        http_post_json(http_port_b, "/", Some("tok-ha-rw"), r#"["GET", "str:0"]"#);
+    assert_eq!(st, 200);
+    assert_eq!(check_b["result"], "val-0");
+
+    let _ = std::fs::remove_dir_all(&shared_dir);
+}

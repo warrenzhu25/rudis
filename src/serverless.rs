@@ -1,10 +1,11 @@
-//! Rudis Serverless Mode — Phase 1 & Phase 2:
+//! Rudis Serverless Mode — Phase 1, Phase 2 & Phase 3:
 //! - Multi-Tenancy (6-byte binary namespace prefix), Per-Tenant Quota & Lock-Free Metering
-//! - `TENANT.*` Management Commands (`CREATE`, `QUOTA`, `METER`, `INFO`, `LIST`, `DROP`, `FREEZE`, `WAKE`)
+//! - `TENANT.*` Management Commands (`CREATE`, `QUOTA`, `METER`, `INFO`, `LIST`, `DROP`, `FREEZE`, `WAKE`, `FLUSHWAL`, `TAKEOVER`)
 //! - Upstash-Compatible HTTP REST API (`POST /`, `POST /pipeline`)
 //! - Scale-to-Zero (`manifest.json` + `key_index.bin` + 64 KB GZIP `data_blocks.bin`)
 //! - <100ms Two-Phase Lazy Hydration (Phase A Cold-Stubs + On-Demand 64 KB Range Read + Phase B Prefetch)
 //! - Single-Flight Cold-Start Hold Queue & Monotonic Fencing Epoch
+//! - Shared Group-Commit WAL (`RWL1` + CRC32), Atomic `lease.json` CAS Fencing, & Sub-Second Cross-Node Takeover
 
 use bytes::Bytes;
 use flate2::read::GzDecoder;
@@ -14,10 +15,10 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -42,6 +43,10 @@ const LOOPBACK_MAX_REPLY: usize = 32 * 1024 * 1024;
 const DATA_BLOCK_TARGET_BYTES: usize = 64 * 1024;
 /// Binary magic header for `key_index.bin`.
 const KEY_INDEX_MAGIC: &[u8; 4] = b"RKI1";
+/// Binary magic header for shared group-commit WAL segments (`epoch_{E}_{seq}.wal`).
+const WAL_MAGIC: &[u8; 4] = b"RWL1";
+/// Group-commit micro-batch threshold: auto-flush WAL when pending records reach this count.
+const WAL_GROUP_COMMIT_THRESHOLD: usize = 64;
 /// Number of keys dumped/deleted per loopback pipeline batch during `TENANT.FREEZE`.
 const FREEZE_CHUNK_SIZE: usize = 256;
 
@@ -152,6 +157,7 @@ pub enum TenantState {
     Draining,
     Frozen,
     Hydrating,
+    Fenced,
 }
 
 impl TenantState {
@@ -161,6 +167,7 @@ impl TenantState {
             TenantState::Draining => "DRAINING",
             TenantState::Frozen => "FROZEN",
             TenantState::Hydrating => "HYDRATING",
+            TenantState::Fenced => "FENCED",
         }
     }
 }
@@ -178,12 +185,14 @@ pub struct TenantConfig {
     pub idle_timeout_secs: u64,
     pub state: TenantState,
     pub created_at_ms: u64,
-    /// Optional custom base directory for frozen snapshots.
+    /// Optional custom base directory for frozen snapshots, shared WAL, and `lease.json`.
     pub snapshot_dir: Option<PathBuf>,
     /// Exact epoch directory written by the most recent `TENANT.FREEZE`.
     pub last_snapshot_dir: Option<PathBuf>,
     /// Epoch number recorded in the latest frozen `manifest.json` (used for fencing validation).
     pub frozen_epoch: u64,
+    /// When `true`, every HTTP write batch flushes its WAL segment before returning HTTP 200 (RPO = 0).
+    pub sync_wal: bool,
 }
 
 /// Lock-free per-tenant QPS token bucket with per-second refill and 2x burst capacity.
@@ -279,6 +288,11 @@ pub struct TenantMeter {
     pub last_wakeup_us: AtomicU64,
     pub lazy_block_reads: AtomicU64,
     pub epoch: AtomicU64,
+    pub wal_segments_written: AtomicU64,
+    pub wal_records_written: AtomicU64,
+    pub wal_replayed_records: AtomicU64,
+    pub fenced_rejects: AtomicU64,
+    pub sync_wal: AtomicBool,
 }
 
 impl Default for TenantMeter {
@@ -298,6 +312,11 @@ impl Default for TenantMeter {
             last_wakeup_us: AtomicU64::new(0),
             lazy_block_reads: AtomicU64::new(0),
             epoch: AtomicU64::new(1),
+            wal_segments_written: AtomicU64::new(0),
+            wal_records_written: AtomicU64::new(0),
+            wal_replayed_records: AtomicU64::new(0),
+            fenced_rejects: AtomicU64::new(0),
+            sync_wal: AtomicBool::new(false),
         }
     }
 }
@@ -333,7 +352,45 @@ impl TenantMeter {
             "last_wakeup_us": self.last_wakeup_us.load(Ordering::Relaxed),
             "lazy_block_reads": self.lazy_block_reads.load(Ordering::Relaxed),
             "epoch": self.epoch.load(Ordering::Acquire),
+            "wal_segments_written": self.wal_segments_written.load(Ordering::Relaxed),
+            "wal_records_written": self.wal_records_written.load(Ordering::Relaxed),
+            "wal_replayed_records": self.wal_replayed_records.load(Ordering::Relaxed),
+            "fenced_rejects": self.fenced_rejects.load(Ordering::Relaxed),
+            "sync_wal": self.sync_wal.load(Ordering::Acquire),
         })
+    }
+}
+
+/// Compact WAL record representing a single committed mutating command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalRecord {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub cmd_args: Vec<Vec<u8>>,
+}
+
+/// On-disk atomic fencing lease (`lease.json`) preventing split-brain across nodes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TenantLease {
+    pub tenant_id: u32,
+    pub slug: String,
+    pub epoch: u64,
+    pub owner_port: u16,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug)]
+struct WalBufferState {
+    next_seq: u64,
+    pending: Vec<WalRecord>,
+}
+
+impl Default for WalBufferState {
+    fn default() -> Self {
+        Self {
+            next_seq: 1,
+            pending: Vec::new(),
+        }
     }
 }
 
@@ -395,16 +452,20 @@ pub struct TenantEntry {
     wakeup_coord: Mutex<WakeupCoordinator>,
     /// Phase A / Phase B cold-stub index for on-demand lazy hydration.
     cold_state: Mutex<Option<ColdHydrationState>>,
+    /// Phase 3: Group-commit WAL pending record buffer & monotonic sequence counter.
+    wal: Mutex<WalBufferState>,
 }
 
 impl TenantEntry {
     fn new(cfg: TenantConfig) -> Self {
         let id = cfg.id;
         let qps = cfg.max_ops_per_sec;
+        let sync_wal = cfg.sync_wal;
         let meter = TenantMeter::default();
         meter
             .last_active_ms
             .store(cfg.created_at_ms, Ordering::Relaxed);
+        meter.sync_wal.store(sync_wal, Ordering::Release);
         Self {
             id,
             config: RwLock::new(cfg),
@@ -413,7 +474,32 @@ impl TenantEntry {
             key_sizes: Mutex::new(HashMap::new()),
             wakeup_coord: Mutex::new(WakeupCoordinator::default()),
             cold_state: Mutex::new(None),
+            wal: Mutex::new(WalBufferState::default()),
         }
+    }
+
+    /// Updates `sync_wal` in both config and atomic meter.
+    pub fn set_sync_wal(&self, enabled: bool) {
+        self.config.write().sync_wal = enabled;
+        self.meter.sync_wal.store(enabled, Ordering::Release);
+    }
+
+    /// Appends a committed mutating command to the tenant's in-memory pending WAL buffer.
+    pub fn append_wal_record(&self, cmd_args: Vec<Vec<u8>>) -> u64 {
+        let mut wal = self.wal.lock();
+        let seq = wal.next_seq;
+        wal.next_seq = wal.next_seq.saturating_add(1);
+        wal.pending.push(WalRecord {
+            seq,
+            timestamp_ms: unix_now_ms(),
+            cmd_args,
+        });
+        seq
+    }
+
+    /// Returns the number of unflushed WAL records currently buffered in memory.
+    pub fn wal_pending_len(&self) -> usize {
+        self.wal.lock().pending.len()
     }
 
     /// Number of cold stubs still pending background Phase B hydration.
@@ -578,6 +664,12 @@ impl TenantEntry {
             "idle_timeout_secs": cfg.idle_timeout_secs,
             "snapshot_dir": cfg.snapshot_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "last_snapshot_dir": cfg.last_snapshot_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "sync_wal": cfg.sync_wal,
+            "wal_pending_records": self.wal_pending_len(),
+            "wal_segments_written": self.meter.wal_segments_written.load(Ordering::Relaxed),
+            "wal_records_written": self.meter.wal_records_written.load(Ordering::Relaxed),
+            "wal_replayed_records": self.meter.wal_replayed_records.load(Ordering::Relaxed),
+            "fenced_rejects": self.meter.fenced_rejects.load(Ordering::Relaxed),
             "created_at_ms": cfg.created_at_ms,
             "freeze_count": self.meter.freeze_count.load(Ordering::Relaxed),
             "wakeup_count": self.meter.wakeup_count.load(Ordering::Relaxed),
@@ -678,6 +770,7 @@ impl TenantRegistry {
             snapshot_dir: None,
             last_snapshot_dir: None,
             frozen_epoch: 0,
+            sync_wal: false,
         };
         let entry = Arc::new(TenantEntry::new(cfg));
         by_slug.insert(slug, Arc::clone(&entry));
@@ -685,6 +778,125 @@ impl TenantRegistry {
         token_idx.insert(token_hash, (id, false));
         if let Some(rh) = ro_hash {
             token_idx.insert(rh, (id, true));
+        }
+        Ok(entry)
+    }
+
+    /// Registers or updates a tenant during `TENANT.TAKEOVER`, preserving the exact `tenant_id`
+    /// from the shared durable layer so 6-byte key prefixes and WAL/snapshot paths match.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_takeover_tenant(
+        &self,
+        tenant_id: u32,
+        slug: String,
+        token: &str,
+        readonly_token: Option<&str>,
+        max_memory_bytes: u64,
+        max_ops_per_sec: u64,
+        max_egress_bytes_per_sec: u64,
+        idle_timeout_secs: u64,
+        snapshot_dir: PathBuf,
+        sync_wal: bool,
+        new_epoch: u64,
+    ) -> Result<Arc<TenantEntry>, String> {
+        if slug.is_empty() {
+            return Err("tenant slug cannot be empty".to_string());
+        }
+        if token.is_empty() {
+            return Err("tenant token cannot be empty".to_string());
+        }
+        let token_hash = hash_token(token);
+        let ro_hash = match readonly_token {
+            Some(rt) => {
+                if rt.is_empty() {
+                    return Err("readonly token cannot be empty".to_string());
+                }
+                let h = hash_token(rt);
+                if ct_eq_32(&h, &token_hash) {
+                    return Err("readonly token must differ from primary token".to_string());
+                }
+                Some(h)
+            }
+            None => None,
+        };
+
+        let mut by_slug = self.by_slug.write();
+        let mut by_id = self.by_id.write();
+        let mut token_idx = self.token_index.write();
+
+        // If the tenant already exists on this node with the same slug, replace its token mapping cleanly.
+        if let Some(existing) = by_slug.get(&slug).cloned() {
+            if existing.id != tenant_id {
+                return Err(format!(
+                    "tenant '{}' already registered locally with different id {} != {}",
+                    slug, existing.id, tenant_id
+                ));
+            }
+            let mut cfg = existing.config.write();
+            token_idx.remove(&cfg.token_hash);
+            if let Some(old_ro) = cfg.readonly_token_hash {
+                token_idx.remove(&old_ro);
+            }
+            cfg.token_hash = token_hash;
+            cfg.readonly_token_hash = ro_hash;
+            cfg.max_memory_bytes = max_memory_bytes;
+            cfg.max_ops_per_sec = max_ops_per_sec;
+            cfg.max_egress_bytes_per_sec = max_egress_bytes_per_sec;
+            cfg.idle_timeout_secs = idle_timeout_secs;
+            cfg.snapshot_dir = Some(snapshot_dir);
+            cfg.sync_wal = sync_wal;
+            cfg.state = TenantState::Active;
+            drop(cfg);
+            existing.qps_bucket.set_rate(max_ops_per_sec);
+            existing.meter.sync_wal.store(sync_wal, Ordering::Release);
+            existing.meter.epoch.store(new_epoch, Ordering::Release);
+            token_idx.insert(token_hash, (tenant_id, false));
+            if let Some(rh) = ro_hash {
+                token_idx.insert(rh, (tenant_id, true));
+            }
+            return Ok(existing);
+        }
+
+        if by_id.contains_key(&tenant_id) {
+            return Err(format!(
+                "tenant_id {} is already occupied by another tenant on this node",
+                tenant_id
+            ));
+        }
+        if token_idx.contains_key(&token_hash) {
+            return Err("primary token is already assigned to another tenant".to_string());
+        }
+        if let Some(rh) = ro_hash
+            && token_idx.contains_key(&rh)
+        {
+            return Err("readonly token is already assigned to another tenant".to_string());
+        }
+
+        self.next_id
+            .fetch_max(tenant_id.saturating_add(1), Ordering::AcqRel);
+        let cfg = TenantConfig {
+            id: tenant_id,
+            slug: slug.clone(),
+            token_hash,
+            readonly_token_hash: ro_hash,
+            max_memory_bytes,
+            max_ops_per_sec,
+            max_egress_bytes_per_sec,
+            idle_timeout_secs,
+            state: TenantState::Active,
+            created_at_ms: unix_now_ms(),
+            snapshot_dir: Some(snapshot_dir),
+            last_snapshot_dir: None,
+            frozen_epoch: 0,
+            sync_wal,
+        };
+        let entry = Arc::new(TenantEntry::new(cfg));
+        entry.meter.epoch.store(new_epoch, Ordering::Release);
+        by_slug.insert(slug, Arc::clone(&entry));
+        by_id.insert(tenant_id, Arc::clone(&entry));
+        token_idx.insert(token_hash, (tenant_id, false));
+        if let Some(rh) = ro_hash {
+            token_idx.insert(rh, (tenant_id, true));
         }
         Ok(entry)
     }
@@ -872,11 +1084,23 @@ fn parse_u64_arg(args: &[Bytes], idx: usize, name: &str) -> Result<u64, String> 
         .map_err(|_| format!("invalid integer for {}: '{}'", name, s))
 }
 
+fn parse_yes_no_arg(args: &[Bytes], idx: usize, name: &str) -> Result<bool, String> {
+    let s = arg_str(args, idx)?;
+    match s.to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" => Ok(true),
+        "no" | "false" | "0" => Ok(false),
+        _ => Err(format!(
+            "invalid boolean for {}: '{}' (expected yes|no)",
+            name, s
+        )),
+    }
+}
+
 /// Executes a synchronous `TENANT.*` management command for `port` and writes RESP2 bytes to `out`.
 pub fn run_for_port(port: u16, cmd: &str, args: &[Bytes], out: &mut Vec<u8>) {
     let reg = registry_for_port(port);
     match cmd {
-        "TENANT.CREATE" => exec_create(&reg, args, out),
+        "TENANT.CREATE" => exec_create(port, &reg, args, out),
         "TENANT.QUOTA" => exec_quota(&reg, args, out),
         "TENANT.METER" => exec_meter(&reg, args, out),
         "TENANT.INFO" => exec_info(&reg, args, out),
@@ -895,27 +1119,29 @@ pub fn run_for_port(port: u16, cmd: &str, args: &[Bytes], out: &mut Vec<u8>) {
             let removed = reg.drop_tenant(slug);
             write_int(out, if removed { 1 } else { 0 });
         }
-        "TENANT.FREEZE" | "TENANT.WAKE" => {
+        "TENANT.FLUSHWAL" => exec_flushwal(port, &reg, args, out),
+        "TENANT.FREEZE" | "TENANT.WAKE" | "TENANT.TAKEOVER" => {
             write_err(out, &format!("{} requires async execution context", cmd));
         }
         other => write_err(out, &format!("unknown TENANT command '{}'", other)),
     }
 }
 
-/// Async entry point for `TENANT.*` management commands (supports `TENANT.FREEZE` and `TENANT.WAKE`).
+/// Async entry point for `TENANT.*` management commands (`FREEZE`, `WAKE`, `TAKEOVER`, etc.).
 pub async fn run_for_port_async(port: u16, cmd: &str, args: &[Bytes], out: &mut Vec<u8>) {
     match cmd {
         "TENANT.FREEZE" => exec_freeze_async(port, args, out).await,
         "TENANT.WAKE" => exec_wake_async(port, args, out).await,
+        "TENANT.TAKEOVER" => exec_takeover_async(port, args, out).await,
         _ => run_for_port(port, cmd, args, out),
     }
 }
 
-fn exec_create(reg: &TenantRegistry, args: &[Bytes], out: &mut Vec<u8>) {
+fn exec_create(port: u16, reg: &TenantRegistry, args: &[Bytes], out: &mut Vec<u8>) {
     let Ok(slug) = arg_str(args, 0) else {
         write_err(
             out,
-            "usage: TENANT.CREATE <slug> TOKEN <token> [READONLY_TOKEN <rtok>] [MAX_MEM <bytes>] [MAX_QPS <ops>] [MAX_EGRESS <bytes>] [IDLE_SECS <secs>] [SNAPSHOT_DIR <path>]",
+            "usage: TENANT.CREATE <slug> TOKEN <token> [READONLY_TOKEN <rtok>] [MAX_MEM <bytes>] [MAX_QPS <ops>] [MAX_EGRESS <bytes>] [IDLE_SECS <secs>] [SNAPSHOT_DIR <path>] [SYNC_WAL yes|no]",
         );
         return;
     };
@@ -926,6 +1152,7 @@ fn exec_create(reg: &TenantRegistry, args: &[Bytes], out: &mut Vec<u8>) {
     let mut max_egress: u64 = 0;
     let mut idle_secs: u64 = DEFAULT_IDLE_TIMEOUT_SECS;
     let mut snapshot_dir: Option<PathBuf> = None;
+    let mut sync_wal = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -1005,6 +1232,16 @@ fn exec_create(reg: &TenantRegistry, args: &[Bytes], out: &mut Vec<u8>) {
                     return;
                 }
             },
+            "SYNC_WAL" => match parse_yes_no_arg(args, i + 1, "SYNC_WAL") {
+                Ok(v) => {
+                    sync_wal = v;
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
             _ => {
                 write_err(out, &format!("unknown TENANT.CREATE option '{}'", opt));
                 return;
@@ -1027,7 +1264,20 @@ fn exec_create(reg: &TenantRegistry, args: &[Bytes], out: &mut Vec<u8>) {
         idle_secs,
     ) {
         Ok(entry) => {
+            entry.set_sync_wal(sync_wal);
             if let Some(dir) = snapshot_dir {
+                let lease = TenantLease {
+                    tenant_id: entry.id,
+                    slug: slug.to_string(),
+                    epoch: entry.meter.epoch.load(Ordering::Acquire),
+                    owner_port: port,
+                    updated_at_ms: unix_now_ms(),
+                };
+                if let Err(e) = write_lease_cas(&dir, &lease) {
+                    reg.drop_tenant(slug);
+                    write_err(out, &e);
+                    return;
+                }
                 entry.config.write().snapshot_dir = Some(dir);
             }
             write_simple(out, "OK");
@@ -1040,7 +1290,7 @@ fn exec_quota(reg: &TenantRegistry, args: &[Bytes], out: &mut Vec<u8>) {
     let Ok(slug) = arg_str(args, 0) else {
         write_err(
             out,
-            "usage: TENANT.QUOTA <slug> [MAX_MEM <bytes>] [MAX_QPS <ops>] [MAX_EGRESS <bytes>] [IDLE_SECS <secs>]",
+            "usage: TENANT.QUOTA <slug> [MAX_MEM <bytes>] [MAX_QPS <ops>] [MAX_EGRESS <bytes>] [IDLE_SECS <secs>] [SYNC_WAL yes|no]",
         );
         return;
     };
@@ -1048,6 +1298,7 @@ fn exec_quota(reg: &TenantRegistry, args: &[Bytes], out: &mut Vec<u8>) {
     let mut max_qps: Option<u64> = None;
     let mut max_egress: Option<u64> = None;
     let mut idle_secs: Option<u64> = None;
+    let mut sync_wal: Option<bool> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -1096,6 +1347,16 @@ fn exec_quota(reg: &TenantRegistry, args: &[Bytes], out: &mut Vec<u8>) {
                     return;
                 }
             },
+            "SYNC_WAL" => match parse_yes_no_arg(args, i + 1, "SYNC_WAL") {
+                Ok(v) => {
+                    sync_wal = Some(v);
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
             _ => {
                 write_err(out, &format!("unknown TENANT.QUOTA option '{}'", opt));
                 return;
@@ -1104,7 +1365,14 @@ fn exec_quota(reg: &TenantRegistry, args: &[Bytes], out: &mut Vec<u8>) {
     }
 
     match reg.update_quota(slug, max_mem, max_qps, max_egress, idle_secs) {
-        Ok(()) => write_simple(out, "OK"),
+        Ok(()) => {
+            if let Some(sw) = sync_wal
+                && let Some(entry) = reg.get_by_slug(slug)
+            {
+                entry.set_sync_wal(sw);
+            }
+            write_simple(out, "OK");
+        }
         Err(e) => write_err(out, &e),
     }
 }
@@ -1197,6 +1465,735 @@ async fn exec_wake_async(port: u16, args: &[Bytes], out: &mut Vec<u8>) {
         }
         Err(e) => write_err(out, &e),
     }
+}
+
+fn exec_flushwal(port: u16, reg: &TenantRegistry, args: &[Bytes], out: &mut Vec<u8>) {
+    let Ok(slug) = arg_str(args, 0) else {
+        write_err(out, "usage: TENANT.FLUSHWAL <slug> [DIR <path>]");
+        return;
+    };
+    let mut custom_dir: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let Ok(opt) = arg_str(args, i) else {
+            write_err(out, "non-UTF8 option");
+            return;
+        };
+        if opt.eq_ignore_ascii_case("DIR") {
+            match arg_str(args, i + 1) {
+                Ok(p) => {
+                    custom_dir = Some(PathBuf::from(p));
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            }
+        } else {
+            write_err(out, &format!("unknown TENANT.FLUSHWAL option '{}'", opt));
+            return;
+        }
+    }
+    let Some(entry) = reg.get_by_slug(slug) else {
+        write_err(out, &format!("tenant '{}' not found", slug));
+        return;
+    };
+    match flush_wal_segment(port, &entry, custom_dir.as_deref()) {
+        Ok((flushed, wal_path)) => {
+            let epoch = entry.meter.epoch.load(Ordering::Acquire);
+            let resp = json!({
+                "status": "OK",
+                "slug": slug,
+                "epoch": epoch,
+                "flushed_records": flushed,
+                "wal_file": wal_path.map(|p| p.to_string_lossy().into_owned()),
+            });
+            write_bulk(out, &resp.to_string());
+        }
+        Err(e) => write_err(out, &e),
+    }
+}
+
+async fn exec_takeover_async(port: u16, args: &[Bytes], out: &mut Vec<u8>) {
+    let Ok(slug) = arg_str(args, 0) else {
+        write_err(
+            out,
+            "usage: TENANT.TAKEOVER <slug> DIR <path> TOKEN <token> [READONLY_TOKEN <rtok>] [SYNC_WAL yes|no] [MAX_MEM <bytes>] [MAX_QPS <ops>] [MAX_EGRESS <bytes>] [IDLE_SECS <secs>]",
+        );
+        return;
+    };
+    let mut dir: Option<PathBuf> = None;
+    let mut token: Option<&str> = None;
+    let mut readonly_token: Option<&str> = None;
+    let mut sync_wal = false;
+    let mut max_mem: u64 = 0;
+    let mut max_qps: u64 = 0;
+    let mut max_egress: u64 = 0;
+    let mut idle_secs: u64 = DEFAULT_IDLE_TIMEOUT_SECS;
+
+    let mut i = 1;
+    while i < args.len() {
+        let Ok(opt) = arg_str(args, i) else {
+            write_err(out, "non-UTF8 option");
+            return;
+        };
+        match opt.to_ascii_uppercase().as_str() {
+            "DIR" => match arg_str(args, i + 1) {
+                Ok(v) => {
+                    dir = Some(PathBuf::from(v));
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "TOKEN" => match arg_str(args, i + 1) {
+                Ok(v) => {
+                    token = Some(v);
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "READONLY_TOKEN" => match arg_str(args, i + 1) {
+                Ok(v) => {
+                    readonly_token = Some(v);
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "SYNC_WAL" => match parse_yes_no_arg(args, i + 1, "SYNC_WAL") {
+                Ok(v) => {
+                    sync_wal = v;
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "MAX_MEM" => match parse_u64_arg(args, i + 1, "MAX_MEM") {
+                Ok(v) => {
+                    max_mem = v;
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "MAX_QPS" => match parse_u64_arg(args, i + 1, "MAX_QPS") {
+                Ok(v) => {
+                    max_qps = v;
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "MAX_EGRESS" => match parse_u64_arg(args, i + 1, "MAX_EGRESS") {
+                Ok(v) => {
+                    max_egress = v;
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "IDLE_SECS" => match parse_u64_arg(args, i + 1, "IDLE_SECS") {
+                Ok(v) => {
+                    idle_secs = v;
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            _ => {
+                write_err(out, &format!("unknown TENANT.TAKEOVER option '{}'", opt));
+                return;
+            }
+        }
+    }
+
+    let Some(shared_dir) = dir else {
+        write_err(out, "TENANT.TAKEOVER requires DIR <path>");
+        return;
+    };
+    let Some(tok) = token else {
+        write_err(out, "TENANT.TAKEOVER requires TOKEN <token>");
+        return;
+    };
+
+    match takeover_tenant_async(
+        port,
+        slug,
+        &shared_dir,
+        tok,
+        readonly_token,
+        max_mem,
+        max_qps,
+        max_egress,
+        idle_secs,
+        sync_wal,
+    )
+    .await
+    {
+        Ok(resp) => write_bulk(out, &resp.to_string()),
+        Err(e) => write_err(out, &e),
+    }
+}
+
+// ============================================================================
+// Phase 3: Shared Group-Commit WAL (`RWL1` + CRC32), Atomic Fencing Lease CAS & Takeover
+// ============================================================================
+
+fn resolve_base_dir(base_port: u16, custom_base: Option<&Path>) -> PathBuf {
+    match custom_base {
+        Some(p) => p.to_path_buf(),
+        None => std::env::temp_dir().join(format!("rudis_serverless_{}", base_port)),
+    }
+}
+
+fn tenant_dir_path(base_dir: &Path, tenant_id: u32) -> PathBuf {
+    base_dir.join("tenants").join(tenant_id.to_string())
+}
+
+fn lease_file_path(base_dir: &Path, tenant_id: u32) -> PathBuf {
+    tenant_dir_path(base_dir, tenant_id).join("lease.json")
+}
+
+/// Encodes a batch of [`WalRecord`]s into a compact binary `RWL1` segment framed with CRC32.
+///
+/// Format:
+/// `[magic: 4B "RWL1"] [crc32: u32 LE] [epoch: u64 LE] [first_seq: u64 LE] [record_count: u32 LE]`
+/// followed by `record_count` entries:
+/// `[seq: u64 LE] [timestamp_ms: u64 LE] [arg_count: u32 LE] ([arg_len: u32 LE] [arg_bytes])...`
+pub fn encode_wal_segment(epoch: u64, records: &[WalRecord]) -> Vec<u8> {
+    let first_seq = records.first().map_or(0, |r| r.seq);
+    let mut payload = Vec::with_capacity(20 + records.len() * 48);
+    payload.extend_from_slice(&epoch.to_le_bytes());
+    payload.extend_from_slice(&first_seq.to_le_bytes());
+    payload.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    for rec in records {
+        payload.extend_from_slice(&rec.seq.to_le_bytes());
+        payload.extend_from_slice(&rec.timestamp_ms.to_le_bytes());
+        payload.extend_from_slice(&(rec.cmd_args.len() as u32).to_le_bytes());
+        for arg in &rec.cmd_args {
+            payload.extend_from_slice(&(arg.len() as u32).to_le_bytes());
+            payload.extend_from_slice(arg);
+        }
+    }
+
+    let mut crc = Crc::new();
+    crc.update(&payload);
+    let checksum = crc.sum();
+
+    let mut frame = Vec::with_capacity(8 + payload.len());
+    frame.extend_from_slice(WAL_MAGIC);
+    frame.extend_from_slice(&checksum.to_le_bytes());
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+/// Decodes and validates an `RWL1` WAL segment, verifying magic header and CRC32 checksum.
+pub fn decode_wal_segment(bytes: &[u8]) -> Result<(u64, Vec<WalRecord>), String> {
+    if bytes.len() < 28 {
+        return Err("corrupt WAL segment: frame too short".to_string());
+    }
+    if &bytes[..4] != WAL_MAGIC {
+        return Err("corrupt WAL segment: invalid RWL1 magic header".to_string());
+    }
+    let stored_crc = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let payload = &bytes[8..];
+    let mut crc = Crc::new();
+    crc.update(payload);
+    let computed_crc = crc.sum();
+    if stored_crc != computed_crc {
+        return Err(format!(
+            "corrupt WAL segment: CRC32 mismatch (stored {:#010x} != computed {:#010x})",
+            stored_crc, computed_crc
+        ));
+    }
+
+    let epoch = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+    let _first_seq = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+    let rec_count = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+    let mut pos = 20usize;
+    let mut records = Vec::with_capacity(rec_count);
+
+    for _ in 0..rec_count {
+        if pos + 20 > payload.len() {
+            return Err("corrupt WAL segment: truncated record header".to_string());
+        }
+        let seq = u64::from_le_bytes(payload[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let timestamp_ms = u64::from_le_bytes(payload[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let arg_count = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+
+        let mut cmd_args = Vec::with_capacity(arg_count);
+        for _ in 0..arg_count {
+            if pos + 4 > payload.len() {
+                return Err("corrupt WAL segment: truncated arg_len".to_string());
+            }
+            let alen = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + alen > payload.len() {
+                return Err("corrupt WAL segment: truncated arg bytes".to_string());
+            }
+            cmd_args.push(payload[pos..pos + alen].to_vec());
+            pos += alen;
+        }
+        records.push(WalRecord {
+            seq,
+            timestamp_ms,
+            cmd_args,
+        });
+    }
+    if pos != payload.len() {
+        return Err("corrupt WAL segment: trailing bytes after records".to_string());
+    }
+    Ok((epoch, records))
+}
+
+fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("path {:?} has no parent dir", path))?;
+    fs::create_dir_all(parent).map_err(|e| format!("failed to create dir {:?}: {}", parent, e))?;
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        std::process::id(),
+        unix_now_ms(),
+        seq
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("failed to create temp file {:?}: {}", tmp_path, e))?;
+    if let Err(e) = f.write_all(bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write temp file {:?}: {}", tmp_path, e));
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to rename {:?} -> {:?}: {}",
+            tmp_path, path, e
+        ));
+    }
+    Ok(())
+}
+
+/// Reads `lease.json` from `tenant_dir` if present.
+pub fn read_lease(tenant_dir: &Path) -> Result<Option<TenantLease>, String> {
+    let path = tenant_dir.join("lease.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let data = fs::read(&path).map_err(|e| format!("failed to read {:?}: {}", path, e))?;
+    let lease: TenantLease =
+        serde_json::from_slice(&data).map_err(|e| format!("invalid lease.json: {}", e))?;
+    Ok(Some(lease))
+}
+
+/// Atomically writes `lease.json` with epoch CAS validation (rejects if disk epoch >= new epoch).
+pub fn write_lease_cas(base_dir: &Path, lease: &TenantLease) -> Result<(), String> {
+    let tdir = tenant_dir_path(base_dir, lease.tenant_id);
+    fs::create_dir_all(&tdir)
+        .map_err(|e| format!("failed to create tenant dir {:?}: {}", tdir, e))?;
+    if let Some(existing) = read_lease(&tdir)?
+        && existing.epoch >= lease.epoch
+    {
+        return Err(format!(
+            "FENCED_EPOCH lease CAS rejected: disk epoch {} >= proposed epoch {}",
+            existing.epoch, lease.epoch
+        ));
+    }
+    let bytes = serde_json::to_vec_pretty(lease)
+        .map_err(|e| format!("failed to serialize lease.json: {}", e))?;
+    atomic_write_file(&lease_file_path(base_dir, lease.tenant_id), &bytes)
+}
+
+/// Checks whether this tenant has been fenced by a newer epoch in `lease.json`.
+/// If `disk_epoch > local_epoch`, immediately self-demotes to [`TenantState::Fenced`],
+/// increments `fenced_rejects`, and returns an `Err` containing `FENCED_EPOCH`.
+pub fn check_fencing_lease(tenant: &TenantEntry) -> Result<(), String> {
+    let (state, snap_dir) = {
+        let cfg = tenant.config.read();
+        (cfg.state, cfg.snapshot_dir.clone())
+    };
+    if state == TenantState::Fenced {
+        tenant.meter.fenced_rejects.fetch_add(1, Ordering::Relaxed);
+        return Err("FENCED_EPOCH tenant ownership moved to newer epoch".to_string());
+    }
+    let Some(base_dir) = snap_dir else {
+        return Ok(());
+    };
+    let tdir = tenant_dir_path(&base_dir, tenant.id);
+    if let Ok(Some(disk_lease)) = read_lease(&tdir) {
+        let local_epoch = tenant.meter.epoch.load(Ordering::Acquire);
+        if disk_lease.epoch > local_epoch {
+            tenant.config.write().state = TenantState::Fenced;
+            tenant.meter.fenced_rejects.fetch_add(1, Ordering::Relaxed);
+            return Err("FENCED_EPOCH tenant ownership moved to newer epoch".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Flushes all pending in-memory WAL records for `tenant` into an atomic `RWL1`+CRC32 segment file.
+fn flush_wal_segment(
+    base_port: u16,
+    tenant: &TenantEntry,
+    custom_base: Option<&Path>,
+) -> Result<(usize, Option<PathBuf>), String> {
+    // Always verify fencing before persisting any WAL segment!
+    check_fencing_lease(tenant)?;
+
+    let (records, epoch) = {
+        let mut wal = tenant.wal.lock();
+        if wal.pending.is_empty() {
+            return Ok((0, None));
+        }
+        let recs = std::mem::take(&mut wal.pending);
+        let ep = tenant.meter.epoch.load(Ordering::Acquire);
+        (recs, ep)
+    };
+
+    let configured_dir = tenant.config.read().snapshot_dir.clone();
+    let base_dir = resolve_base_dir(base_port, custom_base.or(configured_dir.as_deref()));
+
+    // Ensure lease.json exists on disk for the current epoch if not already written.
+    let tdir = tenant_dir_path(&base_dir, tenant.id);
+    if read_lease(&tdir)?.is_none() {
+        let slug = tenant.config.read().slug.clone();
+        let lease = TenantLease {
+            tenant_id: tenant.id,
+            slug,
+            epoch,
+            owner_port: base_port,
+            updated_at_ms: unix_now_ms(),
+        };
+        let _ = write_lease_cas(&base_dir, &lease);
+    }
+
+    let first_seq = records[0].seq;
+    let count = records.len();
+    let frame = encode_wal_segment(epoch, &records);
+
+    let wal_dir = tdir.join("wal");
+    let wal_path = wal_dir.join(format!("epoch_{:08}_{:012}.wal", epoch, first_seq));
+    if let Err(e) = atomic_write_file(&wal_path, &frame) {
+        // Restore unflushed records on I/O failure so nothing is silently dropped.
+        let mut wal = tenant.wal.lock();
+        let mut restored = records;
+        restored.append(&mut wal.pending);
+        wal.pending = restored;
+        return Err(e);
+    }
+
+    tenant
+        .meter
+        .wal_segments_written
+        .fetch_add(1, Ordering::Relaxed);
+    tenant
+        .meter
+        .wal_records_written
+        .fetch_add(count as u64, Ordering::Relaxed);
+
+    Ok((count, Some(wal_path)))
+}
+
+fn parse_wal_filename(name: &str) -> Option<(u64, u64)> {
+    let stem = name.strip_prefix("epoch_")?.strip_suffix(".wal")?;
+    let (ep_s, seq_s) = stem.split_once('_')?;
+    let ep = ep_s.parse::<u64>().ok()?;
+    let seq = seq_s.parse::<u64>().ok()?;
+    Some((ep, seq))
+}
+
+struct DiscoveredTenant {
+    tenant_id: u32,
+    lease_epoch: u64,
+    latest_manifest: Option<(SnapshotManifest, PathBuf)>,
+}
+
+fn find_latest_manifest_in_tenant_dir(
+    tenant_dir: &Path,
+) -> Result<Option<(SnapshotManifest, PathBuf)>, String> {
+    let Ok(entries) = fs::read_dir(tenant_dir) else {
+        return Ok(None);
+    };
+    let mut best: Option<(SnapshotManifest, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("epoch_") {
+            continue;
+        }
+        let manifest_path = path.join("manifest.json");
+        if !manifest_path.exists() {
+            continue;
+        }
+        let data = fs::read(&manifest_path)
+            .map_err(|e| format!("failed to read {:?}: {}", manifest_path, e))?;
+        let manifest: SnapshotManifest = serde_json::from_slice(&data)
+            .map_err(|e| format!("invalid manifest {:?}: {}", manifest_path, e))?;
+        if best.as_ref().is_none_or(|(b, _)| manifest.epoch > b.epoch) {
+            best = Some((manifest, path));
+        }
+    }
+    Ok(best)
+}
+
+fn discover_tenant_in_shared_dir(
+    shared_dir: &Path,
+    target_slug: &str,
+) -> Result<DiscoveredTenant, String> {
+    let tenants_root = shared_dir.join("tenants");
+    let entries = fs::read_dir(&tenants_root)
+        .map_err(|e| format!("failed to scan {:?}: {}", tenants_root, e))?;
+
+    for entry in entries.flatten() {
+        let tdir = entry.path();
+        if !tdir.is_dir() {
+            continue;
+        }
+        if let Some(lease) = read_lease(&tdir)?
+            && lease.slug == target_slug
+        {
+            let latest_manifest = find_latest_manifest_in_tenant_dir(&tdir)?;
+            return Ok(DiscoveredTenant {
+                tenant_id: lease.tenant_id,
+                lease_epoch: lease.epoch,
+                latest_manifest,
+            });
+        }
+        if let Some((manifest, mdir)) = find_latest_manifest_in_tenant_dir(&tdir)?
+            && manifest.slug == target_slug
+        {
+            return Ok(DiscoveredTenant {
+                tenant_id: manifest.tenant_id,
+                lease_epoch: 0,
+                latest_manifest: Some((manifest, mdir)),
+            });
+        }
+    }
+
+    Err(format!(
+        "tenant '{}' not found in shared dir {:?}",
+        target_slug, shared_dir
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn takeover_tenant_async(
+    base_port: u16,
+    slug: &str,
+    shared_dir: &Path,
+    token: &str,
+    readonly_token: Option<&str>,
+    max_memory_bytes: u64,
+    max_ops_per_sec: u64,
+    max_egress_bytes_per_sec: u64,
+    idle_timeout_secs: u64,
+    sync_wal: bool,
+) -> Result<Value, String> {
+    let t0 = Instant::now();
+
+    // 1. Discover tenant metadata (lease.json + optional latest snapshot manifest.json)
+    let discovered = discover_tenant_in_shared_dir(shared_dir, slug)?;
+    let manifest_epoch = discovered
+        .latest_manifest
+        .as_ref()
+        .map_or(0, |(m, _)| m.epoch);
+    let old_epoch = discovered.lease_epoch.max(manifest_epoch);
+    let new_epoch = old_epoch.saturating_add(1);
+
+    // 2. Atomically claim new_epoch via lease.json CAS (instantly fencing Node A!)
+    let new_lease = TenantLease {
+        tenant_id: discovered.tenant_id,
+        slug: slug.to_string(),
+        epoch: new_epoch,
+        owner_port: base_port,
+        updated_at_ms: unix_now_ms(),
+    };
+    write_lease_cas(shared_dir, &new_lease)?;
+
+    // 3. Register tenant locally on Node B with the exact tenant_id & new_epoch
+    let reg = registry_for_port(base_port);
+    let tenant = reg.upsert_takeover_tenant(
+        discovered.tenant_id,
+        slug.to_string(),
+        token,
+        readonly_token,
+        max_memory_bytes,
+        max_ops_per_sec,
+        max_egress_bytes_per_sec,
+        idle_timeout_secs,
+        shared_dir.to_path_buf(),
+        sync_wal,
+        new_epoch,
+    )?;
+
+    // 4. If a frozen snapshot exists, trigger Phase A lazy hydration (manifest.json + key_index.bin)
+    let mut hydrated_stubs = 0usize;
+    if let Some((manifest, manifest_dir)) = discovered.latest_manifest {
+        let (_, stubs) = read_manifest_and_index(&manifest_dir, tenant.id, manifest.epoch)?;
+        hydrated_stubs = stubs.len();
+        {
+            let mut cfg = tenant.config.write();
+            cfg.frozen_epoch = manifest.epoch;
+            cfg.last_snapshot_dir = Some(manifest_dir.clone());
+        }
+        if !stubs.is_empty() {
+            *tenant.cold_state.lock() = Some(ColdHydrationState {
+                epoch: new_epoch,
+                data_blocks_path: manifest_dir.join("data_blocks.bin"),
+                stubs,
+                dirty_keys: HashSet::new(),
+                hydrated_blocks: HashSet::new(),
+                in_flight_blocks: HashMap::new(),
+            });
+        }
+    }
+
+    // 5. Scan & replay all WAL segments with epoch <= old_epoch in (epoch, seq) order (verifying CRC32)
+    let wal_dir = tenant_dir_path(shared_dir, tenant.id).join("wal");
+    let mut wal_files: Vec<(u64, u64, PathBuf)> = Vec::new();
+    if wal_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&wal_dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some((ep, seq)) = parse_wal_filename(name)
+                && ep <= old_epoch
+                && (manifest_epoch == 0 || ep > manifest_epoch)
+            {
+                wal_files.push((ep, seq, path));
+            }
+        }
+    }
+    wal_files.sort_by_key(|(ep, seq, _)| (*ep, *seq));
+
+    let mut all_records: Vec<WalRecord> = Vec::new();
+    let replayed_segments = wal_files.len();
+    for (expected_ep, _, path) in &wal_files {
+        let raw =
+            fs::read(path).map_err(|e| format!("failed to read WAL segment {:?}: {}", path, e))?;
+        let (seg_ep, recs) = decode_wal_segment(&raw)
+            .map_err(|e| format!("WAL segment {:?} validation failed: {}", path, e))?;
+        if seg_ep != *expected_ep {
+            return Err(format!(
+                "WAL segment {:?} epoch mismatch: header {} != filename {}",
+                path, seg_ep, expected_ep
+            ));
+        }
+        all_records.extend(recs);
+    }
+
+    let mut max_seq = 0u64;
+    let replayed_records = all_records.len();
+    if !all_records.is_empty() {
+        // Prepare cold stubs (if any) before replaying WAL mutations so Phase B never clobbers WAL writes.
+        if tenant.cold_state.lock().is_some() {
+            let pairs: Vec<(String, Vec<Vec<u8>>)> = all_records
+                .iter()
+                .filter_map(|r| {
+                    let cmd = r.cmd_args.first()?;
+                    Some((
+                        String::from_utf8_lossy(cmd).to_ascii_uppercase(),
+                        r.cmd_args.clone(),
+                    ))
+                })
+                .collect();
+            prepare_keys_before_exec(base_port, &tenant, &pairs).await?;
+        }
+
+        // Apply replayed WAL records via pipelined loopback RESP in batches of 256.
+        for chunk in all_records.chunks(256) {
+            let mut wire = Vec::with_capacity(chunk.len() * 64);
+            let mut valid_cmds: Vec<(String, &[Vec<u8>])> = Vec::with_capacity(chunk.len());
+            for rec in chunk {
+                max_seq = max_seq.max(rec.seq);
+                let Some(first) = rec.cmd_args.first() else {
+                    continue;
+                };
+                let cmd_upper = String::from_utf8_lossy(first).to_ascii_uppercase();
+                let (rewritten, _) =
+                    rewrite_command_for_tenant(tenant.id, &cmd_upper, &rec.cmd_args);
+                encode_resp_array(&rewritten, &mut wire);
+                valid_cmds.push((cmd_upper, &rec.cmd_args));
+            }
+            if !valid_cmds.is_empty() {
+                let replies =
+                    exec_loopback_pipeline_async(base_port, wire, valid_cmds.len()).await?;
+                for ((cmd_upper, orig_args), (reply, _)) in valid_cmds.into_iter().zip(replies) {
+                    if !matches!(reply, RespVal::Error(_)) {
+                        tenant.apply_memory_accounting(&cmd_upper, orig_args);
+                    }
+                }
+            }
+        }
+
+        tenant
+            .meter
+            .wal_replayed_records
+            .fetch_add(replayed_records as u64, Ordering::Relaxed);
+        let mut wal = tenant.wal.lock();
+        if max_seq >= wal.next_seq {
+            wal.next_seq = max_seq.saturating_add(1);
+        }
+    }
+
+    // 6. Spawn Phase B background prefetch if any cold stubs remain
+    if tenant.hydrating_remaining() > 0 {
+        spawn_phase_b_prefetch(base_port, Arc::clone(&tenant), new_epoch);
+    }
+
+    let takeover_us = t0.elapsed().as_micros().max(1) as u64;
+    Ok(json!({
+        "status": "OK",
+        "slug": slug,
+        "tenant_id": tenant.id,
+        "epoch": new_epoch,
+        "replayed_records": replayed_records,
+        "replayed_segments": replayed_segments,
+        "hydrated_stubs": hydrated_stubs,
+        "takeover_us": takeover_us,
+    }))
 }
 
 // ============================================================================
@@ -1548,6 +2545,9 @@ async fn freeze_tenant_async(
     tenant: &Arc<TenantEntry>,
     custom_dir: Option<&Path>,
 ) -> Result<Value, String> {
+    // 0. Reject freeze if this node has already been fenced by a newer epoch.
+    check_fencing_lease(tenant)?;
+
     // 1. Drain any pending Phase B cold stubs before freezing so consecutive freeze/wake cycles lose 0 keys.
     if tenant.hydrating_remaining() > 0 {
         hydrate_all_remaining_blocks(base_port, tenant).await?;
@@ -1568,6 +2568,12 @@ async fn freeze_tenant_async(
     };
 
     let freeze_res: Result<(SnapshotManifest, PathBuf, Vec<Vec<u8>>), String> = async {
+        // 2b. Flush any pending WAL records before taking the snapshot.
+        let base_override = custom_dir.or(configured_dir.as_deref());
+        if tenant.wal_pending_len() > 0 && base_override.is_some() {
+            flush_wal_segment(base_port, tenant, base_override)?;
+        }
+
         // 3. Discover all tenant keys in Rudis RAM via loopback SCAN.
         let user_keys = scan_all_tenant_keys_async(base_port, tenant.id).await?;
         let now_ms = unix_now_ms();
@@ -1613,6 +2619,16 @@ async fn freeze_tenant_async(
         // 5. Increment fencing epoch & write compact segmented snapshot on disk.
         let new_epoch = tenant.meter.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let base_override = custom_dir.or(configured_dir.as_deref());
+        if let Some(base_dir) = base_override {
+            let lease = TenantLease {
+                tenant_id: tenant.id,
+                slug: slug.clone(),
+                epoch: new_epoch,
+                owner_port: base_port,
+                updated_at_ms: unix_now_ms(),
+            };
+            write_lease_cas(base_dir, &lease)?;
+        }
         let epoch_dir = resolve_epoch_dir(base_port, tenant.id, new_epoch, base_override);
         let manifest = write_segmented_snapshot(&epoch_dir, tenant.id, &slug, new_epoch, records)?;
 
@@ -1665,9 +2681,10 @@ async fn freeze_tenant_async(
     }))
 }
 
-fn run_phase_a_wakeup(tenant: &Arc<TenantEntry>) -> Result<(u64, u64), String> {
+fn run_phase_a_wakeup(base_port: u16, tenant: &Arc<TenantEntry>) -> Result<(u64, u64), String> {
     let t0 = Instant::now();
-    let (frozen_epoch, snapshot_dir) = {
+    check_fencing_lease(tenant)?;
+    let (frozen_epoch, snapshot_dir, configured_base, slug) = {
         let cfg = tenant.config.read();
         let Some(dir) = cfg.last_snapshot_dir.clone() else {
             return Err(format!(
@@ -1675,7 +2692,12 @@ fn run_phase_a_wakeup(tenant: &Arc<TenantEntry>) -> Result<(u64, u64), String> {
                 cfg.slug
             ));
         };
-        (cfg.frozen_epoch, dir)
+        (
+            cfg.frozen_epoch,
+            dir,
+            cfg.snapshot_dir.clone(),
+            cfg.slug.clone(),
+        )
     };
 
     let (manifest, stubs) = match read_manifest_and_index(&snapshot_dir, tenant.id, frozen_epoch) {
@@ -1687,6 +2709,20 @@ fn run_phase_a_wakeup(tenant: &Arc<TenantEntry>) -> Result<(u64, u64), String> {
     };
 
     let active_epoch = tenant.meter.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Some(base_dir) = configured_base {
+        let lease = TenantLease {
+            tenant_id: tenant.id,
+            slug,
+            epoch: active_epoch,
+            owner_port: base_port,
+            updated_at_ms: unix_now_ms(),
+        };
+        if let Err(e) = write_lease_cas(&base_dir, &lease) {
+            tenant.config.write().state = TenantState::Fenced;
+            tenant.meter.fenced_rejects.fetch_add(1, Ordering::Relaxed);
+            return Err(e);
+        }
+    }
     if !stubs.is_empty() {
         *tenant.cold_state.lock() = Some(ColdHydrationState {
             epoch: active_epoch,
@@ -1720,6 +2756,10 @@ async fn ensure_tenant_awake(base_port: u16, tenant: &Arc<TenantEntry>) -> Resul
         if state == TenantState::Active {
             return Ok(0);
         }
+        if state == TenantState::Fenced {
+            tenant.meter.fenced_rejects.fetch_add(1, Ordering::Relaxed);
+            return Err("FENCED_EPOCH tenant ownership moved to newer epoch".to_string());
+        }
         if state == TenantState::Draining {
             monoio::time::sleep(Duration::from_millis(2)).await;
             continue;
@@ -1730,6 +2770,10 @@ async fn ensure_tenant_awake(base_port: u16, tenant: &Arc<TenantEntry>) -> Resul
             let cur_state = tenant.config.read().state;
             if cur_state == TenantState::Active {
                 return Ok(0);
+            }
+            if cur_state == TenantState::Fenced {
+                tenant.meter.fenced_rejects.fetch_add(1, Ordering::Relaxed);
+                return Err("FENCED_EPOCH tenant ownership moved to newer epoch".to_string());
             }
             if cur_state == TenantState::Draining {
                 drop(coord);
@@ -1754,7 +2798,7 @@ async fn ensure_tenant_awake(base_port: u16, tenant: &Arc<TenantEntry>) -> Resul
                 Err(_) => return Err("wakeup coordinator channel closed".to_string()),
             }
         } else {
-            let res = run_phase_a_wakeup(tenant);
+            let res = run_phase_a_wakeup(base_port, tenant);
             let waiters = {
                 let mut coord = tenant.wakeup_coord.lock();
                 coord.in_flight = false;
@@ -2498,6 +3542,7 @@ fn build_http_json_response(status: u16, extra_header: Option<&str>, body: &str)
         401 => "401 Unauthorized",
         403 => "403 Forbidden",
         404 => "404 Not Found",
+        409 => "409 Conflict",
         429 => "429 Too Many Requests",
         502 => "502 Bad Gateway",
         503 => "503 Service Unavailable",
@@ -2642,6 +3687,18 @@ pub async fn handle_http_rest_async(
         );
     }
 
+    // 4.5. Phase 3: Fencing Epoch Lease check before serving writes (prevents split-brain!)
+    let has_writes = kinds.iter().any(|k| *k != CommandKind::Read);
+    if (has_writes || tenant.config.read().state == TenantState::Fenced)
+        && let Err(e) = check_fencing_lease(&tenant)
+    {
+        return build_http_json_response(
+            409,
+            None,
+            &json!({"error": format!("-ERR {}", e)}).to_string(),
+        );
+    }
+
     // 5. Phase 2: Transparent Automatic Wakeup (Single-Flight) + On-Demand 64 KiB Lazy Hydration
     if tenant.config.read().state != TenantState::Active
         && let Err(e) = ensure_tenant_awake(base_port, &tenant).await
@@ -2735,10 +3792,11 @@ pub async fn handle_http_rest_async(
         Vec::new()
     };
 
-    // 7. Un-prefix responses, update memory accounting & lock-free metering
+    // 7. Un-prefix responses, update memory accounting, append WAL & lock-free metering
     let mut reply_iter = replies.into_iter();
     let mut json_results = Vec::with_capacity(prepared.len());
     let mut all_oom = true;
+    let mut wrote_any = false;
 
     for p in prepared {
         if let Some(err_json) = p.pre_error {
@@ -2753,11 +3811,31 @@ pub async fn handle_http_rest_async(
         let (envelope, is_err) = finalize_resp_for_tenant(resp_val, tenant.id, p.unprefix);
         if !is_err && p.is_write {
             tenant.apply_memory_accounting(&p.cmd_upper, &p.orig_args);
+            tenant.append_wal_record(p.orig_args);
+            wrote_any = true;
         }
         tenant
             .meter
             .record_command(p.is_write, p.in_bytes, out_bytes as u64);
         json_results.push(envelope);
+    }
+
+    // 8. Phase 3: Group-Commit or Synchronous WAL flush (RPO = 0 when SYNC_WAL yes)
+    if wrote_any {
+        let (sync_wal, has_snap_dir) = {
+            let cfg = tenant.config.read();
+            (cfg.sync_wal, cfg.snapshot_dir.is_some())
+        };
+        if (sync_wal || (has_snap_dir && tenant.wal_pending_len() >= WAL_GROUP_COMMIT_THRESHOLD))
+            && let Err(e) = flush_wal_segment(base_port, &tenant, None)
+        {
+            let status = if e.contains("FENCED_EPOCH") { 409 } else { 500 };
+            return build_http_json_response(
+                status,
+                None,
+                &json!({"error": format!("-ERR {}", e)}).to_string(),
+            );
+        }
     }
 
     if is_pipeline {
@@ -2972,5 +4050,117 @@ mod tests {
         assert!(found.2.starts_with(b"payload-0250-"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wal_frame_crc32_roundtrip_and_corruption_detection() {
+        let records = vec![
+            WalRecord {
+                seq: 1,
+                timestamp_ms: 1_700_000_000_001,
+                cmd_args: vec![b"SET".to_vec(), b"user:1".to_vec(), b"alice".to_vec()],
+            },
+            WalRecord {
+                seq: 2,
+                timestamp_ms: 1_700_000_000_002,
+                cmd_args: vec![
+                    b"HSET".to_vec(),
+                    b"profile:1".to_vec(),
+                    b"plan".to_vec(),
+                    b"pro".to_vec(),
+                ],
+            },
+            WalRecord {
+                seq: 3,
+                timestamp_ms: 1_700_000_000_003,
+                cmd_args: vec![b"INCR".to_vec(), b"counter".to_vec()],
+            },
+        ];
+
+        let encoded = encode_wal_segment(7, &records);
+        assert_eq!(&encoded[..4], WAL_MAGIC);
+
+        // Clean decode succeeds and preserves exact epoch + records.
+        let (epoch, decoded) = decode_wal_segment(&encoded).expect("valid WAL decode");
+        assert_eq!(epoch, 7);
+        assert_eq!(decoded, records);
+
+        // Bit-flip in payload must be rejected by CRC32!
+        let mut corrupted = encoded.clone();
+        let mid = corrupted.len() - 5;
+        corrupted[mid] ^= 0xFF;
+        let err = decode_wal_segment(&corrupted).expect_err("corrupted WAL must fail CRC32");
+        assert!(
+            err.contains("CRC32 mismatch"),
+            "expected CRC32 mismatch error, got: {}",
+            err
+        );
+
+        // Bad magic must be rejected!
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_wal_segment(&bad_magic).is_err());
+
+        // Truncated frame must be rejected!
+        assert!(decode_wal_segment(&encoded[..12]).is_err());
+
+        // WAL filename parser roundtrip
+        assert_eq!(
+            parse_wal_filename("epoch_00000007_000000000042.wal"),
+            Some((7, 42))
+        );
+        assert_eq!(parse_wal_filename("not_a_wal.txt"), None);
+    }
+
+    #[test]
+    fn test_fencing_epoch_lease_cas_and_self_demote() {
+        let base_dir =
+            std::env::temp_dir().join(format!("rudis_serverless_unit_fencing_{}", unix_now_ms()));
+        let _ = fs::remove_dir_all(&base_dir);
+
+        let reg = TenantRegistry::new();
+        let tenant = reg
+            .create_tenant("ha-org".to_string(), "tok-ha", None, 0, 0, 0, 300)
+            .expect("create tenant");
+        tenant.config.write().snapshot_dir = Some(base_dir.clone());
+
+        // Node A writes initial lease at epoch 1.
+        let lease_1 = TenantLease {
+            tenant_id: tenant.id,
+            slug: "ha-org".to_string(),
+            epoch: 1,
+            owner_port: 19901,
+            updated_at_ms: unix_now_ms(),
+        };
+        write_lease_cas(&base_dir, &lease_1).expect("initial lease write");
+
+        // Re-writing same or lower epoch must fail CAS!
+        assert!(write_lease_cas(&base_dir, &lease_1).is_err());
+
+        // Fencing check passes while disk_epoch (1) == local_epoch (1).
+        assert!(check_fencing_lease(&tenant).is_ok());
+        assert_eq!(tenant.config.read().state, TenantState::Active);
+
+        // Node B takes over and atomically advances lease.json to epoch 2.
+        let lease_2 = TenantLease {
+            tenant_id: tenant.id,
+            slug: "ha-org".to_string(),
+            epoch: 2,
+            owner_port: 19902,
+            updated_at_ms: unix_now_ms(),
+        };
+        write_lease_cas(&base_dir, &lease_2).expect("takeover lease write");
+
+        // Node A's next fencing check must detect epoch 2 > 1, self-demote to Fenced, and increment fenced_rejects!
+        let err = check_fencing_lease(&tenant).expect_err("stale node must be fenced");
+        assert!(err.contains("FENCED_EPOCH"), "unexpected error: {}", err);
+        assert_eq!(tenant.config.read().state, TenantState::Fenced);
+        assert_eq!(tenant.meter.fenced_rejects.load(Ordering::Relaxed), 1);
+
+        // Subsequent check stays fenced and increments fenced_rejects again.
+        assert!(check_fencing_lease(&tenant).is_err());
+        assert_eq!(tenant.meter.fenced_rejects.load(Ordering::Relaxed), 2);
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }
