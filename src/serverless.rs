@@ -1,27 +1,25 @@
-//! Rudis Serverless Mode — Phase 1: Multi-Tenancy, Per-Tenant Quota & Lock-Free
-//! Metering, `TENANT.*` Management Commands, and Upstash-Compatible HTTP REST API.
-//!
-//! Architecture overview (see `docs/serverless-design.md`):
-//! - **6-byte binary tenant namespace prefix**:
-//!   `[0xFE, tenant_id_be[0..4], 0x00, user_key...]`
-//!   Provides zero-collision, zero-parse-overhead key isolation across all data
-//!   structures, including glob-safe `KEYS` / `SCAN` scoping and response un-prefixing.
-//! - **Per-port `TenantRegistry`**:
-//!   Isolated by `base_port` (matching `src/cdc.rs` and `src/lakehouse.rs`), holding
-//!   per-tenant `TenantConfig`, lock-free `QpsTokenBucket` (2x burst), per-tenant
-//!   memory quota accounting (`storage_bytes`), and lock-free `TenantMeter`.
-//! - **Upstash-compatible HTTP REST API** (served on `--metrics-port`):
-//!   - `POST /` — single command `["SET", "k", "v", "EX", "60"]` -> `{"result":"OK"}`
-//!   - `POST /pipeline` — batched commands `[["INCR","pv"],["GET","pv"]]` -> `[{"result":1},{"result":"1"}]`
-//!   - `Authorization: Bearer <token>` with read-write and read-only token separation.
+//! Rudis Serverless Mode — Phase 1 & Phase 2:
+//! - Multi-Tenancy (6-byte binary namespace prefix), Per-Tenant Quota & Lock-Free Metering
+//! - `TENANT.*` Management Commands (`CREATE`, `QUOTA`, `METER`, `INFO`, `LIST`, `DROP`, `FREEZE`, `WAKE`)
+//! - Upstash-Compatible HTTP REST API (`POST /`, `POST /pipeline`)
+//! - Scale-to-Zero (`manifest.json` + `key_index.bin` + 64 KB GZIP `data_blocks.bin`)
+//! - <100ms Two-Phase Lazy Hydration (Phase A Cold-Stubs + On-Demand 64 KB Range Read + Phase B Prefetch)
+//! - Single-Flight Cold-Start Hold Queue & Monotonic Fencing Epoch
 
 use bytes::Bytes;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::{Compression, Crc};
 use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Fixed binary length of the tenant key namespace prefix.
 pub const TENANT_PREFIX_LEN: usize = 6;
@@ -40,6 +38,12 @@ const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum buffered loopback RESP reply size (32 MiB).
 const LOOPBACK_MAX_REPLY: usize = 32 * 1024 * 1024;
+/// Target uncompressed block size for `data_blocks.bin` (64 KiB) to support fast range-read lazy hydration.
+const DATA_BLOCK_TARGET_BYTES: usize = 64 * 1024;
+/// Binary magic header for `key_index.bin`.
+const KEY_INDEX_MAGIC: &[u8; 4] = b"RKI1";
+/// Number of keys dumped/deleted per loopback pipeline batch during `TENANT.FREEZE`.
+const FREEZE_CHUNK_SIZE: usize = 256;
 
 // ============================================================================
 // 6-Byte Binary Tenant Key Prefix Helpers
@@ -174,6 +178,12 @@ pub struct TenantConfig {
     pub idle_timeout_secs: u64,
     pub state: TenantState,
     pub created_at_ms: u64,
+    /// Optional custom base directory for frozen snapshots.
+    pub snapshot_dir: Option<PathBuf>,
+    /// Exact epoch directory written by the most recent `TENANT.FREEZE`.
+    pub last_snapshot_dir: Option<PathBuf>,
+    /// Epoch number recorded in the latest frozen `manifest.json` (used for fencing validation).
+    pub frozen_epoch: u64,
 }
 
 /// Lock-free per-tenant QPS token bucket with per-second refill and 2x burst capacity.
@@ -253,7 +263,7 @@ impl QpsTokenBucket {
 }
 
 /// Lock-free atomic metering counters for a single tenant.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TenantMeter {
     pub read_cmds: AtomicU64,
     pub write_cmds: AtomicU64,
@@ -264,6 +274,32 @@ pub struct TenantMeter {
     pub rate_limited_cmds: AtomicU64,
     pub oom_rejected_cmds: AtomicU64,
     pub last_active_ms: AtomicU64,
+    pub freeze_count: AtomicU64,
+    pub wakeup_count: AtomicU64,
+    pub last_wakeup_us: AtomicU64,
+    pub lazy_block_reads: AtomicU64,
+    pub epoch: AtomicU64,
+}
+
+impl Default for TenantMeter {
+    fn default() -> Self {
+        Self {
+            read_cmds: AtomicU64::new(0),
+            write_cmds: AtomicU64::new(0),
+            command_units: AtomicU64::new(0),
+            storage_bytes: AtomicU64::new(0),
+            ingress_bytes: AtomicU64::new(0),
+            egress_bytes: AtomicU64::new(0),
+            rate_limited_cmds: AtomicU64::new(0),
+            oom_rejected_cmds: AtomicU64::new(0),
+            last_active_ms: AtomicU64::new(0),
+            freeze_count: AtomicU64::new(0),
+            wakeup_count: AtomicU64::new(0),
+            last_wakeup_us: AtomicU64::new(0),
+            lazy_block_reads: AtomicU64::new(0),
+            epoch: AtomicU64::new(1),
+        }
+    }
 }
 
 impl TenantMeter {
@@ -292,8 +328,58 @@ impl TenantMeter {
             "rate_limited_cmds": self.rate_limited_cmds.load(Ordering::Relaxed),
             "oom_rejected_cmds": self.oom_rejected_cmds.load(Ordering::Relaxed),
             "last_active_ms": self.last_active_ms.load(Ordering::Relaxed),
+            "freeze_count": self.freeze_count.load(Ordering::Relaxed),
+            "wakeup_count": self.wakeup_count.load(Ordering::Relaxed),
+            "last_wakeup_us": self.last_wakeup_us.load(Ordering::Relaxed),
+            "lazy_block_reads": self.lazy_block_reads.load(Ordering::Relaxed),
+            "epoch": self.epoch.load(Ordering::Acquire),
         })
     }
+}
+
+/// On-disk manifest (`manifest.json`) for a frozen tenant snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotManifest {
+    pub tenant_id: u32,
+    pub slug: String,
+    pub epoch: u64,
+    pub key_count: u64,
+    pub data_bytes: u64,
+    pub compressed_bytes: u64,
+    pub crc32: u32,
+    pub frozen_at_ms: u64,
+}
+
+/// Lightweight in-memory cold-stub pointer loaded during Phase A (<5ms).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColdStub {
+    pub value_type: u8,
+    pub block_offset: u64,
+    pub block_len: u32,
+    /// `0` means no expiry; `> 0` is the absolute expiration unix timestamp in milliseconds.
+    pub ttl_ms: i64,
+}
+
+#[derive(Debug, Default)]
+struct WakeupCoordinator {
+    in_flight: bool,
+    waiters: Vec<flume::Sender<Result<(), String>>>,
+}
+
+#[derive(Debug)]
+struct ColdHydrationState {
+    /// Active fencing epoch that owns this cold map.
+    epoch: u64,
+    /// Path to `data_blocks.bin` for on-demand 64 KiB range reads.
+    data_blocks_path: PathBuf,
+    /// Remaining unhydrated keys (`user_key -> ColdStub`).
+    stubs: HashMap<Vec<u8>, ColdStub>,
+    /// Keys overwritten or deleted by foreground traffic after wakeup (never clobbered by Phase B).
+    dirty_keys: HashSet<Vec<u8>>,
+    /// Block offsets already read and restored into RAM.
+    hydrated_blocks: HashSet<u64>,
+    /// Single-flight waiters per block offset currently being hydrated.
+    in_flight_blocks: HashMap<u64, Vec<flume::Sender<Result<(), String>>>>,
 }
 
 /// Runtime entry for a single registered tenant.
@@ -305,6 +391,10 @@ pub struct TenantEntry {
     pub meter: TenantMeter,
     /// Per-user-key estimated memory footprint (bytes) for accurate quota deltas.
     key_sizes: Mutex<HashMap<Vec<u8>, u64>>,
+    /// Single-flight coordinator preventing thundering-herd wakeups.
+    wakeup_coord: Mutex<WakeupCoordinator>,
+    /// Phase A / Phase B cold-stub index for on-demand lazy hydration.
+    cold_state: Mutex<Option<ColdHydrationState>>,
 }
 
 impl TenantEntry {
@@ -321,7 +411,17 @@ impl TenantEntry {
             qps_bucket: QpsTokenBucket::new(qps),
             meter,
             key_sizes: Mutex::new(HashMap::new()),
+            wakeup_coord: Mutex::new(WakeupCoordinator::default()),
+            cold_state: Mutex::new(None),
         }
+    }
+
+    /// Number of cold stubs still pending background Phase B hydration.
+    pub fn hydrating_remaining(&self) -> usize {
+        self.cold_state
+            .lock()
+            .as_ref()
+            .map_or(0, |st| st.stubs.len())
     }
 
     /// Checks whether adding `delta_bytes` would exceed `max_memory_bytes`.
@@ -463,16 +563,26 @@ impl TenantEntry {
 
     pub fn info_json(&self) -> Value {
         let cfg = self.config.read();
+        let epoch = self.meter.epoch.load(Ordering::Acquire);
         json!({
             "id": cfg.id,
             "slug": cfg.slug,
             "state": cfg.state.as_str(),
+            "epoch": epoch,
+            "frozen_epoch": cfg.frozen_epoch,
+            "hydrating_remaining": self.hydrating_remaining(),
             "has_readonly_token": cfg.readonly_token_hash.is_some(),
             "max_memory_bytes": cfg.max_memory_bytes,
             "max_ops_per_sec": cfg.max_ops_per_sec,
             "max_egress_bytes_per_sec": cfg.max_egress_bytes_per_sec,
             "idle_timeout_secs": cfg.idle_timeout_secs,
+            "snapshot_dir": cfg.snapshot_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "last_snapshot_dir": cfg.last_snapshot_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "created_at_ms": cfg.created_at_ms,
+            "freeze_count": self.meter.freeze_count.load(Ordering::Relaxed),
+            "wakeup_count": self.meter.wakeup_count.load(Ordering::Relaxed),
+            "last_wakeup_us": self.meter.last_wakeup_us.load(Ordering::Relaxed),
+            "lazy_block_reads": self.meter.lazy_block_reads.load(Ordering::Relaxed),
             "meter": self.meter.snapshot_json(),
         })
     }
@@ -565,6 +675,9 @@ impl TenantRegistry {
             idle_timeout_secs,
             state: TenantState::Active,
             created_at_ms: unix_now_ms(),
+            snapshot_dir: None,
+            last_snapshot_dir: None,
+            frozen_epoch: 0,
         };
         let entry = Arc::new(TenantEntry::new(cfg));
         by_slug.insert(slug, Arc::clone(&entry));
@@ -759,7 +872,7 @@ fn parse_u64_arg(args: &[Bytes], idx: usize, name: &str) -> Result<u64, String> 
         .map_err(|_| format!("invalid integer for {}: '{}'", name, s))
 }
 
-/// Executes a `TENANT.*` management command for `port` and writes RESP2 bytes to `out`.
+/// Executes a synchronous `TENANT.*` management command for `port` and writes RESP2 bytes to `out`.
 pub fn run_for_port(port: u16, cmd: &str, args: &[Bytes], out: &mut Vec<u8>) {
     let reg = registry_for_port(port);
     match cmd {
@@ -782,7 +895,19 @@ pub fn run_for_port(port: u16, cmd: &str, args: &[Bytes], out: &mut Vec<u8>) {
             let removed = reg.drop_tenant(slug);
             write_int(out, if removed { 1 } else { 0 });
         }
+        "TENANT.FREEZE" | "TENANT.WAKE" => {
+            write_err(out, &format!("{} requires async execution context", cmd));
+        }
         other => write_err(out, &format!("unknown TENANT command '{}'", other)),
+    }
+}
+
+/// Async entry point for `TENANT.*` management commands (supports `TENANT.FREEZE` and `TENANT.WAKE`).
+pub async fn run_for_port_async(port: u16, cmd: &str, args: &[Bytes], out: &mut Vec<u8>) {
+    match cmd {
+        "TENANT.FREEZE" => exec_freeze_async(port, args, out).await,
+        "TENANT.WAKE" => exec_wake_async(port, args, out).await,
+        _ => run_for_port(port, cmd, args, out),
     }
 }
 
@@ -790,7 +915,7 @@ fn exec_create(reg: &TenantRegistry, args: &[Bytes], out: &mut Vec<u8>) {
     let Ok(slug) = arg_str(args, 0) else {
         write_err(
             out,
-            "usage: TENANT.CREATE <slug> TOKEN <token> [READONLY_TOKEN <rtok>] [MAX_MEM <bytes>] [MAX_QPS <ops>] [MAX_EGRESS <bytes>] [IDLE_SECS <secs>]",
+            "usage: TENANT.CREATE <slug> TOKEN <token> [READONLY_TOKEN <rtok>] [MAX_MEM <bytes>] [MAX_QPS <ops>] [MAX_EGRESS <bytes>] [IDLE_SECS <secs>] [SNAPSHOT_DIR <path>]",
         );
         return;
     };
@@ -800,6 +925,7 @@ fn exec_create(reg: &TenantRegistry, args: &[Bytes], out: &mut Vec<u8>) {
     let mut max_qps: u64 = 0;
     let mut max_egress: u64 = 0;
     let mut idle_secs: u64 = DEFAULT_IDLE_TIMEOUT_SECS;
+    let mut snapshot_dir: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -869,6 +995,16 @@ fn exec_create(reg: &TenantRegistry, args: &[Bytes], out: &mut Vec<u8>) {
                     return;
                 }
             },
+            "SNAPSHOT_DIR" => match arg_str(args, i + 1) {
+                Ok(v) => {
+                    snapshot_dir = Some(PathBuf::from(v));
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
             _ => {
                 write_err(out, &format!("unknown TENANT.CREATE option '{}'", opt));
                 return;
@@ -890,7 +1026,12 @@ fn exec_create(reg: &TenantRegistry, args: &[Bytes], out: &mut Vec<u8>) {
         max_egress,
         idle_secs,
     ) {
-        Ok(_) => write_simple(out, "OK"),
+        Ok(entry) => {
+            if let Some(dir) = snapshot_dir {
+                entry.config.write().snapshot_dir = Some(dir);
+            }
+            write_simple(out, "OK");
+        }
         Err(e) => write_err(out, &e),
     }
 }
@@ -988,6 +1129,993 @@ fn exec_info(reg: &TenantRegistry, args: &[Bytes], out: &mut Vec<u8>) {
         Some(entry) => write_bulk(out, &entry.info_json().to_string()),
         None => write_err(out, &format!("tenant '{}' not found", slug)),
     }
+}
+
+async fn exec_freeze_async(port: u16, args: &[Bytes], out: &mut Vec<u8>) {
+    let Ok(slug) = arg_str(args, 0) else {
+        write_err(out, "usage: TENANT.FREEZE <slug> [DIR <path>]");
+        return;
+    };
+    let mut custom_dir: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let Ok(opt) = arg_str(args, i) else {
+            write_err(out, "non-UTF8 option");
+            return;
+        };
+        if opt.eq_ignore_ascii_case("DIR") {
+            match arg_str(args, i + 1) {
+                Ok(p) => {
+                    custom_dir = Some(PathBuf::from(p));
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            }
+        } else {
+            write_err(out, &format!("unknown TENANT.FREEZE option '{}'", opt));
+            return;
+        }
+    }
+    let reg = registry_for_port(port);
+    let Some(entry) = reg.get_by_slug(slug) else {
+        write_err(out, &format!("tenant '{}' not found", slug));
+        return;
+    };
+    match freeze_tenant_async(port, &entry, custom_dir.as_deref()).await {
+        Ok(json_val) => write_bulk(out, &json_val.to_string()),
+        Err(e) => write_err(out, &e),
+    }
+}
+
+async fn exec_wake_async(port: u16, args: &[Bytes], out: &mut Vec<u8>) {
+    let Ok(slug) = arg_str(args, 0) else {
+        write_err(out, "usage: TENANT.WAKE <slug>");
+        return;
+    };
+    let reg = registry_for_port(port);
+    let Some(entry) = reg.get_by_slug(slug) else {
+        write_err(out, &format!("tenant '{}' not found", slug));
+        return;
+    };
+    let was_active = entry.config.read().state == TenantState::Active;
+    match ensure_tenant_awake(port, &entry).await {
+        Ok(wakeup_us) => {
+            let epoch = entry.meter.epoch.load(Ordering::Acquire);
+            let remaining = entry.hydrating_remaining();
+            let resp = json!({
+                "status": "ACTIVE",
+                "slug": slug,
+                "epoch": epoch,
+                "wakeup_us": wakeup_us,
+                "already_active": was_active,
+                "hydrating_remaining": remaining,
+            });
+            write_bulk(out, &resp.to_string());
+        }
+        Err(e) => write_err(out, &e),
+    }
+}
+
+// ============================================================================
+// Phase 2: Compact Segmented Freeze Format (`manifest.json` + `key_index.bin` + `data_blocks.bin`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct FrozenKeyRecord {
+    user_key: Vec<u8>,
+    value_type: u8,
+    expire_at_ms: i64,
+    dump_bytes: Vec<u8>,
+}
+
+fn value_type_to_u8(ty: &str) -> u8 {
+    match ty {
+        "string" => 0,
+        "hash" => 1,
+        "list" => 2,
+        "set" => 3,
+        "zset" => 4,
+        "stream" => 5,
+        _ => 255,
+    }
+}
+
+fn resolve_epoch_dir(
+    base_port: u16,
+    tenant_id: u32,
+    epoch: u64,
+    custom_base: Option<&Path>,
+) -> PathBuf {
+    let base = match custom_base {
+        Some(p) => p.to_path_buf(),
+        None => std::env::temp_dir().join(format!("rudis_serverless_{}", base_port)),
+    };
+    base.join("tenants")
+        .join(tenant_id.to_string())
+        .join(format!("epoch_{}", epoch))
+}
+
+fn write_segmented_snapshot(
+    dir: &Path,
+    tenant_id: u32,
+    slug: &str,
+    epoch: u64,
+    mut records: Vec<FrozenKeyRecord>,
+) -> Result<SnapshotManifest, String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create snapshot dir {:?}: {}", dir, e))?;
+
+    // Sort by user_key for deterministic layout and range-read locality.
+    records.sort_by(|a, b| a.user_key.cmp(&b.user_key));
+
+    let mut data_blocks_buf: Vec<u8> = Vec::new();
+    let mut index_entries: Vec<(&[u8], u8, u64, u32, i64)> = Vec::with_capacity(records.len());
+    let mut total_uncompressed_bytes: u64 = 0;
+
+    fn flush_block<'a>(
+        block_recs: &[&'a FrozenKeyRecord],
+        data_blocks_buf: &mut Vec<u8>,
+        index_entries: &mut Vec<(&'a [u8], u8, u64, u32, i64)>,
+        total_uncompressed_bytes: &mut u64,
+    ) -> Result<(), String> {
+        if block_recs.is_empty() {
+            return Ok(());
+        }
+        let mut raw_block = Vec::with_capacity(DATA_BLOCK_TARGET_BYTES.min(65_536));
+        raw_block.extend_from_slice(&(block_recs.len() as u32).to_le_bytes());
+        for rec in block_recs {
+            raw_block.extend_from_slice(&(rec.user_key.len() as u32).to_le_bytes());
+            raw_block.extend_from_slice(&rec.user_key);
+            raw_block.extend_from_slice(&rec.expire_at_ms.to_le_bytes());
+            raw_block.extend_from_slice(&(rec.dump_bytes.len() as u32).to_le_bytes());
+            raw_block.extend_from_slice(&rec.dump_bytes);
+        }
+        *total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(raw_block.len() as u64);
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder
+            .write_all(&raw_block)
+            .map_err(|e| format!("gzip compress block failed: {}", e))?;
+        let compressed = encoder
+            .finish()
+            .map_err(|e| format!("gzip finish block failed: {}", e))?;
+
+        let block_offset = data_blocks_buf.len() as u64;
+        let block_len = compressed.len() as u32;
+        data_blocks_buf.extend_from_slice(&compressed);
+
+        for rec in block_recs {
+            index_entries.push((
+                &rec.user_key,
+                rec.value_type,
+                block_offset,
+                block_len,
+                rec.expire_at_ms,
+            ));
+        }
+        Ok(())
+    }
+
+    let mut cur_block: Vec<&FrozenKeyRecord> = Vec::new();
+    let mut cur_raw_bytes: usize = 4; // record_count header
+    for rec in &records {
+        let rec_bytes = 4 + rec.user_key.len() + 8 + 4 + rec.dump_bytes.len();
+        if !cur_block.is_empty()
+            && cur_raw_bytes.saturating_add(rec_bytes) > DATA_BLOCK_TARGET_BYTES
+        {
+            flush_block(
+                &cur_block,
+                &mut data_blocks_buf,
+                &mut index_entries,
+                &mut total_uncompressed_bytes,
+            )?;
+            cur_block.clear();
+            cur_raw_bytes = 4;
+        }
+        cur_block.push(rec);
+        cur_raw_bytes = cur_raw_bytes.saturating_add(rec_bytes);
+    }
+    flush_block(
+        &cur_block,
+        &mut data_blocks_buf,
+        &mut index_entries,
+        &mut total_uncompressed_bytes,
+    )?;
+
+    // Build compact key_index.bin:
+    // [magic: 4B "RKI1"] [key_count: u32 LE]
+    // repeated: [key_len: u32 LE] [user_key] [value_type: u8] [block_offset: u64 LE] [block_len: u32 LE] [ttl_ms: i64 LE]
+    let mut key_index_buf = Vec::with_capacity(8 + index_entries.len() * 32);
+    key_index_buf.extend_from_slice(KEY_INDEX_MAGIC);
+    key_index_buf.extend_from_slice(&(index_entries.len() as u32).to_le_bytes());
+    for (ukey, vtype, offset, len, ttl_ms) in &index_entries {
+        key_index_buf.extend_from_slice(&(ukey.len() as u32).to_le_bytes());
+        key_index_buf.extend_from_slice(ukey);
+        key_index_buf.push(*vtype);
+        key_index_buf.extend_from_slice(&offset.to_le_bytes());
+        key_index_buf.extend_from_slice(&len.to_le_bytes());
+        key_index_buf.extend_from_slice(&ttl_ms.to_le_bytes());
+    }
+
+    let mut crc = Crc::new();
+    crc.update(&key_index_buf);
+    crc.update(&data_blocks_buf);
+    let crc32 = crc.sum();
+
+    let manifest = SnapshotManifest {
+        tenant_id,
+        slug: slug.to_string(),
+        epoch,
+        key_count: records.len() as u64,
+        data_bytes: total_uncompressed_bytes,
+        compressed_bytes: data_blocks_buf.len() as u64,
+        crc32,
+        frozen_at_ms: unix_now_ms(),
+    };
+
+    fs::write(dir.join("data_blocks.bin"), &data_blocks_buf)
+        .map_err(|e| format!("failed to write data_blocks.bin: {}", e))?;
+    fs::write(dir.join("key_index.bin"), &key_index_buf)
+        .map_err(|e| format!("failed to write key_index.bin: {}", e))?;
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| format!("failed to serialize manifest.json: {}", e))?;
+    fs::write(dir.join("manifest.json"), &manifest_bytes)
+        .map_err(|e| format!("failed to write manifest.json: {}", e))?;
+
+    Ok(manifest)
+}
+
+fn read_manifest_and_index(
+    dir: &Path,
+    expected_tenant_id: u32,
+    expected_epoch: u64,
+) -> Result<(SnapshotManifest, HashMap<Vec<u8>, ColdStub>), String> {
+    let manifest_bytes = fs::read(dir.join("manifest.json"))
+        .map_err(|e| format!("failed to read manifest.json in {:?}: {}", dir, e))?;
+    let manifest: SnapshotManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("invalid manifest.json: {}", e))?;
+
+    // Fencing Epoch validation: reject stale or mismatched snapshots!
+    if manifest.tenant_id != expected_tenant_id {
+        return Err(format!(
+            "fencing mismatch: manifest tenant_id {} != expected {}",
+            manifest.tenant_id, expected_tenant_id
+        ));
+    }
+    if manifest.epoch != expected_epoch {
+        return Err(format!(
+            "fencing epoch mismatch: manifest epoch {} != expected {}",
+            manifest.epoch, expected_epoch
+        ));
+    }
+
+    let idx_bytes = fs::read(dir.join("key_index.bin"))
+        .map_err(|e| format!("failed to read key_index.bin: {}", e))?;
+    if idx_bytes.len() < 8 || &idx_bytes[..4] != KEY_INDEX_MAGIC {
+        return Err("corrupt key_index.bin: invalid magic header".to_string());
+    }
+    let count = u32::from_le_bytes(idx_bytes[4..8].try_into().unwrap()) as usize;
+    let mut stubs = HashMap::with_capacity(count);
+    let mut pos = 8usize;
+    for _ in 0..count {
+        if pos + 4 > idx_bytes.len() {
+            return Err("corrupt key_index.bin: truncated key_len".to_string());
+        }
+        let klen = u32::from_le_bytes(idx_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + klen + 1 + 8 + 4 + 8 > idx_bytes.len() {
+            return Err("corrupt key_index.bin: truncated entry".to_string());
+        }
+        let user_key = idx_bytes[pos..pos + klen].to_vec();
+        pos += klen;
+        let value_type = idx_bytes[pos];
+        pos += 1;
+        let block_offset = u64::from_le_bytes(idx_bytes[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let block_len = u32::from_le_bytes(idx_bytes[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        let ttl_ms = i64::from_le_bytes(idx_bytes[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        stubs.insert(
+            user_key,
+            ColdStub {
+                value_type,
+                block_offset,
+                block_len,
+                ttl_ms,
+            },
+        );
+    }
+
+    Ok((manifest, stubs))
+}
+
+/// Reads and decompresses a single 64 KiB compressed block via byte-range seek without
+/// decompressing the rest of `data_blocks.bin`.
+fn read_data_block_range(
+    data_blocks_path: &Path,
+    block_offset: u64,
+    block_len: u32,
+) -> Result<Vec<(Vec<u8>, i64, Vec<u8>)>, String> {
+    let mut file = File::open(data_blocks_path)
+        .map_err(|e| format!("failed to open {:?}: {}", data_blocks_path, e))?;
+    file.seek(SeekFrom::Start(block_offset))
+        .map_err(|e| format!("seek to offset {} failed: {}", block_offset, e))?;
+    let mut compressed = vec![0u8; block_len as usize];
+    file.read_exact(&mut compressed)
+        .map_err(|e| format!("read_exact {} bytes failed: {}", block_len, e))?;
+
+    let mut decoder = GzDecoder::new(&compressed[..]);
+    let mut raw = Vec::with_capacity(DATA_BLOCK_TARGET_BYTES);
+    decoder
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("gzip decompress block failed: {}", e))?;
+
+    if raw.len() < 4 {
+        return Err("corrupt data block: missing record_count".to_string());
+    }
+    let rec_count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+    let mut out = Vec::with_capacity(rec_count);
+    let mut pos = 4usize;
+    for _ in 0..rec_count {
+        if pos + 4 > raw.len() {
+            return Err("corrupt data block: truncated key_len".to_string());
+        }
+        let klen = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + klen + 8 + 4 > raw.len() {
+            return Err("corrupt data block: truncated record header".to_string());
+        }
+        let user_key = raw[pos..pos + klen].to_vec();
+        pos += klen;
+        let expire_at_ms = i64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let dlen = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + dlen > raw.len() {
+            return Err("corrupt data block: truncated dump_bytes".to_string());
+        }
+        let dump_bytes = raw[pos..pos + dlen].to_vec();
+        pos += dlen;
+        out.push((user_key, expire_at_ms, dump_bytes));
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Phase 2: Scale-to-Zero Freeze, Single-Flight Wakeup & Lazy Hydration Engine
+// ============================================================================
+
+async fn scan_all_tenant_keys_async(
+    base_port: u16,
+    tenant_id: u32,
+) -> Result<Vec<Vec<u8>>, String> {
+    let glob_pat = encode_tenant_glob_pattern(tenant_id, b"*");
+    let mut cursor = b"0".to_vec();
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+
+    loop {
+        let mut wire = Vec::with_capacity(128);
+        let cmd = vec![
+            b"SCAN".to_vec(),
+            cursor,
+            b"MATCH".to_vec(),
+            glob_pat.clone(),
+            b"COUNT".to_vec(),
+            b"1000".to_vec(),
+        ];
+        encode_resp_array(&cmd, &mut wire);
+        let mut replies = exec_loopback_pipeline_async(base_port, wire, 1).await?;
+        let (reply, _) = replies
+            .pop()
+            .ok_or_else(|| "missing SCAN reply".to_string())?;
+        let RespVal::Array(mut pair) = reply else {
+            return Err(format!("unexpected SCAN reply: {:?}", reply));
+        };
+        if pair.len() != 2 {
+            return Err("malformed SCAN reply pair".to_string());
+        }
+        let keys_val = pair.pop().unwrap();
+        let next_cursor_val = pair.pop().unwrap();
+        let next_cursor = match next_cursor_val {
+            RespVal::Bulk(b) => b,
+            RespVal::Simple(s) => s.into_bytes(),
+            _ => return Err("malformed SCAN cursor".to_string()),
+        };
+        if let RespVal::Array(items) = keys_val {
+            for item in items {
+                if let RespVal::Bulk(raw) = item
+                    && let Some(ukey) = decode_tenant_key(tenant_id, &raw)
+                {
+                    seen.insert(ukey.to_vec());
+                }
+            }
+        }
+        if next_cursor == b"0" {
+            break;
+        }
+        cursor = next_cursor;
+    }
+
+    Ok(seen.into_iter().collect())
+}
+
+async fn freeze_tenant_async(
+    base_port: u16,
+    tenant: &Arc<TenantEntry>,
+    custom_dir: Option<&Path>,
+) -> Result<Value, String> {
+    // 1. Drain any pending Phase B cold stubs before freezing so consecutive freeze/wake cycles lose 0 keys.
+    if tenant.hydrating_remaining() > 0 {
+        hydrate_all_remaining_blocks(base_port, tenant).await?;
+    }
+
+    // 2. Validate Active state & transition Active -> Draining.
+    let (slug, configured_dir) = {
+        let mut cfg = tenant.config.write();
+        if cfg.state != TenantState::Active {
+            return Err(format!(
+                "cannot freeze tenant '{}' in state {}",
+                cfg.slug,
+                cfg.state.as_str()
+            ));
+        }
+        cfg.state = TenantState::Draining;
+        (cfg.slug.clone(), cfg.snapshot_dir.clone())
+    };
+
+    let freeze_res: Result<(SnapshotManifest, PathBuf, Vec<Vec<u8>>), String> = async {
+        // 3. Discover all tenant keys in Rudis RAM via loopback SCAN.
+        let user_keys = scan_all_tenant_keys_async(base_port, tenant.id).await?;
+        let now_ms = unix_now_ms();
+        let mut records: Vec<FrozenKeyRecord> = Vec::with_capacity(user_keys.len());
+
+        // 4. Dump values + PTTL + TYPE in pipelined chunks.
+        for chunk in user_keys.chunks(FREEZE_CHUNK_SIZE) {
+            let mut wire = Vec::with_capacity(chunk.len() * 96);
+            for ukey in chunk {
+                let raw_key = encode_tenant_key(tenant.id, ukey);
+                encode_resp_array(&[b"DUMP".to_vec(), raw_key.clone()], &mut wire);
+                encode_resp_array(&[b"PTTL".to_vec(), raw_key.clone()], &mut wire);
+                encode_resp_array(&[b"TYPE".to_vec(), raw_key], &mut wire);
+            }
+            let replies = exec_loopback_pipeline_async(base_port, wire, chunk.len() * 3).await?;
+            for (idx, ukey) in chunk.iter().enumerate() {
+                let dump_reply = &replies[idx * 3].0;
+                let pttl_reply = &replies[idx * 3 + 1].0;
+                let type_reply = &replies[idx * 3 + 2].0;
+
+                let RespVal::Bulk(dump_bytes) = dump_reply else {
+                    // Key expired or deleted between SCAN and DUMP.
+                    continue;
+                };
+                let expire_at_ms = match pttl_reply {
+                    RespVal::Integer(ms) if *ms > 0 => now_ms.saturating_add(*ms as u64) as i64,
+                    _ => 0,
+                };
+                let value_type = match type_reply {
+                    RespVal::Simple(s) => value_type_to_u8(s),
+                    RespVal::Bulk(b) => value_type_to_u8(&String::from_utf8_lossy(b)),
+                    _ => 255,
+                };
+                records.push(FrozenKeyRecord {
+                    user_key: ukey.clone(),
+                    value_type,
+                    expire_at_ms,
+                    dump_bytes: dump_bytes.clone(),
+                });
+            }
+        }
+
+        // 5. Increment fencing epoch & write compact segmented snapshot on disk.
+        let new_epoch = tenant.meter.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let base_override = custom_dir.or(configured_dir.as_deref());
+        let epoch_dir = resolve_epoch_dir(base_port, tenant.id, new_epoch, base_override);
+        let manifest = write_segmented_snapshot(&epoch_dir, tenant.id, &slug, new_epoch, records)?;
+
+        Ok((manifest, epoch_dir, user_keys))
+    }
+    .await;
+
+    let (manifest, epoch_dir, user_keys) = match freeze_res {
+        Ok(v) => v,
+        Err(e) => {
+            tenant.config.write().state = TenantState::Active;
+            return Err(e);
+        }
+    };
+
+    // 6. Evict 100% of tenant keys from Rudis RAM via pipelined DEL (preserving `storage_bytes` metadata!).
+    for chunk in user_keys.chunks(512) {
+        let mut del_cmd = Vec::with_capacity(1 + chunk.len());
+        del_cmd.push(b"DEL".to_vec());
+        for ukey in chunk {
+            del_cmd.push(encode_tenant_key(tenant.id, ukey));
+        }
+        let mut wire = Vec::with_capacity(del_cmd.len() * 32);
+        encode_resp_array(&del_cmd, &mut wire);
+        let _ = exec_loopback_pipeline_async(base_port, wire, 1).await?;
+    }
+
+    // 7. Transition Draining -> Frozen.
+    {
+        let mut cfg = tenant.config.write();
+        cfg.state = TenantState::Frozen;
+        cfg.frozen_epoch = manifest.epoch;
+        cfg.last_snapshot_dir = Some(epoch_dir.clone());
+        if let Some(d) = custom_dir {
+            cfg.snapshot_dir = Some(d.to_path_buf());
+        }
+    }
+    *tenant.cold_state.lock() = None;
+    tenant.meter.freeze_count.fetch_add(1, Ordering::Relaxed);
+
+    Ok(json!({
+        "status": "FROZEN",
+        "slug": slug,
+        "epoch": manifest.epoch,
+        "key_count": manifest.key_count,
+        "data_bytes": manifest.data_bytes,
+        "compressed_bytes": manifest.compressed_bytes,
+        "crc32": manifest.crc32,
+        "snapshot_dir": epoch_dir.to_string_lossy(),
+    }))
+}
+
+fn run_phase_a_wakeup(tenant: &Arc<TenantEntry>) -> Result<(u64, u64), String> {
+    let t0 = Instant::now();
+    let (frozen_epoch, snapshot_dir) = {
+        let cfg = tenant.config.read();
+        let Some(dir) = cfg.last_snapshot_dir.clone() else {
+            return Err(format!(
+                "tenant '{}' has no snapshot_dir to wake from",
+                cfg.slug
+            ));
+        };
+        (cfg.frozen_epoch, dir)
+    };
+
+    let (manifest, stubs) = match read_manifest_and_index(&snapshot_dir, tenant.id, frozen_epoch) {
+        Ok(res) => res,
+        Err(e) => {
+            tenant.config.write().state = TenantState::Frozen;
+            return Err(e);
+        }
+    };
+
+    let active_epoch = tenant.meter.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    if !stubs.is_empty() {
+        *tenant.cold_state.lock() = Some(ColdHydrationState {
+            epoch: active_epoch,
+            data_blocks_path: snapshot_dir.join("data_blocks.bin"),
+            stubs,
+            dirty_keys: HashSet::new(),
+            hydrated_blocks: HashSet::new(),
+            in_flight_blocks: HashMap::new(),
+        });
+    } else {
+        *tenant.cold_state.lock() = None;
+    }
+
+    tenant.config.write().state = TenantState::Active;
+    let wakeup_us = t0.elapsed().as_micros().max(1) as u64;
+    tenant.meter.wakeup_count.fetch_add(1, Ordering::Relaxed);
+    tenant
+        .meter
+        .last_wakeup_us
+        .store(wakeup_us, Ordering::Relaxed);
+    let _ = manifest;
+    Ok((wakeup_us, active_epoch))
+}
+
+/// Ensures `tenant` is `Active`. If `Frozen` or `Hydrating`, coordinates a **Single-Flight**
+/// Phase A wakeup (loading `manifest.json` + `key_index.bin` into `ColdStubMap` in <10ms) and
+/// spawns Phase B background async prefetch.
+async fn ensure_tenant_awake(base_port: u16, tenant: &Arc<TenantEntry>) -> Result<u64, String> {
+    loop {
+        let state = tenant.config.read().state;
+        if state == TenantState::Active {
+            return Ok(0);
+        }
+        if state == TenantState::Draining {
+            monoio::time::sleep(Duration::from_millis(2)).await;
+            continue;
+        }
+
+        let waiter_rx = {
+            let mut coord = tenant.wakeup_coord.lock();
+            let cur_state = tenant.config.read().state;
+            if cur_state == TenantState::Active {
+                return Ok(0);
+            }
+            if cur_state == TenantState::Draining {
+                drop(coord);
+                monoio::time::sleep(Duration::from_millis(2)).await;
+                continue;
+            }
+            if coord.in_flight {
+                let (tx, rx) = flume::bounded(1);
+                coord.waiters.push(tx);
+                Some(rx)
+            } else {
+                coord.in_flight = true;
+                tenant.config.write().state = TenantState::Hydrating;
+                None
+            }
+        };
+
+        if let Some(rx) = waiter_rx {
+            match rx.recv_async().await {
+                Ok(Ok(())) => return Ok(0),
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err("wakeup coordinator channel closed".to_string()),
+            }
+        } else {
+            let res = run_phase_a_wakeup(tenant);
+            let waiters = {
+                let mut coord = tenant.wakeup_coord.lock();
+                coord.in_flight = false;
+                std::mem::take(&mut coord.waiters)
+            };
+            let notify = res.as_ref().map(|_| ()).map_err(Clone::clone);
+            for tx in waiters {
+                let _ = tx.send(notify.clone());
+            }
+            match res {
+                Ok((wakeup_us, active_epoch)) => {
+                    if tenant.hydrating_remaining() > 0 {
+                        spawn_phase_b_prefetch(base_port, Arc::clone(tenant), active_epoch);
+                    }
+                    return Ok(wakeup_us);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// On-demand or background hydration of a single 64 KiB compressed block from `data_blocks.bin`.
+async fn hydrate_block_async(
+    base_port: u16,
+    tenant: &Arc<TenantEntry>,
+    block_offset: u64,
+    block_len: u32,
+    is_lazy_foreground: bool,
+) -> Result<(), String> {
+    enum Action {
+        Done,
+        Wait(flume::Receiver<Result<(), String>>),
+        Load(PathBuf, u64),
+    }
+
+    let action = {
+        let mut guard = tenant.cold_state.lock();
+        let Some(st) = guard.as_mut() else {
+            return Ok(());
+        };
+        if st.hydrated_blocks.contains(&block_offset) {
+            Action::Done
+        } else if let Some(waiters) = st.in_flight_blocks.get_mut(&block_offset) {
+            let (tx, rx) = flume::bounded(1);
+            waiters.push(tx);
+            Action::Wait(rx)
+        } else {
+            st.in_flight_blocks.insert(block_offset, Vec::new());
+            Action::Load(st.data_blocks_path.clone(), st.epoch)
+        }
+    };
+
+    let (data_blocks_path, expected_epoch) = match action {
+        Action::Done => return Ok(()),
+        Action::Wait(rx) => {
+            return match rx.recv_async().await {
+                Ok(r) => r,
+                Err(_) => Err("block hydration waiter channel closed".to_string()),
+            };
+        }
+        Action::Load(p, ep) => (p, ep),
+    };
+
+    let load_res: Result<(), String> = async {
+        let records = read_data_block_range(&data_blocks_path, block_offset, block_len)?;
+        if is_lazy_foreground {
+            tenant
+                .meter
+                .lazy_block_reads
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        // Filter out keys overwritten/deleted by foreground writes or already expired.
+        let now_ms = unix_now_ms() as i64;
+        let to_restore: Vec<(Vec<u8>, u64, Vec<u8>)> = {
+            let guard = tenant.cold_state.lock();
+            let Some(st) = guard.as_ref() else {
+                return Ok(());
+            };
+            if st.epoch != expected_epoch {
+                return Ok(());
+            }
+            let mut batch = Vec::with_capacity(records.len());
+            for (ukey, expire_at_ms, dump_bytes) in records {
+                if st.dirty_keys.contains(&ukey) || !st.stubs.contains_key(&ukey) {
+                    continue;
+                }
+                let rem_ttl_ms = if expire_at_ms > 0 {
+                    if now_ms >= expire_at_ms {
+                        continue; // Expired while frozen
+                    }
+                    (expire_at_ms - now_ms).max(1) as u64
+                } else {
+                    0
+                };
+                batch.push((ukey, rem_ttl_ms, dump_bytes));
+            }
+            batch
+        };
+
+        // Pipeline RESTORE without REPLACE so any concurrent foreground write atomically wins.
+        if !to_restore.is_empty() {
+            let mut wire = Vec::with_capacity(to_restore.len() * 128);
+            for (ukey, rem_ttl_ms, dump_bytes) in &to_restore {
+                let raw_key = encode_tenant_key(tenant.id, ukey);
+                encode_resp_array(
+                    &[
+                        b"RESTORE".to_vec(),
+                        raw_key,
+                        rem_ttl_ms.to_string().into_bytes(),
+                        dump_bytes.clone(),
+                    ],
+                    &mut wire,
+                );
+            }
+            // Ignore per-key BUSYKEY replies (a foreground write won the race).
+            let _ = exec_loopback_pipeline_async(base_port, wire, to_restore.len()).await?;
+        }
+        Ok(())
+    }
+    .await;
+
+    // Finalize block state & notify all concurrent waiters.
+    let waiters = {
+        let mut guard = tenant.cold_state.lock();
+        if let Some(st) = guard.as_mut() {
+            let w = st
+                .in_flight_blocks
+                .remove(&block_offset)
+                .unwrap_or_default();
+            if load_res.is_ok() && st.epoch == expected_epoch {
+                st.stubs.retain(|_, stub| stub.block_offset != block_offset);
+                st.hydrated_blocks.insert(block_offset);
+                if st.stubs.is_empty() && st.in_flight_blocks.is_empty() {
+                    *guard = None;
+                }
+            }
+            w
+        } else {
+            Vec::new()
+        }
+    };
+    let notify = load_res.clone();
+    for tx in waiters {
+        let _ = tx.send(notify.clone());
+    }
+    load_res
+}
+
+async fn hydrate_all_remaining_blocks(
+    base_port: u16,
+    tenant: &Arc<TenantEntry>,
+) -> Result<(), String> {
+    loop {
+        let blocks: Vec<(u64, u32)> = {
+            let guard = tenant.cold_state.lock();
+            let Some(st) = guard.as_ref() else {
+                return Ok(());
+            };
+            let mut unique: HashMap<u64, u32> = HashMap::new();
+            for stub in st.stubs.values() {
+                if !st.hydrated_blocks.contains(&stub.block_offset) {
+                    unique.insert(stub.block_offset, stub.block_len);
+                }
+            }
+            unique.into_iter().collect()
+        };
+        if blocks.is_empty() {
+            let mut guard = tenant.cold_state.lock();
+            if let Some(st) = guard.as_ref()
+                && st.stubs.is_empty()
+                && st.in_flight_blocks.is_empty()
+            {
+                *guard = None;
+            }
+            return Ok(());
+        }
+        for (offset, len) in blocks {
+            hydrate_block_async(base_port, tenant, offset, len, false).await?;
+        }
+    }
+}
+
+fn spawn_phase_b_prefetch(base_port: u16, tenant: Arc<TenantEntry>, expected_epoch: u64) {
+    monoio::spawn(async move {
+        // Yield briefly so foreground Phase A requests hit on-demand lazy block reads first.
+        monoio::time::sleep(Duration::from_millis(5)).await;
+        loop {
+            if tenant.meter.epoch.load(Ordering::Acquire) != expected_epoch
+                || tenant.config.read().state != TenantState::Active
+            {
+                break;
+            }
+            let next_block = {
+                let guard = tenant.cold_state.lock();
+                match guard.as_ref() {
+                    Some(st) if st.epoch == expected_epoch => st
+                        .stubs
+                        .values()
+                        .find(|s| {
+                            !st.hydrated_blocks.contains(&s.block_offset)
+                                && !st.in_flight_blocks.contains_key(&s.block_offset)
+                        })
+                        .map(|s| (s.block_offset, s.block_len)),
+                    _ => None,
+                }
+            };
+            let Some((offset, len)) = next_block else {
+                let done = {
+                    let mut guard = tenant.cold_state.lock();
+                    match guard.as_mut() {
+                        Some(st) if st.epoch == expected_epoch => {
+                            if st.stubs.is_empty() && st.in_flight_blocks.is_empty() {
+                                *guard = None;
+                                true
+                            } else {
+                                st.in_flight_blocks.is_empty()
+                            }
+                        }
+                        _ => true,
+                    }
+                };
+                if done {
+                    break;
+                }
+                monoio::time::sleep(Duration::from_millis(2)).await;
+                continue;
+            };
+            let _ = hydrate_block_async(base_port, &tenant, offset, len, false).await;
+            monoio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+}
+
+/// Returns true if a `SET` command is an unconditional full overwrite (no `NX`, `XX`, or `GET`).
+fn is_unconditional_set(args: &[Vec<u8>]) -> bool {
+    !args.iter().skip(3).any(|a| {
+        a.eq_ignore_ascii_case(b"NX")
+            || a.eq_ignore_ascii_case(b"XX")
+            || a.eq_ignore_ascii_case(b"GET")
+    })
+}
+
+/// Ensures all cold blocks touched by incoming foreground REST commands are lazily hydrated
+/// before loopback execution, and marks unconditional overwrites/deletes as dirty so Phase B
+/// background prefetch can never clobber newer foreground data.
+async fn prepare_keys_before_exec(
+    base_port: u16,
+    tenant: &Arc<TenantEntry>,
+    cmds: &[(String, Vec<Vec<u8>>)],
+) -> Result<(), String> {
+    // Fast path for warm tenants (0 overhead).
+    if tenant.cold_state.lock().is_none() {
+        return Ok(());
+    }
+
+    let mut need_full_hydrate = false;
+    let mut read_or_rmw_keys: Vec<&[u8]> = Vec::new();
+    let mut overwrite_or_del_keys: Vec<&[u8]> = Vec::new();
+
+    for (cmd_upper, args) in cmds {
+        match cmd_upper.as_str() {
+            "PING" => {}
+            "KEYS" | "SCAN" => {
+                need_full_hydrate = true;
+            }
+            "SET" if args.len() >= 3 => {
+                if is_unconditional_set(args) {
+                    overwrite_or_del_keys.push(&args[1]);
+                } else {
+                    read_or_rmw_keys.push(&args[1]);
+                }
+            }
+            "MSET" => {
+                let mut i = 1;
+                while i < args.len() {
+                    overwrite_or_del_keys.push(&args[i]);
+                    i += 2;
+                }
+            }
+            "DEL" => {
+                for k in args.iter().skip(1) {
+                    overwrite_or_del_keys.push(k);
+                }
+            }
+            "EXISTS" | "MGET" => {
+                for k in args.iter().skip(1) {
+                    read_or_rmw_keys.push(k);
+                }
+            }
+            _ => {
+                if args.len() >= 2 {
+                    read_or_rmw_keys.push(&args[1]);
+                }
+            }
+        }
+    }
+
+    if need_full_hydrate {
+        hydrate_all_remaining_blocks(base_port, tenant).await?;
+        return Ok(());
+    }
+
+    // 1. For overwrite/delete keys: if their block is currently mid-flight in Phase B, wait for
+    //    that block to finish first so a stale RESTORE can never resurrect a DEL'd key, then mark dirty.
+    if !overwrite_or_del_keys.is_empty() {
+        loop {
+            let wait_rx = {
+                let mut guard = tenant.cold_state.lock();
+                let Some(st) = guard.as_mut() else {
+                    break;
+                };
+                let mut pending = None;
+                for &k in &overwrite_or_del_keys {
+                    if let Some(stub) = st.stubs.get(k)
+                        && let Some(waiters) = st.in_flight_blocks.get_mut(&stub.block_offset)
+                    {
+                        let (tx, rx) = flume::bounded(1);
+                        waiters.push(tx);
+                        pending = Some(rx);
+                        break;
+                    }
+                }
+                if pending.is_none() {
+                    for &k in &overwrite_or_del_keys {
+                        st.stubs.remove(k);
+                        st.dirty_keys.insert(k.to_vec());
+                    }
+                }
+                pending
+            };
+            if let Some(rx) = wait_rx {
+                let _ = rx.recv_async().await;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // 2. For read / read-modify-write keys: collect distinct cold blocks and lazily hydrate ONLY them!
+    if !read_or_rmw_keys.is_empty() {
+        let blocks: Vec<(u64, u32)> = {
+            let guard = tenant.cold_state.lock();
+            let Some(st) = guard.as_ref() else {
+                return Ok(());
+            };
+            let mut unique: HashMap<u64, u32> = HashMap::new();
+            for &k in &read_or_rmw_keys {
+                if let Some(stub) = st.stubs.get(k) {
+                    unique.insert(stub.block_offset, stub.block_len);
+                }
+            }
+            unique.into_iter().collect()
+        };
+        for (offset, len) in blocks {
+            hydrate_block_async(base_port, tenant, offset, len, true).await?;
+        }
+    }
+
+    Ok(())
 }
 
 // ============================================================================
@@ -1372,6 +2500,7 @@ fn build_http_json_response(status: u16, extra_header: Option<&str>, body: &str)
         404 => "404 Not Found",
         429 => "429 Too Many Requests",
         502 => "502 Bad Gateway",
+        503 => "503 Service Unavailable",
         507 => "507 Insufficient Storage",
         _ => "500 Internal Server Error",
     };
@@ -1513,7 +2642,34 @@ pub async fn handle_http_rest_async(
         );
     }
 
-    // 5. Per-Tenant Memory Quota check & 6-byte binary key prefix rewriting
+    // 5. Phase 2: Transparent Automatic Wakeup (Single-Flight) + On-Demand 64 KiB Lazy Hydration
+    if tenant.config.read().state != TenantState::Active
+        && let Err(e) = ensure_tenant_awake(base_port, &tenant).await
+    {
+        return build_http_json_response(
+            503,
+            Some("Retry-After: 1"),
+            &json!({"error": format!("Service Unavailable (wakeup failed): {}", e)}).to_string(),
+        );
+    }
+
+    if tenant.cold_state.lock().is_some() {
+        let pairs: Vec<(String, Vec<Vec<u8>>)> = names
+            .iter()
+            .cloned()
+            .zip(raw_cmds.iter().cloned())
+            .collect();
+        if let Err(e) = prepare_keys_before_exec(base_port, &tenant, &pairs).await {
+            return build_http_json_response(
+                502,
+                None,
+                &json!({"error": format!("Bad Gateway (lazy hydration failed): {}", e)})
+                    .to_string(),
+            );
+        }
+    }
+
+    // 6. Per-Tenant Memory Quota check & 6-byte binary key prefix rewriting
     let mut prepared = Vec::with_capacity(raw_cmds.len());
     let mut wire = Vec::with_capacity(body.len() + raw_cmds.len() * 24);
     let mut forwarded_count = 0usize;
@@ -1752,5 +2908,69 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, b":1\r\n");
+    }
+
+    #[test]
+    fn test_segmented_snapshot_roundtrip_range_read_and_fencing_epoch() {
+        let dir =
+            std::env::temp_dir().join(format!("rudis_serverless_unit_snap_{}", unix_now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Create 400 records of ~500 bytes each (~200 KB total -> multiple 64 KB compressed blocks)
+        let mut records = Vec::with_capacity(400);
+        for i in 0..400u32 {
+            records.push(FrozenKeyRecord {
+                user_key: format!("k:{:04}", i).into_bytes(),
+                value_type: if i % 5 == 0 { 1 } else { 0 },
+                expire_at_ms: if i % 10 == 0 { 9_999_999_999_000 } else { 0 },
+                dump_bytes: format!("payload-{:04}-{}", i, "x".repeat(480)).into_bytes(),
+            });
+        }
+
+        let manifest = write_segmented_snapshot(&dir, 7, "snap-org", 2, records)
+            .expect("write segmented snapshot");
+        assert_eq!(manifest.tenant_id, 7);
+        assert_eq!(manifest.epoch, 2);
+        assert_eq!(manifest.key_count, 400);
+        assert!(manifest.data_bytes > DATA_BLOCK_TARGET_BYTES as u64 * 2);
+        assert!(manifest.compressed_bytes < manifest.data_bytes);
+        assert_ne!(manifest.crc32, 0);
+
+        // Fencing epoch validation: stale epoch 1 or wrong tenant_id must be rejected!
+        assert!(read_manifest_and_index(&dir, 7, 1).is_err());
+        assert!(read_manifest_and_index(&dir, 8, 2).is_err());
+
+        // Correct tenant_id + epoch loads ColdStubMap cleanly
+        let (loaded_manifest, stubs) =
+            read_manifest_and_index(&dir, 7, 2).expect("read manifest and index");
+        assert_eq!(loaded_manifest.key_count, 400);
+        assert_eq!(stubs.len(), 400);
+
+        // Verify multiple distinct 64 KB blocks were produced
+        let unique_offsets: HashSet<u64> = stubs.values().map(|s| s.block_offset).collect();
+        assert!(
+            unique_offsets.len() >= 3,
+            "expected >= 3 64KB blocks, got {}",
+            unique_offsets.len()
+        );
+
+        // Range-read ONLY the single block containing k:0250
+        let stub = stubs.get(b"k:0250".as_slice()).expect("k:0250 stub");
+        assert_eq!(stub.ttl_ms, 9_999_999_999_000);
+        let block_records = read_data_block_range(
+            &dir.join("data_blocks.bin"),
+            stub.block_offset,
+            stub.block_len,
+        )
+        .expect("range read single block");
+        assert!(block_records.len() < 400, "should only decode one block");
+        let found = block_records
+            .iter()
+            .find(|(k, _, _)| k == b"k:0250")
+            .expect("k:0250 must be in its indexed block");
+        assert_eq!(found.1, 9_999_999_999_000);
+        assert!(found.2.starts_with(b"payload-0250-"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

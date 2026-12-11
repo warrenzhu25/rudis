@@ -565,3 +565,273 @@ fn test_e2e_serverless_http_pipeline_benchmark() {
         cmds_per_sec
     );
 }
+
+#[test]
+fn test_e2e_serverless_scale_to_zero_and_lazy_hydration() {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Barrier};
+
+    let (port, http_port) = (19851, 29851);
+    start_serverless_server(port, http_port, 2);
+
+    let mut conn = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+
+    let snap_base = std::env::temp_dir().join(format!("rudis_e2e_s2z_{}", port));
+    let _ = std::fs::remove_dir_all(&snap_base);
+
+    assert_eq!(
+        send_and_read(
+            &mut conn,
+            &format_resp_cmd(&[
+                "TENANT.CREATE",
+                "tenant_a",
+                "TOKEN",
+                "tok-s2z-a",
+                "SNAPSHOT_DIR",
+                snap_base.to_str().unwrap(),
+            ]),
+        ),
+        "+OK\r\n"
+    );
+
+    // 1. Write 500 keys (400 Strings + 50 Hashes + 50 TTL Strings) via HTTP POST /pipeline.
+    //    Use ~300-byte values so data spans multiple 64 KiB compressed blocks.
+    let pad = "v".repeat(280);
+    let mut cmds = Vec::with_capacity(500);
+    for i in 0..400 {
+        cmds.push(json!([
+            "SET",
+            format!("k:{}", i),
+            format!("val:{}:{}", i, pad)
+        ]));
+    }
+    for i in 0..50 {
+        cmds.push(json!([
+            "HSET",
+            format!("h:{}", i),
+            "field_a",
+            format!("ha:{}:{}", i, pad),
+            "field_b",
+            format!("hb:{}", i)
+        ]));
+    }
+    for i in 0..50 {
+        cmds.push(json!([
+            "SET",
+            format!("ttl:{}", i),
+            format!("ephemeral:{}", i),
+            "EX",
+            "120"
+        ]));
+    }
+    assert_eq!(cmds.len(), 500);
+
+    // Send in 5 pipeline batches of 100 commands each
+    for chunk in cmds.chunks(100) {
+        let payload = Value::Array(chunk.to_vec()).to_string();
+        let (st, _, res) = http_post_json(http_port, "/pipeline", Some("tok-s2z-a"), &payload);
+        assert_eq!(st, 200);
+        assert_eq!(res.as_array().unwrap().len(), 100);
+    }
+
+    // Confirm 500 keys live in Rudis RAM and storage_bytes > 0
+    assert_eq!(
+        send_and_read(&mut conn, &format_resp_cmd(&["DBSIZE"])),
+        ":500\r\n"
+    );
+    let pre_meter = parse_resp_bulk_json(&send_and_read(
+        &mut conn,
+        &format_resp_cmd(&["TENANT.METER", "tenant_a"]),
+    ));
+    let storage_before = pre_meter["storage_bytes"].as_u64().unwrap();
+    assert!(storage_before > 0);
+
+    // 2. Call TENANT.FREEZE tenant_a -> 100% RAM eviction + segmented files on disk
+    let freeze_resp = parse_resp_bulk_json(&send_and_read(
+        &mut conn,
+        &format_resp_cmd(&["TENANT.FREEZE", "tenant_a"]),
+    ));
+    assert_eq!(freeze_resp["status"], "FROZEN");
+    assert_eq!(freeze_resp["key_count"], 500);
+    let snap_dir = PathBuf::from(freeze_resp["snapshot_dir"].as_str().unwrap());
+    assert!(
+        snap_dir.join("manifest.json").exists(),
+        "manifest.json missing"
+    );
+    assert!(
+        snap_dir.join("key_index.bin").exists(),
+        "key_index.bin missing"
+    );
+    assert!(
+        snap_dir.join("data_blocks.bin").exists(),
+        "data_blocks.bin missing"
+    );
+
+    // Verify 100% of Tenant A's keys were evicted from Rudis RAM!
+    assert_eq!(
+        send_and_read(&mut conn, &format_resp_cmd(&["DBSIZE"])),
+        ":0\r\n",
+        "expected 0 keys in RAM after TENANT.FREEZE"
+    );
+
+    // Verify storage_bytes metadata is preserved while frozen
+    let frozen_info = parse_resp_bulk_json(&send_and_read(
+        &mut conn,
+        &format_resp_cmd(&["TENANT.INFO", "tenant_a"]),
+    ));
+    assert_eq!(frozen_info["state"], "FROZEN");
+    assert_eq!(frozen_info["freeze_count"], 1);
+    assert_eq!(frozen_info["meter"]["storage_bytes"], storage_before);
+
+    // 3. Send single HTTP POST / ["GET", "k:250"] directly to FROZEN tenant -> transparent <100ms wakeup!
+    let t_cold = Instant::now();
+    let (st, _, get_250) = http_post_json(http_port, "/", Some("tok-s2z-a"), r#"["GET", "k:250"]"#);
+    let cold_start_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(st, 200);
+    assert_eq!(get_250["result"], format!("val:250:{}", pad));
+
+    println!(
+        "[SERVERLESS PHASE 2 COLD-START] 500-key tenant transparent lazy wakeup + GET k:250 = {:.2} ms",
+        cold_start_ms
+    );
+    assert!(
+        cold_start_ms < 100.0,
+        "cold-start latency {:.2}ms exceeded 100ms SLA!",
+        cold_start_ms
+    );
+
+    // Immediately overwrite k:10 while Phase B background hydration is in progress -> must NEVER be clobbered!
+    let (st, _, set_10) = http_post_json(
+        http_port,
+        "/",
+        Some("tok-s2z-a"),
+        r#"["SET", "k:10", "new_val_during_phase_b"]"#,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(set_10["result"], "OK");
+
+    // Verify wakeup_count == 1, lazy_block_reads >= 1, epoch >= 2
+    let meter_after_wake = parse_resp_bulk_json(&send_and_read(
+        &mut conn,
+        &format_resp_cmd(&["TENANT.METER", "tenant_a"]),
+    ));
+    assert_eq!(meter_after_wake["wakeup_count"], 1);
+    assert!(
+        meter_after_wake["lazy_block_reads"].as_u64().unwrap() >= 1,
+        "expected lazy_block_reads >= 1, got {}",
+        meter_after_wake
+    );
+    assert!(
+        meter_after_wake["epoch"].as_u64().unwrap() >= 2,
+        "expected epoch >= 2, got {}",
+        meter_after_wake
+    );
+
+    // Wait for Phase B background hydration to complete
+    for _ in 0..100 {
+        let info = parse_resp_bulk_json(&send_and_read(
+            &mut conn,
+            &format_resp_cmd(&["TENANT.INFO", "tenant_a"]),
+        ));
+        if info["hydrating_remaining"].as_u64().unwrap() == 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Verify k:10 was NOT clobbered by Phase B stale cold data!
+    let (st, _, get_10) = http_post_json(http_port, "/", Some("tok-s2z-a"), r#"["GET", "k:10"]"#);
+    assert_eq!(st, 200);
+    assert_eq!(get_10["result"], "new_val_during_phase_b");
+
+    // Verify Hash key & TTL key survived freeze + wakeup accurately
+    let (st, _, hget_25) = http_post_json(
+        http_port,
+        "/",
+        Some("tok-s2z-a"),
+        r#"["HGET", "h:25", "field_b"]"#,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(hget_25["result"], "hb:25");
+
+    let (st, _, ttl_5) = http_post_json(http_port, "/", Some("tok-s2z-a"), r#"["TTL", "ttl:5"]"#);
+    assert_eq!(st, 200);
+    let rem_ttl = ttl_5["result"].as_i64().unwrap();
+    assert!(
+        rem_ttl > 0 && rem_ttl <= 120,
+        "expected preserved TTL in (0, 120], got {}",
+        rem_ttl
+    );
+
+    // 4. Single-Flight Thundering Herd Test:
+    //    Freeze again, then fire 16 concurrent HTTP requests simultaneously!
+    let freeze2 = parse_resp_bulk_json(&send_and_read(
+        &mut conn,
+        &format_resp_cmd(&["TENANT.FREEZE", "tenant_a"]),
+    ));
+    assert_eq!(freeze2["status"], "FROZEN");
+    assert_eq!(
+        send_and_read(&mut conn, &format_resp_cmd(&["DBSIZE"])),
+        ":0\r\n"
+    );
+
+    let barrier = Arc::new(Barrier::new(16));
+    let mut handles = Vec::with_capacity(16);
+    let t_herd = Instant::now();
+    for idx in 0..16usize {
+        let b = Arc::clone(&barrier);
+        let pad_clone = pad.clone();
+        handles.push(thread::spawn(move || {
+            let key_num = if idx == 0 { 10 } else { idx * 20 };
+            let expected = if key_num == 10 {
+                "new_val_during_phase_b".to_string()
+            } else {
+                format!("val:{}:{}", key_num, pad_clone)
+            };
+            b.wait();
+            let cmd = format!(r#"["GET", "k:{}"]"#, key_num);
+            let (st, _, body) = http_post_json(http_port, "/", Some("tok-s2z-a"), &cmd);
+            assert_eq!(st, 200, "worker {} failed: {}", idx, body);
+            assert_eq!(body["result"], expected, "worker {} value mismatch", idx);
+        }));
+    }
+    for h in handles {
+        h.join().expect("concurrent herd worker panicked");
+    }
+    let herd_ms = t_herd.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[SERVERLESS PHASE 2 SINGLE-FLIGHT HERD] 16 concurrent cold requests completed in {:.2} ms",
+        herd_ms
+    );
+
+    // wakeup_count MUST have incremented by EXACTLY 1 (from 1 to 2)!
+    let meter_after_herd = parse_resp_bulk_json(&send_and_read(
+        &mut conn,
+        &format_resp_cmd(&["TENANT.METER", "tenant_a"]),
+    ));
+    assert_eq!(
+        meter_after_herd["wakeup_count"], 2,
+        "Single-Flight failed: expected wakeup_count == 2, got {}",
+        meter_after_herd
+    );
+    assert_eq!(meter_after_herd["freeze_count"], 2);
+
+    // 5. Verify explicit TENANT.WAKE command returns wakeup_us
+    let freeze3 = parse_resp_bulk_json(&send_and_read(
+        &mut conn,
+        &format_resp_cmd(&["TENANT.FREEZE", "tenant_a"]),
+    ));
+    assert_eq!(freeze3["status"], "FROZEN");
+
+    let wake_resp = parse_resp_bulk_json(&send_and_read(
+        &mut conn,
+        &format_resp_cmd(&["TENANT.WAKE", "tenant_a"]),
+    ));
+    assert_eq!(wake_resp["status"], "ACTIVE");
+    assert!(wake_resp["wakeup_us"].as_u64().unwrap() > 0);
+    assert_eq!(wake_resp["already_active"], false);
+
+    let _ = std::fs::remove_dir_all(&snap_base);
+}

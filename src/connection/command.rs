@@ -1045,7 +1045,7 @@ pub(super) async fn execute_command_inner(
             false
         }
         Command::Tenant { cmd, args } => {
-            crate::serverless::run_for_port(router.base_port, cmd, &args, out);
+            crate::serverless::run_for_port_async(router.base_port, cmd, &args, out).await;
             false
         }
         Command::KafkaReplicate {
