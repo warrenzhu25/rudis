@@ -265,6 +265,21 @@ cargo run --release --example obs_bench
 | **P1** | **TraceQL 与 Service Graph** | **已实现** | 支持 `GET /api/search?q={ ... }` TraceQL 检索，并自动向 TSDB 派生 RED 与 Service Graph 拓扑指标 |
 | **P2** | **长期 OLAP 自由分析** | **已支持零依赖 Parquet v1 导出**（`GET/POST /api/v1/export/parquet?dataset=spans\|logs`） | 导出文件可直接接入 DuckDB / ClickHouse；重型 SQL 引擎仍刻意与主进程解耦 |
 
+### 6.4 Lakehouse 查询加速器与三层快照感知缓存（`src/lakehouse.rs`、`src/lakehouse_sql.rs`）
+
+除了将观测数据导出为 Parquet 外，Rudis 现已内置原生的 **Lakehouse 查询加速引擎**，通过 `LH.*` 命令族直接挂载并加速外部 **Delta Lake** 与 **Apache Iceberg** 表：
+
+1. **Stage 1：零新增依赖的原生湖仓引擎（`src/lakehouse.rs`）**
+   - **双格式元数据解析**：原生解析 Delta Lake（`_delta_log/*.json`）与 Apache Iceberg（`metadata.json` / REST Catalog + JSON/Avro OCF 清单），支持按快照版本自动刷新。
+   - **谓词下推与列裁剪**：内置零依赖 SQL 子集解析器（`parse_simple_sql`），结合文件级 Min/Max 统计信息裁剪（`file_may_match_predicate`）与 Parquet 列投影，跳过不相关的数据文件与列。
+   - **三层快照感知缓存（L1 / L2 / L3）**：查询结果（L1）与元数据/Parquet 字节块（L2 / L3）均绑定表快照 ID，表提交新版本后自动失效、绝不返回脏数据；实测 L1 内联快路径仅 **209 µs**，对比冷查询 **2,880 µs** 实现 **13.8× 加速**。
+   - **增量物化到 Redis Hash（`LH.MATERIALIZE`）**：可将湖仓查询结果通过回环流水线增量物化为标准 Redis Hash，让在线微服务以亚毫秒级 `HGET`/`HGETALL` 直接消费特征表或聚合结果。
+
+2. **Stage 2：可选全功能 SQL 引擎（`--features lakehouse-sql`，`src/lakehouse_sql.rs`）**
+   - 通过 Cargo 特性开关按需启用 **Apache DataFusion 54**，默认构建保持零额外依赖。
+   - **资源硬隔离**：DataFusion 运行在独立的 **2 线程 Tokio 池**与 **256 MiB `GreedyMemoryPool`** 中，与 Rudis 主线程 `io_uring` 事件循环及 KV 内存完全隔离。
+   - **复杂分析与多表缓存失效**：完整支持多表 `JOIN`、`WITH` CTE 以及 ZSTD / Snappy / Dictionary 编码 Parquet 文件，并按多表联合快照签名自动失效 L1 缓存。
+
 ---
 
 *上一篇：[第 14 篇：时间序列引擎揭秘 — Gorilla 压缩、标签倒排索引与 Prometheus/InfluxDB 生态对接](14-time-series-engine-and-tsdb-protocols.md) · [返回系列目录](README.md)*

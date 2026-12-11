@@ -7,6 +7,7 @@
 > 3. 为什么按 `trace_id` 把 Span 和 Log 放进同一个分片？关联查询怎样只查一个分片？
 > 4. OTLP、Loki 推送、PromQL/LogQL/TraceQL 这些入口是怎样解析的？
 > 5. 热内存淘汰的日志怎样自动刷成 GZIP Parquet 冷段并用 512-bit Bloom 过滤器做透明混合 LogQL？Trace 尾部采样与 TSDB Top-K 基数诊断又是怎样实现的？
+> 6. Lakehouse 查询加速器怎样在零新增依赖下解析 Delta Lake / Iceberg 元数据、做文件级 Min/Max 裁剪与三层快照感知缓存，以及怎样在 `--features lakehouse-sql` 下隔离运行 Apache DataFusion？
 >
 > **配套阅读**：建议先读[博客第 14 篇](../blog/zh-CN/14-time-series-engine-and-tsdb-protocols.md)、[博客第 15 篇](../blog/zh-CN/15-unified-observability-metrics-logs-traces.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
@@ -17,7 +18,8 @@
 > - `src/observability/mod.rs`（约 2,300 行）：`hash(trace_id) % 32` Span+Log 同分片共置、日志词元倒排索引（`token_index`）、Trace 尾部采样（`should_keep_trace_tail`）、自动 GZIP Parquet 日志冷分层与 512-bit Bloom 混合 LogQL、Span 写入自动派生 RED/服务依赖图指标（`record_span_red_metrics`）、64 KiB `BufWriter` 二进制 `OBSS`/`OBSL` WAL、TTL 保留期 GC、`OBSB` S3 冷 Trace 归档包与透明冷读回源、三合一关联查询 `correlate_by_trace_id_for_port`
 > - `src/observability/http.rs`（1,694 行）& `src/telemetry.rs`（`Transfer-Encoding: chunked` 解码）：纯 Rust `OtlpPb` Protobuf 线协议解码、`flate2` gzip 解压、OTLP/HTTP、Loki Snappy Protobuf 推送（`ingest_loki_push_pb`）、LogQL 流水线、Tempo TraceQL（`parse_traceql`）与 `/api/v1/correlate` 接口
 > - `src/observability/grpc.rs`（约 980 行）：零外部 `tonic`/`h2`/`prost` 依赖的纯 Rust OTLP gRPC 服务器（HTTP/2 h2c 帧状态机、`HEADERS` + `CONTINUATION` 头块重组、RFC 7541 HPACK 动态表与 `OnceLock` Huffman Trie 解码 + gRPC 5 字节帧与 gzip 解压）
-> - `src/parquet_export.rs`（约 1,530 行）：零外部依赖的纯 Rust Parquet v1 读写引擎（手写 `PAR1` 魔数、GZIP/Uncompressed 列页与 Thrift Compact 编解码），支持将 Span、Log 与 Kafka 记录导出为 `.parquet` 并透明回读 GZIP 冷日志段
+> - `src/parquet_export.rs`（约 1,760 行）：零外部依赖的纯 Rust Parquet v1 读写引擎（手写 `PAR1` 魔数、GZIP/Uncompressed 列页与 Thrift Compact 编解码），支持将 Span、Log 与 Kafka 记录导出为 `.parquet` 并透明回读 GZIP 冷日志段
+> - `src/lakehouse.rs`（约 3,220 行）& `src/lakehouse_sql.rs`（约 230 行，可选 `--features lakehouse-sql`）：原生 Delta Lake / Apache Iceberg 查询加速器（`LH.*`）、SQL 子集解析与 Min/Max 统计裁剪、三层快照感知缓存、`LH.MATERIALIZE` 增量物化以及隔离 2 线程 Tokio 池 + 256 MiB `GreedyMemoryPool` 的 DataFusion 54 后端
 
 ---
 
@@ -96,6 +98,18 @@ TSDB v2 同时服务三类用户：Redis 的 `TS.*` 命令、Rudis 自己的秒�
    - **透明混合 LogQL**：执行 LogQL 查询时，先查热内存，再由 `append_matching_cold_logs` 扫描 `pending_cold_logs` 并对 `cold_log_segments` 做三级零 I/O 剪枝（时间区间相交、目标服务命中、512-bit `bloom_may_contain` 命中）；仅对通过剪枝的冷段调用 `read_logs_from_parquet` 解码合并，实现热内存与冷 Parquet 的透明统一查询。
 9. **Trace 尾部智能采样（`should_keep_trace_tail` & `apply_tail_sampling`）。** 传统头部随机采样容易在入口就丢掉慢请求或报错链路；Rudis 在同一 `ObsShard` 聚齐 Trace 的全部 Span 后由 `should_keep_trace_tail` 做尾部判定：只要链路上任一 Span 状态为 `ERROR`，或单 Span / 整条链路耗时达到 `obs-tail-slow-threshold-ms`（默认 500 ms），即 100% 保留；其余健康 Trace 按 `obs-tail-sample-rate-pct`（默认 100%，支持 `CONFIG SET` 或 Ops MCP 热调整）对 `xxh3_64(trace_id) % 100` 做确定性哈希采样，确保同一 Trace 的所有 Span 做出一致决策，`ObsShard::apply_tail_sampling` 同步回收被丢弃 Trace 关联的 `trace_logs`。
 
+### 3. `src/lakehouse.rs` 与 `src/lakehouse_sql.rs`：Lakehouse 查询加速器与三层快照感知缓存
+
+为将 Rudis 从可观测 Parquet 导出进一步延伸到湖仓在线加速，新增了两阶段 Lakehouse 引擎（命令入口 `LH.*` 由 `run_for_port` 分发，状态由按端口隔离的 `LakehouseState` 持有）：
+
+1. **Stage 1：零新增依赖的原生湖仓加速（`src/lakehouse.rs`）。**
+   - **双格式快照解析**：`resolve_delta_snapshot` 顺序回放 `_delta_log/*.json`；`resolve_iceberg_snapshot` 支持 `metadata.json` 与 REST Catalog，并内置 `decode_avro_ocf_blocks` 解码 JSON/Avro OCF 清单，抽取每个数据文件的列级 Min/Max 统计值。
+   - **SQL 子集解析、裁剪与投影**：`parse_simple_sql` 将单表 `SELECT / WHERE / GROUP BY / ORDER BY / LIMIT` 编译为 `SimplePlan`；执行前由 `file_may_match_predicate` 用 Min/Max 统计信息整文件跳过无关数据，并对命中的 Parquet 文件按投影列按需解码。
+   - **三层快照感知缓存与物化**：`LakehouseState` 维护 L1 结果缓存（`L1Key` 绑定表快照 ID，新提交自动失效）、L2 元数据快照与 L3 Parquet 字节缓存；`LH.MATERIALIZE`（`exec_materialize` / `pipeline_materialize_hashes`）通过回环流水线把查询结果增量物化为标准 Redis Hash。
+2. **Stage 2：可选 DataFusion 54 后端（`--features lakehouse-sql`，`src/lakehouse_sql.rs`）。**
+   - 编译期按需开启，通过 `sql_runtime()` 懒初始化独立的 2 线程 Tokio 池，并在 `execute_datafusion_sql` 中注入 `GreedyMemoryPool::new(256 MiB)` 硬内存上限，避免重型多表 `JOIN` / `WITH` CTE 干扰 Rudis 主线程事件循环。
+   - 统一消费 L3 缓存的 Parquet 字节（支持 ZSTD/Snappy/Dictionary 编码），并与多表联合快照签名联动实现 L1 精确失效。
+
 ### 关键规格一览
 
 | 维度 | TSDB v2（`src/timeseries/`） | 统一可观测性（`src/observability/`） |
@@ -127,8 +141,8 @@ TSDB v2 同时服务三类用户：Redis 的 `TS.*` 命令、Rudis 自己的秒�
 | `src/observability/mod.rs:L1104-L1205` | `record_span_red_metrics` | Span 写入自动派生 RED 计数/直方图桶与 Service Graph 边指标入 TSDB |
 | `src/observability/mod.rs:L1629-L1637` | `query_logs`（词元倒排加速） | 单词元查 `token_index` 并用 `seq - first_seq` O(1) 定位日志 |
 | `src/observability/mod.rs:L1748-L1815` | `append_matching_cold_logs` | 混合 LogQL 冷读：扫描待刷队列 + 时间/服务/512-bit Bloom 剪枝后回读 Parquet |
-| `src/parquet_export.rs:L423-L480` | `write_parquet_with_codec` | 纯 Rust Parquet v1 编码器，支持 `Uncompressed` 与 `Gzip` 列页压缩 |
-| `src/parquet_export.rs:L1137-L1222` | `read_logs_from_parquet` | 纯 Rust Parquet v1 解码器：解析 Thrift Footer、GZIP 解压列页并还原 `LogRecord` |
+| `src/parquet_export.rs:L426-L483` | `write_parquet_with_codec` | 纯 Rust Parquet v1 编码器，支持 `Uncompressed` 与 `Gzip` 列页压缩 |
+| `src/parquet_export.rs:L1140-L1225` | `read_logs_from_parquet` | 纯 Rust Parquet v1 解码器：解析 Thrift Footer、GZIP 解压列页并还原 `LogRecord` |
 | `src/observability/http.rs:L30-L102` | `OtlpPb` | 零外部依赖的 Protobuf 线协议解码器（Varint/Fixed64/Bytes/Skip） |
 | `src/observability/http.rs:L747-L846` | `ingest_loki_push_pb` | Loki Snappy 压缩 `logproto.PushRequest` Protobuf 零依赖解析 |
 | `src/observability/http.rs:L1118-L1220` | LogQL 流水线解析 | `count_over_time`/`rate`、`\|=`/`!=`、`\| json`/`\| logfmt` 与字段过滤 |
@@ -136,6 +150,11 @@ TSDB v2 同时服务三类用户：Redis 的 `TS.*` 命令、Rudis 自己的秒�
 | `src/observability/grpc.rs:L208-L469` | `handle_h2_connection` / `dispatch_grpc_request` | 纯 Rust HTTP/2 h2c 帧状态机、流控窗口维护与 gRPC 5B 帧/gzip 分发 |
 | `src/observability/grpc.rs:L776-L826` | `huffman_trie` / `hpack_huffman_decode` | `OnceLock` 懒构建 RFC 7541 HPACK Huffman Trie 与逐位解码 |
 | `src/telemetry.rs:L637-L695` | HTTP `chunked` 解码循环 | 增量读取十六进制分块帧并附 16 MiB 防打爆上限 |
+| `src/lakehouse.rs:L791-L795` | `parse_simple_sql` | 零依赖 SQL 子集递归下降解析器，生成 `SimplePlan` |
+| `src/lakehouse.rs:L811-L902` | `file_may_match_predicate` | 基于数据文件列级 Min/Max 统计信息的整文件谓词裁剪 |
+| `src/lakehouse.rs:L1627-L2308` | `LakehouseState` | 按端口隔离的湖仓状态：挂载表清单与 L1/L2/L3 快照感知缓存 |
+| `src/lakehouse.rs:L2564-L2670` | `run_for_port` | `LH.*` 命令族异步分发入口（`ATTACH`/`REFRESH`/`QUERY`/`EXPLAIN`/`MATERIALIZE`） |
+| `src/lakehouse_sql.rs:L125-L232` | `execute_datafusion_sql` | 隔离 2 线程 Tokio 池 + 256 MiB `GreedyMemoryPool` 执行多表 `JOIN`/CTE SQL |
 
 ---
 
@@ -602,7 +621,7 @@ pub fn try_handle_obs_http(
 
 ### 片段 6：HTTP `Transfer-Encoding: chunked` 流式分块解码
 
-**源码位置**：`src/telemetry.rs:L761-L836`
+**源码位置**：`src/telemetry.rs:L875-L934`
 
 ```rust
         // 生产环境 OTel Collector 常以 HTTP/1.1 Transfer-Encoding: chunked 推送压缩批次，
@@ -1091,6 +1110,99 @@ pub fn should_keep_trace_tail(trace_id: &str, spans: &[SpanRecord]) -> bool {
     }
 ```
 
+### 片段 11：`file_may_match_predicate` 与 `execute_datafusion_sql` — 湖仓 Min/Max 裁剪与隔离 DataFusion 执行
+
+**源码位置**：`src/lakehouse.rs:L811-L877`
+
+```rust
+pub fn file_may_match_predicate(file: &DataFileMeta, pred: &Predicate) -> bool {
+    match pred {
+        Predicate::And(a, b) => {
+            file_may_match_predicate(file, a) && file_may_match_predicate(file, b)
+        }
+        Predicate::Or(a, b) => {
+            file_may_match_predicate(file, a) || file_may_match_predicate(file, b)
+        }
+        Predicate::IsNull { .. } => true,
+        Predicate::Cmp { col, op, val } => {
+            let min_v = lookup_ci(&file.min_values, col);
+            let max_v = lookup_ci(&file.max_values, col);
+            match op {
+                CmpOp::Eq => {
+                    if let Some(mn) = min_v
+                        && val.cmp_value(mn) == Some(std::cmp::Ordering::Less)
+                    {
+                        return false;
+                    }
+                    if let Some(mx) = max_v
+                        && val.cmp_value(mx) == Some(std::cmp::Ordering::Greater)
+                    {
+                        return false;
+                    }
+                    true
+                }
+                CmpOp::Neq => {
+                    if let (Some(mn), Some(mx)) = (min_v, max_v)
+                        && mn.eq_value(mx)
+                        && mn.eq_value(val)
+                    {
+                        return false;
+                    }
+                    true
+                }
+                // ... 其余 Lt/Lte/Gt/Gte 分支同理基于 min_v/max_v 裁剪
+```
+
+**源码位置**：`src/lakehouse_sql.rs:L125-L167`
+
+```rust
+pub fn execute_datafusion_sql(
+    sql: &str,
+    snapshot_id: u64,
+    tables: &[TableInput],
+    files_total: usize,
+    files_pruned: usize,
+) -> Result<QueryResult, String> {
+    let sql_owned = sql.to_string();
+    let rt = sql_runtime();
+
+    rt.block_on(async move {
+        let runtime_env = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(
+                DATAFUSION_MEMORY_LIMIT_BYTES,
+            )))
+            .build_arc()
+            .map_err(|e| format!("DataFusion RuntimeEnv init failed: {}", e))?;
+
+        let config = SessionConfig::new().with_target_partitions(DATAFUSION_WORKER_THREADS);
+        let ctx = SessionContext::new_with_config_rt(config, runtime_env);
+
+        let mut files_scanned = 0usize;
+
+        for tbl in tables {
+            if !tbl.in_memory_files.is_empty() {
+                // Decode L3-cached Parquet bytes (works for HTTP/REST Catalog & any codec)
+                let mut schema_opt = None;
+                let mut batches: Vec<RecordBatch> = Vec::new();
+                for raw in &tbl.in_memory_files {
+                    let bytes = Bytes::copy_from_slice(raw.as_slice());
+                    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)
+                        .map_err(|e| format!("Parquet reader init failed: {}", e))?;
+                    if schema_opt.is_none() {
+                        schema_opt = Some(builder.schema().clone());
+                    }
+                    let reader = builder
+                        .build()
+                        .map_err(|e| format!("Parquet reader build failed: {}", e))?;
+                    for batch in reader {
+                        let b = batch.map_err(|e| format!("Parquet batch decode failed: {}", e))?;
+                        batches.push(b);
+                    }
+                    files_scanned += 1;
+                }
+                // ... 注册 MemTable 并执行完整 SQL（支持多表 JOIN 与 WITH CTE）
+```
+
 ---
 
 ## 三、动手验证
@@ -1106,6 +1218,11 @@ cargo test --lib parquet_export::tests
 # 3. 运行 TSDB v2 与统一可观测性端到端集成测试
 cargo test --test e2e_timeseries
 cargo test --test e2e_observability
+
+# 4. 运行 Lakehouse 查询加速器（Stage 1 原生 + Stage 2 DataFusion SQL）测试
+cargo test --lib lakehouse::
+cargo test --test e2e_lakehouse
+cargo test --features lakehouse-sql --test e2e_lakehouse
 ```
 
 ---

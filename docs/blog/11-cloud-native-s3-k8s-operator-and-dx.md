@@ -99,7 +99,28 @@ Implemented in `src/doctor.rs` (Rudis's built-in diagnostics subcommand suite):
 
 ---
 
-## 5. Trade-Offs, Limitations, and How to Reproduce
+## 5. Rudis Serverless Mode: Multi-Tenancy, Scale-to-Zero & Sub-Second Failover (`src/serverless.rs`)
+
+For cloud-native serverless caching (Upstash Redis style), Rudis ships a complete 3-phase Serverless Mode inside the same single binary (see the architecture spec in [`docs/serverless-design.md`](../serverless-design.md)):
+
+1. **Phase 1 — Multi-Tenant Namespace Isolation, Quotas/Metering & Upstash-Compatible HTTP REST:**
+   - **6-byte binary tenant namespace:** Every tenant key is prefixed with `[0xFE, tid_be4, 0x00]`, giving strict keyspace isolation across a shared thread-per-core pool with zero per-tenant process overhead.
+   - **Auth, quotas & lock-free metering:** Constant-time SHA-256 Bearer token authentication with readonly RBAC (`401`/`403`), per-tenant token-bucket QPS limiting (`429`), memory quota enforcement (`507`), and lock-free atomic metering via `TENANT.*` commands.
+   - **Upstash-compatible HTTP REST API:** Native `POST /` and `POST /pipeline` endpoints measured at **35,839 cmds/sec** with **`p50 = 2.65 ms`**.
+
+2. **Phase 2 — Scale-to-Zero, `<100ms` Lazy Hydration & Single-Flight Cold-Start Hold Queue:**
+   - **Segmented freeze (`TENANT.FREEZE` / `TENANT.WAKE`):** Idle tenants are frozen into `manifest.json` + `key_index.bin` (`RKI1`) + 64 KiB GZIP-compressed `data_blocks.bin`, reclaiming hot RAM down to zero.
+   - **Sub-100ms lazy hydration:** Wakeup loads only compact index stubs and hydrates 64 KiB blocks on demand (**7.44 ms** measured for 500 keys).
+   - **Single-flight hold queue & write safety:** Concurrent cold requests coalesce into a single wakeup (**16 concurrent cold requests = 1 wakeup in 23.06 ms**), while `dirty_keys` tracking guarantees background hydration never clobbers foreground writes or deletes.
+
+3. **Phase 3 — Shared Group-Commit WAL, Fencing Epoch Lease & Sub-Second Cross-Node Failover:**
+   - **Shared group-commit WAL (`RWL1` + CRC32):** Mutating commands batch into CRC32-verified `RWL1` segments (`TENANT.FLUSHWAL`, plus optional `SYNC_WAL yes` for **RPO=0**).
+   - **Atomic `lease.json` Fencing Epoch:** Ownership is guarded by a monotonic fencing epoch; any stale node observing a higher epoch immediately self-demotes to `FENCED` and rejects traffic with HTTP `409 FENCED_EPOCH`.
+   - **Sub-second `TENANT.TAKEOVER`:** A standby node advances the `lease.json` epoch via CAS, restores the latest snapshot, and replays subsequent `RWL1` WAL segments — measured at **3.00 ms RTO** with **RPO=0**.
+
+---
+
+## 6. Trade-Offs, Limitations, and How to Reproduce
 
 - **Minimalist S3 client scope:** `src/s3.rs` intentionally implements single-part `PUT`/`GET`/`DELETE` with SigV4 (using `Connection: close` per request) rather than multipart uploads or STS AssumeRole token refresh. For multi-gigabyte RDBs or IRSA/OIDC short-lived credentials, keep RDBs compact or refresh credentials via sidecar/env.
 - **Single-primary Operator topology:** The initial `rudis.io/v1alpha1` Operator manages primary + replica **StatefulSets** (Kubernetes controllers for stateful pods with stable network names and persistent volumes, matching Dragonfly Operator's core model); multi-shard Redis Cluster autoscaling uses Rudis's native `CLUSTER MIGRATION` and Helm chart.

@@ -89,8 +89,8 @@
 
 8. [NVMe 分层、S3 与 Kafka 网关](08-nvme-tiering-s3-and-kafka-gateway.md) — `src/tiering.rs`、`src/s3.rs`、`src/kafka/`
 9. [全文检索、HNSW 向量与 Lua 沙箱](09-search-vector-and-lua-sandbox.md) — `src/search.rs`、`src/vector.rs`、`src/scripting.rs`
-10. [硬件自动配置、自愈、Ops MCP 与防雪崩护栏](10-autoconfig-autotune-and-ops.md) — `src/autoconfig.rs`、`src/autotune.rs`、`src/doctor.rs`、`src/mcp.rs`、`src/telemetry.rs`、`scripts/rudis_mcp_stdio.py`
-    硬件拓扑绑核与灰故障自愈、7 工具 Ops MCP + Streamable HTTP `POST /mcp` + `stdio` 桥接，以及连接风暴限流与 O(N) `KEYS` 扫描预算护栏。
-11. [时序引擎与三合一可观测性](11-timeseries-tsdb-and-unified-observability.md) — `src/timeseries/`、`src/observability/`、`src/parquet_export.rs`、`src/telemetry.rs`
-    TSDB v2（含 Top-K 基数诊断）、OTLP/Loki/Tempo/PromQL，以及自动 GZIP Parquet 日志冷分层、512-bit Bloom 混合 LogQL 与 Trace 尾部采样。
+10. [硬件自动配置、自愈、Ops MCP、护栏与 Serverless 模式](10-autoconfig-autotune-and-ops.md) — `src/autoconfig.rs`、`src/autotune.rs`、`src/doctor.rs`、`src/mcp.rs`、`src/telemetry.rs`、`scripts/rudis_mcp_stdio.py`、`src/serverless.rs`
+    硬件拓扑绑核与灰故障自愈、7 工具 Ops MCP + Streamable HTTP `POST /mcp` + `stdio` 桥接、连接风暴限流与 `KEYS` 扫描预算护栏，以及多租户 Serverless 模式（6 字节命名空间、Upstash REST、Scale-to-Zero 懒加载、`RWL1` 组提交 WAL 与 Fencing Epoch 亚秒级跨节点切换）。
+11. [时序引擎、三合一可观测性与 Lakehouse 加速](11-timeseries-tsdb-and-unified-observability.md) — `src/timeseries/`、`src/observability/`、`src/parquet_export.rs`、`src/telemetry.rs`、`src/lakehouse.rs`、`src/lakehouse_sql.rs`
+    TSDB v2（含 Top-K 基数诊断）、OTLP/Loki/Tempo/PromQL、自动 GZIP Parquet 日志冷分层、512-bit Bloom 混合 LogQL 与 Trace 尾部采样，以及原生 Delta Lake / Iceberg 查询加速器（`LH.*`、三层快照感知缓存与可选 `--features lakehouse-sql` DataFusion 后端）。
 12. [跨核事务、Pub/Sub、零自旋阻塞与安全治理](12-transactions-pubsub-blocking-and-security.md) — `src/connection/tx.rs`、`src/connection/watch.rs`、`src/connection/tracking.rs`、`src/pubsub.rs`、`src/block.rs`、`src/acl.rs`、`src/tls.rs`、`src/shutdown.rs`

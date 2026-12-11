@@ -89,6 +89,21 @@ table on the request path, and no `fork()` for snapshots.
   `scripts/rudis_mcp_stdio.py` (Claude Desktop, Gemini CLI, Cursor, Windsurf), alongside
   `max-new-conns-per-sec` connection-storm rate limiting and `max-keys-scan-limit` O(N) `KEYS`
   scan guards.
+- **Native Lakehouse Query Accelerator (`LH.*`, `--features lakehouse-sql`).** Zero-dependency
+  Delta Lake (`_delta_log/*.json`) & Apache Iceberg (`metadata.json` / REST Catalog + Avro OCF)
+  accelerator (`src/lakehouse.rs`) with SQL subset pruning, Parquet column projection, 3-tier
+  snapshot-aware cache (**209 µs** L1 inline fast path vs. **2,880 µs** cold = **13.8× speedup**),
+  and `LH.MATERIALIZE` incremental Redis Hash materialization; opt-in `--features lakehouse-sql`
+  (`src/lakehouse_sql.rs`) adds Apache DataFusion 54 on an isolated 2-thread Tokio pool + 256 MiB
+  `GreedyMemoryPool` for multi-table `JOIN` / `WITH` CTEs and ZSTD/Snappy/Dictionary Parquet.
+- **Rudis Serverless Mode (`TENANT.*`, Upstash REST, Scale-to-Zero & Shared WAL Failover).**
+  3-phase multi-tenant serverless engine (`src/serverless.rs`; [Serverless Architecture Design](docs/serverless-design.md)):
+  6-byte binary namespace isolation (`[0xFE, tid_be4, 0x00]`), constant-time SHA-256 Bearer auth +
+  readonly RBAC, per-tenant QPS/memory quotas & lock-free metering, Upstash-compatible HTTP REST
+  `POST /` & `POST /pipeline` (**35,839 cmds/sec**, `p50=2.65ms`), Scale-to-Zero segmented freeze
+  with `<100ms` lazy hydration (**7.44 ms** for 500 keys) & Single-Flight cold-start hold queue,
+  and shared group-commit `RWL1`+CRC32 WAL + atomic `lease.json` Fencing Epoch + sub-second
+  `TENANT.TAKEOVER` (**3.00 ms RTO**, **RPO=0**).
 - **One-command DX & K8s Operator.** Built-in `rudis doctor` / `rudis support-bundle`, one-command
   `docker compose -f docker-compose.dev.yml up` (Rudis + Kafka + MinIO S3 + Prometheus + Grafana),
   Homebrew formula (`deploy/homebrew/rudis.rb`), and a minimalist single-CRD Kubernetes Operator

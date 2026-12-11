@@ -10,7 +10,7 @@
 > **配套阅读**：建议先读[博客第 1 篇](../blog/zh-CN/01-thread-per-core-and-io-uring.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
 > **涉及源码**：
-> - `src/resp.rs`（约 4,500 行）：强类型 `Command` 枚举定义、RESP 数组 / 行内命令 / Memcached 文本协议解析、防内存钉死零拷贝切片与高频热命令直出
+> - `src/resp.rs`（约 4,650 行）：强类型 `Command` 枚举定义、RESP 数组 / 行内命令 / Memcached 文本协议解析、防内存钉死零拷贝切片与高频热命令直出
 > - `src/connection/client_loop.rs`（约 2,430 行）：协程级线程局部状态隔离（`ClientScope`）、主连接事件循环、可复用缓冲池（`ConnScratch`）、背压与 Pub/Sub 独立循环
 > - `src/connection/squash.rs`（约 1,930 行）：Pipeline 按分片合并执行引擎（Squashing）、本地分片直通快路径、跨分片多键命令折叠与零额外分配批量写回
 
@@ -78,10 +78,10 @@
 
 | 位置 | 符号 | 职责 |
 |---|---|---|
-| `src/resp.rs:L440-L1992` | `Command` | 统一命令中间表示枚举，编译期强制约束 `<= 128` 字节 |
-| `src/resp.rs:L2212-L2274` | `RawArgv` | 面向 `MONITOR`/`SLOWLOG` 的零拷贝延迟切分原始参数 |
-| `src/resp.rs:L2278-L2284` | `parse_command_with_argv` | 协议解析总入口（分流 RESP 数组、Memcached 与行内命令） |
-| `src/resp.rs:L2508-L2989` | `parse_resp_array` | RESP 两阶段扫描、防内存钉死零拷贝抉择与高频热命令直出 |
+| `src/resp.rs:L440-L2002` | `Command` | 统一命令中间表示枚举，编译期强制约束 `<= 128` 字节 |
+| `src/resp.rs:L2222-L2284` | `RawArgv` | 面向 `MONITOR`/`SLOWLOG` 的零拷贝延迟切分原始参数 |
+| `src/resp.rs:L2288-L2294` | `parse_command_with_argv` | 协议解析总入口（分流 RESP 数组、Memcached 与行内命令） |
+| `src/resp.rs:L2518-L2999` | `parse_resp_array` | RESP 两阶段扫描、防内存钉死零拷贝抉择与高频热命令直出 |
 | `src/connection/client_loop.rs:L53-L97` | `ClientScope` / `ClientThreadLocals` | 协程 `poll` 前后自动交换线程局部变量，防多连接状态串台 |
 | `src/connection/client_loop.rs:L122-L1149` | `handle_client_loop` | 主连接循环：缓冲借用、批量解析、大包预分配、分流执行与限流写回 |
 | `src/connection/client_loop.rs:L1151-L1278` | `ConnScratch` / `recycle_conn_scratch` | 连接级读写缓冲与 `BatchResponder` 线程局部池化及防膨胀缩容 |
@@ -148,7 +148,7 @@ pub enum RawArgv {
 
 ### 片段 2：RESP 两阶段解析、「防内存钉死」零拷贝与热命令直出
 
-**源码位置**：`src/resp.rs:L2602-L2683`
+**源码位置**：`src/resp.rs:L2612-L2693`
 
 ```rust
     // 进入此处前，Pass 1 已只读扫完完整帧，并把 <= 16 个参数的 (起始偏移, 长度) 存入栈数组 offsets。

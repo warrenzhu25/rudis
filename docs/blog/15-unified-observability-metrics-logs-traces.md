@@ -86,6 +86,21 @@ For long-running production clusters, three additional mechanisms bound storage 
 3. **TSDB Top-K Cardinality Diagnostics:**
    - Unbounded labels (e.g., accidentally putting `user_id` or `request_id` into metric labels) are the #1 cause of TSDB memory blowups. Rudis computes a **`TsCardinalityReport`** ranking the **Top-K metric names (`top_metrics`)** and **Top-K high-cardinality label keys (`top_labels`)** against `max_series`, surfaced through `/api/v1/observability/health` and the Ops MCP tools (`rudis_inspect_memory` / `rudis_diagnose_all`).
 
+### 3.5 Lakehouse Query Accelerator & 3-Tier Snapshot Cache (`src/lakehouse.rs`, `src/lakehouse_sql.rs`)
+
+Beyond exporting observability data to Parquet, Rudis now ships a native **Lakehouse Query Accelerator** (`LH.*`) for **Delta Lake** and **Apache Iceberg** tables:
+
+1. **Stage 1 — Zero-New-Dependency Native Accelerator (`src/lakehouse.rs`):**
+   - **Delta Lake & Iceberg metadata resolution:** Reads Delta Lake (`_delta_log/*.json`) and Apache Iceberg (`metadata.json` / REST Catalog + JSON/Avro OCF manifests) with snapshot-version tracking.
+   - **Pruning & projection:** Built-in SQL subset parser (`parse_simple_sql`), file-level Min/Max statistics pruning (`file_may_match_predicate`), and Parquet column projection skip irrelevant files and columns before decoding.
+   - **3-tier snapshot-aware cache:** Snapshot-versioned L1 result cache + L2/L3 metadata & Parquet byte caches automatically invalidate on new table commits — measured at **209 µs** on the L1 inline fast path vs. **2,880 µs** cold (**13.8× speedup**).
+   - **Incremental Redis Hash materialization (`LH.MATERIALIZE`):** Streams lakehouse query results into native Redis Hashes over a pipelined loopback connection for sub-millisecond online serving.
+
+2. **Stage 2 — Opt-in Full SQL Backend (`--features lakehouse-sql`, `src/lakehouse_sql.rs`):**
+   - Compiles in **Apache DataFusion 54** only when explicitly opted in, keeping default builds lean.
+   - **Strict isolation:** Runs on a dedicated **2-thread Tokio pool** bounded by a **256 MiB `GreedyMemoryPool`**, completely isolated from Rudis's `io_uring` shard threads.
+   - **Complex analytics & multi-table invalidation:** Supports multi-table `JOIN`, `WITH` CTEs, and ZSTD/Snappy/Dictionary Parquet encodings, with multi-table snapshot-aware L1 cache invalidation.
+
 ---
 
 ## 4. Endpoints, Benchmarks, and Reproduction

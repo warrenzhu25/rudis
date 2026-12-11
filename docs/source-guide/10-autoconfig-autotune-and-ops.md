@@ -8,6 +8,7 @@
 > 4. `rudis doctor` 怎样探测实例，又怎样对输出的配置脱敏？
 > 5. AI 运维客户端怎样通过内置 7 工具 Ops MCP、Streamable HTTP `POST /mcp` 与零依赖 `stdio` 桥接安全诊断并执行白名单修复？
 > 6. 面对连接风暴与全库 `KEYS` 扫描，Rudis 怎样在 `accept` 路径与平铺哈希表扫描层实施无锁限流与预算保护？
+> 7. Serverless 模式怎样在单进程内完成多租户 6 字节命名空间隔离、Scale-to-Zero 分段冻结/懒加载与基于 Fencing Epoch 的亚秒级跨节点接管？
 >
 > **配套阅读**：建议先读[博客第 10 篇](../blog/zh-CN/10-autotune-and-gray-failure-self-healing.md)、[博客第 11 篇](../blog/zh-CN/11-cloud-native-s3-k8s-operator-and-dx.md)了解设计动机。不熟悉的名词查[术语表](glossary.md)。
 >
@@ -17,6 +18,7 @@
 > - `src/doctor.rs`（约 360 行）：`rudis doctor` 宿主机与在线实例体检、`rudis support-bundle` 诊断信息收集与敏感字段脱敏
 > - `src/mcp.rs`（约 2,030 行）、`src/telemetry.rs`、`scripts/rudis_mcp_stdio.py`：内置 7 工具 Ops MCP 诊断与白名单自愈套件、Streamable HTTP `POST /mcp` 端点与零依赖 `stdio` 桥接
 > - `src/server.rs`、`src/connection/mod.rs`、`src/connection/config.rs`、`src/table/flat.rs`：连接风暴无锁秒窗限流（`max-new-conns-per-sec`）与 O(N) `KEYS` 扫描预算护栏（`max-keys-scan-limit`）
+> - `src/serverless.rs`（约 4,160 行）：多租户 Serverless 引擎（Phase 1 6 字节二进制命名空间 / SHA-256 Bearer 认证 / QPS 与内存配额 / Upstash 兼容 HTTP REST、Phase 2 Scale-to-Zero 分段快照 / 懒加载 / Single-Flight 唤醒、Phase 3 `RWL1`+CRC32 组提交 WAL / `lease.json` Fencing Epoch / `TENANT.TAKEOVER` 跨节点故障切换）
 
 ---
 
@@ -82,6 +84,14 @@
 1. **连接风暴无锁秒窗限流（`src/server.rs`）。** 全局原子阈值 `MAX_NEW_CONNS_PER_SEC`（配置项 `max-new-conns-per-sec`）配合单调时钟秒窗口 `CONN_RATE_WINDOW_SEC` 与计数器 `CONN_RATE_WINDOW_COUNT`，在 `try_admit_new_connection_at` 中用一次 CAS 完成跨秒滚窗和原子递增。明文与 TLS 的 `accept` 协程在 `try_admit_new_connection()` 返回 `false` 时，先异步退避 1 毫秒再调用 `try_admit_new_connection_retry()` 复检（不重复累加 `CONN_STORM_THROTTLED_TOTAL`），仍超限则直接丢弃连接，防止短连接风暴耗尽文件描述符与事件循环预算。
 2. **O(N) `KEYS` 扫描预算护栏（`src/table/flat.rs`、`src/connection/mod.rs`、`src/connection/config.rs`）。** 全局原子上限 `MAX_KEYS_SCAN_LIMIT`（配置项 `max-keys-scan-limit`）约束单次 `KEYS <pattern>` 访问的条目数。`RudisFlatTable::keys_matching_bounded` 遍历各段条目时累计 `scanned`，一旦 `limit > 0 && scanned >= limit` 立即提前返回 `(res, true)`，由 `RudisFlatTable::keys_matching` 累加 `KEYS_SCAN_GUARD_TRIPS` 指标，避免误执行 `KEYS *` 造成单分片长尾抖动。
 
+### 6. `src/serverless.rs`：多租户 Serverless 模式（Phase 1–3）
+
+`src/serverless.rs` 在同一二进制内实现了三阶段 Serverless 缓存架构，核心由按端口隔离的 `TenantRegistry` 统管：
+
+1. **Phase 1（命名空间、认证配额与 HTTP REST）。** 每个租户的键自动编码为 6 字节前缀 `[0xFE, tid_be4, 0x00]`（`encode_tenant_key` / `decode_tenant_key`）。`handle_http_rest_async` 挂载于监控端口，支持 Upstash 兼容的 `POST /` 与 `POST /pipeline`：先用 `hash_token` + 常量时间 `ct_eq_32` 校验 Bearer Token 与只读 RBAC（`401`/`403`），再过 `QpsTokenBucket`（`429`）与内存配额（`507`），并将计量写入无锁 `TenantMeter`。
+2. **Phase 2（Scale-to-Zero、懒加载与 Single-Flight）。** `TENANT.FREEZE`（`freeze_tenant_async`）将租户键按 256 键分块扫描并写入 `manifest.json` + `RKI1` `key_index.bin` + 64 KiB GZIP `data_blocks.bin`，释放热内存；唤醒时 `ensure_tenant_awake` 通过 `WakeupCoordinator` 合并并发冷请求为单次加载，`ColdHydrationState` 维护按需水合的 `stubs` 与防止覆盖前台写入的 `dirty_keys`。
+3. **Phase 3（共享组提交 WAL、Fencing Epoch 与跨节点接管）。** 写命令批量刷为带 CRC32 校验的 `RWL1` 段文件（`encode_wal_segment` / `flush_wal_segment`，支持 `TENANT.FLUSHWAL` 与 `SYNC_WAL yes`）。所有写与刷盘路径均调用 `check_fencing_lease` 核对共享目录的原子 `lease.json`：发现更高 epoch 时旧节点立即自降级为 `TenantState::Fenced` 并返回 HTTP `409 FENCED_EPOCH`。故障切换时，备节点执行 `TENANT.TAKEOVER`（`takeover_tenant_async`）CAS 推进 epoch、恢复最新快照并顺序重放其后的 `RWL1` WAL 段。
+
 ### 核心函数定位表
 
 | 位置 | 符号 | 职责 |
@@ -99,11 +109,17 @@
 | `src/doctor.rs:L9-L227` | `run_doctor` / `run_support_bundle` | `rudis doctor` 宿主机/实例体检与 `rudis support-bundle` 导出 |
 | `src/doctor.rs:L273-L342` | `send_resp_command` / `redact_config_output` | 极简同步 TCP RESP2 探测与 `CONFIG GET *` 敏感配置脱敏 |
 | `src/mcp.rs:L18-L28` | `SAFE_REMEDIATE_ALLOWLIST` | AI 安全自愈白名单：仅允许 9 个可逆运行时参数，封锁破坏性命令 |
-| `src/mcp.rs:L697-L1226` | `try_execute_ops_tool` | 7 个 Ops MCP 工具进程内零跳执行引擎（全量体检、分域巡检与白名单修复） |
-| `src/mcp.rs:L1345-L1429` | `dispatch_mcp_jsonrpc_http` | Streamable HTTP JSON-RPC 2.0 分发：就地响应协议/Ops 工具，回环转发数据面工具 |
-| `src/mcp.rs:L1568-L1575` | `handle_mcp_jsonrpc_http_async` | 供 `src/telemetry.rs` `POST /mcp` 调用的异步 MCP HTTP 处理入口 |
+| `src/mcp.rs:L697-L1228` | `try_execute_ops_tool` | 7 个 Ops MCP 工具进程内零跳执行引擎（全量体检、分域巡检与白名单修复） |
+| `src/mcp.rs:L1347-L1431` | `dispatch_mcp_jsonrpc_http` | Streamable HTTP JSON-RPC 2.0 分发：就地响应协议/Ops 工具，回环转发数据面工具 |
+| `src/mcp.rs:L1570-L1577` | `handle_mcp_jsonrpc_http_async` | 供 `src/telemetry.rs` `POST /mcp` 调用的异步 MCP HTTP 处理入口 |
 | `src/server.rs:L104-L127` | `try_admit_new_connection_at` | 连接风暴无锁秒窗限流核心：CAS 滚窗、原子计数与限流指标统计 |
 | `src/table/flat.rs:L1295-L1328` | `keys_matching_bounded` / `keys_matching` | 平铺哈希表有界 `KEYS` 扫描与 `KEYS_SCAN_GUARD_TRIPS` 触发统计 |
+| `src/serverless.rs:L421-L440` | `WakeupCoordinator` / `ColdHydrationState` | Single-Flight 冷启动排队队列、按需懒加载 stub 与 `dirty_keys` 写保护 |
+| `src/serverless.rs:L688-L1024` | `TenantRegistry` | 租户注册表、SHA-256 Token 索引与命名空间/配额管理 |
+| `src/serverless.rs:L1682-L1707` | `encode_wal_segment` | 组提交 `RWL1` 二进制 WAL 段编码与 CRC32 校验 |
+| `src/serverless.rs:L1841-L1863` | `check_fencing_lease` | 原子 `lease.json` Fencing Epoch 校验与旧节点自降级 `FENCED` |
+| `src/serverless.rs:L2016-L2197` | `takeover_tenant_async` | `TENANT.TAKEOVER` 跨节点故障接管：CAS 推进 epoch、载入快照并重放 WAL |
+| `src/serverless.rs:L3577-L3851` | `handle_http_rest_async` | Upstash 兼容 HTTP REST `POST /` 与 `POST /pipeline` 异步入口 |
 
 ---
 
@@ -521,6 +537,67 @@ fn try_admit_new_connection_at(now_sec: u64, count_throttle: bool) -> bool {
     }
 ```
 
+### 片段 7：`check_fencing_lease` 与 `encode_wal_segment` — Fencing Epoch 防脑裂与 `RWL1` 组提交 WAL
+
+**源码位置**：`src/serverless.rs:L1841-L1888`
+
+```rust
+pub fn check_fencing_lease(tenant: &TenantEntry) -> Result<(), String> {
+    let (state, snap_dir) = {
+        let cfg = tenant.config.read();
+        (cfg.state, cfg.snapshot_dir.clone())
+    };
+    if state == TenantState::Fenced {
+        tenant.meter.fenced_rejects.fetch_add(1, Ordering::Relaxed);
+        return Err("FENCED_EPOCH tenant ownership moved to newer epoch".to_string());
+    }
+    let Some(base_dir) = snap_dir else {
+        return Ok(());
+    };
+    let tdir = tenant_dir_path(&base_dir, tenant.id);
+    if let Ok(Some(disk_lease)) = read_lease(&tdir) {
+        let local_epoch = tenant.meter.epoch.load(Ordering::Acquire);
+        if disk_lease.epoch > local_epoch {
+            tenant.config.write().state = TenantState::Fenced;
+            tenant.meter.fenced_rejects.fetch_add(1, Ordering::Relaxed);
+            return Err("FENCED_EPOCH tenant ownership moved to newer epoch".to_string());
+        }
+    }
+    Ok(())
+}
+```
+
+**源码位置**：`src/serverless.rs:L1682-L1719`
+
+```rust
+pub fn encode_wal_segment(epoch: u64, records: &[WalRecord]) -> Vec<u8> {
+    let first_seq = records.first().map_or(0, |r| r.seq);
+    let mut payload = Vec::with_capacity(20 + records.len() * 48);
+    payload.extend_from_slice(&epoch.to_le_bytes());
+    payload.extend_from_slice(&first_seq.to_le_bytes());
+    payload.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    for rec in records {
+        payload.extend_from_slice(&rec.seq.to_le_bytes());
+        payload.extend_from_slice(&rec.timestamp_ms.to_le_bytes());
+        payload.extend_from_slice(&(rec.cmd_args.len() as u32).to_le_bytes());
+        for arg in &rec.cmd_args {
+            payload.extend_from_slice(&(arg.len() as u32).to_le_bytes());
+            payload.extend_from_slice(arg);
+        }
+    }
+
+    let mut crc = Crc::new();
+    crc.update(&payload);
+    let checksum = crc.sum();
+
+    let mut frame = Vec::with_capacity(8 + payload.len());
+    frame.extend_from_slice(WAL_MAGIC);
+    frame.extend_from_slice(&checksum.to_le_bytes());
+    frame.extend_from_slice(&payload);
+    frame
+}
+```
+
 ---
 
 ## 三、动手验证
@@ -547,6 +624,10 @@ cargo test --lib doctor::tests::test_redact_config_output
 cargo test --lib mcp::tests
 cargo test --test e2e_ops_mcp
 cargo test --lib test_flat_table_keys_matching_budget_guard
+
+# 6. 运行 Serverless 模式（Phase 1-3 多租户/Scale-to-Zero/WAL/Failover）单测与端到端测试
+cargo test --lib serverless::
+cargo test --test e2e_serverless
 ```
 
 ---
