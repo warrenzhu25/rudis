@@ -1,0 +1,567 @@
+//! End-to-end tests and localhost benchmark for Rudis Serverless Mode — Phase 1:
+//! - Multi-tenant 6-byte binary namespace isolation (`GET`, `MGET`, `HGETALL`, `KEYS *`, `SCAN 0`)
+//! - Bearer Token authentication & RBAC (`401`, `403` readonly write, `200` readonly read)
+//! - Per-tenant QPS rate limiting (`429 Too Many Requests` + `Retry-After: 1`) & memory quota (`507`)
+//!   with noisy-neighbor isolation
+//! - Lock-free metering accuracy (`TENANT.METER`)
+//! - Localhost `POST /pipeline` (100 cmds/batch) throughput and p50/p99 latency benchmark
+
+#[macro_use]
+mod common;
+use common::*;
+
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn start_serverless_server(port: u16, http_port: u16, shards: usize) {
+    rudis::telemetry::bind_metrics_listener(
+        port,
+        format!("127.0.0.1:{}", http_port).parse().unwrap(),
+    )
+    .expect("bind metrics/REST HTTP listener");
+    start_test_server(port, shards);
+
+    for _ in 0..80 {
+        if TcpStream::connect(format!("127.0.0.1:{}", http_port)).is_ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("HTTP REST listener on port {} did not start", http_port);
+}
+
+fn http_post_json(
+    http_port: u16,
+    path: &str,
+    bearer_token: Option<&str>,
+    body: &str,
+) -> (u16, String, Value) {
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{}", http_port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let _ = stream.set_nodelay(true);
+
+    let mut req = format!(
+        "POST {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        path,
+        body.len()
+    );
+    if let Some(tok) = bearer_token {
+        req.push_str(&format!("Authorization: Bearer {}\r\n", tok));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+    req.push_str(body);
+
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (headers, resp_body) = text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed HTTP response: {}", text));
+    let status: u16 = headers
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("missing status code in: {}", headers));
+    let json_val: Value = serde_json::from_str(resp_body)
+        .unwrap_or_else(|e| panic!("invalid JSON body ({}): {}", e, resp_body));
+    (status, headers.to_string(), json_val)
+}
+
+fn parse_resp_bulk_json(resp: &str) -> Value {
+    let after_header = resp
+        .find("\r\n")
+        .map(|i| &resp[i + 2..])
+        .unwrap_or(resp)
+        .trim_end_matches("\r\n");
+    serde_json::from_str(after_header)
+        .unwrap_or_else(|e| panic!("failed to parse JSON from RESP ({}): {}", e, resp))
+}
+
+#[test]
+fn test_e2e_serverless_multitenant_isolation() {
+    let (port, http_port) = (19841, 29841);
+    start_serverless_server(port, http_port, 2);
+
+    let mut conn = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    assert_eq!(
+        send_and_read(
+            &mut conn,
+            &format_resp_cmd(&["TENANT.CREATE", "tenant-a", "TOKEN", "tok-alpha-rw"]),
+        ),
+        "+OK\r\n"
+    );
+    assert_eq!(
+        send_and_read(
+            &mut conn,
+            &format_resp_cmd(&["TENANT.CREATE", "tenant-b", "TOKEN", "tok-beta-rw"]),
+        ),
+        "+OK\r\n"
+    );
+
+    let list_resp = send_and_read(&mut conn, &format_resp_cmd(&["TENANT.LIST"]));
+    assert!(list_resp.contains("tenant-a"));
+    assert!(list_resp.contains("tenant-b"));
+
+    // Tenant A writes user:1, user:2, and hash profile:1
+    let (st, _, body) = http_post_json(
+        http_port,
+        "/",
+        Some("tok-alpha-rw"),
+        r#"["SET", "user:1", "alice-from-a", "EX", "60"]"#,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(body["result"], "OK");
+
+    let (st, _, pipe_a) = http_post_json(
+        http_port,
+        "/pipeline",
+        Some("tok-alpha-rw"),
+        r#"[["SET", "user:2", "a2"], ["HSET", "profile:1", "org", "alpha", "plan", "pro"]]"#,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(pipe_a[0]["result"], "OK");
+    assert_eq!(pipe_a[1]["result"], 2);
+
+    // Tenant B writes the EXACT SAME keys with different values
+    let (st, _, body) = http_post_json(
+        http_port,
+        "/",
+        Some("tok-beta-rw"),
+        r#"["SET", "user:1", "bob-from-b"]"#,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(body["result"], "OK");
+
+    let (st, _, pipe_b) = http_post_json(
+        http_port,
+        "/pipeline",
+        Some("tok-beta-rw"),
+        r#"[["SET", "only_b", "secret-b"], ["HSET", "profile:1", "org", "beta"]]"#,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(pipe_b[0]["result"], "OK");
+    assert_eq!(pipe_b[1]["result"], 1);
+
+    // Verify GET, MGET, HGETALL isolation
+    let (st, _, get_a) =
+        http_post_json(http_port, "/", Some("tok-alpha-rw"), r#"["GET", "user:1"]"#);
+    assert_eq!(st, 200);
+    assert_eq!(get_a["result"], "alice-from-a");
+
+    let (st, _, get_b) =
+        http_post_json(http_port, "/", Some("tok-beta-rw"), r#"["GET", "user:1"]"#);
+    assert_eq!(st, 200);
+    assert_eq!(get_b["result"], "bob-from-b");
+
+    let (st, _, mget_a) = http_post_json(
+        http_port,
+        "/",
+        Some("tok-alpha-rw"),
+        r#"["MGET", "user:1", "user:2", "only_b"]"#,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(mget_a["result"], json!(["alice-from-a", "a2", null]));
+
+    let (st, _, hgetall_a) = http_post_json(
+        http_port,
+        "/",
+        Some("tok-alpha-rw"),
+        r#"["HGETALL", "profile:1"]"#,
+    );
+    assert_eq!(st, 200);
+    let arr_a = hgetall_a["result"].as_array().unwrap();
+    assert!(arr_a.contains(&json!("alpha")));
+    assert!(!arr_a.contains(&json!("beta")));
+
+    let (st, _, hgetall_b) = http_post_json(
+        http_port,
+        "/",
+        Some("tok-beta-rw"),
+        r#"["HGETALL", "profile:1"]"#,
+    );
+    assert_eq!(st, 200);
+    let arr_b = hgetall_b["result"].as_array().unwrap();
+    assert!(arr_b.contains(&json!("beta")));
+    assert!(!arr_b.contains(&json!("alpha")));
+
+    // Verify KEYS * isolation & un-prefixing
+    let (st, _, keys_a) = http_post_json(http_port, "/", Some("tok-alpha-rw"), r#"["KEYS", "*"]"#);
+    assert_eq!(st, 200);
+    let mut ka: Vec<String> = keys_a["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    ka.sort();
+    assert_eq!(ka, vec!["profile:1", "user:1", "user:2"]);
+
+    let (st, _, keys_b) = http_post_json(http_port, "/", Some("tok-beta-rw"), r#"["KEYS", "*"]"#);
+    assert_eq!(st, 200);
+    let mut kb: Vec<String> = keys_b["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    kb.sort();
+    assert_eq!(kb, vec!["only_b", "profile:1", "user:1"]);
+
+    // Verify SCAN 0 isolation & un-prefixing (drain until cursor == "0")
+    let mut scanned_a = Vec::new();
+    let mut cursor = "0".to_string();
+    loop {
+        let cmd = format!(r#"["SCAN", "{}", "COUNT", "100"]"#, cursor);
+        let (st, _, scan_res) = http_post_json(http_port, "/", Some("tok-alpha-rw"), &cmd);
+        assert_eq!(st, 200);
+        let pair = scan_res["result"].as_array().unwrap();
+        cursor = pair[0].as_str().unwrap().to_string();
+        for k in pair[1].as_array().unwrap() {
+            scanned_a.push(k.as_str().unwrap().to_string());
+        }
+        if cursor == "0" {
+            break;
+        }
+    }
+    scanned_a.sort();
+    scanned_a.dedup();
+    assert_eq!(scanned_a, vec!["profile:1", "user:1", "user:2"]);
+}
+
+#[test]
+fn test_e2e_serverless_auth_and_rbac() {
+    let (port, http_port) = (19843, 29843);
+    start_serverless_server(port, http_port, 2);
+
+    let mut conn = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    assert_eq!(
+        send_and_read(
+            &mut conn,
+            &format_resp_cmd(&[
+                "TENANT.CREATE",
+                "rbac-org",
+                "TOKEN",
+                "rw-tok-123",
+                "READONLY_TOKEN",
+                "ro-tok-456",
+            ]),
+        ),
+        "+OK\r\n"
+    );
+
+    // Missing token -> 401
+    let (st, _, _) = http_post_json(http_port, "/", None, r#"["PING"]"#);
+    assert_eq!(st, 401);
+
+    // Invalid token -> 401
+    let (st, _, _) = http_post_json(http_port, "/", Some("bogus-token"), r#"["PING"]"#);
+    assert_eq!(st, 401);
+
+    // RW token writes successfully -> 200
+    let (st, _, body) = http_post_json(
+        http_port,
+        "/",
+        Some("rw-tok-123"),
+        r#"["SET", "greeting", "hello-serverless"]"#,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(body["result"], "OK");
+
+    // RO token reads successfully -> 200
+    let (st, _, body) =
+        http_post_json(http_port, "/", Some("ro-tok-456"), r#"["GET", "greeting"]"#);
+    assert_eq!(st, 200);
+    assert_eq!(body["result"], "hello-serverless");
+
+    // RO token attempting SET -> 403 Forbidden
+    let (st, _, body) = http_post_json(
+        http_port,
+        "/",
+        Some("ro-tok-456"),
+        r#"["SET", "greeting", "hacked"]"#,
+    );
+    assert_eq!(st, 403);
+    assert!(body["error"].as_str().unwrap().contains("Forbidden"));
+
+    // RO token attempting write inside /pipeline -> 403 Forbidden
+    let (st, _, _) = http_post_json(
+        http_port,
+        "/pipeline",
+        Some("ro-tok-456"),
+        r#"[["GET", "greeting"], ["DEL", "greeting"]]"#,
+    );
+    assert_eq!(st, 403);
+}
+
+#[test]
+fn test_e2e_serverless_qps_and_memory_quotas_noisy_neighbor_isolation() {
+    let (port, http_port) = (19845, 29845);
+    start_serverless_server(port, http_port, 2);
+
+    let mut conn = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    // Tenant A: strict QPS limit (5 ops/sec -> 2x burst = 10 ops) & strict memory limit (512 bytes)
+    assert_eq!(
+        send_and_read(
+            &mut conn,
+            &format_resp_cmd(&[
+                "TENANT.CREATE",
+                "noisy-a",
+                "TOKEN",
+                "tok-noisy-a",
+                "MAX_MEM",
+                "512",
+                "MAX_QPS",
+                "5",
+            ]),
+        ),
+        "+OK\r\n"
+    );
+
+    // Tenant B: generous limits
+    assert_eq!(
+        send_and_read(
+            &mut conn,
+            &format_resp_cmd(&[
+                "TENANT.CREATE",
+                "healthy-b",
+                "TOKEN",
+                "tok-healthy-b",
+                "MAX_MEM",
+                "1048576",
+                "MAX_QPS",
+                "10000",
+            ]),
+        ),
+        "+OK\r\n"
+    );
+
+    // 1. Exhaust Tenant A's 2x burst (10 PINGs) -> 11th must return 429 + Retry-After: 1
+    let mut got_429 = false;
+    for _ in 0..15 {
+        let (st, hdrs, body) = http_post_json(http_port, "/", Some("tok-noisy-a"), r#"["PING"]"#);
+        if st == 429 {
+            assert!(
+                hdrs.to_ascii_lowercase().contains("retry-after: 1"),
+                "expected Retry-After: 1 header, got: {}",
+                hdrs
+            );
+            assert!(body["error"].as_str().unwrap().contains("ERR_RATE_LIMIT"));
+            got_429 = true;
+            break;
+        }
+        assert_eq!(st, 200);
+    }
+    assert!(got_429, "expected Tenant A to hit 429 rate limit");
+
+    // Tenant B is completely unaffected by Tenant A's rate limit!
+    for i in 0..5 {
+        let cmd = format!(r#"["SET", "bk:{}", "val{}"]"#, i, i);
+        let (st, _, body) = http_post_json(http_port, "/", Some("tok-healthy-b"), &cmd);
+        assert_eq!(st, 200);
+        assert_eq!(body["result"], "OK");
+    }
+
+    // Raise Tenant A's QPS so we can test its memory quota cleanly
+    assert_eq!(
+        send_and_read(
+            &mut conn,
+            &format_resp_cmd(&["TENANT.QUOTA", "noisy-a", "MAX_QPS", "1000"]),
+        ),
+        "+OK\r\n"
+    );
+
+    // 2. Exceed Tenant A's 512-byte MAX_MEM with a 1024-byte value -> 507 + -OOM
+    let big_val = "x".repeat(1024);
+    let oom_cmd = json!(["SET", "bigkey", big_val]).to_string();
+    let (st, _, body) = http_post_json(http_port, "/", Some("tok-noisy-a"), &oom_cmd);
+    assert_eq!(st, 507, "expected 507 Insufficient Storage, got: {}", body);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("-OOM tenant memory quota exceeded")
+    );
+
+    // Tenant B can still write 4096 bytes without any interference!
+    let b_big = "y".repeat(4096);
+    let b_cmd = json!(["SET", "b_big", b_big]).to_string();
+    let (st, _, body) = http_post_json(http_port, "/", Some("tok-healthy-b"), &b_cmd);
+    assert_eq!(st, 200);
+    assert_eq!(body["result"], "OK");
+}
+
+#[test]
+fn test_e2e_serverless_metering_accuracy() {
+    let (port, http_port) = (19847, 29847);
+    start_serverless_server(port, http_port, 2);
+
+    let mut conn = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    assert_eq!(
+        send_and_read(
+            &mut conn,
+            &format_resp_cmd(&[
+                "TENANT.CREATE",
+                "metered",
+                "TOKEN",
+                "tok-metered",
+                "MAX_MEM",
+                "500",
+                "MAX_QPS",
+                "3",
+            ]),
+        ),
+        "+OK\r\n"
+    );
+
+    // 2x burst of 3 QPS = 6 commands allowed within 1 second:
+    // 1. Write (SET k1 v1)
+    let (st, _, _) = http_post_json(
+        http_port,
+        "/",
+        Some("tok-metered"),
+        r#"["SET", "k1", "v1"]"#,
+    );
+    assert_eq!(st, 200);
+
+    // 2. Write (INCR counter) + Read (GET k1) via /pipeline (2 commands)
+    let (st, _, pipe) = http_post_json(
+        http_port,
+        "/pipeline",
+        Some("tok-metered"),
+        r#"[["INCR", "counter"], ["GET", "k1"]]"#,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(pipe[0]["result"], 1);
+    assert_eq!(pipe[1]["result"], "v1");
+
+    // 3. OOM-rejected write (uses 1 QPS token, fails memory check -> 507)
+    let big = "z".repeat(1000);
+    let (st, _, _) = http_post_json(
+        http_port,
+        "/",
+        Some("tok-metered"),
+        &json!(["SET", "too_big", big]).to_string(),
+    );
+    assert_eq!(st, 507);
+
+    // 4. Read (GET counter) + Read (PING) -> uses remaining 2 tokens (total 6)
+    let (st, _, _) = http_post_json(
+        http_port,
+        "/pipeline",
+        Some("tok-metered"),
+        r#"[["GET", "counter"], ["PING"]]"#,
+    );
+    assert_eq!(st, 200);
+
+    // 5. Next request exceeds QPS -> 429 (1 rate_limited_cmd)
+    let (st, _, _) = http_post_json(http_port, "/", Some("tok-metered"), r#"["PING"]"#);
+    assert_eq!(st, 429);
+
+    // Verify exact TENANT.METER counters
+    let meter_raw = send_and_read(&mut conn, &format_resp_cmd(&["TENANT.METER", "metered"]));
+    let meter = parse_resp_bulk_json(&meter_raw);
+    assert_eq!(meter["write_cmds"], 2, "meter: {}", meter);
+    assert_eq!(meter["read_cmds"], 3, "meter: {}", meter);
+    assert_eq!(meter["command_units"], 5, "meter: {}", meter);
+    assert_eq!(meter["oom_rejected_cmds"], 1, "meter: {}", meter);
+    assert_eq!(meter["rate_limited_cmds"], 1, "meter: {}", meter);
+    assert!(meter["storage_bytes"].as_u64().unwrap() > 0);
+    assert!(meter["ingress_bytes"].as_u64().unwrap() > 0);
+    assert!(meter["egress_bytes"].as_u64().unwrap() > 0);
+
+    // Verify TENANT.INFO
+    let info_raw = send_and_read(&mut conn, &format_resp_cmd(&["TENANT.INFO", "metered"]));
+    let info = parse_resp_bulk_json(&info_raw);
+    assert_eq!(info["slug"], "metered");
+    assert_eq!(info["state"], "ACTIVE");
+    assert_eq!(info["max_memory_bytes"], 500);
+}
+
+#[test]
+fn test_e2e_serverless_http_pipeline_benchmark() {
+    let (port, http_port) = (19849, 29849);
+    start_serverless_server(port, http_port, 4);
+
+    let mut conn = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    assert_eq!(
+        send_and_read(
+            &mut conn,
+            &format_resp_cmd(&["TENANT.CREATE", "bench", "TOKEN", "tok-bench"]),
+        ),
+        "+OK\r\n"
+    );
+
+    const BATCH_SIZE: usize = 100;
+    const NUM_BATCHES: usize = 50;
+
+    let mut cmds = Vec::with_capacity(BATCH_SIZE);
+    for i in 0..BATCH_SIZE {
+        if i % 2 == 0 {
+            cmds.push(json!(["SET", format!("bk:{}", i), format!("val:{}", i)]));
+        } else {
+            cmds.push(json!(["GET", format!("bk:{}", i - 1)]));
+        }
+    }
+    let payload = Value::Array(cmds).to_string();
+
+    // Warmup
+    let (st, _, res) = http_post_json(http_port, "/pipeline", Some("tok-bench"), &payload);
+    assert_eq!(st, 200);
+    assert_eq!(res.as_array().unwrap().len(), BATCH_SIZE);
+
+    // Benchmark 50 batches x 100 cmds = 5,000 pipelined HTTP REST commands
+    let mut batch_latencies_us = Vec::with_capacity(NUM_BATCHES);
+    let start_all = Instant::now();
+    for _ in 0..NUM_BATCHES {
+        let t0 = Instant::now();
+        let (st, _, res) = http_post_json(http_port, "/pipeline", Some("tok-bench"), &payload);
+        let dt_us = t0.elapsed().as_micros() as u64;
+        assert_eq!(st, 200);
+        assert_eq!(res.as_array().unwrap().len(), BATCH_SIZE);
+        batch_latencies_us.push(dt_us);
+    }
+    let total_secs = start_all.elapsed().as_secs_f64();
+    let total_cmds = (BATCH_SIZE * NUM_BATCHES) as f64;
+    let cmds_per_sec = total_cmds / total_secs;
+
+    batch_latencies_us.sort_unstable();
+    let p50_ms = batch_latencies_us[NUM_BATCHES / 2] as f64 / 1000.0;
+    let p99_idx = ((NUM_BATCHES as f64 * 0.99).ceil() as usize)
+        .saturating_sub(1)
+        .min(NUM_BATCHES - 1);
+    let p99_ms = batch_latencies_us[p99_idx] as f64 / 1000.0;
+
+    println!(
+        "[SERVERLESS HTTP /pipeline BENCHMARK] {} batches x {} cmds = {} cmds in {:.3}s => {:.0} cmds/sec | batch p50={:.2}ms p99={:.2}ms",
+        NUM_BATCHES,
+        BATCH_SIZE,
+        BATCH_SIZE * NUM_BATCHES,
+        total_secs,
+        cmds_per_sec,
+        p50_ms,
+        p99_ms
+    );
+
+    assert!(
+        cmds_per_sec > 1000.0,
+        "unexpectedly low throughput: {}",
+        cmds_per_sec
+    );
+}

@@ -327,6 +327,7 @@ impl Command {
             Command::TimeSeries { .. } => &const { S::n("TS") },
             Command::Cdc { .. } => &const { S::n("CDC") },
             Command::Lakehouse { .. } => &const { S::n("LH") },
+            Command::Tenant { .. } => &const { S::n("TENANT") },
             Command::KafkaReplicate { .. } => &const { S::n("KAFKA.REPLICATE") },
             Command::Replconf(_) => &const { S::n("REPLCONF") },
             Command::Role => &const { S::n("ROLE") },

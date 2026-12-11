@@ -66,6 +66,7 @@ pub mod scripting;
 pub mod search;
 pub mod server;
 pub mod server_stats;
+pub mod serverless;
 pub mod shard;
 pub mod shardset;
 pub mod shutdown;

@@ -610,10 +610,124 @@ async fn serve_metrics_conn(router: &crate::router::Router, mut stream: monoio::
     let mut line_parts = first_line.split_whitespace();
     let method = line_parts.next().unwrap_or("");
     let path_and_query = line_parts.next().unwrap_or("");
+    let path_only = path_and_query.split('?').next().unwrap_or("");
+
+    // Check if this is an Upstash-compatible Serverless HTTP REST request (`POST /` or `POST /pipeline`).
+    if matches!((method, path_only), ("POST", "/") | ("POST", "/pipeline")) {
+        const MAX_REST_BODY: usize = 16 * 1024 * 1024;
+        let is_chunked = headers_str.lines().any(|l| {
+            l.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+            })
+        });
+        let body = if is_chunked {
+            let mut raw = request[hdr_end..].to_vec();
+            let mut decoded = Vec::new();
+            let mut cursor = 0usize;
+            loop {
+                let line_end = loop {
+                    if let Some(pos) = raw[cursor..].windows(2).position(|w| w == b"\r\n") {
+                        break cursor + pos;
+                    }
+                    let (res, b) = stream.read(buf).await;
+                    buf = b;
+                    match res {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                    if raw.len() > MAX_REST_BODY + 65_536 {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_vec(),
+                            )
+                            .await;
+                        return;
+                    }
+                };
+                let size_str = std::str::from_utf8(&raw[cursor..line_end])
+                    .unwrap_or("")
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let Ok(chunk_len) = usize::from_str_radix(size_str, 16) else {
+                    return;
+                };
+                cursor = line_end + 2;
+                if chunk_len == 0 {
+                    break;
+                }
+                if decoded.len().saturating_add(chunk_len) > MAX_REST_BODY {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_vec(),
+                        )
+                        .await;
+                    return;
+                }
+                let needed = cursor + chunk_len + 2;
+                while raw.len() < needed {
+                    let (res, b) = stream.read(buf).await;
+                    buf = b;
+                    match res {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+                decoded.extend_from_slice(&raw[cursor..cursor + chunk_len]);
+                cursor += chunk_len + 2;
+            }
+            decoded
+        } else {
+            let content_len: usize = headers_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            if content_len > MAX_REST_BODY {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec(),
+                    )
+                    .await;
+                return;
+            }
+            let mut body = request[hdr_end..].to_vec();
+            while body.len() < content_len {
+                let (res, b) = stream.read(buf).await;
+                buf = b;
+                match res {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => body.extend_from_slice(&buf[..n]),
+                }
+            }
+            body.truncate(content_len);
+            body
+        };
+
+        let resp = crate::serverless::handle_http_rest_async(
+            router.base_port,
+            path_only,
+            &headers_str,
+            &body,
+        )
+        .await;
+        let _ = stream.write_all(resp).await;
+        return;
+    }
 
     // Check if this is a TSDB or Unified Observability HTTP API request
     // (Prometheus / InfluxDB / OTLP Metrics+Logs+Traces / Loki / Tempo / Correlate).
-    let path_only = path_and_query.split('?').next().unwrap_or("");
 
     #[cfg(feature = "mcp")]
     if (method, path_only) == ("POST", "/mcp") {

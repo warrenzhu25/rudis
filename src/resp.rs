@@ -925,6 +925,11 @@ pub enum Command {
         cmd: &'static str,
         args: Vec<Bytes>,
     },
+    /// Serverless Multi-Tenant management `TENANT.*` commands (see `crate::serverless`).
+    Tenant {
+        cmd: &'static str,
+        args: Vec<Bytes>,
+    },
     /// Internal `PSYNC2` replication carrier for zero-copy raw Kafka `RecordBatch v2` frames.
     KafkaReplicate {
         key: Bytes,
@@ -3746,6 +3751,30 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
         })),
         "LH.DROP" => Ok(Some(Command::Lakehouse {
             cmd: "LH.DROP",
+            args: args[1..].to_vec(),
+        })),
+        "TENANT.CREATE" => Ok(Some(Command::Tenant {
+            cmd: "TENANT.CREATE",
+            args: args[1..].to_vec(),
+        })),
+        "TENANT.QUOTA" => Ok(Some(Command::Tenant {
+            cmd: "TENANT.QUOTA",
+            args: args[1..].to_vec(),
+        })),
+        "TENANT.METER" => Ok(Some(Command::Tenant {
+            cmd: "TENANT.METER",
+            args: args[1..].to_vec(),
+        })),
+        "TENANT.INFO" => Ok(Some(Command::Tenant {
+            cmd: "TENANT.INFO",
+            args: args[1..].to_vec(),
+        })),
+        "TENANT.LIST" => Ok(Some(Command::Tenant {
+            cmd: "TENANT.LIST",
+            args: args[1..].to_vec(),
+        })),
+        "TENANT.DROP" => Ok(Some(Command::Tenant {
+            cmd: "TENANT.DROP",
             args: args[1..].to_vec(),
         })),
         "KAFKA.REPLICATE" => {

@@ -3338,6 +3338,7 @@ const EXTRA_SAMPLES: &[&[&str]] = &[
     &["TS.QUERYINDEX", "source=rudis"],
     &["CDC.LIST"],
     &["LH.LIST"],
+    &["TENANT.LIST"],
     &["SETBIT", "1", "7", "1"],
     &["BITPOS", "1", "1"],
     &["BITOP", "AND", "3", "1", "2"],
@@ -3892,6 +3893,7 @@ command_variants!(
     MemcachedQuit,
     Memory(..),
     Lakehouse { .. },
+    Tenant { .. },
     Unknown(..),
 );
 

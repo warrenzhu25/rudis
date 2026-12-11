@@ -1044,6 +1044,10 @@ pub(super) async fn execute_command_inner(
             crate::lakehouse::run_for_port(router.base_port, cmd, &args, out).await;
             false
         }
+        Command::Tenant { cmd, args } => {
+            crate::serverless::run_for_port(router.base_port, cmd, &args, out);
+            false
+        }
         Command::KafkaReplicate {
             key,
             base_offset,
