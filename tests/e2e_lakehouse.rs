@@ -463,3 +463,109 @@ fn test_lakehouse_cold_vs_l1_cache_benchmark() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(feature = "lakehouse-sql")]
+#[test]
+fn test_datafusion_multi_table_join_cte_window_and_l1_cache_e2e() {
+    let port = free_port();
+    start_test_server(port, 2);
+    let mut c = RespTestClient::connect(port);
+
+    let orders_dir = make_temp_dir("df_orders");
+    let users_dir = make_temp_dir("df_users");
+    std::fs::create_dir_all(orders_dir.join("_delta_log")).unwrap();
+    std::fs::create_dir_all(users_dir.join("_delta_log")).unwrap();
+
+    write_orders_parquet(
+        &orders_dir.join("o1.parquet"),
+        vec![1, 2, 3],
+        vec!["alice".into(), "bob".into(), "alice".into()],
+        vec![100.0, 250.0, 400.0],
+    );
+    let orders_log = format!(
+        "{}\n{}\n",
+        r#"{"metaData":{"schemaString":"{\"fields\":[{\"name\":\"order_id\"},{\"name\":\"user_name\"},{\"name\":\"amount\"}]}"}}"#,
+        r#"{"add":{"path":"o1.parquet","size":512,"stats":"{\"numRecords\":3}"}}"#
+    );
+    std::fs::write(
+        orders_dir.join("_delta_log/00000000000000000000.json"),
+        orders_log,
+    )
+    .unwrap();
+
+    let users_parquet = write_parquet_with_codec(
+        &[
+            ParquetColumn {
+                name: "user_name".to_string(),
+                data: ColumnData::Utf8(vec!["alice".into(), "bob".into()]),
+            },
+            ParquetColumn {
+                name: "tier".to_string(),
+                data: ColumnData::Utf8(vec!["platinum".into(), "gold".into()]),
+            },
+        ],
+        CompressionCodec::Gzip,
+    );
+    std::fs::write(users_dir.join("u1.parquet"), users_parquet).unwrap();
+    let users_log = format!(
+        "{}\n{}\n",
+        r#"{"metaData":{"schemaString":"{\"fields\":[{\"name\":\"user_name\"},{\"name\":\"tier\"}]}"}}"#,
+        r#"{"add":{"path":"u1.parquet","size":256,"stats":"{\"numRecords\":2}"}}"#
+    );
+    std::fs::write(
+        users_dir.join("_delta_log/00000000000000000000.json"),
+        users_log,
+    )
+    .unwrap();
+
+    let a1 = c.cmd_str(&[
+        "LH.ATTACH",
+        "df_orders",
+        "FORMAT",
+        "delta",
+        "URI",
+        orders_dir.to_str().unwrap(),
+    ]);
+    assert!(a1.contains("OK snapshot=0"), "a1: {}", a1);
+    let a2 = c.cmd_str(&[
+        "LH.ATTACH",
+        "df_users",
+        "FORMAT",
+        "delta",
+        "URI",
+        users_dir.to_str().unwrap(),
+    ]);
+    assert!(a2.contains("OK snapshot=0"), "a2: {}", a2);
+
+    // Multi-table JOIN + CTE + HAVING (automatically falls back from Stage 1 to DataFusion!)
+    let join_sql = "WITH totals AS (SELECT user_name, SUM(amount) AS total_spend FROM df_orders GROUP BY user_name) \
+                    SELECT t.user_name, u.tier, t.total_spend \
+                    FROM totals t JOIN df_users u ON t.user_name = u.user_name \
+                    WHERE t.total_spend > 200 ORDER BY t.total_spend DESC";
+    let r1 = c.cmd_str(&["LH.QUERY", "df_orders", join_sql]);
+    assert!(
+        r1.contains("alice") && r1.contains("platinum") && r1.contains("500"),
+        "expected JOIN result with alice/platinum/500, got: {}",
+        r1
+    );
+    assert!(r1.contains("MISS"), "first JOIN should be L1 MISS: {}", r1);
+
+    // Second identical JOIN hits multi-table L1 cache!
+    let r2 = c.cmd_str(&["LH.QUERY", "df_orders", join_sql]);
+    assert!(
+        r2.contains("L1_HIT"),
+        "second JOIN should hit L1 cache: {}",
+        r2
+    );
+
+    // LH.STATS confirms datafusion_enabled=true
+    let stats = c.cmd_str(&["LH.STATS"]);
+    assert!(
+        stats.contains("\"datafusion_enabled\":true"),
+        "expected datafusion_enabled=true: {}",
+        stats
+    );
+
+    let _ = std::fs::remove_dir_all(&orders_dir);
+    let _ = std::fs::remove_dir_all(&users_dir);
+}

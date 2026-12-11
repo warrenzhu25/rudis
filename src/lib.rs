@@ -40,6 +40,8 @@ pub mod hotkeys;
 pub mod json;
 pub mod kafka;
 pub mod lakehouse;
+#[cfg(feature = "lakehouse-sql")]
+pub mod lakehouse_sql;
 pub mod log;
 pub mod mailbox;
 #[cfg(feature = "mcp")]

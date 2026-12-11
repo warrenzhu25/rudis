@@ -170,12 +170,20 @@ pub enum ConsistencyMode {
     Latest,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryEngine {
+    Auto,
+    Native,
+    DataFusion,
+}
+
 #[derive(Debug, Clone)]
 pub struct QueryOptions {
     pub cache_mode: CacheMode,
     pub cache_ttl_secs: u64,
     pub max_result_cache_bytes: usize,
     pub consistency: ConsistencyMode,
+    pub engine: QueryEngine,
 }
 
 impl Default for QueryOptions {
@@ -185,6 +193,7 @@ impl Default for QueryOptions {
             cache_ttl_secs: DEFAULT_CACHE_TTL_SECS,
             max_result_cache_bytes: DEFAULT_MAX_RESULT_CACHE_BYTES,
             consistency: ConsistencyMode::Cached,
+            engine: QueryEngine::Auto,
         }
     }
 }
@@ -2109,31 +2118,84 @@ impl LakehouseState {
         })
     }
 
-    fn run_query(
+    #[cfg(feature = "lakehouse-sql")]
+    fn run_datafusion_query(
         &self,
-        table_name: &str,
+        primary_table: &str,
         sql: &str,
         opts: &QueryOptions,
     ) -> Result<QueryResult, String> {
-        self.metrics
-            .queries_executed
-            .fetch_add(1, Ordering::Relaxed);
-        let plan = parse_simple_sql(sql)?;
-        let snap = self.get_snapshot_for_query(table_name, opts.consistency)?;
-        let qhash = plan.canonical_hash();
+        // Refresh primary table if requested, and collect all attached tables so
+        // cross-table JOINs work seamlessly with multi-table snapshot cache keys.
+        let primary_snap = self.get_snapshot_for_query(primary_table, opts.consistency)?;
+        let mut all_snaps: Vec<(String, TableSnapshot)> = {
+            let tables = self.tables.read();
+            tables
+                .values()
+                .map(|t| (t.name.clone(), t.snapshot.clone()))
+                .collect()
+        };
+        all_snaps.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Combined snapshot fingerprint across all attached tables so any joined table
+        // commit invalidates L1 automatically.
+        let mut fp_buf = String::new();
+        for (n, s) in &all_snaps {
+            fp_buf.push_str(n);
+            fp_buf.push('=');
+            fp_buf.push_str(&s.snapshot_id.to_string());
+            fp_buf.push(';');
+        }
+        let multi_snap_id = xxh3_64(fp_buf.as_bytes());
+        let normalized_sql: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        let qhash = xxh3_64(normalized_sql.as_bytes());
+
         let l1_key = L1Key {
-            table: table_name.to_string(),
-            snapshot_id: snap.snapshot_id,
+            table: format!("__df__:{}", primary_table),
+            snapshot_id: multi_snap_id,
             query_hash: qhash,
         };
-
         if opts.cache_mode == CacheMode::Auto
             && let Some(hit) = self.get_l1(&l1_key)
         {
             return Ok(hit);
         }
 
-        let res = self.execute_query_on_files(&plan, snap.snapshot_id, &snap.files)?;
+        let mut inputs = Vec::with_capacity(all_snaps.len());
+        let mut total_files = 0usize;
+        for (name, snap) in &all_snaps {
+            total_files += snap.files.len();
+            let has_http = snap.files.iter().any(|f| f.path.starts_with("http://"));
+            if has_http {
+                let mut mem_files = Vec::with_capacity(snap.files.len());
+                for f in &snap.files {
+                    mem_files.push(self.get_or_load_parquet_bytes(&f.path)?);
+                }
+                inputs.push(crate::lakehouse_sql::TableInput {
+                    name: name.clone(),
+                    file_paths: Vec::new(),
+                    in_memory_files: mem_files,
+                });
+            } else {
+                let paths = snap.files.iter().map(|f| f.path.clone()).collect();
+                inputs.push(crate::lakehouse_sql::TableInput {
+                    name: name.clone(),
+                    file_paths: paths,
+                    in_memory_files: Vec::new(),
+                });
+            }
+        }
+
+        let res = crate::lakehouse_sql::execute_datafusion_sql(
+            sql,
+            primary_snap.snapshot_id,
+            &inputs,
+            total_files,
+            0,
+        )?;
+        self.metrics
+            .files_scanned
+            .fetch_add(res.files_scanned as u64, Ordering::Relaxed);
         if opts.cache_mode == CacheMode::Auto {
             self.put_l1(
                 l1_key,
@@ -2143,6 +2205,66 @@ impl LakehouseState {
             );
         }
         Ok(res)
+    }
+
+    fn run_query(
+        &self,
+        table_name: &str,
+        sql: &str,
+        opts: &QueryOptions,
+    ) -> Result<QueryResult, String> {
+        self.metrics
+            .queries_executed
+            .fetch_add(1, Ordering::Relaxed);
+
+        if opts.engine == QueryEngine::DataFusion {
+            #[cfg(feature = "lakehouse-sql")]
+            {
+                return self.run_datafusion_query(table_name, sql, opts);
+            }
+            #[cfg(not(feature = "lakehouse-sql"))]
+            {
+                return Err(
+                    "ENGINE datafusion requires building Rudis with `--features lakehouse-sql`"
+                        .to_string(),
+                );
+            }
+        }
+
+        let native_res = (|| -> Result<QueryResult, String> {
+            let plan = parse_simple_sql(sql)?;
+            let snap = self.get_snapshot_for_query(table_name, opts.consistency)?;
+            let qhash = plan.canonical_hash();
+            let l1_key = L1Key {
+                table: table_name.to_string(),
+                snapshot_id: snap.snapshot_id,
+                query_hash: qhash,
+            };
+
+            if opts.cache_mode == CacheMode::Auto
+                && let Some(hit) = self.get_l1(&l1_key)
+            {
+                return Ok(hit);
+            }
+
+            let res = self.execute_query_on_files(&plan, snap.snapshot_id, &snap.files)?;
+            if opts.cache_mode == CacheMode::Auto {
+                self.put_l1(
+                    l1_key,
+                    res.clone(),
+                    opts.cache_ttl_secs,
+                    opts.max_result_cache_bytes,
+                );
+            }
+            Ok(res)
+        })();
+
+        #[cfg(feature = "lakehouse-sql")]
+        if native_res.is_err() && opts.engine == QueryEngine::Auto {
+            return self.run_datafusion_query(table_name, sql, opts);
+        }
+
+        native_res
     }
 
     fn explain(&self, table_name: &str, sql: &str) -> Result<serde_json::Value, String> {
@@ -2418,6 +2540,7 @@ pub fn stats_json_for_port(port: u16) -> serde_json::Value {
         0.0
     };
     serde_json::json!({
+        "datafusion_enabled": cfg!(feature = "lakehouse-sql"),
         "attached_tables": tables.len(),
         "tables": tables,
         "queries_executed": state.metrics.queries_executed.load(Ordering::Relaxed),
@@ -2489,6 +2612,7 @@ pub async fn run_for_port(port: u16, cmd: &str, args: &[Bytes], out: &mut Vec<u8
                 parse_query_options(&args[2..]),
             ) && opts.cache_mode == CacheMode::Auto
                 && opts.consistency == ConsistencyMode::Cached
+                && opts.engine != QueryEngine::DataFusion
                 && let Ok(plan) = parse_simple_sql(sql)
             {
                 let snap_id_opt = {
@@ -2671,6 +2795,12 @@ fn parse_query_options(args: &[Bytes]) -> Result<QueryOptions, String> {
                 "cached" => opts.consistency = ConsistencyMode::Cached,
                 "latest" => opts.consistency = ConsistencyMode::Latest,
                 _ => return Err("CONSISTENCY must be cached or latest".to_string()),
+            },
+            "ENGINE" => match val.to_ascii_lowercase().as_str() {
+                "auto" => opts.engine = QueryEngine::Auto,
+                "native" => opts.engine = QueryEngine::Native,
+                "datafusion" => opts.engine = QueryEngine::DataFusion,
+                _ => return Err("ENGINE must be auto, native, or datafusion".to_string()),
             },
             _ => return Err(format!("unknown LH.QUERY option '{}'", kw)),
         }

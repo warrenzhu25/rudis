@@ -12,6 +12,9 @@ license = "MIT"
 default = ["mcp", "xdp"]
 mcp = []
 xdp = []
+# Optional full ANSI SQL Lakehouse backend powered by Apache DataFusion on an
+# isolated Tokio worker pool (default OFF so standard builds stay lean & fast).
+lakehouse-sql = ["dep:datafusion", "dep:tokio"]
 
 [dependencies]
 parking_lot = "0.12"
@@ -47,6 +50,8 @@ memchr = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 flate2 = "1.0"
+datafusion = { version = "54", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"], optional = true }
 
 [profile.release]
 debug = 1
