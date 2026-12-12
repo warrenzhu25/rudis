@@ -49,6 +49,14 @@ const WAL_MAGIC: &[u8; 4] = b"RWL1";
 const WAL_GROUP_COMMIT_THRESHOLD: usize = 64;
 /// Number of keys dumped/deleted per loopback pipeline batch during `TENANT.FREEZE`.
 const FREEZE_CHUNK_SIZE: usize = 256;
+/// Default number of elements per chunk when streaming big collection keys during `TENANT.MIGRATE`.
+const DEFAULT_MIGRATE_CHUNK_SIZE: usize = 256;
+/// Batch size for source-node `SCAN` during `TENANT.MIGRATE`.
+const MIGRATE_SCAN_COUNT: usize = 128;
+/// Target wire payload size (64 KiB) for pipelined `RESTORE` batches during `TENANT.MIGRATE`.
+const MIGRATE_BATCH_TARGET_BYTES: usize = 64 * 1024;
+/// Pending delta WAL threshold below which Phase 2 transitions into Phase 3 atomic cutover.
+const MIGRATE_DELTA_CUTOVER_THRESHOLD: usize = 64;
 
 // ============================================================================
 // 6-Byte Binary Tenant Key Prefix Helpers
@@ -157,6 +165,7 @@ pub enum TenantState {
     Draining,
     Frozen,
     Hydrating,
+    Migrating,
     Fenced,
 }
 
@@ -167,6 +176,7 @@ impl TenantState {
             TenantState::Draining => "DRAINING",
             TenantState::Frozen => "FROZEN",
             TenantState::Hydrating => "HYDRATING",
+            TenantState::Migrating => "MIGRATING",
             TenantState::Fenced => "FENCED",
         }
     }
@@ -193,6 +203,8 @@ pub struct TenantConfig {
     pub frozen_epoch: u64,
     /// When `true`, every HTTP write batch flushes its WAL segment before returning HTTP 200 (RPO = 0).
     pub sync_wal: bool,
+    /// Target `host:port` after a successful Phase 4 online migration (used for HTTP 307 / `-MOVED`).
+    pub migrated_to: Option<String>,
 }
 
 /// Lock-free per-tenant QPS token bucket with per-second refill and 2x burst capacity.
@@ -293,6 +305,9 @@ pub struct TenantMeter {
     pub wal_replayed_records: AtomicU64,
     pub fenced_rejects: AtomicU64,
     pub sync_wal: AtomicBool,
+    pub migrations_completed: AtomicU64,
+    pub big_key_chunks_streamed: AtomicU64,
+    pub last_migration_us: AtomicU64,
 }
 
 impl Default for TenantMeter {
@@ -317,6 +332,9 @@ impl Default for TenantMeter {
             wal_replayed_records: AtomicU64::new(0),
             fenced_rejects: AtomicU64::new(0),
             sync_wal: AtomicBool::new(false),
+            migrations_completed: AtomicU64::new(0),
+            big_key_chunks_streamed: AtomicU64::new(0),
+            last_migration_us: AtomicU64::new(0),
         }
     }
 }
@@ -357,6 +375,9 @@ impl TenantMeter {
             "wal_replayed_records": self.wal_replayed_records.load(Ordering::Relaxed),
             "fenced_rejects": self.fenced_rejects.load(Ordering::Relaxed),
             "sync_wal": self.sync_wal.load(Ordering::Acquire),
+            "migrations_completed": self.migrations_completed.load(Ordering::Relaxed),
+            "big_key_chunks_streamed": self.big_key_chunks_streamed.load(Ordering::Relaxed),
+            "last_migration_us": self.last_migration_us.load(Ordering::Relaxed),
         })
     }
 }
@@ -376,6 +397,8 @@ pub struct TenantLease {
     pub slug: String,
     pub epoch: u64,
     pub owner_port: u16,
+    #[serde(default)]
+    pub owner_addr: Option<String>,
     pub updated_at_ms: u64,
 }
 
@@ -454,6 +477,10 @@ pub struct TenantEntry {
     cold_state: Mutex<Option<ColdHydrationState>>,
     /// Phase 3: Group-commit WAL pending record buffer & monotonic sequence counter.
     wal: Mutex<WalBufferState>,
+    /// Phase 4: Delta WAL buffer capturing concurrent writes during online `TENANT.MIGRATE`.
+    migration_delta: Mutex<Option<Vec<WalRecord>>>,
+    /// Phase 4: Count of in-flight foreground HTTP write batches so cutover waits cleanly.
+    in_flight_writes: AtomicU32,
 }
 
 impl TenantEntry {
@@ -475,6 +502,8 @@ impl TenantEntry {
             wakeup_coord: Mutex::new(WakeupCoordinator::default()),
             cold_state: Mutex::new(None),
             wal: Mutex::new(WalBufferState::default()),
+            migration_delta: Mutex::new(None),
+            in_flight_writes: AtomicU32::new(0),
         }
     }
 
@@ -486,15 +515,23 @@ impl TenantEntry {
 
     /// Appends a committed mutating command to the tenant's in-memory pending WAL buffer.
     pub fn append_wal_record(&self, cmd_args: Vec<Vec<u8>>) -> u64 {
-        let mut wal = self.wal.lock();
-        let seq = wal.next_seq;
-        wal.next_seq = wal.next_seq.saturating_add(1);
-        wal.pending.push(WalRecord {
-            seq,
-            timestamp_ms: unix_now_ms(),
-            cmd_args,
-        });
-        seq
+        let rec = {
+            let mut wal = self.wal.lock();
+            let seq = wal.next_seq;
+            wal.next_seq = wal.next_seq.saturating_add(1);
+            let r = WalRecord {
+                seq,
+                timestamp_ms: unix_now_ms(),
+                cmd_args,
+            };
+            wal.pending.push(r.clone());
+            r
+        };
+        let mut mig = self.migration_delta.lock();
+        if let Some(buf) = mig.as_mut() {
+            buf.push(rec.clone());
+        }
+        rec.seq
     }
 
     /// Returns the number of unflushed WAL records currently buffered in memory.
@@ -654,6 +691,7 @@ impl TenantEntry {
             "id": cfg.id,
             "slug": cfg.slug,
             "state": cfg.state.as_str(),
+            "migrated_to": cfg.migrated_to,
             "epoch": epoch,
             "frozen_epoch": cfg.frozen_epoch,
             "hydrating_remaining": self.hydrating_remaining(),
@@ -675,6 +713,9 @@ impl TenantEntry {
             "wakeup_count": self.meter.wakeup_count.load(Ordering::Relaxed),
             "last_wakeup_us": self.meter.last_wakeup_us.load(Ordering::Relaxed),
             "lazy_block_reads": self.meter.lazy_block_reads.load(Ordering::Relaxed),
+            "migrations_completed": self.meter.migrations_completed.load(Ordering::Relaxed),
+            "big_key_chunks_streamed": self.meter.big_key_chunks_streamed.load(Ordering::Relaxed),
+            "last_migration_us": self.meter.last_migration_us.load(Ordering::Relaxed),
             "meter": self.meter.snapshot_json(),
         })
     }
@@ -771,6 +812,7 @@ impl TenantRegistry {
             last_snapshot_dir: None,
             frozen_epoch: 0,
             sync_wal: false,
+            migrated_to: None,
         };
         let entry = Arc::new(TenantEntry::new(cfg));
         by_slug.insert(slug, Arc::clone(&entry));
@@ -846,6 +888,7 @@ impl TenantRegistry {
             cfg.snapshot_dir = Some(snapshot_dir);
             cfg.sync_wal = sync_wal;
             cfg.state = TenantState::Active;
+            cfg.migrated_to = None;
             drop(cfg);
             existing.qps_bucket.set_rate(max_ops_per_sec);
             existing.meter.sync_wal.store(sync_wal, Ordering::Release);
@@ -889,6 +932,7 @@ impl TenantRegistry {
             last_snapshot_dir: None,
             frozen_epoch: 0,
             sync_wal,
+            migrated_to: None,
         };
         let entry = Arc::new(TenantEntry::new(cfg));
         entry.meter.epoch.store(new_epoch, Ordering::Release);
@@ -896,6 +940,117 @@ impl TenantRegistry {
         by_id.insert(tenant_id, Arc::clone(&entry));
         token_idx.insert(token_hash, (tenant_id, false));
         if let Some(rh) = ro_hash {
+            token_idx.insert(rh, (tenant_id, true));
+        }
+        Ok(entry)
+    }
+
+    /// Registers or updates a tenant arriving via Phase 4 online migration (`TENANT.MIGRATE ACCEPT`),
+    /// preserving the exact `tenant_id`, pre-hashed tokens, quotas, `storage_bytes`, and `new_epoch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_migrated_tenant(
+        &self,
+        tenant_id: u32,
+        slug: String,
+        token_hash: [u8; 32],
+        readonly_token_hash: Option<[u8; 32]>,
+        max_memory_bytes: u64,
+        max_ops_per_sec: u64,
+        max_egress_bytes_per_sec: u64,
+        idle_timeout_secs: u64,
+        snapshot_dir: Option<PathBuf>,
+        sync_wal: bool,
+        new_epoch: u64,
+        storage_bytes: u64,
+    ) -> Result<Arc<TenantEntry>, String> {
+        if slug.is_empty() {
+            return Err("tenant slug cannot be empty".to_string());
+        }
+        let mut by_slug = self.by_slug.write();
+        let mut by_id = self.by_id.write();
+        let mut token_idx = self.token_index.write();
+
+        if let Some(existing) = by_slug.get(&slug).cloned() {
+            if existing.id != tenant_id {
+                return Err(format!(
+                    "tenant '{}' already registered locally with different id {} != {}",
+                    slug, existing.id, tenant_id
+                ));
+            }
+            let mut cfg = existing.config.write();
+            token_idx.remove(&cfg.token_hash);
+            if let Some(old_ro) = cfg.readonly_token_hash {
+                token_idx.remove(&old_ro);
+            }
+            cfg.token_hash = token_hash;
+            cfg.readonly_token_hash = readonly_token_hash;
+            cfg.max_memory_bytes = max_memory_bytes;
+            cfg.max_ops_per_sec = max_ops_per_sec;
+            cfg.max_egress_bytes_per_sec = max_egress_bytes_per_sec;
+            cfg.idle_timeout_secs = idle_timeout_secs;
+            cfg.snapshot_dir = snapshot_dir;
+            cfg.sync_wal = sync_wal;
+            cfg.state = TenantState::Active;
+            cfg.migrated_to = None;
+            drop(cfg);
+            existing.qps_bucket.set_rate(max_ops_per_sec);
+            existing.meter.sync_wal.store(sync_wal, Ordering::Release);
+            existing.meter.epoch.store(new_epoch, Ordering::Release);
+            existing
+                .meter
+                .storage_bytes
+                .store(storage_bytes, Ordering::Relaxed);
+            token_idx.insert(token_hash, (tenant_id, false));
+            if let Some(rh) = readonly_token_hash {
+                token_idx.insert(rh, (tenant_id, true));
+            }
+            return Ok(existing);
+        }
+
+        if by_id.contains_key(&tenant_id) {
+            return Err(format!(
+                "tenant_id {} is already occupied by another tenant on this node",
+                tenant_id
+            ));
+        }
+        if token_idx.contains_key(&token_hash) {
+            return Err("primary token is already assigned to another tenant".to_string());
+        }
+        if let Some(rh) = readonly_token_hash
+            && token_idx.contains_key(&rh)
+        {
+            return Err("readonly token is already assigned to another tenant".to_string());
+        }
+
+        self.next_id
+            .fetch_max(tenant_id.saturating_add(1), Ordering::AcqRel);
+        let cfg = TenantConfig {
+            id: tenant_id,
+            slug: slug.clone(),
+            token_hash,
+            readonly_token_hash,
+            max_memory_bytes,
+            max_ops_per_sec,
+            max_egress_bytes_per_sec,
+            idle_timeout_secs,
+            state: TenantState::Active,
+            created_at_ms: unix_now_ms(),
+            snapshot_dir,
+            last_snapshot_dir: None,
+            frozen_epoch: 0,
+            sync_wal,
+            migrated_to: None,
+        };
+        let entry = Arc::new(TenantEntry::new(cfg));
+        entry.meter.epoch.store(new_epoch, Ordering::Release);
+        entry
+            .meter
+            .storage_bytes
+            .store(storage_bytes, Ordering::Relaxed);
+        by_slug.insert(slug, Arc::clone(&entry));
+        by_id.insert(tenant_id, Arc::clone(&entry));
+        token_idx.insert(token_hash, (tenant_id, false));
+        if let Some(rh) = readonly_token_hash {
             token_idx.insert(rh, (tenant_id, true));
         }
         Ok(entry)
@@ -1120,19 +1275,20 @@ pub fn run_for_port(port: u16, cmd: &str, args: &[Bytes], out: &mut Vec<u8>) {
             write_int(out, if removed { 1 } else { 0 });
         }
         "TENANT.FLUSHWAL" => exec_flushwal(port, &reg, args, out),
-        "TENANT.FREEZE" | "TENANT.WAKE" | "TENANT.TAKEOVER" => {
+        "TENANT.FREEZE" | "TENANT.WAKE" | "TENANT.TAKEOVER" | "TENANT.MIGRATE" => {
             write_err(out, &format!("{} requires async execution context", cmd));
         }
         other => write_err(out, &format!("unknown TENANT command '{}'", other)),
     }
 }
 
-/// Async entry point for `TENANT.*` management commands (`FREEZE`, `WAKE`, `TAKEOVER`, etc.).
+/// Async entry point for `TENANT.*` management commands (`FREEZE`, `WAKE`, `TAKEOVER`, `MIGRATE`, etc.).
 pub async fn run_for_port_async(port: u16, cmd: &str, args: &[Bytes], out: &mut Vec<u8>) {
     match cmd {
         "TENANT.FREEZE" => exec_freeze_async(port, args, out).await,
         "TENANT.WAKE" => exec_wake_async(port, args, out).await,
         "TENANT.TAKEOVER" => exec_takeover_async(port, args, out).await,
+        "TENANT.MIGRATE" => exec_migrate_async(port, args, out).await,
         _ => run_for_port(port, cmd, args, out),
     }
 }
@@ -1271,6 +1427,7 @@ fn exec_create(port: u16, reg: &TenantRegistry, args: &[Bytes], out: &mut Vec<u8
                     slug: slug.to_string(),
                     epoch: entry.meter.epoch.load(Ordering::Acquire),
                     owner_port: port,
+                    owner_addr: None,
                     updated_at_ms: unix_now_ms(),
                 };
                 if let Err(e) = write_lease_cas(&dir, &lease) {
@@ -1654,6 +1811,296 @@ async fn exec_takeover_async(port: u16, args: &[Bytes], out: &mut Vec<u8>) {
     }
 }
 
+fn encode_hex_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(64);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+fn decode_hex_32(hex: &str) -> Result<[u8; 32], String> {
+    if hex.len() != 64 {
+        return Err(format!("expected 64-char hex hash, got len {}", hex.len()));
+    }
+    let mut out = [0u8; 32];
+    let bytes = hex.as_bytes();
+    for i in 0..32 {
+        let hi = (bytes[i * 2] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex character in token hash".to_string())?;
+        let lo = (bytes[i * 2 + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex character in token hash".to_string())?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
+
+fn exec_migrate_accept(port: u16, args: &[Bytes], out: &mut Vec<u8>) {
+    // Internal target-side handshake:
+    // TENANT.MIGRATE ACCEPT <slug> ID <id> TOKEN_HASH <hex64> [RO_TOKEN_HASH <hex64>]
+    //   [MAX_MEM <n>] [MAX_QPS <n>] [MAX_EGRESS <n>] [IDLE_SECS <n>] [EPOCH <n>]
+    //   [SYNC_WAL yes|no] [STORAGE_BYTES <n>] [SNAPSHOT_DIR <path>]
+    let Ok(slug) = arg_str(args, 1) else {
+        write_err(out, "TENANT.MIGRATE ACCEPT requires <slug>");
+        return;
+    };
+    let mut tenant_id: Option<u32> = None;
+    let mut token_hash: Option<[u8; 32]> = None;
+    let mut ro_token_hash: Option<[u8; 32]> = None;
+    let mut max_mem: u64 = 0;
+    let mut max_qps: u64 = 0;
+    let mut max_egress: u64 = 0;
+    let mut idle_secs: u64 = DEFAULT_IDLE_TIMEOUT_SECS;
+    let mut epoch: u64 = 2;
+    let mut sync_wal = false;
+    let mut storage_bytes: u64 = 0;
+    let mut snapshot_dir: Option<PathBuf> = None;
+
+    let mut i = 2;
+    while i < args.len() {
+        let Ok(opt) = arg_str(args, i) else {
+            write_err(out, "non-UTF8 option");
+            return;
+        };
+        match opt.to_ascii_uppercase().as_str() {
+            "ID" => match parse_u64_arg(args, i + 1, "ID") {
+                Ok(v) => {
+                    tenant_id = Some(v as u32);
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "TOKEN_HASH" => match arg_str(args, i + 1).and_then(decode_hex_32) {
+                Ok(h) => {
+                    token_hash = Some(h);
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "RO_TOKEN_HASH" => match arg_str(args, i + 1).and_then(decode_hex_32) {
+                Ok(h) => {
+                    ro_token_hash = Some(h);
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "MAX_MEM" => match parse_u64_arg(args, i + 1, "MAX_MEM") {
+                Ok(v) => {
+                    max_mem = v;
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "MAX_QPS" => match parse_u64_arg(args, i + 1, "MAX_QPS") {
+                Ok(v) => {
+                    max_qps = v;
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "MAX_EGRESS" => match parse_u64_arg(args, i + 1, "MAX_EGRESS") {
+                Ok(v) => {
+                    max_egress = v;
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "IDLE_SECS" => match parse_u64_arg(args, i + 1, "IDLE_SECS") {
+                Ok(v) => {
+                    idle_secs = v;
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "EPOCH" => match parse_u64_arg(args, i + 1, "EPOCH") {
+                Ok(v) => {
+                    epoch = v;
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "SYNC_WAL" => match parse_yes_no_arg(args, i + 1, "SYNC_WAL") {
+                Ok(v) => {
+                    sync_wal = v;
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "STORAGE_BYTES" => match parse_u64_arg(args, i + 1, "STORAGE_BYTES") {
+                Ok(v) => {
+                    storage_bytes = v;
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "SNAPSHOT_DIR" => match arg_str(args, i + 1) {
+                Ok(p) => {
+                    snapshot_dir = Some(PathBuf::from(p));
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            _ => {
+                write_err(
+                    out,
+                    &format!("unknown TENANT.MIGRATE ACCEPT option '{}'", opt),
+                );
+                return;
+            }
+        }
+    }
+
+    let Some(tid) = tenant_id else {
+        write_err(out, "TENANT.MIGRATE ACCEPT requires ID");
+        return;
+    };
+    let Some(th) = token_hash else {
+        write_err(out, "TENANT.MIGRATE ACCEPT requires TOKEN_HASH");
+        return;
+    };
+
+    let reg = registry_for_port(port);
+    match reg.upsert_migrated_tenant(
+        tid,
+        slug.to_string(),
+        th,
+        ro_token_hash,
+        max_mem,
+        max_qps,
+        max_egress,
+        idle_secs,
+        snapshot_dir,
+        sync_wal,
+        epoch,
+        storage_bytes,
+    ) {
+        Ok(_) => write_simple(out, "OK"),
+        Err(e) => write_err(out, &e),
+    }
+}
+
+async fn exec_migrate_async(port: u16, args: &[Bytes], out: &mut Vec<u8>) {
+    if args.len() >= 6
+        && arg_str(args, 0).is_ok_and(|s| s.eq_ignore_ascii_case("ACCEPT"))
+        && arg_str(args, 2).is_ok_and(|s| s.eq_ignore_ascii_case("ID"))
+    {
+        exec_migrate_accept(port, args, out);
+        return;
+    }
+
+    let Ok(slug) = arg_str(args, 0) else {
+        write_err(
+            out,
+            "usage: TENANT.MIGRATE <slug> TO <host>:<port> [DIR <shared_dir>] [CHUNK_SIZE <n>]",
+        );
+        return;
+    };
+    let mut target_addr: Option<String> = None;
+    let mut shared_dir: Option<PathBuf> = None;
+    let mut chunk_size: usize = DEFAULT_MIGRATE_CHUNK_SIZE;
+
+    let mut i = 1;
+    while i < args.len() {
+        let Ok(opt) = arg_str(args, i) else {
+            write_err(out, "non-UTF8 option");
+            return;
+        };
+        match opt.to_ascii_uppercase().as_str() {
+            "TO" => match arg_str(args, i + 1) {
+                Ok(v) => {
+                    target_addr = Some(v.to_string());
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "DIR" => match arg_str(args, i + 1) {
+                Ok(v) => {
+                    shared_dir = Some(PathBuf::from(v));
+                    i += 2;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            "CHUNK_SIZE" => match parse_u64_arg(args, i + 1, "CHUNK_SIZE") {
+                Ok(v) if v > 0 => {
+                    chunk_size = v as usize;
+                    i += 2;
+                }
+                Ok(_) => {
+                    write_err(out, "CHUNK_SIZE must be >= 1");
+                    return;
+                }
+                Err(e) => {
+                    write_err(out, &e);
+                    return;
+                }
+            },
+            _ => {
+                write_err(out, &format!("unknown TENANT.MIGRATE option '{}'", opt));
+                return;
+            }
+        }
+    }
+
+    let Some(target) = target_addr else {
+        write_err(out, "TENANT.MIGRATE requires TO <host>:<port>");
+        return;
+    };
+
+    let reg = registry_for_port(port);
+    let Some(tenant) = reg.get_by_slug(slug) else {
+        write_err(out, &format!("tenant '{}' not found", slug));
+        return;
+    };
+
+    match migrate_tenant_async(port, &tenant, &target, shared_dir.as_deref(), chunk_size).await {
+        Ok(resp) => write_bulk(out, &resp.to_string()),
+        Err(e) => write_err(out, &e),
+    }
+}
+
 // ============================================================================
 // Phase 3: Shared Group-Commit WAL (`RWL1` + CRC32), Atomic Fencing Lease CAS & Takeover
 // ============================================================================
@@ -1893,6 +2340,7 @@ fn flush_wal_segment(
             slug,
             epoch,
             owner_port: base_port,
+            owner_addr: None,
             updated_at_ms: unix_now_ms(),
         };
         let _ = write_lease_cas(&base_dir, &lease);
@@ -2042,6 +2490,7 @@ async fn takeover_tenant_async(
         slug: slug.to_string(),
         epoch: new_epoch,
         owner_port: base_port,
+        owner_addr: None,
         updated_at_ms: unix_now_ms(),
     };
     write_lease_cas(shared_dir, &new_lease)?;
@@ -2194,6 +2643,820 @@ async fn takeover_tenant_async(
         "hydrated_stubs": hydrated_stubs,
         "takeover_us": takeover_us,
     }))
+}
+
+// ============================================================================
+// Phase 4: Online Zero-Downtime 3-Phase Tenant Migration & Chunked Big-Key Streaming
+// ============================================================================
+
+fn parse_target_port(addr: &str) -> Result<u16, String> {
+    let (_, port_s) = addr
+        .rsplit_once(':')
+        .ok_or_else(|| format!("invalid target address '{}' (expected host:port)", addr))?;
+    port_s
+        .parse::<u16>()
+        .map_err(|_| format!("invalid port in target address '{}'", addr))
+}
+
+fn resp_to_string_lossy(val: &RespVal) -> Option<String> {
+    match val {
+        RespVal::Simple(s) => Some(s.clone()),
+        RespVal::Bulk(b) => Some(String::from_utf8_lossy(b).into_owned()),
+        _ => None,
+    }
+}
+
+fn resp_to_bytes(val: RespVal) -> Option<Vec<u8>> {
+    match val {
+        RespVal::Bulk(b) => Some(b),
+        RespVal::Simple(s) => Some(s.into_bytes()),
+        RespVal::Integer(n) => Some(n.to_string().into_bytes()),
+        _ => None,
+    }
+}
+
+/// Streams a single big collection key (`hash`, `list`, `set`, `zset`) in non-blocking
+/// sub-chunks of `chunk_size` elements, yielding between chunks so foreground p99 latency stays flat.
+async fn stream_big_key_chunked(
+    src_conn: &mut RemoteRespConn,
+    dst_conn: &mut RemoteRespConn,
+    raw_key: &[u8],
+    key_type: &str,
+    cardinality: usize,
+    pttl_ms: i64,
+    chunk_size: usize,
+) -> Result<u64, String> {
+    // Ensure a clean destination key before streaming chunks (critical for RPUSH on lists).
+    let mut del_wire = Vec::with_capacity(raw_key.len() + 32);
+    encode_resp_array(&[b"DEL".to_vec(), raw_key.to_vec()], &mut del_wire);
+    let _ = dst_conn.pipeline(del_wire, 1).await?;
+
+    let mut chunks_streamed: u64 = 0;
+
+    match key_type {
+        "hash" => {
+            let mut cursor = b"0".to_vec();
+            let count_bytes = chunk_size.to_string().into_bytes();
+            loop {
+                let mut wire = Vec::with_capacity(raw_key.len() + 64);
+                encode_resp_array(
+                    &[
+                        b"HSCAN".to_vec(),
+                        raw_key.to_vec(),
+                        cursor,
+                        b"COUNT".to_vec(),
+                        count_bytes.clone(),
+                    ],
+                    &mut wire,
+                );
+                let mut replies = src_conn.pipeline(wire, 1).await?;
+                let (reply, _) = replies
+                    .pop()
+                    .ok_or_else(|| "missing HSCAN reply".to_string())?;
+                let RespVal::Array(mut pair) = reply else {
+                    return Err(format!("unexpected HSCAN reply: {:?}", reply));
+                };
+                if pair.len() != 2 {
+                    return Err("malformed HSCAN reply pair".to_string());
+                }
+                let items_val = pair.pop().unwrap();
+                let next_cursor_val = pair.pop().unwrap();
+                let next_cursor =
+                    resp_to_bytes(next_cursor_val).ok_or_else(|| "bad HSCAN cursor".to_string())?;
+
+                if let RespVal::Array(items) = items_val {
+                    let mut raw_items: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+                    for item in items {
+                        if let Some(b) = resp_to_bytes(item) {
+                            raw_items.push(b);
+                        }
+                    }
+                    // Strictly chunk by `chunk_size` field-value pairs (2 items per pair).
+                    for sub in raw_items.chunks(chunk_size.saturating_mul(2)) {
+                        if sub.len() < 2 {
+                            continue;
+                        }
+                        let pair_len = sub.len() - (sub.len() % 2);
+                        let mut cmd = Vec::with_capacity(2 + pair_len);
+                        cmd.push(b"HSET".to_vec());
+                        cmd.push(raw_key.to_vec());
+                        cmd.extend_from_slice(&sub[..pair_len]);
+                        let mut w = Vec::with_capacity(pair_len * 24 + raw_key.len() + 32);
+                        encode_resp_array(&cmd, &mut w);
+                        let dst_replies = dst_conn.pipeline(w, 1).await?;
+                        if let Some((RespVal::Error(e), _)) = dst_replies.first() {
+                            return Err(format!("target HSET failed: {}", e));
+                        }
+                        chunks_streamed += 1;
+                        monoio::time::sleep(Duration::ZERO).await;
+                    }
+                }
+                if next_cursor == b"0" {
+                    break;
+                }
+                cursor = next_cursor;
+            }
+        }
+        "list" => {
+            let mut start = 0usize;
+            while start < cardinality {
+                let stop = (start + chunk_size - 1).min(cardinality - 1);
+                let mut wire = Vec::with_capacity(raw_key.len() + 64);
+                encode_resp_array(
+                    &[
+                        b"LRANGE".to_vec(),
+                        raw_key.to_vec(),
+                        start.to_string().into_bytes(),
+                        stop.to_string().into_bytes(),
+                    ],
+                    &mut wire,
+                );
+                let mut replies = src_conn.pipeline(wire, 1).await?;
+                let (reply, _) = replies
+                    .pop()
+                    .ok_or_else(|| "missing LRANGE reply".to_string())?;
+                let RespVal::Array(elems) = reply else {
+                    return Err(format!("unexpected LRANGE reply: {:?}", reply));
+                };
+                if elems.is_empty() {
+                    break;
+                }
+                let got = elems.len();
+                let mut cmd = Vec::with_capacity(2 + got);
+                cmd.push(b"RPUSH".to_vec());
+                cmd.push(raw_key.to_vec());
+                for el in elems {
+                    if let Some(b) = resp_to_bytes(el) {
+                        cmd.push(b);
+                    }
+                }
+                if cmd.len() > 2 {
+                    let mut w = Vec::with_capacity(got * 24 + raw_key.len() + 32);
+                    encode_resp_array(&cmd, &mut w);
+                    let dst_replies = dst_conn.pipeline(w, 1).await?;
+                    if let Some((RespVal::Error(e), _)) = dst_replies.first() {
+                        return Err(format!("target RPUSH failed: {}", e));
+                    }
+                    chunks_streamed += 1;
+                    monoio::time::sleep(Duration::ZERO).await;
+                }
+                start += got;
+            }
+        }
+        "set" => {
+            let mut cursor = b"0".to_vec();
+            let count_bytes = chunk_size.to_string().into_bytes();
+            loop {
+                let mut wire = Vec::with_capacity(raw_key.len() + 64);
+                encode_resp_array(
+                    &[
+                        b"SSCAN".to_vec(),
+                        raw_key.to_vec(),
+                        cursor,
+                        b"COUNT".to_vec(),
+                        count_bytes.clone(),
+                    ],
+                    &mut wire,
+                );
+                let mut replies = src_conn.pipeline(wire, 1).await?;
+                let (reply, _) = replies
+                    .pop()
+                    .ok_or_else(|| "missing SSCAN reply".to_string())?;
+                let RespVal::Array(mut pair) = reply else {
+                    return Err(format!("unexpected SSCAN reply: {:?}", reply));
+                };
+                if pair.len() != 2 {
+                    return Err("malformed SSCAN reply pair".to_string());
+                }
+                let items_val = pair.pop().unwrap();
+                let next_cursor_val = pair.pop().unwrap();
+                let next_cursor =
+                    resp_to_bytes(next_cursor_val).ok_or_else(|| "bad SSCAN cursor".to_string())?;
+
+                if let RespVal::Array(items) = items_val {
+                    let mut raw_items: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+                    for item in items {
+                        if let Some(b) = resp_to_bytes(item) {
+                            raw_items.push(b);
+                        }
+                    }
+                    for sub in raw_items.chunks(chunk_size) {
+                        if sub.is_empty() {
+                            continue;
+                        }
+                        let mut cmd = Vec::with_capacity(2 + sub.len());
+                        cmd.push(b"SADD".to_vec());
+                        cmd.push(raw_key.to_vec());
+                        cmd.extend_from_slice(sub);
+                        let mut w = Vec::with_capacity(sub.len() * 24 + raw_key.len() + 32);
+                        encode_resp_array(&cmd, &mut w);
+                        let dst_replies = dst_conn.pipeline(w, 1).await?;
+                        if let Some((RespVal::Error(e), _)) = dst_replies.first() {
+                            return Err(format!("target SADD failed: {}", e));
+                        }
+                        chunks_streamed += 1;
+                        monoio::time::sleep(Duration::ZERO).await;
+                    }
+                }
+                if next_cursor == b"0" {
+                    break;
+                }
+                cursor = next_cursor;
+            }
+        }
+        "zset" => {
+            let mut cursor = b"0".to_vec();
+            let count_bytes = chunk_size.to_string().into_bytes();
+            loop {
+                let mut wire = Vec::with_capacity(raw_key.len() + 64);
+                encode_resp_array(
+                    &[
+                        b"ZSCAN".to_vec(),
+                        raw_key.to_vec(),
+                        cursor,
+                        b"COUNT".to_vec(),
+                        count_bytes.clone(),
+                    ],
+                    &mut wire,
+                );
+                let mut replies = src_conn.pipeline(wire, 1).await?;
+                let (reply, _) = replies
+                    .pop()
+                    .ok_or_else(|| "missing ZSCAN reply".to_string())?;
+                let RespVal::Array(mut pair) = reply else {
+                    return Err(format!("unexpected ZSCAN reply: {:?}", reply));
+                };
+                if pair.len() != 2 {
+                    return Err("malformed ZSCAN reply pair".to_string());
+                }
+                let items_val = pair.pop().unwrap();
+                let next_cursor_val = pair.pop().unwrap();
+                let next_cursor =
+                    resp_to_bytes(next_cursor_val).ok_or_else(|| "bad ZSCAN cursor".to_string())?;
+
+                if let RespVal::Array(items) = items_val {
+                    let mut raw_items: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+                    for item in items {
+                        if let Some(b) = resp_to_bytes(item) {
+                            raw_items.push(b);
+                        }
+                    }
+                    // ZSCAN returns [member, score, ...]; ZADD expects [score, member, ...].
+                    for sub in raw_items.chunks(chunk_size.saturating_mul(2)) {
+                        let pair_len = sub.len() - (sub.len() % 2);
+                        if pair_len < 2 {
+                            continue;
+                        }
+                        let mut cmd = Vec::with_capacity(2 + pair_len);
+                        cmd.push(b"ZADD".to_vec());
+                        cmd.push(raw_key.to_vec());
+                        let mut j = 0;
+                        while j + 1 < pair_len {
+                            cmd.push(sub[j + 1].clone()); // score
+                            cmd.push(sub[j].clone()); // member
+                            j += 2;
+                        }
+                        let mut w = Vec::with_capacity(pair_len * 24 + raw_key.len() + 32);
+                        encode_resp_array(&cmd, &mut w);
+                        let dst_replies = dst_conn.pipeline(w, 1).await?;
+                        if let Some((RespVal::Error(e), _)) = dst_replies.first() {
+                            return Err(format!("target ZADD failed: {}", e));
+                        }
+                        chunks_streamed += 1;
+                        monoio::time::sleep(Duration::ZERO).await;
+                    }
+                }
+                if next_cursor == b"0" {
+                    break;
+                }
+                cursor = next_cursor;
+            }
+        }
+        other => {
+            return Err(format!("unsupported big-key type '{}'", other));
+        }
+    }
+
+    // Preserve TTL if set on the source big key.
+    if pttl_ms > 0 {
+        let mut wire = Vec::with_capacity(raw_key.len() + 48);
+        encode_resp_array(
+            &[
+                b"PEXPIRE".to_vec(),
+                raw_key.to_vec(),
+                pttl_ms.to_string().into_bytes(),
+            ],
+            &mut wire,
+        );
+        let dst_replies = dst_conn.pipeline(wire, 1).await?;
+        if let Some((RespVal::Error(e), _)) = dst_replies.first() {
+            return Err(format!("target PEXPIRE failed: {}", e));
+        }
+    }
+
+    Ok(chunks_streamed)
+}
+
+async fn replay_delta_records_to_dst(
+    dst_conn: &mut RemoteRespConn,
+    tenant_id: u32,
+    records: &[WalRecord],
+    evict_keys: &mut HashSet<Vec<u8>>,
+) -> Result<usize, String> {
+    let mut replayed = 0usize;
+    for chunk in records.chunks(256) {
+        let mut wire = Vec::with_capacity(chunk.len() * 64);
+        let mut count = 0usize;
+        for rec in chunk {
+            let Some(first) = rec.cmd_args.first() else {
+                continue;
+            };
+            let cmd_upper = String::from_utf8_lossy(first).to_ascii_uppercase();
+            // Record touched user keys so Phase 3 async eviction cleans them from Node A too.
+            match cmd_upper.as_str() {
+                "MSET" => {
+                    let mut idx = 1;
+                    while idx < rec.cmd_args.len() {
+                        evict_keys.insert(rec.cmd_args[idx].clone());
+                        idx += 2;
+                    }
+                }
+                "DEL" => {
+                    for k in rec.cmd_args.iter().skip(1) {
+                        evict_keys.insert(k.clone());
+                    }
+                }
+                _ => {
+                    if let Some(k) = rec.cmd_args.get(1) {
+                        evict_keys.insert(k.clone());
+                    }
+                }
+            }
+            let (rewritten, _) = rewrite_command_for_tenant(tenant_id, &cmd_upper, &rec.cmd_args);
+            encode_resp_array(&rewritten, &mut wire);
+            count += 1;
+        }
+        if count > 0 {
+            let replies = dst_conn.pipeline(wire, count).await?;
+            for (reply, _) in replies {
+                if let RespVal::Error(e) = reply {
+                    return Err(format!("delta WAL replay on target failed: {}", e));
+                }
+            }
+            replayed += count;
+        }
+    }
+    Ok(replayed)
+}
+
+async fn migrate_tenant_async(
+    base_port: u16,
+    tenant: &Arc<TenantEntry>,
+    target_addr: &str,
+    custom_dir: Option<&Path>,
+    chunk_size: usize,
+) -> Result<Value, String> {
+    let t0 = Instant::now();
+    let target_port = parse_target_port(target_addr)?;
+
+    // 0. Validate fencing & active state; drain any cold stubs before migrating.
+    check_fencing_lease(tenant)?;
+    if tenant.hydrating_remaining() > 0 {
+        hydrate_all_remaining_blocks(base_port, tenant).await?;
+    }
+    let slug = {
+        let cfg = tenant.config.read();
+        if cfg.state != TenantState::Active {
+            return Err(format!(
+                "cannot migrate tenant '{}' in state {}",
+                cfg.slug,
+                cfg.state.as_str()
+            ));
+        }
+        cfg.slug.clone()
+    };
+
+    // Start recording concurrent writes into `migration_delta` BEFORE Phase 1 SCAN begins.
+    *tenant.migration_delta.lock() = Some(Vec::new());
+
+    let mig_res: Result<Value, String> = async {
+        let src_addr = format!("127.0.0.1:{}", base_port);
+        let mut src_conn = RemoteRespConn::connect(&src_addr).await?;
+        let mut dst_conn = RemoteRespConn::connect(target_addr).await?;
+
+        // ====================================================================
+        // Phase 1: Non-Blocking Chunked Snapshot Streaming
+        // ====================================================================
+        let glob_pat = encode_tenant_glob_pattern(tenant.id, b"*");
+        let scan_count_bytes = MIGRATE_SCAN_COUNT.to_string().into_bytes();
+        let mut scan_cursor = b"0".to_vec();
+        let mut seen_keys: HashSet<Vec<u8>> = HashSet::new();
+        let mut keys_migrated: u64 = 0;
+        let mut big_keys_migrated: u64 = 0;
+        let mut big_key_chunks_streamed: u64 = 0;
+
+        loop {
+            let mut scan_wire = Vec::with_capacity(128);
+            encode_resp_array(
+                &[
+                    b"SCAN".to_vec(),
+                    scan_cursor,
+                    b"MATCH".to_vec(),
+                    glob_pat.clone(),
+                    b"COUNT".to_vec(),
+                    scan_count_bytes.clone(),
+                ],
+                &mut scan_wire,
+            );
+            let mut scan_replies = src_conn.pipeline(scan_wire, 1).await?;
+            let (scan_reply, _) = scan_replies
+                .pop()
+                .ok_or_else(|| "missing SCAN reply during migration".to_string())?;
+            let RespVal::Array(mut pair) = scan_reply else {
+                return Err(format!("unexpected SCAN reply: {:?}", scan_reply));
+            };
+            if pair.len() != 2 {
+                return Err("malformed SCAN reply pair".to_string());
+            }
+            let keys_val = pair.pop().unwrap();
+            let next_cursor_val = pair.pop().unwrap();
+            let next_cursor = resp_to_bytes(next_cursor_val)
+                .ok_or_else(|| "malformed SCAN cursor".to_string())?;
+
+            let mut batch_user_keys: Vec<Vec<u8>> = Vec::new();
+            if let RespVal::Array(items) = keys_val {
+                for item in items {
+                    if let RespVal::Bulk(raw) = item
+                        && let Some(ukey) = decode_tenant_key(tenant.id, &raw)
+                        && seen_keys.insert(ukey.to_vec())
+                    {
+                        batch_user_keys.push(ukey.to_vec());
+                    }
+                }
+            }
+
+            if !batch_user_keys.is_empty() {
+                // 1a. Pipeline TYPE + PTTL on Node A for this batch.
+                let mut meta_wire = Vec::with_capacity(batch_user_keys.len() * 64);
+                let batch_raw_keys: Vec<Vec<u8>> = batch_user_keys
+                    .iter()
+                    .map(|uk| encode_tenant_key(tenant.id, uk))
+                    .collect();
+                for rk in &batch_raw_keys {
+                    encode_resp_array(&[b"TYPE".to_vec(), rk.clone()], &mut meta_wire);
+                    encode_resp_array(&[b"PTTL".to_vec(), rk.clone()], &mut meta_wire);
+                }
+                let meta_replies = src_conn
+                    .pipeline(meta_wire, batch_raw_keys.len() * 2)
+                    .await?;
+
+                struct KeyMeta {
+                    raw_key: Vec<u8>,
+                    key_type: String,
+                    pttl_ms: i64,
+                }
+                let mut metas: Vec<KeyMeta> = Vec::with_capacity(batch_raw_keys.len());
+                let mut coll_indices: Vec<usize> = Vec::new();
+
+                for (idx, rk) in batch_raw_keys.into_iter().enumerate() {
+                    let key_type =
+                        resp_to_string_lossy(&meta_replies[idx * 2].0).unwrap_or_default();
+                    if key_type.is_empty() || key_type == "none" {
+                        continue;
+                    }
+                    let pttl_ms = match meta_replies[idx * 2 + 1].0 {
+                        RespVal::Integer(ms) if ms > 0 => ms,
+                        _ => 0,
+                    };
+                    if matches!(key_type.as_str(), "hash" | "list" | "set" | "zset") {
+                        coll_indices.push(metas.len());
+                    }
+                    metas.push(KeyMeta {
+                        raw_key: rk,
+                        key_type,
+                        pttl_ms,
+                    });
+                }
+
+                // 1b. Pipeline cardinality check for collection keys.
+                let mut cardinalities: HashMap<usize, usize> =
+                    HashMap::with_capacity(coll_indices.len());
+                if !coll_indices.is_empty() {
+                    let mut card_wire = Vec::with_capacity(coll_indices.len() * 48);
+                    for &mi in &coll_indices {
+                        let card_cmd: &[u8] = match metas[mi].key_type.as_str() {
+                            "hash" => b"HLEN",
+                            "list" => b"LLEN",
+                            "set" => b"SCARD",
+                            "zset" => b"ZCARD",
+                            _ => unreachable!(),
+                        };
+                        encode_resp_array(
+                            &[card_cmd.to_vec(), metas[mi].raw_key.clone()],
+                            &mut card_wire,
+                        );
+                    }
+                    let card_replies = src_conn.pipeline(card_wire, coll_indices.len()).await?;
+                    for (ci, &mi) in coll_indices.iter().enumerate() {
+                        if let RespVal::Integer(n) = card_replies[ci].0
+                            && n > 0
+                        {
+                            cardinalities.insert(mi, n as usize);
+                        }
+                    }
+                }
+
+                // 1c. Partition into normal keys (DUMP/RESTORE in 64 KiB batches) & big keys.
+                let mut normal_indices: Vec<usize> = Vec::new();
+                let mut big_indices: Vec<(usize, usize)> = Vec::new();
+                for (mi, _) in metas.iter().enumerate() {
+                    if let Some(&card) = cardinalities.get(&mi)
+                        && card > chunk_size
+                    {
+                        big_indices.push((mi, card));
+                    } else {
+                        normal_indices.push(mi);
+                    }
+                }
+
+                // 1d. Stream normal keys via DUMP -> 64 KiB pipelined RESTORE REPLACE batches.
+                if !normal_indices.is_empty() {
+                    let mut dump_wire = Vec::with_capacity(normal_indices.len() * 48);
+                    for &mi in &normal_indices {
+                        encode_resp_array(
+                            &[b"DUMP".to_vec(), metas[mi].raw_key.clone()],
+                            &mut dump_wire,
+                        );
+                    }
+                    let dump_replies = src_conn.pipeline(dump_wire, normal_indices.len()).await?;
+
+                    let mut restore_wire = Vec::with_capacity(MIGRATE_BATCH_TARGET_BYTES);
+                    let mut restore_count = 0usize;
+
+                    for (di, &mi) in normal_indices.iter().enumerate() {
+                        let RespVal::Bulk(ref dump_bytes) = dump_replies[di].0 else {
+                            continue; // Expired or deleted between SCAN and DUMP.
+                        };
+                        let ttl_bytes = metas[mi].pttl_ms.max(0).to_string().into_bytes();
+                        encode_resp_array(
+                            &[
+                                b"RESTORE".to_vec(),
+                                metas[mi].raw_key.clone(),
+                                ttl_bytes,
+                                dump_bytes.clone(),
+                                b"REPLACE".to_vec(),
+                            ],
+                            &mut restore_wire,
+                        );
+                        restore_count += 1;
+                        keys_migrated += 1;
+
+                        if restore_wire.len() >= MIGRATE_BATCH_TARGET_BYTES {
+                            let replies = dst_conn
+                                .pipeline(std::mem::take(&mut restore_wire), restore_count)
+                                .await?;
+                            for (r, _) in replies {
+                                if let RespVal::Error(e) = r {
+                                    return Err(format!("target RESTORE failed: {}", e));
+                                }
+                            }
+                            restore_count = 0;
+                            monoio::time::sleep(Duration::ZERO).await;
+                        }
+                    }
+
+                    if restore_count > 0 {
+                        let replies = dst_conn.pipeline(restore_wire, restore_count).await?;
+                        for (r, _) in replies {
+                            if let RespVal::Error(e) = r {
+                                return Err(format!("target RESTORE failed: {}", e));
+                            }
+                        }
+                    }
+                }
+
+                // 1e. Stream big collection keys in non-blocking sub-chunks of `chunk_size`.
+                for (mi, card) in big_indices {
+                    let m = &metas[mi];
+                    let chunks = stream_big_key_chunked(
+                        &mut src_conn,
+                        &mut dst_conn,
+                        &m.raw_key,
+                        &m.key_type,
+                        card,
+                        m.pttl_ms,
+                        chunk_size,
+                    )
+                    .await?;
+                    big_key_chunks_streamed += chunks;
+                    big_keys_migrated += 1;
+                    keys_migrated += 1;
+                }
+            }
+
+            if next_cursor == b"0" {
+                break;
+            }
+            scan_cursor = next_cursor;
+            monoio::time::sleep(Duration::ZERO).await;
+        }
+
+        // ====================================================================
+        // Phase 2: Delta WAL Catch-Up (replay concurrent writes until < 64)
+        // ====================================================================
+        let mut delta_records_replayed: usize = 0;
+        for _ in 0..16 {
+            let batch = {
+                let mut guard = tenant.migration_delta.lock();
+                guard.as_mut().map(std::mem::take).unwrap_or_default()
+            };
+            if batch.is_empty() {
+                break;
+            }
+            delta_records_replayed +=
+                replay_delta_records_to_dst(&mut dst_conn, tenant.id, &batch, &mut seen_keys)
+                    .await?;
+            let remaining = tenant.migration_delta.lock().as_ref().map_or(0, Vec::len);
+            if remaining < MIGRATE_DELTA_CUTOVER_THRESHOLD {
+                break;
+            }
+        }
+
+        // ====================================================================
+        // Phase 3: Atomic Cutover (< 5ms)
+        // ====================================================================
+        let t_cutover = Instant::now();
+        tenant.config.write().state = TenantState::Migrating;
+
+        // Wait briefly (up to 5ms) for any already-dispatched foreground HTTP writes to finish.
+        for _ in 0..50 {
+            if tenant.in_flight_writes.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            monoio::time::sleep(Duration::from_micros(100)).await;
+        }
+
+        // Flush final delta WAL records while writes are gated.
+        let final_delta = {
+            let mut guard = tenant.migration_delta.lock();
+            guard.as_mut().map(std::mem::take).unwrap_or_default()
+        };
+        if !final_delta.is_empty() {
+            delta_records_replayed +=
+                replay_delta_records_to_dst(&mut dst_conn, tenant.id, &final_delta, &mut seen_keys)
+                    .await?;
+        }
+
+        // Snapshot tenant metadata & compute next fencing epoch.
+        let old_epoch = tenant.meter.epoch.load(Ordering::Acquire);
+        let new_epoch = old_epoch.saturating_add(1);
+        let storage_bytes = tenant.meter.storage_bytes.load(Ordering::Relaxed);
+        let (
+            token_hash,
+            ro_token_hash,
+            max_mem,
+            max_qps,
+            max_egress,
+            idle_secs,
+            configured_dir,
+            sync_wal,
+        ) = {
+            let cfg = tenant.config.read();
+            (
+                cfg.token_hash,
+                cfg.readonly_token_hash,
+                cfg.max_memory_bytes,
+                cfg.max_ops_per_sec,
+                cfg.max_egress_bytes_per_sec,
+                cfg.idle_timeout_secs,
+                cfg.snapshot_dir.clone(),
+                cfg.sync_wal,
+            )
+        };
+        let effective_dir = custom_dir.map(Path::to_path_buf).or(configured_dir);
+
+        // Advance `lease.json` fencing epoch naming Node B as owner (if shared_dir is configured).
+        if let Some(ref base_dir) = effective_dir {
+            let lease = TenantLease {
+                tenant_id: tenant.id,
+                slug: slug.clone(),
+                epoch: new_epoch,
+                owner_port: target_port,
+                owner_addr: Some(target_addr.to_string()),
+                updated_at_ms: unix_now_ms(),
+            };
+            write_lease_cas(base_dir, &lease)?;
+        }
+
+        // Register tenant on target Node B preserving tenant_id, token_hash, quotas, and new_epoch.
+        let mut accept_cmd: Vec<Vec<u8>> = vec![
+            b"TENANT.MIGRATE".to_vec(),
+            b"ACCEPT".to_vec(),
+            slug.as_bytes().to_vec(),
+            b"ID".to_vec(),
+            tenant.id.to_string().into_bytes(),
+            b"TOKEN_HASH".to_vec(),
+            encode_hex_32(&token_hash).into_bytes(),
+            b"MAX_MEM".to_vec(),
+            max_mem.to_string().into_bytes(),
+            b"MAX_QPS".to_vec(),
+            max_qps.to_string().into_bytes(),
+            b"MAX_EGRESS".to_vec(),
+            max_egress.to_string().into_bytes(),
+            b"IDLE_SECS".to_vec(),
+            idle_secs.to_string().into_bytes(),
+            b"EPOCH".to_vec(),
+            new_epoch.to_string().into_bytes(),
+            b"SYNC_WAL".to_vec(),
+            (if sync_wal {
+                b"yes".as_slice()
+            } else {
+                b"no".as_slice()
+            })
+            .to_vec(),
+            b"STORAGE_BYTES".to_vec(),
+            storage_bytes.to_string().into_bytes(),
+        ];
+        if let Some(ro_h) = ro_token_hash {
+            accept_cmd.push(b"RO_TOKEN_HASH".to_vec());
+            accept_cmd.push(encode_hex_32(&ro_h).into_bytes());
+        }
+        if let Some(ref base_dir) = effective_dir {
+            accept_cmd.push(b"SNAPSHOT_DIR".to_vec());
+            accept_cmd.push(base_dir.to_string_lossy().into_owned().into_bytes());
+        }
+        let mut accept_wire = Vec::with_capacity(512);
+        encode_resp_array(&accept_cmd, &mut accept_wire);
+        let accept_replies = dst_conn.pipeline(accept_wire, 1).await?;
+        if let Some((RespVal::Error(e), _)) = accept_replies.first() {
+            return Err(format!("target TENANT.MIGRATE ACCEPT failed: {}", e));
+        }
+
+        // Atomically fence Node A & record redirect target.
+        {
+            let mut cfg = tenant.config.write();
+            cfg.state = TenantState::Fenced;
+            cfg.migrated_to = Some(target_addr.to_string());
+        }
+        *tenant.migration_delta.lock() = None;
+
+        let cutover_us = t_cutover.elapsed().as_micros().max(1) as u64;
+        let migration_us = t0.elapsed().as_micros().max(1) as u64;
+        tenant
+            .meter
+            .migrations_completed
+            .fetch_add(1, Ordering::Relaxed);
+        tenant
+            .meter
+            .big_key_chunks_streamed
+            .fetch_add(big_key_chunks_streamed, Ordering::Relaxed);
+        tenant
+            .meter
+            .last_migration_us
+            .store(migration_us, Ordering::Relaxed);
+
+        // Asynchronously evict all migrated source keys from Node A without blocking cutover return!
+        let evict_keys: Vec<Vec<u8>> = seen_keys.into_iter().collect();
+        let tid = tenant.id;
+        monoio::spawn(async move {
+            for chunk in evict_keys.chunks(256) {
+                let mut del_cmd = Vec::with_capacity(1 + chunk.len());
+                del_cmd.push(b"DEL".to_vec());
+                for ukey in chunk {
+                    del_cmd.push(encode_tenant_key(tid, ukey));
+                }
+                let mut wire = Vec::with_capacity(del_cmd.len() * 32);
+                encode_resp_array(&del_cmd, &mut wire);
+                let _ = exec_loopback_pipeline_async(base_port, wire, 1).await;
+            }
+        });
+
+        Ok(json!({
+            "status": "MIGRATED",
+            "slug": slug,
+            "tenant_id": tenant.id,
+            "migrated_to": target_addr,
+            "keys_migrated": keys_migrated,
+            "big_keys_migrated": big_keys_migrated,
+            "big_key_chunks_streamed": big_key_chunks_streamed,
+            "delta_records_replayed": delta_records_replayed,
+            "new_epoch": new_epoch,
+            "cutover_us": cutover_us,
+            "migration_us": migration_us,
+        }))
+    }
+    .await;
+
+    if mig_res.is_err() {
+        // Roll back Node A cleanly if migration aborted before cutover completed.
+        let mut cfg = tenant.config.write();
+        if cfg.state == TenantState::Migrating {
+            cfg.state = TenantState::Active;
+        }
+        *tenant.migration_delta.lock() = None;
+    }
+
+    mig_res
 }
 
 // ============================================================================
@@ -2625,6 +3888,7 @@ async fn freeze_tenant_async(
                 slug: slug.clone(),
                 epoch: new_epoch,
                 owner_port: base_port,
+                owner_addr: None,
                 updated_at_ms: unix_now_ms(),
             };
             write_lease_cas(base_dir, &lease)?;
@@ -2715,6 +3979,7 @@ fn run_phase_a_wakeup(base_port: u16, tenant: &Arc<TenantEntry>) -> Result<(u64,
             slug,
             epoch: active_epoch,
             owner_port: base_port,
+            owner_addr: None,
             updated_at_ms: unix_now_ms(),
         };
         if let Err(e) = write_lease_cas(&base_dir, &lease) {
@@ -2760,7 +4025,7 @@ async fn ensure_tenant_awake(base_port: u16, tenant: &Arc<TenantEntry>) -> Resul
             tenant.meter.fenced_rejects.fetch_add(1, Ordering::Relaxed);
             return Err("FENCED_EPOCH tenant ownership moved to newer epoch".to_string());
         }
-        if state == TenantState::Draining {
+        if state == TenantState::Draining || state == TenantState::Migrating {
             monoio::time::sleep(Duration::from_millis(2)).await;
             continue;
         }
@@ -2775,7 +4040,7 @@ async fn ensure_tenant_awake(base_port: u16, tenant: &Arc<TenantEntry>) -> Resul
                 tenant.meter.fenced_rejects.fetch_add(1, Ordering::Relaxed);
                 return Err("FENCED_EPOCH tenant ownership moved to newer epoch".to_string());
             }
-            if cur_state == TenantState::Draining {
+            if cur_state == TenantState::Draining || cur_state == TenantState::Migrating {
                 drop(coord);
                 monoio::time::sleep(Duration::from_millis(2)).await;
                 continue;
@@ -3184,8 +4449,9 @@ enum ResponseUnprefix {
 
 fn classify_rest_command(cmd_upper: &str) -> Option<CommandKind> {
     match cmd_upper {
-        "PING" | "GET" | "EXISTS" | "MGET" | "HGET" | "HGETALL" | "LRANGE" | "SMEMBERS"
-        | "ZRANGE" | "TTL" | "PTTL" | "KEYS" | "SCAN" => Some(CommandKind::Read),
+        "PING" | "GET" | "EXISTS" | "MGET" | "HGET" | "HGETALL" | "HLEN" | "LRANGE" | "LLEN"
+        | "LINDEX" | "SMEMBERS" | "SCARD" | "ZRANGE" | "ZCARD" | "TTL" | "PTTL" | "KEYS"
+        | "SCAN" => Some(CommandKind::Read),
         "SET" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "MSET" | "HSET" | "LPUSH" | "RPUSH"
         | "SADD" | "ZADD" | "EXPIRE" | "PEXPIRE" => Some(CommandKind::Write),
         "DEL" | "HDEL" => Some(CommandKind::FreeingWrite),
@@ -3205,8 +4471,9 @@ fn rewrite_command_for_tenant(
         "PING" => (rewritten, ResponseUnprefix::None),
         // Single key at args[1]
         "GET" | "SET" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "HSET" | "HGET" | "HGETALL"
-        | "HDEL" | "LPUSH" | "RPUSH" | "LRANGE" | "SADD" | "SMEMBERS" | "ZADD" | "ZRANGE"
-        | "TTL" | "PTTL" | "EXPIRE" | "PEXPIRE" => {
+        | "HLEN" | "HDEL" | "LPUSH" | "RPUSH" | "LRANGE" | "LLEN" | "LINDEX" | "SADD"
+        | "SMEMBERS" | "SCARD" | "ZADD" | "ZRANGE" | "ZCARD" | "TTL" | "PTTL" | "EXPIRE"
+        | "PEXPIRE" => {
             if rewritten.len() >= 2 {
                 rewritten[1] = encode_tenant_key(tenant_id, &rewritten[1]);
             }
@@ -3419,13 +4686,101 @@ fn finalize_resp_for_tenant(
     (json!({ "result": transformed }), false)
 }
 
+/// Persistent async RESP2 TCP connection for pipelined loopback & cross-node streaming.
+struct RemoteRespConn {
+    stream: monoio::net::TcpStream,
+    raw: Vec<u8>,
+    cursor: usize,
+}
+
+impl RemoteRespConn {
+    async fn connect(addr: &str) -> Result<Self, String> {
+        let addr_owned = addr.to_string();
+        let fut = async move {
+            let stream = monoio::net::TcpStream::connect(&addr_owned)
+                .await
+                .map_err(|e| format!("RESP connect to {} failed: {}", addr_owned, e))?;
+            let _ = stream.set_nodelay(true);
+            Ok::<_, String>(Self {
+                stream,
+                raw: Vec::with_capacity(8192),
+                cursor: 0,
+            })
+        };
+        match monoio::time::timeout(LOOPBACK_TIMEOUT, fut).await {
+            Ok(res) => res,
+            Err(_) => Err(format!("RESP connect to {} timed out", addr)),
+        }
+    }
+
+    async fn pipeline(
+        &mut self,
+        wire_bytes: Vec<u8>,
+        expected_replies: usize,
+    ) -> Result<Vec<(RespVal, usize /* wire_len */)>, String> {
+        use monoio::io::{AsyncReadRent, AsyncWriteRentExt};
+
+        if expected_replies == 0 {
+            return Ok(Vec::new());
+        }
+        let fut = async {
+            let (res, _) = self.stream.write_all(wire_bytes).await;
+            res.map_err(|e| format!("RESP pipeline write failed: {}", e))?;
+
+            let mut buf = vec![0u8; 8192];
+            let mut results = Vec::with_capacity(expected_replies);
+
+            while results.len() < expected_replies {
+                while results.len() < expected_replies {
+                    if let Some((val, next)) = parse_resp2_frame(&self.raw, self.cursor) {
+                        let frame_len = next - self.cursor;
+                        results.push((val, frame_len));
+                        self.cursor = next;
+                    } else {
+                        break;
+                    }
+                }
+                if self.cursor == self.raw.len() {
+                    self.raw.clear();
+                    self.cursor = 0;
+                }
+                if results.len() >= expected_replies {
+                    break;
+                }
+                let (res, b) = self.stream.read(buf).await;
+                buf = b;
+                match res {
+                    Ok(0) => {
+                        return Err(format!(
+                            "RESP peer closed after {}/{} replies",
+                            results.len(),
+                            expected_replies
+                        ));
+                    }
+                    Ok(n) => {
+                        self.raw.extend_from_slice(&buf[..n]);
+                        if self.raw.len() - self.cursor > LOOPBACK_MAX_REPLY {
+                            return Err("RESP reply exceeded 32 MiB limit".to_string());
+                        }
+                    }
+                    Err(e) => return Err(format!("RESP read failed: {}", e)),
+                }
+            }
+            Ok(results)
+        };
+
+        match monoio::time::timeout(LOOPBACK_TIMEOUT, fut).await {
+            Ok(res) => res,
+            Err(_) => Err("RESP pipeline timed out after 5s".to_string()),
+        }
+    }
+}
+
 async fn exec_loopback_pipeline_async(
     base_port: u16,
     wire_bytes: Vec<u8>,
     expected_replies: usize,
 ) -> Result<Vec<(RespVal, usize /* wire_len */)>, String> {
-    use monoio::io::{AsyncReadRent, AsyncWriteRentExt};
-
     if base_port == 0 {
         return Err("loopback forward unavailable (base_port is 0)".to_string());
     }
@@ -3433,58 +4788,8 @@ async fn exec_loopback_pipeline_async(
         return Ok(Vec::new());
     }
     let addr = format!("127.0.0.1:{}", base_port);
-    let fut = async move {
-        let mut stream = monoio::net::TcpStream::connect(addr)
-            .await
-            .map_err(|e| format!("loopback connect failed: {}", e))?;
-        let _ = stream.set_nodelay(true);
-        let (res, _) = stream.write_all(wire_bytes).await;
-        res.map_err(|e| format!("loopback write failed: {}", e))?;
-
-        let mut raw = Vec::with_capacity(4096);
-        let mut buf = vec![0u8; 8192];
-        let mut results = Vec::with_capacity(expected_replies);
-        let mut cursor = 0usize;
-
-        while results.len() < expected_replies {
-            while results.len() < expected_replies {
-                if let Some((val, next)) = parse_resp2_frame(&raw, cursor) {
-                    let frame_len = next - cursor;
-                    results.push((val, frame_len));
-                    cursor = next;
-                } else {
-                    break;
-                }
-            }
-            if results.len() >= expected_replies {
-                break;
-            }
-            let (res, b) = stream.read(buf).await;
-            buf = b;
-            match res {
-                Ok(0) => {
-                    return Err(format!(
-                        "loopback closed after {}/{} replies",
-                        results.len(),
-                        expected_replies
-                    ));
-                }
-                Ok(n) => {
-                    raw.extend_from_slice(&buf[..n]);
-                    if raw.len() > LOOPBACK_MAX_REPLY {
-                        return Err("loopback reply exceeded 32 MiB limit".to_string());
-                    }
-                }
-                Err(e) => return Err(format!("loopback read failed: {}", e)),
-            }
-        }
-        Ok(results)
-    };
-
-    match monoio::time::timeout(LOOPBACK_TIMEOUT, fut).await {
-        Ok(res) => res,
-        Err(_) => Err("loopback pipeline timed out after 5s".to_string()),
-    }
+    let mut conn = RemoteRespConn::connect(&addr).await?;
+    conn.pipeline(wire_bytes, expected_replies).await
 }
 
 // ============================================================================
@@ -3538,6 +4843,7 @@ fn parse_single_command_array(val: &Value) -> Result<Vec<Vec<u8>>, String> {
 fn build_http_json_response(status: u16, extra_header: Option<&str>, body: &str) -> Vec<u8> {
     let status_line = match status {
         200 => "200 OK",
+        307 => "307 Temporary Redirect",
         400 => "400 Bad Request",
         401 => "401 Unauthorized",
         403 => "403 Forbidden",
@@ -3687,17 +4993,58 @@ pub async fn handle_http_rest_async(
         );
     }
 
-    // 4.5. Phase 3: Fencing Epoch Lease check before serving writes (prevents split-brain!)
+    // 4.4. Phase 4: Hold Queue while tenant is in brief Phase 3 atomic cutover (`MIGRATING`).
+    if tenant.config.read().state == TenantState::Migrating {
+        for _ in 0..200 {
+            monoio::time::sleep(Duration::from_millis(1)).await;
+            if tenant.config.read().state != TenantState::Migrating {
+                break;
+            }
+        }
+    }
+
+    // 4.5. Phase 3 / Phase 4: Fencing Epoch Lease check & Migration Redirect before serving!
     let has_writes = kinds.iter().any(|k| *k != CommandKind::Read);
     if (has_writes || tenant.config.read().state == TenantState::Fenced)
         && let Err(e) = check_fencing_lease(&tenant)
     {
+        if let Some(owner) = tenant.config.read().migrated_to.clone() {
+            return build_http_json_response(
+                307,
+                Some(&format!("X-Rudis-Owner: {}", owner)),
+                &json!({
+                    "error": format!("-MOVED FENCED_EPOCH tenant migrated to {}", owner),
+                    "state": "FENCED",
+                    "migrated_to": owner,
+                })
+                .to_string(),
+            );
+        }
         return build_http_json_response(
             409,
             None,
             &json!({"error": format!("-ERR {}", e)}).to_string(),
         );
     }
+
+    struct InFlightWriteGuard {
+        tenant: Arc<TenantEntry>,
+        active: bool,
+    }
+    impl Drop for InFlightWriteGuard {
+        fn drop(&mut self) {
+            if self.active {
+                self.tenant.in_flight_writes.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+    if has_writes {
+        tenant.in_flight_writes.fetch_add(1, Ordering::AcqRel);
+    }
+    let _write_guard = InFlightWriteGuard {
+        tenant: Arc::clone(&tenant),
+        active: has_writes,
+    };
 
     // 5. Phase 2: Transparent Automatic Wakeup (Single-Flight) + On-Demand 64 KiB Lazy Hydration
     if tenant.config.read().state != TenantState::Active
@@ -4130,6 +5477,7 @@ mod tests {
             slug: "ha-org".to_string(),
             epoch: 1,
             owner_port: 19901,
+            owner_addr: None,
             updated_at_ms: unix_now_ms(),
         };
         write_lease_cas(&base_dir, &lease_1).expect("initial lease write");
@@ -4147,6 +5495,7 @@ mod tests {
             slug: "ha-org".to_string(),
             epoch: 2,
             owner_port: 19902,
+            owner_addr: None,
             updated_at_ms: unix_now_ms(),
         };
         write_lease_cas(&base_dir, &lease_2).expect("takeover lease write");

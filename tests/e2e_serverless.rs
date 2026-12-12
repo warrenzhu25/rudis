@@ -1025,3 +1025,282 @@ fn test_e2e_serverless_shared_wal_fencing_and_cross_node_failover() {
 
     let _ = std::fs::remove_dir_all(&shared_dir);
 }
+
+#[test]
+fn test_e2e_serverless_online_migration_and_chunked_big_key() {
+    let (port_a, http_port_a) = (19857, 29857);
+    let (port_b, http_port_b) = (19859, 29859);
+    start_serverless_server(port_a, http_port_a, 2);
+    start_serverless_server(port_b, http_port_b, 2);
+
+    let mut conn_a = TcpStream::connect(format!("127.0.0.1:{}", port_a)).unwrap();
+    conn_a
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+
+    let shared_dir = std::env::temp_dir().join(format!("rudis_e2e_mig_{}", port_a));
+    let _ = std::fs::remove_dir_all(&shared_dir);
+
+    // 1. Create tenant_mig on Node A
+    assert_eq!(
+        send_and_read(
+            &mut conn_a,
+            &format_resp_cmd(&[
+                "TENANT.CREATE",
+                "tenant_mig",
+                "TOKEN",
+                "tok-mig-rw",
+                "SNAPSHOT_DIR",
+                shared_dir.to_str().unwrap(),
+            ]),
+        ),
+        "+OK\r\n"
+    );
+
+    // 2. Populate 100 String keys (including TTL on s:0), 1 Big Hash (600 fields), 1 Big List (500 elements)
+    let mut str_cmds = Vec::with_capacity(100);
+    for i in 0..100 {
+        if i == 0 {
+            str_cmds.push(json!(["SET", "s:0", "str-val-0", "EX", "120"]));
+        } else {
+            str_cmds.push(json!(["SET", format!("s:{}", i), format!("str-val-{}", i)]));
+        }
+    }
+    let (st, _, res) = http_post_json(
+        http_port_a,
+        "/pipeline",
+        Some("tok-mig-rw"),
+        &Value::Array(str_cmds).to_string(),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(res.as_array().unwrap().len(), 100);
+
+    // Big Hash: 600 fields in 6 pipelined HSET batches of 100 fields
+    for batch in 0..6 {
+        let mut hset_cmd: Vec<Value> = vec![json!("HSET"), json!("big_hash")];
+        for j in 0..100 {
+            let idx = batch * 100 + j;
+            hset_cmd.push(json!(format!("field:{}", idx)));
+            hset_cmd.push(json!(format!("hval:{}", idx)));
+        }
+        let (st, _, body) = http_post_json(
+            http_port_a,
+            "/",
+            Some("tok-mig-rw"),
+            &Value::Array(hset_cmd).to_string(),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body["result"], 100);
+    }
+
+    // Big List: 500 elements in exact order elem:0 .. elem:499 via 5 RPUSH batches of 100
+    for batch in 0..5 {
+        let mut rpush_cmd: Vec<Value> = vec![json!("RPUSH"), json!("big_list")];
+        for j in 0..100 {
+            let idx = batch * 100 + j;
+            rpush_cmd.push(json!(format!("elem:{}", idx)));
+        }
+        let (st, _, body) = http_post_json(
+            http_port_a,
+            "/",
+            Some("tok-mig-rw"),
+            &Value::Array(rpush_cmd).to_string(),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body["result"], (batch + 1) * 100);
+    }
+
+    // Confirm 102 keys exist on Node A before migration
+    assert_eq!(
+        send_and_read(&mut conn_a, &format_resp_cmd(&["DBSIZE"])),
+        ":102\r\n"
+    );
+
+    // 3. Execute 3-phase online migration with CHUNK_SIZE 128
+    let target_b = format!("127.0.0.1:{}", port_b);
+    let t_mig = Instant::now();
+    let mig_resp = parse_resp_bulk_json(&send_and_read(
+        &mut conn_a,
+        &format_resp_cmd(&[
+            "TENANT.MIGRATE",
+            "tenant_mig",
+            "TO",
+            &target_b,
+            "CHUNK_SIZE",
+            "128",
+        ]),
+    ));
+    let wall_ms = t_mig.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[SERVERLESS PHASE 4 ONLINE MIGRATION] keys_migrated={} big_key_chunks_streamed={} new_epoch={} cutover_us={} migration_us={} wall_ms={:.2}ms",
+        mig_resp["keys_migrated"],
+        mig_resp["big_key_chunks_streamed"],
+        mig_resp["new_epoch"],
+        mig_resp["cutover_us"],
+        mig_resp["migration_us"],
+        wall_ms
+    );
+
+    assert_eq!(mig_resp["status"], "MIGRATED");
+    assert_eq!(mig_resp["keys_migrated"], 102, "mig_resp: {}", mig_resp);
+    assert!(
+        mig_resp["big_key_chunks_streamed"].as_u64().unwrap() >= 8,
+        "expected big_key_chunks_streamed >= 8, got {}",
+        mig_resp
+    );
+    assert!(
+        mig_resp["new_epoch"].as_u64().unwrap() >= 2,
+        "expected new_epoch >= 2, got {}",
+        mig_resp
+    );
+    assert!(
+        mig_resp["migration_us"].as_u64().unwrap() > 0,
+        "expected migration_us > 0, got {}",
+        mig_resp
+    );
+
+    // 4. Verify ALL 100 Strings, ALL 600 Hash fields, and ALL 500 List elements (exact order!) on Node B
+    let mut get_strs = Vec::with_capacity(100);
+    for i in 0..100 {
+        get_strs.push(json!(["GET", format!("s:{}", i)]));
+    }
+    let (st, _, str_res) = http_post_json(
+        http_port_b,
+        "/pipeline",
+        Some("tok-mig-rw"),
+        &Value::Array(get_strs).to_string(),
+    );
+    assert_eq!(st, 200);
+    let str_arr = str_res.as_array().unwrap();
+    assert_eq!(str_arr.len(), 100);
+    for (i, item) in str_arr.iter().enumerate() {
+        assert_eq!(
+            item["result"],
+            format!("str-val-{}", i),
+            "mismatch at s:{}",
+            i
+        );
+    }
+
+    // Verify TTL preserved on s:0
+    let (st, _, ttl_s0) = http_post_json(http_port_b, "/", Some("tok-mig-rw"), r#"["TTL", "s:0"]"#);
+    assert_eq!(st, 200);
+    let rem_ttl = ttl_s0["result"].as_i64().unwrap();
+    assert!(
+        rem_ttl > 0 && rem_ttl <= 120,
+        "unexpected TTL on s:0: {}",
+        rem_ttl
+    );
+
+    // Verify Big Hash: HLEN == 600 + spot checks across chunks
+    let (st, _, hlen_res) = http_post_json(
+        http_port_b,
+        "/",
+        Some("tok-mig-rw"),
+        r#"["HLEN", "big_hash"]"#,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(hlen_res["result"], 600);
+
+    let (st, _, hspot) = http_post_json(
+        http_port_b,
+        "/pipeline",
+        Some("tok-mig-rw"),
+        r#"[["HGET", "big_hash", "field:0"], ["HGET", "big_hash", "field:150"], ["HGET", "big_hash", "field:350"], ["HGET", "big_hash", "field:599"]]"#,
+    );
+    assert_eq!(st, 200);
+    let hspot_arr = hspot.as_array().unwrap();
+    assert_eq!(hspot_arr[0]["result"], "hval:0");
+    assert_eq!(hspot_arr[1]["result"], "hval:150");
+    assert_eq!(hspot_arr[2]["result"], "hval:350");
+    assert_eq!(hspot_arr[3]["result"], "hval:599");
+
+    // Verify Big List: LLEN == 500 + exact order via LRANGE 0 -1
+    let (st, _, llen_res) = http_post_json(
+        http_port_b,
+        "/",
+        Some("tok-mig-rw"),
+        r#"["LLEN", "big_list"]"#,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(llen_res["result"], 500);
+
+    let (st, _, lrange_res) = http_post_json(
+        http_port_b,
+        "/",
+        Some("tok-mig-rw"),
+        r#"["LRANGE", "big_list", "0", "-1"]"#,
+    );
+    assert_eq!(st, 200);
+    let list_items = lrange_res["result"].as_array().unwrap();
+    assert_eq!(list_items.len(), 500);
+    for (i, item) in list_items.iter().enumerate() {
+        assert_eq!(
+            item.as_str().unwrap(),
+            format!("elem:{}", i),
+            "list order mismatch at index {}",
+            i
+        );
+    }
+
+    // 5. Verify Source Node A asynchronously evicted all 102 keys
+    let mut evicted = false;
+    for _ in 0..100 {
+        if send_and_read(&mut conn_a, &format_resp_cmd(&["DBSIZE"])) == ":0\r\n" {
+            evicted = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        evicted,
+        "expected Node A to asynchronously evict all migrated keys"
+    );
+
+    // 6. Verify Source Node A rejects stale writes with HTTP 307 + X-Rudis-Owner + FENCED/-MOVED
+    let (st, hdrs, stale_body) = http_post_json(
+        http_port_a,
+        "/",
+        Some("tok-mig-rw"),
+        r#"["SET", "s:0", "stale-after-migrate"]"#,
+    );
+    assert_eq!(
+        st, 307,
+        "expected HTTP 307 Temporary Redirect from migrated Node A, got {}: {}",
+        st, stale_body
+    );
+    assert!(
+        hdrs.to_ascii_lowercase()
+            .contains(&format!("x-rudis-owner: {}", target_b)),
+        "expected X-Rudis-Owner header, got: {}",
+        hdrs
+    );
+    assert!(
+        stale_body["error"].as_str().unwrap().contains("FENCED")
+            && stale_body["error"].as_str().unwrap().contains("-MOVED"),
+        "expected FENCED / -MOVED error body, got: {}",
+        stale_body
+    );
+    assert_eq!(stale_body["migrated_to"], target_b);
+
+    // 7. Verify TENANT.INFO & TENANT.METER migration telemetry on Node A
+    let info_a = parse_resp_bulk_json(&send_and_read(
+        &mut conn_a,
+        &format_resp_cmd(&["TENANT.INFO", "tenant_mig"]),
+    ));
+    assert_eq!(info_a["state"], "FENCED");
+    assert_eq!(info_a["migrated_to"], target_b);
+    assert_eq!(info_a["migrations_completed"], 1);
+    assert!(info_a["big_key_chunks_streamed"].as_u64().unwrap() >= 8);
+    assert!(info_a["last_migration_us"].as_u64().unwrap() > 0);
+
+    let meter_a = parse_resp_bulk_json(&send_and_read(
+        &mut conn_a,
+        &format_resp_cmd(&["TENANT.METER", "tenant_mig"]),
+    ));
+    assert_eq!(meter_a["migrations_completed"], 1);
+    assert!(meter_a["big_key_chunks_streamed"].as_u64().unwrap() >= 8);
+    assert!(meter_a["last_migration_us"].as_u64().unwrap() > 0);
+
+    let _ = std::fs::remove_dir_all(&shared_dir);
+}

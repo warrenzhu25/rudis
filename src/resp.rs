@@ -3793,6 +3793,10 @@ pub fn build_command(mut args: Vec<Bytes>) -> Result<Option<Command>, String> {
             cmd: "TENANT.TAKEOVER",
             args: args[1..].to_vec(),
         })),
+        "TENANT.MIGRATE" => Ok(Some(Command::Tenant {
+            cmd: "TENANT.MIGRATE",
+            args: args[1..].to_vec(),
+        })),
         "KAFKA.REPLICATE" => {
             arity_exact(&args, 4, "kafka.replicate")?;
             let base_offset = std::str::from_utf8(&args[2])
