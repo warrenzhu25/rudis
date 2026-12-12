@@ -30,6 +30,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const TS_SHARDS: usize = 32;
 const CHUNK_SAMPLES: usize = 256;
 const MAX_CHUNKS_PER_SERIES: usize = 4_096; // >1M compressed samples per series in RAM
+const MAX_COLD_TS_PARQUET_SEGMENTS: usize = 1024;
+const TS_COLD_PARQUET_FLUSH_BATCH_SIZE: usize = 256;
 const SELF_METRICS_RETENTION_MS: u64 = 3_600_000; // 1 hour at 1s resolution
 const TS_WAL_MAGIC: &[u8; 4] = b"TSCH";
 const DEFAULT_MAX_SERIES: usize = 100_000;
@@ -38,9 +40,22 @@ const DEFAULT_MAX_LABELS_PER_SERIES: usize = 64;
 pub static TS_SAMPLES_INGESTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static TS_CHUNKS_SEALED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static TS_S3_COLD_READS_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static TS_COLD_PARQUET_FLUSHES_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static TS_COLD_PARQUET_READS_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static TS_COLD_PARQUET_BLOOM_PRUNED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 static TS_MAX_SERIES: OnceLock<AtomicUsize> = OnceLock::new();
 static TS_MAX_LABELS_PER_SERIES: OnceLock<AtomicUsize> = OnceLock::new();
+static TS_MAX_CHUNKS_PER_SERIES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn max_chunks_per_series() -> usize {
+    let v = TS_MAX_CHUNKS_PER_SERIES.load(Ordering::Relaxed);
+    if v > 0 { v } else { MAX_CHUNKS_PER_SERIES }
+}
+
+pub fn set_ts_max_chunks_per_series(limit: usize) {
+    TS_MAX_CHUNKS_PER_SERIES.store(limit, Ordering::Relaxed);
+}
 
 fn max_series_cell() -> &'static AtomicUsize {
     TS_MAX_SERIES.get_or_init(|| {
@@ -82,6 +97,19 @@ pub fn set_ts_max_labels_per_series(limit: usize) {
 pub struct Sample {
     pub ts_ms: u64,
     pub value: f64,
+}
+
+/// Metadata manifest for a cold GZIP-compressed Parquet TSDB segment on disk,
+/// with time bounds, compressed size, and a 512-bit 2-hash `series_key` bloom filter
+/// for zero-I/O segment pruning.
+#[derive(Debug, Clone)]
+pub struct ColdParquetTsSegment {
+    pub path: PathBuf,
+    pub min_ts_ms: u64,
+    pub max_ts_ms: u64,
+    pub sample_count: usize,
+    pub compressed_bytes: usize,
+    pub series_bloom: [u64; 8],
 }
 
 #[derive(Debug, Clone)]
@@ -250,6 +278,19 @@ impl Series {
         ts_ms: u64,
         value: f64,
     ) -> (Option<SealedTsChunk>, Vec<(String, u64, f64)>) {
+        let (sealed, rollups, _evicted) = self.push_with_evicted(ts_ms, value);
+        (sealed, rollups)
+    }
+
+    fn push_with_evicted(
+        &mut self,
+        ts_ms: u64,
+        value: f64,
+    ) -> (
+        Option<SealedTsChunk>,
+        Vec<(String, u64, f64)>,
+        Vec<SealedTsChunk>,
+    ) {
         // Insert into active buffer (or update if duplicate timestamp).
         let mut is_duplicate = false;
         if let Some(last) = self.active.last_mut() {
@@ -328,13 +369,16 @@ impl Series {
                     .saturating_sub(before - self.active.len());
             }
         }
-        while self.sealed_chunks.len() > MAX_CHUNKS_PER_SERIES {
+        let max_chunks = max_chunks_per_series();
+        let mut evicted_chunks = Vec::new();
+        while self.sealed_chunks.len() > max_chunks {
             if let Some(removed) = self.sealed_chunks.pop_front() {
                 self.total_samples = self.total_samples.saturating_sub(removed.count);
+                evicted_chunks.push(removed);
             }
         }
 
-        (newly_sealed, rollups)
+        (newly_sealed, rollups, evicted_chunks)
     }
 
     pub fn collect_range(&self, from_ms: u64, to_ms: u64) -> Vec<Sample> {
@@ -666,6 +710,11 @@ struct TsEngine {
     shards: [RwLock<TsShard>; TS_SHARDS],
     label_index: RwLock<InvertedLabelIndex>,
     total_series: AtomicUsize,
+    cold_ts_segments: RwLock<Vec<ColdParquetTsSegment>>,
+    cold_parquet_dir: RwLock<Option<PathBuf>>,
+    cold_parquet_dirs_by_port: RwLock<HashMap<u16, PathBuf>>,
+    pending_cold_samples: parking_lot::Mutex<Vec<crate::parquet_export::TsColdSample>>,
+    next_cold_seg_id: AtomicU64,
 }
 
 impl TsEngine {
@@ -674,6 +723,11 @@ impl TsEngine {
             shards: std::array::from_fn(|_| RwLock::new(TsShard::new())),
             label_index: RwLock::new(InvertedLabelIndex::default()),
             total_series: AtomicUsize::new(0),
+            cold_ts_segments: RwLock::new(Vec::new()),
+            cold_parquet_dir: RwLock::new(None),
+            cold_parquet_dirs_by_port: RwLock::new(HashMap::new()),
+            pending_cold_samples: parking_lot::Mutex::new(Vec::new()),
+            next_cold_seg_id: AtomicU64::new(1),
         }
     }
 
@@ -705,7 +759,7 @@ impl TsEngine {
             return Err("ERR TSDB: max labels per series exceeded".to_string());
         }
         let idx = Self::shard_idx(key);
-        let (newly_sealed, rollups, series_labels, series_ret) = {
+        let (newly_sealed, rollups, evicted_chunks, series_labels, series_ret) = {
             let mut sh = self.shards[idx].write();
             let is_new = !sh.series.contains_key(key);
             if is_new {
@@ -715,7 +769,7 @@ impl TsEngine {
                 .series
                 .entry(key.to_string())
                 .or_insert_with(|| Series::new(retention_ms, labels.clone()));
-            let (sealed, rollups) = s.push(ts_ms, value);
+            let (sealed, rollups, evicted_chunks) = s.push_with_evicted(ts_ms, value);
             let sl = if sealed.is_some() {
                 Some(s.labels.clone())
             } else {
@@ -725,9 +779,27 @@ impl TsEngine {
             if is_new {
                 self.label_index.write().index_series(key, labels);
             }
-            (sealed, rollups, sl, ret)
+            (sealed, rollups, evicted_chunks, sl, ret)
         };
         TS_SAMPLES_INGESTED_TOTAL.fetch_add(1, Ordering::Relaxed);
+
+        if !evicted_chunks.is_empty() && self.resolve_cold_parquet_dir(base_port).is_some() {
+            let mut cold_samples = Vec::new();
+            for chunk in evicted_chunks {
+                if let Some(decoded) = gorilla::decode_chunk(&chunk.bytes) {
+                    for smp in decoded {
+                        cold_samples.push(crate::parquet_export::TsColdSample {
+                            series_key: key.to_string(),
+                            ts_ms: smp.ts_ms as i64,
+                            value: smp.value,
+                        });
+                    }
+                }
+            }
+            if !cold_samples.is_empty() {
+                self.enqueue_cold_ts_samples(base_port, cold_samples);
+            }
+        }
 
         if let Some(chunk) = newly_sealed
             && base_port > 0
@@ -793,6 +865,310 @@ impl TsEngine {
         }
         evicted_total
     }
+
+    fn resolve_cold_parquet_dir(&self, port: u16) -> Option<PathBuf> {
+        if port > 0
+            && let Some(d) = self.cold_parquet_dirs_by_port.read().get(&port).cloned()
+        {
+            return Some(d);
+        }
+        if let Some(d) = self.cold_parquet_dir.read().clone() {
+            return Some(d);
+        }
+        if port > 0
+            && let Some(wal_path) = wal_path_for(port)
+            && let Some(parent) = wal_path.parent()
+        {
+            return Some(parent.join("ts_parquet").join(port.to_string()));
+        }
+        None
+    }
+
+    fn flush_ts_batch_to_parquet(
+        &self,
+        dir: PathBuf,
+        batch: Vec<crate::parquet_export::TsColdSample>,
+    ) -> Option<ColdParquetTsSegment> {
+        if batch.is_empty() {
+            return None;
+        }
+        if std::fs::create_dir_all(&dir).is_err() {
+            return None;
+        }
+        let mut min_ts_ms = u64::MAX;
+        let mut max_ts_ms = 0u64;
+        let mut series_bloom = [0u64; 8];
+        for s in &batch {
+            let ts = s.ts_ms.max(0) as u64;
+            min_ts_ms = min_ts_ms.min(ts);
+            max_ts_ms = max_ts_ms.max(ts);
+            if !s.series_key.is_empty() {
+                crate::observability::bloom_insert(&mut series_bloom, &s.series_key);
+            }
+        }
+        if min_ts_ms == u64::MAX {
+            min_ts_ms = 0;
+        }
+        let parquet_bytes = crate::parquet_export::write_ts_samples_to_parquet_gzip(&batch);
+        let compressed_bytes = parquet_bytes.len();
+        let seg_id = self.next_cold_seg_id.fetch_add(1, Ordering::Relaxed);
+        let final_path = dir.join(format!("ts_{}.parquet", seg_id));
+        let tmp_path = dir.join(format!("ts_{}.parquet.tmp", seg_id));
+        if std::fs::write(&tmp_path, &parquet_bytes).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
+        }
+        if std::fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
+        }
+        TS_COLD_PARQUET_FLUSHES_TOTAL.fetch_add(1, Ordering::Relaxed);
+        let seg = ColdParquetTsSegment {
+            path: final_path,
+            min_ts_ms,
+            max_ts_ms,
+            sample_count: batch.len(),
+            compressed_bytes,
+            series_bloom,
+        };
+        let mut segs = self.cold_ts_segments.write();
+        segs.push(seg.clone());
+        while segs.len() > MAX_COLD_TS_PARQUET_SEGMENTS {
+            let removed = segs.remove(0);
+            let _ = std::fs::remove_file(&removed.path);
+        }
+        Some(seg)
+    }
+
+    fn enqueue_cold_ts_samples(
+        &self,
+        base_port: u16,
+        samples: Vec<crate::parquet_export::TsColdSample>,
+    ) {
+        let Some(dir) = self.resolve_cold_parquet_dir(base_port) else {
+            return;
+        };
+        let batch_to_flush = {
+            let mut pending = self.pending_cold_samples.lock();
+            pending.extend(samples);
+            if pending.len() >= TS_COLD_PARQUET_FLUSH_BATCH_SIZE {
+                Some(std::mem::take(&mut *pending))
+            } else {
+                None
+            }
+        };
+        if let Some(batch) = batch_to_flush {
+            if std::ptr::eq(self, engine()) {
+                std::thread::spawn(move || {
+                    let _ = engine().flush_ts_batch_to_parquet(dir, batch);
+                });
+            } else {
+                let _ = self.flush_ts_batch_to_parquet(dir, batch);
+            }
+        }
+    }
+
+    fn collect_cold_samples(&self, series_key: &str, from_ms: u64, to_ms: u64) -> Vec<Sample> {
+        let mut out = Vec::new();
+        // 1. Check any pending cold samples still buffered in RAM (zero visibility gap).
+        {
+            let pending = self.pending_cold_samples.lock();
+            for s in pending.iter() {
+                if s.series_key == series_key {
+                    let ts = s.ts_ms.max(0) as u64;
+                    if ts >= from_ms && ts <= to_ms {
+                        out.push(Sample {
+                            ts_ms: ts,
+                            value: s.value,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Prune `cold_ts_segments` by [from_ms, to_ms] and 512-bit `series_bloom`.
+        let matching_paths: Vec<PathBuf> = {
+            let segs = self.cold_ts_segments.read();
+            if segs.is_empty() {
+                return out;
+            }
+            let mut paths = Vec::new();
+            for seg in segs.iter() {
+                if seg.max_ts_ms < from_ms || seg.min_ts_ms > to_ms {
+                    continue;
+                }
+                if !crate::observability::bloom_may_contain(&seg.series_bloom, series_key) {
+                    TS_COLD_PARQUET_BLOOM_PRUNED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                paths.push(seg.path.clone());
+            }
+            paths
+        };
+
+        for path in matching_paths {
+            let Ok(raw) = std::fs::read(&path) else {
+                continue;
+            };
+            TS_COLD_PARQUET_READS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            let Ok(decoded) = crate::parquet_export::read_ts_samples_from_parquet(&raw) else {
+                continue;
+            };
+            for s in decoded {
+                if s.series_key == series_key {
+                    let ts = s.ts_ms.max(0) as u64;
+                    if ts >= from_ms && ts <= to_ms {
+                        out.push(Sample {
+                            ts_ms: ts,
+                            value: s.value,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn flush_cold_samples_before(
+        &self,
+        port: u16,
+        cutoff_ts_ms: u64,
+    ) -> Option<ColdParquetTsSegment> {
+        let dir = self.resolve_cold_parquet_dir(port)?;
+        let mut batch = {
+            let mut pending = self.pending_cold_samples.lock();
+            std::mem::take(&mut *pending)
+        };
+
+        for shard in &self.shards {
+            let mut sh = shard.write();
+            for (key, s) in sh.series.iter_mut() {
+                // Pop sealed chunks strictly older than cutoff_ts_ms.
+                while let Some(front) = s.sealed_chunks.front() {
+                    if front.max_ts < cutoff_ts_ms {
+                        let removed = s.sealed_chunks.pop_front().unwrap();
+                        s.total_samples = s.total_samples.saturating_sub(removed.count);
+                        if let Some(decoded) = gorilla::decode_chunk(&removed.bytes) {
+                            for smp in decoded {
+                                batch.push(crate::parquet_export::TsColdSample {
+                                    series_key: key.clone(),
+                                    ts_ms: smp.ts_ms as i64,
+                                    value: smp.value,
+                                });
+                            }
+                        }
+                    } else if front.min_ts < cutoff_ts_ms {
+                        // Chunk straddles cutoff_ts_ms: split into cold (< cutoff) and hot (>= cutoff).
+                        let removed = s.sealed_chunks.pop_front().unwrap();
+                        s.total_samples = s.total_samples.saturating_sub(removed.count);
+                        if let Some(decoded) = gorilla::decode_chunk(&removed.bytes) {
+                            let mut keep = Vec::new();
+                            for smp in decoded {
+                                if smp.ts_ms < cutoff_ts_ms {
+                                    batch.push(crate::parquet_export::TsColdSample {
+                                        series_key: key.clone(),
+                                        ts_ms: smp.ts_ms as i64,
+                                        value: smp.value,
+                                    });
+                                } else {
+                                    keep.push(smp);
+                                }
+                            }
+                            if !keep.is_empty() {
+                                let encoded = gorilla::encode_chunk(&keep);
+                                let kept_chunk = SealedTsChunk {
+                                    min_ts: keep.first().unwrap().ts_ms,
+                                    max_ts: keep.last().unwrap().ts_ms,
+                                    count: keep.len(),
+                                    bytes: encoded,
+                                    s3_key: None,
+                                };
+                                s.total_samples += kept_chunk.count;
+                                s.sealed_chunks.push_front(kept_chunk);
+                            }
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+
+                // Extract active samples older than cutoff_ts_ms.
+                if !s.active.is_empty() && s.active[0].ts_ms < cutoff_ts_ms {
+                    let mut keep = Vec::with_capacity(s.active.len());
+                    let mut moved = 0usize;
+                    for smp in s.active.drain(..) {
+                        if smp.ts_ms < cutoff_ts_ms {
+                            batch.push(crate::parquet_export::TsColdSample {
+                                series_key: key.clone(),
+                                ts_ms: smp.ts_ms as i64,
+                                value: smp.value,
+                            });
+                            moved += 1;
+                        } else {
+                            keep.push(smp);
+                        }
+                    }
+                    s.active = keep;
+                    s.total_samples = s.total_samples.saturating_sub(moved);
+                }
+            }
+        }
+
+        self.flush_ts_batch_to_parquet(dir, batch)
+    }
+}
+
+/// Configures the directory where cold TSDB samples are flushed as GZIP-compressed
+/// Apache Parquet v1 segments. Pass `None` to disable cold Parquet tiering for `port`.
+pub fn set_ts_parquet_dir(port: u16, dir: Option<PathBuf>) {
+    let eng = engine();
+    if port > 0 {
+        let mut map = eng.cold_parquet_dirs_by_port.write();
+        match dir {
+            Some(d) => {
+                map.insert(port, d);
+            }
+            None => {
+                map.remove(&port);
+            }
+        }
+    } else {
+        *eng.cold_parquet_dir.write() = dir;
+    }
+}
+
+/// Flushes all in-memory TSDB samples with `ts_ms < cutoff_ts_ms` (plus any pending
+/// spilled samples) into a GZIP-compressed Parquet segment indexed by `(min_ts_ms, max_ts_ms)`
+/// and a 512-bit `series_key` bloom filter.
+pub fn flush_cold_samples_before(port: u16, cutoff_ts_ms: u64) -> Option<ColdParquetTsSegment> {
+    engine().flush_cold_samples_before(port, cutoff_ts_ms)
+}
+
+/// Synchronously flushes any buffered spilled TSDB samples to a GZIP-compressed Parquet segment.
+pub fn flush_pending_cold_ts_samples_for_port(port: u16) -> Option<ColdParquetTsSegment> {
+    let eng = engine();
+    let dir = eng.resolve_cold_parquet_dir(port)?;
+    let batch = {
+        let mut pending = eng.pending_cold_samples.lock();
+        if pending.is_empty() {
+            return None;
+        }
+        std::mem::take(&mut *pending)
+    };
+    eng.flush_ts_batch_to_parquet(dir, batch)
+}
+
+/// Returns a snapshot of all active cold Parquet TSDB segments in the manifest.
+pub fn cold_ts_segments_snapshot() -> Vec<ColdParquetTsSegment> {
+    engine().cold_ts_segments.read().clone()
+}
+
+/// Clears the cold Parquet TSDB segment manifest and pending buffer (primarily for tests).
+pub fn clear_cold_ts_segments() {
+    let eng = engine();
+    eng.pending_cold_samples.lock().clear();
+    eng.cold_ts_segments.write().clear();
 }
 
 static ENGINE: OnceLock<TsEngine> = OnceLock::new();
@@ -1177,11 +1553,32 @@ pub fn query_matching_sample_at_or_before(
     let mut out = Vec::with_capacity(keys.len());
     for key in keys {
         let idx = TsEngine::shard_idx(&key);
-        let sh = eng.shards[idx].read();
-        if let Some(s) = sh.series.get(&key)
-            && let Some(smp) = s.sample_at_or_before(target_ts)
-        {
-            out.push((s.labels.clone(), smp));
+        let entry = {
+            let sh = eng.shards[idx].read();
+            sh.series
+                .get(&key)
+                .map(|s| (s.labels.clone(), s.sample_at_or_before(target_ts)))
+        };
+        let Some((labels, hot_smp)) = entry else {
+            continue;
+        };
+        let best = match hot_smp {
+            Some(hs) if hs.ts_ms == target_ts => Some(hs),
+            Some(hs) => {
+                let cold = eng.collect_cold_samples(&key, hs.ts_ms.saturating_add(1), target_ts);
+                let cold_best = cold.into_iter().max_by_key(|s| s.ts_ms);
+                match cold_best {
+                    Some(cs) if cs.ts_ms > hs.ts_ms => Some(cs),
+                    _ => Some(hs),
+                }
+            }
+            None => eng
+                .collect_cold_samples(&key, 0, target_ts)
+                .into_iter()
+                .max_by_key(|s| s.ts_ms),
+        };
+        if let Some(smp) = best {
+            out.push((labels, smp));
         }
     }
     out
@@ -1198,10 +1595,17 @@ pub fn query_matching_series(
     let mut out = Vec::with_capacity(keys.len());
     for key in keys {
         let idx = TsEngine::shard_idx(&key);
-        let sh = eng.shards[idx].read();
-        if let Some(s) = sh.series.get(&key) {
-            let samples = query_range_samples(s, from_ms, to_ms, agg, None, false);
-            out.push((key, s.labels.clone(), samples));
+        let hot_and_labels = {
+            let sh = eng.shards[idx].read();
+            sh.series
+                .get(&key)
+                .map(|s| (s.labels.clone(), s.collect_range(from_ms, to_ms)))
+        };
+        if let Some((labels, hot)) = hot_and_labels {
+            let cold = eng.collect_cold_samples(&key, from_ms, to_ms);
+            let merged = merge_hot_and_cold_samples(hot, cold);
+            let samples = apply_range_modifiers(merged, agg, None, false);
+            out.push((key, labels, samples));
         }
     }
     out
@@ -1308,16 +1712,31 @@ pub fn record_self_metrics(ts_ms: u64, sample: &crate::autotune::MetricSample) {
     }
 }
 
-pub fn query_range_samples(
-    series: &Series,
-    from_ms: u64,
-    to_ms: u64,
+/// Merges hot-RAM and cold-Parquet samples in ascending timestamp order,
+/// deduplicating equal timestamps in favor of hot RAM.
+fn merge_hot_and_cold_samples(hot: Vec<Sample>, cold: Vec<Sample>) -> Vec<Sample> {
+    if cold.is_empty() {
+        return hot;
+    }
+    let mut merged: BTreeMap<u64, f64> = BTreeMap::new();
+    for s in cold {
+        merged.insert(s.ts_ms, s.value);
+    }
+    for s in hot {
+        merged.insert(s.ts_ms, s.value);
+    }
+    merged
+        .into_iter()
+        .map(|(ts_ms, value)| Sample { ts_ms, value })
+        .collect()
+}
+
+fn apply_range_modifiers(
+    mut raw: Vec<Sample>,
     agg: Option<(Aggregation, u64)>,
     count: Option<usize>,
     reverse: bool,
 ) -> Vec<Sample> {
-    let mut raw = series.collect_range(from_ms, to_ms);
-
     if let Some((agg_kind, bucket_ms)) = agg
         && bucket_ms > 0
         && !raw.is_empty()
@@ -1384,6 +1803,43 @@ pub fn query_range_samples(
         raw.truncate(n);
     }
     raw
+}
+
+pub fn query_range_samples(
+    series: &Series,
+    from_ms: u64,
+    to_ms: u64,
+    agg: Option<(Aggregation, u64)>,
+    count: Option<usize>,
+    reverse: bool,
+) -> Vec<Sample> {
+    let raw = series.collect_range(from_ms, to_ms);
+    apply_range_modifiers(raw, agg, count, reverse)
+}
+
+/// Transparent hybrid Hot-RAM + Cold-Parquet range query for a single series key.
+/// Prunes cold GZIP Parquet segments via `series_bloom` + `[min_ts_ms, max_ts_ms]`,
+/// merges and sorts by timestamp, and deduplicates equal timestamps in favor of hot RAM.
+pub fn range_query(
+    key: &str,
+    from_ms: u64,
+    to_ms: u64,
+    agg: Option<(Aggregation, u64)>,
+    count: Option<usize>,
+    reverse: bool,
+) -> Option<Vec<Sample>> {
+    let eng = engine();
+    let idx = TsEngine::shard_idx(key);
+    let hot_opt = {
+        let sh = eng.shards[idx].read();
+        sh.series.get(key).map(|s| s.collect_range(from_ms, to_ms))
+    };
+    let cold = eng.collect_cold_samples(key, from_ms, to_ms);
+    if hot_opt.is_none() && cold.is_empty() {
+        return None;
+    }
+    let merged = merge_hot_and_cold_samples(hot_opt.unwrap_or_default(), cold);
+    Some(apply_range_modifiers(merged, agg, count, reverse))
 }
 
 fn parse_ts_bound(arg: &Bytes, is_end: bool) -> Result<u64, String> {
@@ -1839,14 +2295,10 @@ fn exec_range(args: &[Bytes], reverse: bool, out: &mut Vec<u8>) {
             return;
         }
     };
-    let eng = engine();
-    let idx = TsEngine::shard_idx(&key);
-    let sh = eng.shards[idx].read();
-    let Some(s) = sh.series.get(key.as_ref()) else {
+    let Some(samples) = range_query(key.as_ref(), from_ms, to_ms, agg, count, reverse) else {
         out.extend_from_slice(b"-ERR TSDB: the key does not exist\r\n");
         return;
     };
-    let samples = query_range_samples(s, from_ms, to_ms, agg, count, reverse);
     out.extend_from_slice(format!("*{}\r\n", samples.len()).as_bytes());
     for smp in samples {
         write_sample(out, smp);
@@ -1927,10 +2379,17 @@ fn exec_mrange(args: &[Bytes], out: &mut Vec<u8>) {
     let mut rows = Vec::with_capacity(keys.len());
     for k in keys {
         let idx = TsEngine::shard_idx(&k);
-        let sh = eng.shards[idx].read();
-        if let Some(s) = sh.series.get(&k) {
-            let samples = query_range_samples(s, from_ms, to_ms, agg, count, false);
-            rows.push((k, s.labels.clone(), samples));
+        let hot_and_labels = {
+            let sh = eng.shards[idx].read();
+            sh.series
+                .get(&k)
+                .map(|s| (s.labels.clone(), s.collect_range(from_ms, to_ms)))
+        };
+        if let Some((labels, hot)) = hot_and_labels {
+            let cold = eng.collect_cold_samples(&k, from_ms, to_ms);
+            let merged = merge_hot_and_cold_samples(hot, cold);
+            let samples = apply_range_modifiers(merged, agg, count, false);
+            rows.push((k, labels, samples));
         }
     }
     out.extend_from_slice(format!("*{}\r\n", rows.len()).as_bytes());
@@ -2473,5 +2932,214 @@ mod tests {
             ("diag_high_card_user_id".to_string(), 30)
         );
         assert!(report.top_labels[0].1 >= report.top_labels[1].1);
+    }
+
+    #[test]
+    fn test_tsdb_cold_parquet_flush_bloom_pruning_and_hybrid_range() {
+        let _guard = TEST_LIMIT_LOCK.write().unwrap();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rudis_ts_cold_parquet_unit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        struct TsColdRestore {
+            port: u16,
+            tmp_dir: PathBuf,
+        }
+        impl Drop for TsColdRestore {
+            fn drop(&mut self) {
+                set_ts_max_chunks_per_series(0);
+                set_ts_parquet_dir(self.port, None);
+                clear_cold_ts_segments();
+                let _ = std::fs::remove_dir_all(&self.tmp_dir);
+            }
+        }
+
+        let port = 17911;
+        let _restore = TsColdRestore {
+            port,
+            tmp_dir: tmp_dir.clone(),
+        };
+
+        clear_cold_ts_segments();
+        set_ts_parquet_dir(port, Some(tmp_dir.clone()));
+
+        let series_key = "cold_ts_unit:cpu:node1";
+        let mut labels = BTreeMap::new();
+        labels.insert("__name__".to_string(), "cold_ts_unit_cpu".to_string());
+        labels.insert("host".to_string(), "node1".to_string());
+
+        // Ingest 10 samples: ts = 10_000..=19_000
+        for i in 0..10u64 {
+            try_ingest_labeled_sample(
+                port,
+                series_key,
+                10_000 + i * 1_000,
+                (i as f64) * 10.0,
+                0,
+                &labels,
+            )
+            .unwrap();
+        }
+
+        // Flush samples strictly before 15_000 (ts 10_000..=14_000) to cold GZIP Parquet.
+        let seg = flush_cold_samples_before(port, 15_000)
+            .expect("expected cold samples to flush to parquet");
+        assert!(seg.path.exists());
+        assert!(seg.sample_count >= 5);
+        assert!(seg.compressed_bytes > 0);
+        assert!(crate::observability::bloom_may_contain(
+            &seg.series_bloom,
+            series_key
+        ));
+
+        // 1. Time-range pruning: querying strictly after seg.max_ts_ms opens ZERO Parquet files.
+        let reads_before = TS_COLD_PARQUET_READS_TOTAL.load(Ordering::Relaxed);
+        let hot_only = range_query(series_key, 15_000, 19_000, None, None, false).unwrap();
+        assert_eq!(
+            TS_COLD_PARQUET_READS_TOTAL.load(Ordering::Relaxed),
+            reads_before,
+            "hot-only range should not open cold Parquet files"
+        );
+        assert_eq!(hot_only.len(), 5);
+        assert_eq!(hot_only[0].ts_ms, 15_000);
+
+        // 2. Bloom pruning: querying an absent series key opens ZERO Parquet files.
+        let reads_before = TS_COLD_PARQUET_READS_TOTAL.load(Ordering::Relaxed);
+        let pruned_before = TS_COLD_PARQUET_BLOOM_PRUNED_TOTAL.load(Ordering::Relaxed);
+        assert!(
+            range_query(
+                "definitely_absent_series_xyz_999",
+                0,
+                u64::MAX,
+                None,
+                None,
+                false
+            )
+            .is_none()
+        );
+        assert_eq!(
+            TS_COLD_PARQUET_READS_TOTAL.load(Ordering::Relaxed),
+            reads_before,
+            "absent series key should be pruned by 512-bit series_bloom"
+        );
+        assert!(
+            TS_COLD_PARQUET_BLOOM_PRUNED_TOTAL.load(Ordering::Relaxed) > pruned_before,
+            "expected TS_COLD_PARQUET_BLOOM_PRUNED_TOTAL to increment"
+        );
+
+        // 3. Re-ingest an updated value at cold timestamp 12_000 in hot RAM -> hot RAM must win!
+        try_ingest_labeled_sample(port, series_key, 12_000, 999.5, 0, &labels).unwrap();
+
+        // 4. Hybrid range query across [10_000, 19_000] merges cold Parquet + hot RAM in sorted order.
+        let reads_before = TS_COLD_PARQUET_READS_TOTAL.load(Ordering::Relaxed);
+        let merged = range_query(series_key, 10_000, 19_000, None, None, false).unwrap();
+        assert!(
+            TS_COLD_PARQUET_READS_TOTAL.load(Ordering::Relaxed) > reads_before,
+            "expected cold Parquet read during hybrid range query"
+        );
+        assert_eq!(merged.len(), 10);
+        for (i, smp) in merged.iter().enumerate() {
+            assert_eq!(smp.ts_ms, 10_000 + (i as u64) * 1_000);
+        }
+        assert!((merged[0].value - 0.0).abs() < 1e-9);
+        assert!(
+            (merged[2].value - 999.5).abs() < 1e-9,
+            "hot RAM sample must win on duplicate timestamp 12_000, got {}",
+            merged[2].value
+        );
+        assert!((merged[9].value - 90.0).abs() < 1e-9);
+
+        // 5. Verify `TS.RANGE` Redis command returns the exact same hybrid merged result!
+        let mut out = Vec::new();
+        run(
+            "TS.RANGE",
+            &[
+                Bytes::from(series_key.as_bytes().to_vec()),
+                Bytes::from_static(b"10000"),
+                Bytes::from_static(b"19000"),
+            ],
+            &mut out,
+        );
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.starts_with("*10\r\n"), "TS.RANGE response: {}", resp);
+        assert!(resp.contains(":10000\r\n"));
+        assert!(resp.contains("999.5"));
+        assert!(resp.contains(":19000\r\n"));
+    }
+
+    #[test]
+    fn test_tsdb_automatic_chunk_cap_spill_to_cold_parquet() {
+        let _guard = TEST_LIMIT_LOCK.write().unwrap();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rudis_ts_auto_spill_unit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        struct SpillRestore {
+            tmp_dir: PathBuf,
+        }
+        impl Drop for SpillRestore {
+            fn drop(&mut self) {
+                set_ts_max_chunks_per_series(0);
+                let _ = std::fs::remove_dir_all(&self.tmp_dir);
+            }
+        }
+        let _restore = SpillRestore {
+            tmp_dir: tmp_dir.clone(),
+        };
+
+        set_ts_max_chunks_per_series(1);
+        let eng = TsEngine::new();
+        *eng.cold_parquet_dir.write() = Some(tmp_dir.clone());
+
+        let key = "auto_spill_series";
+        let labels = BTreeMap::new();
+        // Ingest 2 * CHUNK_SAMPLES + 10 = 522 samples -> seals 2 chunks, exceeds cap of 1,
+        // automatically spills the first 256-sample chunk to a cold GZIP Parquet segment!
+        for i in 0..522u64 {
+            eng.upsert_sample(0, key, 100_000 + i * 10, i as f64, 0, &labels)
+                .unwrap();
+        }
+
+        let segs = eng.cold_ts_segments.read().clone();
+        assert_eq!(
+            segs.len(),
+            1,
+            "expected 1 auto-spilled cold Parquet segment"
+        );
+        assert_eq!(segs[0].sample_count, CHUNK_SAMPLES);
+        assert!(segs[0].path.exists());
+
+        // Hot RAM retains only 1 sealed chunk (256) + 10 active = 266 samples;
+        // hybrid query transparently returns all 522 samples in sorted order!
+        let idx = TsEngine::shard_idx(key);
+        let hot = {
+            let sh = eng.shards[idx].read();
+            let s = sh.series.get(key).unwrap();
+            assert_eq!(s.sealed_chunks.len(), 1);
+            s.collect_range(0, u64::MAX)
+        };
+        assert_eq!(hot.len(), 266);
+        let cold = eng.collect_cold_samples(key, 0, u64::MAX);
+        assert_eq!(cold.len(), 256);
+        let merged = merge_hot_and_cold_samples(hot, cold);
+        assert_eq!(merged.len(), 522);
+        assert_eq!(merged.first().unwrap().ts_ms, 100_000);
+        assert_eq!(merged.last().unwrap().ts_ms, 100_000 + 521 * 10);
     }
 }

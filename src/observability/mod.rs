@@ -41,6 +41,9 @@ pub static OBS_S3_ARCHIVED_TRACES_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static OBS_S3_COLD_READS_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static OBS_COLD_PARQUET_FLUSHES_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static OBS_COLD_PARQUET_READS_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static OBS_COLD_SPAN_PARQUET_FLUSHES_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static OBS_COLD_SPAN_PARQUET_READS_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static OBS_COLD_SPAN_BLOOM_PRUNED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static OBS_TRACES_SAMPLED_KEPT: AtomicU64 = AtomicU64::new(0);
 pub static OBS_TRACES_SAMPLED_DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -241,6 +244,20 @@ pub struct ColdParquetLogSegment {
     pub token_bloom: [u64; 8],
 }
 
+/// Metadata manifest for a cold GZIP-compressed Parquet span segment on disk,
+/// with time bounds, compressed size, and 512-bit 2-hash `trace_id` & `service` bloom filters
+/// for zero-I/O segment pruning.
+#[derive(Debug, Clone)]
+pub struct ColdParquetSpanSegment {
+    pub path: PathBuf,
+    pub min_ts_ns: u64,
+    pub max_ts_ns: u64,
+    pub span_count: usize,
+    pub compressed_bytes: usize,
+    pub trace_id_bloom: [u64; 8],
+    pub service_bloom: [u64; 8],
+}
+
 #[inline]
 fn bloom_bit_positions(token: &str) -> (usize, usize) {
     let mut stack = [0u8; 64];
@@ -354,18 +371,18 @@ impl ObsShard {
         self.cold_trace_index.insert(tid, s3_key);
     }
 
-    fn evict_trace_and_archive(&mut self, base_port: u16, old_tid: String) {
+    fn evict_trace_and_archive(&mut self, base_port: u16, old_tid: String) -> Vec<SpanRecord> {
         let was_already_kept = self.sampled_kept.remove(&old_tid);
         let spans = self.traces.remove(&old_tid).unwrap_or_default();
         let logs = self.trace_logs.remove(&old_tid).unwrap_or_default();
         if spans.is_empty() && logs.is_empty() {
-            return;
+            return Vec::new();
         }
         OBS_EVICTED_TRACES_TOTAL.fetch_add(1, Ordering::Relaxed);
         if !spans.is_empty() && obs_tail_sample_rate_pct() < 100 {
             if !should_keep_trace_tail(&old_tid, &spans) {
                 OBS_TRACES_SAMPLED_DROPPED.fetch_add(1, Ordering::Relaxed);
-                return;
+                return Vec::new();
             } else if !was_already_kept {
                 OBS_TRACES_SAMPLED_KEPT.fetch_add(1, Ordering::Relaxed);
             }
@@ -381,6 +398,7 @@ impl ObsShard {
                 self.record_cold_trace(old_tid, full_key);
             }
         }
+        spans
     }
 
     /// Applies tail-based sampling across all hot traces in this shard, keeping 100% of
@@ -414,14 +432,19 @@ impl ObsShard {
         (newly_kept, dropped)
     }
 
-    fn insert_span(&mut self, base_port: u16, span: SpanRecord) -> Vec<(String, String)> {
+    fn insert_span(
+        &mut self,
+        base_port: u16,
+        span: SpanRecord,
+    ) -> (Vec<(String, String)>, Vec<SpanRecord>) {
         let tid = span.trace_id.clone();
         let max_traces = max_traces_per_shard();
+        let mut evicted_spans = Vec::new();
         if !self.traces.contains_key(&tid) {
             self.trace_order.push_back(tid.clone());
             while self.trace_order.len() > max_traces {
                 if let Some(old_tid) = self.trace_order.pop_front() {
-                    self.evict_trace_and_archive(base_port, old_tid);
+                    evicted_spans.extend(self.evict_trace_and_archive(base_port, old_tid));
                 }
             }
         }
@@ -445,7 +468,7 @@ impl ObsShard {
             }
         }
         self.traces.entry(tid).or_default().push(span);
-        sg_edges
+        (sg_edges, evicted_spans)
     }
 
     fn insert_log(&mut self, log: LogRecord) -> Vec<LogRecord> {
@@ -512,7 +535,7 @@ impl ObsShard {
             self.trace_order
                 .retain(|t| !expired_set.contains(t.as_str()));
             for tid in expired_tids {
-                self.evict_trace_and_archive(base_port, tid);
+                let _ = self.evict_trace_and_archive(base_port, tid);
             }
         }
 
@@ -548,9 +571,11 @@ impl ObsShard {
 struct ObsEngine {
     shards: [RwLock<ObsShard>; OBS_SHARDS],
     cold_log_segments: RwLock<Vec<ColdParquetLogSegment>>,
+    cold_span_segments: RwLock<Vec<ColdParquetSpanSegment>>,
     cold_parquet_dir: RwLock<Option<PathBuf>>,
     cold_parquet_dirs_by_port: RwLock<HashMap<u16, PathBuf>>,
     pending_cold_logs: parking_lot::Mutex<Vec<LogRecord>>,
+    pending_cold_spans: parking_lot::Mutex<Vec<SpanRecord>>,
     next_cold_seg_id: AtomicU64,
 }
 
@@ -559,9 +584,11 @@ impl ObsEngine {
         Self {
             shards: std::array::from_fn(|_| RwLock::new(ObsShard::new())),
             cold_log_segments: RwLock::new(Vec::new()),
+            cold_span_segments: RwLock::new(Vec::new()),
             cold_parquet_dir: RwLock::new(None),
             cold_parquet_dirs_by_port: RwLock::new(HashMap::new()),
             pending_cold_logs: parking_lot::Mutex::new(Vec::new()),
+            pending_cold_spans: parking_lot::Mutex::new(Vec::new()),
             next_cold_seg_id: AtomicU64::new(1),
         }
     }
@@ -722,6 +749,114 @@ pub fn clear_cold_log_segments() {
     let eng = obs_engine();
     eng.pending_cold_logs.lock().clear();
     eng.cold_log_segments.write().clear();
+}
+
+fn flush_span_batch_to_parquet(
+    dir: PathBuf,
+    batch: Vec<SpanRecord>,
+) -> Option<ColdParquetSpanSegment> {
+    if batch.is_empty() {
+        return None;
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    let mut min_ts_ns = u64::MAX;
+    let mut max_ts_ns = 0u64;
+    let mut trace_id_bloom = [0u64; 8];
+    let mut service_bloom = [0u64; 8];
+    for s in &batch {
+        let s_min = if s.start_ns > 0 { s.start_ns } else { s.end_ns };
+        let s_max = s.end_ns.max(s.start_ns);
+        min_ts_ns = min_ts_ns.min(s_min);
+        max_ts_ns = max_ts_ns.max(s_max);
+        if !s.trace_id.is_empty() {
+            bloom_insert(&mut trace_id_bloom, &s.trace_id);
+        }
+        if !s.service.is_empty() {
+            bloom_insert(&mut service_bloom, &s.service);
+        }
+    }
+    if min_ts_ns == u64::MAX {
+        min_ts_ns = 0;
+    }
+    let parquet_bytes = crate::parquet_export::export_spans_to_parquet_gzip(&batch);
+    let compressed_bytes = parquet_bytes.len();
+    let eng = obs_engine();
+    let seg_id = eng.next_cold_seg_id.fetch_add(1, Ordering::Relaxed);
+    let final_path = dir.join(format!("spans_{}.parquet", seg_id));
+    let tmp_path = dir.join(format!("spans_{}.parquet.tmp", seg_id));
+    if std::fs::write(&tmp_path, &parquet_bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
+    }
+    if std::fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
+    }
+    OBS_COLD_SPAN_PARQUET_FLUSHES_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let seg = ColdParquetSpanSegment {
+        path: final_path,
+        min_ts_ns,
+        max_ts_ns,
+        span_count: batch.len(),
+        compressed_bytes,
+        trace_id_bloom,
+        service_bloom,
+    };
+    let mut segs = eng.cold_span_segments.write();
+    segs.push(seg.clone());
+    while segs.len() > MAX_COLD_PARQUET_SEGMENTS {
+        let removed = segs.remove(0);
+        let _ = std::fs::remove_file(&removed.path);
+    }
+    Some(seg)
+}
+
+fn enqueue_evicted_spans_for_parquet(base_port: u16, evicted: Vec<SpanRecord>) {
+    let Some(dir) = resolve_cold_parquet_dir(base_port) else {
+        return;
+    };
+    let eng = obs_engine();
+    let batch_to_flush = {
+        let mut pending = eng.pending_cold_spans.lock();
+        pending.extend(evicted);
+        if pending.len() >= COLD_PARQUET_FLUSH_BATCH_SIZE {
+            Some(std::mem::take(&mut *pending))
+        } else {
+            None
+        }
+    };
+    if let Some(batch) = batch_to_flush {
+        std::thread::spawn(move || {
+            let _ = flush_span_batch_to_parquet(dir, batch);
+        });
+    }
+}
+
+/// Synchronously flushes any buffered evicted spans to a GZIP-compressed Parquet segment for `port`.
+pub fn flush_cold_spans_to_parquet_for_port(port: u16) -> Option<ColdParquetSpanSegment> {
+    let dir = resolve_cold_parquet_dir(port)?;
+    let batch = {
+        let mut pending = obs_engine().pending_cold_spans.lock();
+        if pending.is_empty() {
+            return None;
+        }
+        std::mem::take(&mut *pending)
+    };
+    flush_span_batch_to_parquet(dir, batch)
+}
+
+/// Returns a snapshot of all active cold Parquet span segments in the manifest.
+pub fn cold_span_segments_snapshot() -> Vec<ColdParquetSpanSegment> {
+    obs_engine().cold_span_segments.read().clone()
+}
+
+/// Clears the cold Parquet span segment manifest and pending buffer (primarily for tests).
+pub fn clear_cold_span_segments() {
+    let eng = obs_engine();
+    eng.pending_cold_spans.lock().clear();
+    eng.cold_span_segments.write().clear();
 }
 
 /// Returns the total number of log records currently resident in hot RAM across all 32 shards.
@@ -1218,9 +1353,12 @@ fn ingest_span_inner(base_port: u16, span: SpanRecord) {
     } else {
         None
     };
-    let sg_edges = obs_engine().shards[idx]
+    let (sg_edges, evicted_spans) = obs_engine().shards[idx]
         .write()
         .insert_span(base_port, span);
+    if !evicted_spans.is_empty() {
+        enqueue_evicted_spans_for_parquet(base_port, evicted_spans);
+    }
     if let Some(s) = span_for_red {
         record_span_red_metrics(base_port, &s, &sg_edges);
     }
@@ -1298,6 +1436,13 @@ pub fn obs_health_summary_for_port(_port: u16) -> serde_json::Value {
     }
     let cold_parquet_segments = eng.cold_log_segments.read().len();
     let cold_parquet_reads = OBS_COLD_PARQUET_READS_TOTAL.load(Ordering::Relaxed);
+    let (cold_span_segments, cold_span_bytes) = {
+        let segs = eng.cold_span_segments.read();
+        let bytes: usize = segs.iter().map(|s| s.compressed_bytes).sum();
+        (segs.len(), bytes)
+    };
+    let cold_span_bloom_pruned = OBS_COLD_SPAN_BLOOM_PRUNED_TOTAL.load(Ordering::Relaxed);
+    let cold_span_reads = OBS_COLD_SPAN_PARQUET_READS_TOTAL.load(Ordering::Relaxed);
     let tail_sample_rate_pct = obs_tail_sample_rate_pct();
     let tail_sampled_dropped = OBS_TRACES_SAMPLED_DROPPED.load(Ordering::Relaxed);
     serde_json::json!({
@@ -1305,6 +1450,10 @@ pub fn obs_health_summary_for_port(_port: u16) -> serde_json::Value {
         "logs_in_ram": logs_in_ram,
         "cold_parquet_segments": cold_parquet_segments,
         "cold_parquet_reads": cold_parquet_reads,
+        "cold_span_segments": cold_span_segments,
+        "cold_span_bytes": cold_span_bytes,
+        "cold_span_bloom_pruned": cold_span_bloom_pruned,
+        "cold_span_reads": cold_span_reads,
         "tail_sample_rate_pct": tail_sample_rate_pct,
         "tail_sampled_dropped": tail_sampled_dropped,
         "recent_error_traces": recent_error_traces,
@@ -1333,6 +1482,17 @@ pub fn evict_expired_for_port(base_port: u16, now_ns: u64) -> (usize, usize) {
     let _ = apply_tail_sampling_for_port(base_port);
     {
         let mut segs = eng.cold_log_segments.write();
+        segs.retain(|seg| {
+            if seg.max_ts_ns > 0 && seg.max_ts_ns < cutoff_ns {
+                let _ = std::fs::remove_file(&seg.path);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    {
+        let mut segs = eng.cold_span_segments.write();
         segs.retain(|seg| {
             if seg.max_ts_ns > 0 && seg.max_ts_ns < cutoff_ns {
                 let _ = std::fs::remove_file(&seg.path);
@@ -1420,21 +1580,84 @@ pub async fn fetch_cold_trace_from_s3_async(
     }
 }
 
-/// Single-shard zero-hop lookup of all Spans for a `trace_id` (hot RAM only).
+fn append_matching_cold_spans_for_trace(
+    eng: &ObsEngine,
+    trace_id: &str,
+    out: &mut Vec<SpanRecord>,
+) {
+    let mut seen_span_ids: HashSet<String> = out
+        .iter()
+        .filter(|s| !s.span_id.is_empty())
+        .map(|s| s.span_id.clone())
+        .collect();
+
+    // 1. Check any evicted spans still buffered in `pending_cold_spans` (zero visibility gap).
+    {
+        let pending = eng.pending_cold_spans.lock();
+        if !pending.is_empty() {
+            for s in pending.iter() {
+                if s.trace_id == trace_id
+                    && (s.span_id.is_empty() || seen_span_ids.insert(s.span_id.clone()))
+                {
+                    out.push(s.clone());
+                }
+            }
+        }
+    }
+
+    // 2. Prune `cold_span_segments` by 512-bit `trace_id_bloom` before touching disk.
+    let matching_paths: Vec<PathBuf> = {
+        let segs = eng.cold_span_segments.read();
+        if segs.is_empty() {
+            return;
+        }
+        let mut paths = Vec::new();
+        for seg in segs.iter() {
+            if !bloom_may_contain(&seg.trace_id_bloom, trace_id) {
+                OBS_COLD_SPAN_BLOOM_PRUNED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            paths.push(seg.path.clone());
+        }
+        paths
+    };
+
+    for path in matching_paths {
+        let Ok(raw) = std::fs::read(&path) else {
+            continue;
+        };
+        OBS_COLD_SPAN_PARQUET_READS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        let Ok(decoded) = crate::parquet_export::read_spans_from_parquet(&raw) else {
+            continue;
+        };
+        for s in decoded {
+            if s.trace_id == trace_id
+                && (s.span_id.is_empty() || seen_span_ids.insert(s.span_id.clone()))
+            {
+                out.push(s);
+            }
+        }
+    }
+}
+
+/// Single-shard lookup of all Spans for a `trace_id` (hot RAM + cold GZIP Parquet).
 pub fn get_trace_spans(trace_id: &str) -> Vec<SpanRecord> {
     get_trace_spans_for_port(0, trace_id)
 }
 
-/// Single-shard lookup of all Spans for a `trace_id`, transparently falling back to S3 cold storage.
+/// Single-shard lookup of all Spans for a `trace_id`, transparently merging hot RAM +
+/// cold GZIP Parquet segments (pruned by `trace_id` bloom filter) and falling back to S3.
 pub fn get_trace_spans_for_port(base_port: u16, trace_id: &str) -> Vec<SpanRecord> {
+    let eng = obs_engine();
     let idx = ObsEngine::shard_idx(trace_id);
-    let (spans, cold_key) = {
-        let sh = obs_engine().shards[idx].read();
+    let (mut spans, cold_key) = {
+        let sh = eng.shards[idx].read();
         (
             sh.traces.get(trace_id).cloned().unwrap_or_default(),
             sh.cold_trace_index.get(trace_id).cloned(),
         )
     };
+    append_matching_cold_spans_for_trace(eng, trace_id, &mut spans);
     if !spans.is_empty() {
         return spans;
     }
@@ -1443,17 +1666,20 @@ pub fn get_trace_spans_for_port(base_port: u16, trace_id: &str) -> Vec<SpanRecor
         .unwrap_or_default()
 }
 
-/// Async single-shard lookup of all Spans for a `trace_id`, offloading any S3 cold-storage
-/// fallback to a background OS thread so the caller's `monoio` loop never blocks.
+/// Async single-shard lookup of all Spans for a `trace_id`, merging hot RAM + cold Parquet
+/// and offloading any S3 cold-storage fallback to a background OS thread so the caller's
+/// `monoio` loop never blocks.
 pub async fn get_trace_spans_for_port_async(base_port: u16, trace_id: &str) -> Vec<SpanRecord> {
+    let eng = obs_engine();
     let idx = ObsEngine::shard_idx(trace_id);
-    let (spans, cold_key) = {
-        let sh = obs_engine().shards[idx].read();
+    let (mut spans, cold_key) = {
+        let sh = eng.shards[idx].read();
         (
             sh.traces.get(trace_id).cloned().unwrap_or_default(),
             sh.cold_trace_index.get(trace_id).cloned(),
         )
     };
+    append_matching_cold_spans_for_trace(eng, trace_id, &mut spans);
     if !spans.is_empty() {
         return spans;
     }
@@ -1463,46 +1689,52 @@ pub async fn get_trace_spans_for_port_async(base_port: u16, trace_id: &str) -> V
         .unwrap_or_default()
 }
 
-/// Single-shard zero-hop lookup of BOTH Spans AND correlated Logs for a `trace_id` (hot RAM only).
+/// Single-shard lookup of BOTH Spans AND correlated Logs for a `trace_id` (hot RAM + cold Parquet).
 pub fn get_trace_and_logs(trace_id: &str) -> (Vec<SpanRecord>, Vec<LogRecord>) {
     get_trace_and_logs_for_port(0, trace_id)
 }
 
-/// Single-shard lookup of BOTH Spans AND correlated Logs, transparently falling back to S3 cold storage.
+/// Single-shard lookup of BOTH Spans AND correlated Logs, transparently merging hot RAM +
+/// cold GZIP Parquet segments and falling back to S3 cold storage.
 pub fn get_trace_and_logs_for_port(
     base_port: u16,
     trace_id: &str,
 ) -> (Vec<SpanRecord>, Vec<LogRecord>) {
+    let eng = obs_engine();
     let idx = ObsEngine::shard_idx(trace_id);
-    let (spans, logs, cold_key) = {
-        let sh = obs_engine().shards[idx].read();
+    let (mut spans, logs, cold_key) = {
+        let sh = eng.shards[idx].read();
         (
             sh.traces.get(trace_id).cloned().unwrap_or_default(),
             sh.trace_logs.get(trace_id).cloned().unwrap_or_default(),
             sh.cold_trace_index.get(trace_id).cloned(),
         )
     };
+    append_matching_cold_spans_for_trace(eng, trace_id, &mut spans);
     if !spans.is_empty() || !logs.is_empty() {
         return (spans, logs);
     }
     fetch_cold_trace_from_s3(base_port, trace_id, cold_key).unwrap_or_default()
 }
 
-/// Async single-shard lookup of BOTH Spans AND correlated Logs, offloading any S3 cold-storage
-/// fallback to a background OS thread so the caller's `monoio` loop never blocks.
+/// Async single-shard lookup of BOTH Spans AND correlated Logs, merging hot RAM + cold Parquet
+/// and offloading any S3 cold-storage fallback to a background OS thread so the caller's
+/// `monoio` loop never blocks.
 pub async fn get_trace_and_logs_for_port_async(
     base_port: u16,
     trace_id: &str,
 ) -> (Vec<SpanRecord>, Vec<LogRecord>) {
+    let eng = obs_engine();
     let idx = ObsEngine::shard_idx(trace_id);
-    let (spans, logs, cold_key) = {
-        let sh = obs_engine().shards[idx].read();
+    let (mut spans, logs, cold_key) = {
+        let sh = eng.shards[idx].read();
         (
             sh.traces.get(trace_id).cloned().unwrap_or_default(),
             sh.trace_logs.get(trace_id).cloned().unwrap_or_default(),
             sh.cold_trace_index.get(trace_id).cloned(),
         )
     };
+    append_matching_cold_spans_for_trace(eng, trace_id, &mut spans);
     if !spans.is_empty() || !logs.is_empty() {
         return (spans, logs);
     }
@@ -1524,88 +1756,281 @@ pub struct TraceQlFilter {
     pub attrs: Vec<(String, String, bool)>, // (key, value, is_neq)
 }
 
-/// Searches traces across shards using structured TraceQL predicates.
+fn trace_matches_filter(spans: &[SpanRecord], filter: &TraceQlFilter) -> Option<u64> {
+    if spans.is_empty() {
+        return None;
+    }
+    if let Some(ref svc) = filter.service
+        && !spans.iter().any(|s| s.service == *svc)
+    {
+        return None;
+    }
+    if let Some(ref op) = filter.operation
+        && !spans.iter().any(|s| s.operation == *op)
+    {
+        return None;
+    }
+    if let Some(ref st) = filter.status
+        && !spans.iter().any(|s| s.status.eq_ignore_ascii_case(st))
+    {
+        return None;
+    }
+    if filter
+        .neq_service
+        .iter()
+        .any(|svc| spans.iter().any(|s| s.service == *svc))
+    {
+        return None;
+    }
+    if filter
+        .neq_operation
+        .iter()
+        .any(|op| spans.iter().any(|s| s.operation == *op))
+    {
+        return None;
+    }
+    if filter
+        .neq_status
+        .iter()
+        .any(|st| spans.iter().any(|s| s.status.eq_ignore_ascii_case(st)))
+    {
+        return None;
+    }
+    if !filter.attrs.is_empty() {
+        let attrs_ok = filter.attrs.iter().all(|(k, v, is_neq)| {
+            if *is_neq {
+                spans
+                    .iter()
+                    .all(|s| s.attrs.get(k).map(String::as_str) != Some(v.as_str()))
+            } else {
+                spans
+                    .iter()
+                    .any(|s| s.attrs.get(k).map(String::as_str) == Some(v.as_str()))
+            }
+        });
+        if !attrs_ok {
+            return None;
+        }
+    }
+    let min_start = spans.iter().map(|s| s.start_ns).min().unwrap_or(0);
+    let max_end = spans.iter().map(|s| s.end_ns).max().unwrap_or(0);
+    let dur = max_end.saturating_sub(min_start);
+    if dur < filter.min_duration_ns {
+        return None;
+    }
+    if let Some(max_d) = filter.max_duration_ns
+        && dur > max_d
+    {
+        return None;
+    }
+    Some(dur)
+}
+
+/// Searches traces across hot RAM (32 shards) and transparently across cold GZIP-compressed
+/// Parquet span segments (pruned by `service_bloom`, deduplicated by `span_id`) using structured
+/// TraceQL predicates.
 pub fn search_traces_traceql(
     filter: &TraceQlFilter,
     limit: usize,
 ) -> Vec<(String, Vec<SpanRecord>)> {
-    let mut matched = Vec::new();
     let eng = obs_engine();
-    for shard in &eng.shards {
-        let sh = shard.read();
-        for (tid, spans) in &sh.traces {
-            if spans.is_empty() {
-                continue;
-            }
-            if let Some(ref svc) = filter.service
-                && !spans.iter().any(|s| s.service == *svc)
-            {
-                continue;
-            }
-            if let Some(ref op) = filter.operation
-                && !spans.iter().any(|s| s.operation == *op)
-            {
-                continue;
-            }
-            if let Some(ref st) = filter.status
-                && !spans.iter().any(|s| s.status.eq_ignore_ascii_case(st))
-            {
-                continue;
-            }
-            if filter
-                .neq_service
-                .iter()
-                .any(|svc| spans.iter().any(|s| s.service == *svc))
-            {
-                continue;
-            }
-            if filter
-                .neq_operation
-                .iter()
-                .any(|op| spans.iter().any(|s| s.operation == *op))
-            {
-                continue;
-            }
-            if filter
-                .neq_status
-                .iter()
-                .any(|st| spans.iter().any(|s| s.status.eq_ignore_ascii_case(st)))
-            {
-                continue;
-            }
-            if !filter.attrs.is_empty() {
-                let attrs_ok = filter.attrs.iter().all(|(k, v, is_neq)| {
-                    if *is_neq {
-                        spans
-                            .iter()
-                            .all(|s| s.attrs.get(k).map(String::as_str) != Some(v.as_str()))
-                    } else {
-                        spans
-                            .iter()
-                            .any(|s| s.attrs.get(k).map(String::as_str) == Some(v.as_str()))
-                    }
-                });
-                if !attrs_ok {
-                    continue;
-                }
-            }
-            let min_start = spans.iter().map(|s| s.start_ns).min().unwrap_or(0);
-            let max_end = spans.iter().map(|s| s.end_ns).max().unwrap_or(0);
-            let dur = max_end.saturating_sub(min_start);
-            if dur < filter.min_duration_ns {
-                continue;
-            }
-            if let Some(max_d) = filter.max_duration_ns
-                && dur > max_d
-            {
-                continue;
-            }
-            matched.push((dur, tid.clone(), spans.clone()));
+
+    // Gather any cold spans (pending RAM batch + bloom-pruned cold Parquet segments).
+    let mut cold_by_trace: HashMap<String, Vec<SpanRecord>> = HashMap::new();
+    {
+        let pending = eng.pending_cold_spans.lock();
+        for s in pending.iter() {
+            cold_by_trace
+                .entry(s.trace_id.clone())
+                .or_default()
+                .push(s.clone());
         }
     }
+    let matching_paths: Vec<PathBuf> = {
+        let segs = eng.cold_span_segments.read();
+        let mut paths = Vec::new();
+        for seg in segs.iter() {
+            if let Some(ref svc) = filter.service
+                && !bloom_may_contain(&seg.service_bloom, svc)
+            {
+                OBS_COLD_SPAN_BLOOM_PRUNED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            paths.push(seg.path.clone());
+        }
+        paths
+    };
+    for path in matching_paths {
+        let Ok(raw) = std::fs::read(&path) else {
+            continue;
+        };
+        OBS_COLD_SPAN_PARQUET_READS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        let Ok(decoded) = crate::parquet_export::read_spans_from_parquet(&raw) else {
+            continue;
+        };
+        for s in decoded {
+            cold_by_trace.entry(s.trace_id.clone()).or_default().push(s);
+        }
+    }
+
+    let mut matched = Vec::new();
+    let has_cold = !cold_by_trace.is_empty();
+    for shard in &eng.shards {
+        let sh = shard.read();
+        for (tid, hot_spans) in &sh.traces {
+            if has_cold && let Some(cold_spans) = cold_by_trace.remove(tid) {
+                let mut merged = hot_spans.clone();
+                let mut seen: HashSet<String> = merged
+                    .iter()
+                    .filter(|s| !s.span_id.is_empty())
+                    .map(|s| s.span_id.clone())
+                    .collect();
+                for cs in cold_spans {
+                    if cs.span_id.is_empty() || seen.insert(cs.span_id.clone()) {
+                        merged.push(cs);
+                    }
+                }
+                if let Some(dur) = trace_matches_filter(&merged, filter) {
+                    matched.push((dur, tid.clone(), merged));
+                }
+            } else if let Some(dur) = trace_matches_filter(hot_spans, filter) {
+                matched.push((dur, tid.clone(), hot_spans.clone()));
+            }
+        }
+    }
+    for (tid, cold_spans) in cold_by_trace {
+        let mut deduped = Vec::with_capacity(cold_spans.len());
+        let mut seen = HashSet::new();
+        for cs in cold_spans {
+            if cs.span_id.is_empty() || seen.insert(cs.span_id.clone()) {
+                deduped.push(cs);
+            }
+        }
+        if let Some(dur) = trace_matches_filter(&deduped, filter) {
+            matched.push((dur, tid, deduped));
+        }
+    }
+
     matched.sort_by_key(|a| std::cmp::Reverse(a.0));
     matched.truncate(limit.max(1));
     matched.into_iter().map(|(_, tid, s)| (tid, s)).collect()
+}
+
+/// Transparent hybrid Hot-RAM + Cold-Parquet span query with `trace_id_bloom`, `service_bloom`,
+/// and `[start_ns, end_ns]` segment pruning plus `span_id` deduplication.
+pub fn query_spans(
+    service: Option<&str>,
+    trace_id: Option<&str>,
+    start_ns: u64,
+    end_ns: u64,
+    limit: usize,
+) -> Vec<SpanRecord> {
+    let eng = obs_engine();
+    let mut out = Vec::new();
+    let mut seen_span_ids: HashSet<String> = HashSet::new();
+
+    let span_matches = |s: &SpanRecord| -> bool {
+        let s_min = if s.start_ns > 0 { s.start_ns } else { s.end_ns };
+        let s_max = s.end_ns.max(s.start_ns);
+        if s_max < start_ns || s_min > end_ns {
+            return false;
+        }
+        if let Some(svc) = service
+            && s.service != svc
+        {
+            return false;
+        }
+        if let Some(tid) = trace_id
+            && s.trace_id != tid
+        {
+            return false;
+        }
+        true
+    };
+
+    // 1. Hot RAM lookup (single-shard fast path when `trace_id` is specified).
+    if let Some(tid) = trace_id {
+        let idx = ObsEngine::shard_idx(tid);
+        let sh = eng.shards[idx].read();
+        if let Some(spans) = sh.traces.get(tid) {
+            for s in spans {
+                if span_matches(s)
+                    && (s.span_id.is_empty() || seen_span_ids.insert(s.span_id.clone()))
+                {
+                    out.push(s.clone());
+                }
+            }
+        }
+    } else {
+        for shard in &eng.shards {
+            let sh = shard.read();
+            for spans in sh.traces.values() {
+                for s in spans {
+                    if span_matches(s)
+                        && (s.span_id.is_empty() || seen_span_ids.insert(s.span_id.clone()))
+                    {
+                        out.push(s.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Pending cold spans in RAM (zero visibility gap).
+    {
+        let pending = eng.pending_cold_spans.lock();
+        for s in pending.iter() {
+            if span_matches(s) && (s.span_id.is_empty() || seen_span_ids.insert(s.span_id.clone()))
+            {
+                out.push(s.clone());
+            }
+        }
+    }
+
+    // 3. Cold GZIP Parquet span segments pruned by `[start_ns, end_ns]`, `trace_id_bloom`, and `service_bloom`.
+    let matching_paths: Vec<PathBuf> = {
+        let segs = eng.cold_span_segments.read();
+        let mut paths = Vec::new();
+        for seg in segs.iter() {
+            if seg.max_ts_ns < start_ns || seg.min_ts_ns > end_ns {
+                continue;
+            }
+            if let Some(tid) = trace_id
+                && !bloom_may_contain(&seg.trace_id_bloom, tid)
+            {
+                OBS_COLD_SPAN_BLOOM_PRUNED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if let Some(svc) = service
+                && !bloom_may_contain(&seg.service_bloom, svc)
+            {
+                OBS_COLD_SPAN_BLOOM_PRUNED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            paths.push(seg.path.clone());
+        }
+        paths
+    };
+
+    for path in matching_paths {
+        let Ok(raw) = std::fs::read(&path) else {
+            continue;
+        };
+        OBS_COLD_SPAN_PARQUET_READS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        let Ok(decoded) = crate::parquet_export::read_spans_from_parquet(&raw) else {
+            continue;
+        };
+        for s in decoded {
+            if span_matches(&s) && (s.span_id.is_empty() || seen_span_ids.insert(s.span_id.clone()))
+            {
+                out.push(s);
+            }
+        }
+    }
+
+    out.sort_by_key(|s| s.start_ns);
+    out.truncate(limit.max(1));
+    out
 }
 
 /// Searches traces across shards by optional `service`, `min_duration_ns`, and `limit`.
@@ -2293,6 +2718,197 @@ mod tests {
         assert_eq!(after["tail_sample_rate_pct"].as_u64().unwrap(), 25);
         assert!(after.get("cold_parquet_segments").is_some());
         assert!(after.get("cold_parquet_reads").is_some());
+        assert!(after.get("cold_span_segments").is_some());
+        assert!(after.get("cold_span_bytes").is_some());
+        assert!(after.get("cold_span_bloom_pruned").is_some());
         assert!(after.get("tail_sampled_dropped").is_some());
+    }
+
+    #[test]
+    fn test_cold_span_parquet_eviction_bloom_pruning_and_hybrid_merge() {
+        let _lock = TAIL_SAMPLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = TailSamplingRestoreGuard;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rudis_obs_cold_spans_unit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        struct SpanColdRestore {
+            port: u16,
+            old_max_traces: usize,
+            tmp_dir: PathBuf,
+        }
+        impl Drop for SpanColdRestore {
+            fn drop(&mut self) {
+                set_obs_max_traces_per_shard(self.old_max_traces);
+                set_obs_parquet_dir(self.port, None);
+                clear_cold_span_segments();
+                let _ = std::fs::remove_dir_all(&self.tmp_dir);
+            }
+        }
+
+        let port = 17892;
+        let old_max_traces = OBS_MAX_TRACES_PER_SHARD.load(Ordering::Relaxed) as usize;
+        let _guard = SpanColdRestore {
+            port,
+            old_max_traces,
+            tmp_dir: tmp_dir.clone(),
+        };
+
+        clear_cold_span_segments();
+        set_obs_parquet_dir(port, Some(tmp_dir.clone()));
+        set_obs_max_traces_per_shard(2);
+
+        // Pick a target shard and generate 6 distinct trace IDs that all map to the same shard
+        // so that 4 traces are evicted into `pending_cold_spans` while 2 remain hot in RAM.
+        let target_shard = ObsEngine::shard_idx("0000-cold-span-trace");
+        let mut same_shard_tids = Vec::new();
+        for n in 0..10_000usize {
+            let candidate = format!("{:04}-cold-span-trace", n);
+            if ObsEngine::shard_idx(&candidate) == target_shard {
+                same_shard_tids.push(candidate);
+                if same_shard_tids.len() == 6 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(same_shard_tids.len(), 6);
+
+        let base_ts: u64 = 1_765_000_000_000_000_000;
+        for (i, tid) in same_shard_tids.iter().enumerate() {
+            ingest_span_for_port(
+                port,
+                SpanRecord {
+                    trace_id: tid.clone(),
+                    span_id: format!("span-cold-{}", i),
+                    parent_span_id: String::new(),
+                    service: "cold-trace-svc".to_string(),
+                    operation: format!("OP /step/{}", i),
+                    start_ns: base_ts + (i as u64) * 1_000_000_000,
+                    end_ns: base_ts + (i as u64) * 1_000_000_000 + 50_000_000,
+                    status: "OK".to_string(),
+                    attrs: BTreeMap::new(),
+                },
+            );
+        }
+
+        // Flush evicted spans to GZIP Parquet segment.
+        let seg = flush_cold_spans_to_parquet_for_port(port)
+            .expect("expected evicted spans to flush to parquet");
+        assert!(seg.path.exists());
+        assert!(seg.span_count >= 4);
+        assert!(seg.compressed_bytes > 0);
+        assert!(bloom_may_contain(&seg.trace_id_bloom, &same_shard_tids[0]));
+        assert!(bloom_may_contain(&seg.service_bloom, "cold-trace-svc"));
+
+        // Verify health summary reports cold_span_segments & cold_span_bytes.
+        let summary = obs_health_summary_for_port(port);
+        assert!(summary["cold_span_segments"].as_u64().unwrap() >= 1);
+        assert!(summary["cold_span_bytes"].as_u64().unwrap() >= seg.compressed_bytes as u64);
+
+        // 1. Bloom pruning on absent trace_id opens ZERO cold Parquet files.
+        let reads_before = OBS_COLD_SPAN_PARQUET_READS_TOTAL.load(Ordering::Relaxed);
+        let pruned_before = OBS_COLD_SPAN_BLOOM_PRUNED_TOTAL.load(Ordering::Relaxed);
+        let absent = get_trace_spans_for_port(port, "definitely-absent-trace-xyz-999999");
+        assert!(absent.is_empty());
+        assert_eq!(
+            OBS_COLD_SPAN_PARQUET_READS_TOTAL.load(Ordering::Relaxed),
+            reads_before,
+            "absent trace_id should be pruned by 512-bit trace_id_bloom"
+        );
+        assert!(
+            OBS_COLD_SPAN_BLOOM_PRUNED_TOTAL.load(Ordering::Relaxed) > pruned_before,
+            "expected cold_span_bloom_pruned counter to increment"
+        );
+
+        // 2. Bloom pruning on absent service in `search_traces` opens ZERO cold Parquet files.
+        let reads_before = OBS_COLD_SPAN_PARQUET_READS_TOTAL.load(Ordering::Relaxed);
+        let absent_svc = search_traces(Some("nonexistent-service-xyz-999"), 0, 50);
+        assert!(absent_svc.is_empty());
+        assert_eq!(
+            OBS_COLD_SPAN_PARQUET_READS_TOTAL.load(Ordering::Relaxed),
+            reads_before,
+            "absent service should be pruned by 512-bit service_bloom"
+        );
+
+        // 3. Time-range pruning in `query_spans` opens ZERO cold Parquet files.
+        let reads_before = OBS_COLD_SPAN_PARQUET_READS_TOTAL.load(Ordering::Relaxed);
+        let _ = query_spans(
+            Some("cold-trace-svc"),
+            None,
+            seg.max_ts_ns + 1_000_000_000,
+            u64::MAX,
+            50,
+        );
+        assert_eq!(
+            OBS_COLD_SPAN_PARQUET_READS_TOTAL.load(Ordering::Relaxed),
+            reads_before,
+            "out-of-range query_spans should open zero cold Parquet files"
+        );
+
+        // 4. Hybrid merge + span_id dedup: re-ingest a new child span AND a duplicate span_id
+        //    into hot RAM for the evicted trace `same_shard_tids[0]`, then fetch via `get_trace_spans`.
+        ingest_span_for_port(
+            port,
+            SpanRecord {
+                trace_id: same_shard_tids[0].clone(),
+                span_id: "span-hot-child".to_string(),
+                parent_span_id: "span-cold-0".to_string(),
+                service: "cold-trace-svc".to_string(),
+                operation: "OP /hot-child".to_string(),
+                start_ns: base_ts + 10_000_000,
+                end_ns: base_ts + 40_000_000,
+                status: "OK".to_string(),
+                attrs: BTreeMap::new(),
+            },
+        );
+        ingest_span_for_port(
+            port,
+            SpanRecord {
+                trace_id: same_shard_tids[0].clone(),
+                span_id: "span-cold-0".to_string(), // duplicate of cold span_id
+                parent_span_id: String::new(),
+                service: "cold-trace-svc".to_string(),
+                operation: "OP /step/0-hot-override".to_string(),
+                start_ns: base_ts,
+                end_ns: base_ts + 50_000_000,
+                status: "OK".to_string(),
+                attrs: BTreeMap::new(),
+            },
+        );
+        let merged = get_trace_spans_for_port(port, &same_shard_tids[0]);
+        assert_eq!(
+            merged.len(),
+            2,
+            "expected hot+cold merged spans deduplicated by span_id, got {:?}",
+            merged
+        );
+        assert!(merged.iter().any(|s| s.span_id == "span-hot-child"));
+        assert!(
+            merged
+                .iter()
+                .any(|s| s.span_id == "span-cold-0" && s.operation == "OP /step/0-hot-override")
+        );
+
+        // 5. Cold-only trace lookup (evicted `same_shard_tids[1]`) succeeds transparently!
+        let cold_only = get_trace_spans_for_port(port, &same_shard_tids[1]);
+        assert_eq!(cold_only.len(), 1);
+        assert_eq!(cold_only[0].span_id, "span-cold-1");
+
+        // 6. `search_traces` transparently finds cold-only traces too!
+        let searched = search_traces(Some("cold-trace-svc"), 0, 50);
+        assert!(
+            searched.iter().any(|(tid, _)| tid == &same_shard_tids[1]),
+            "expected search_traces to return cold evicted trace"
+        );
     }
 }

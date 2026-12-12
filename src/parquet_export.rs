@@ -494,6 +494,11 @@ pub fn export_spans_to_parquet(spans: &[SpanRecord]) -> Vec<u8> {
     export_spans_to_parquet_with_codec(spans, CompressionCodec::Uncompressed)
 }
 
+/// Exports Rudis Observability [`SpanRecord`]s to GZIP-compressed Apache Parquet v1 bytes.
+pub fn export_spans_to_parquet_gzip(spans: &[SpanRecord]) -> Vec<u8> {
+    export_spans_to_parquet_with_codec(spans, CompressionCodec::Gzip)
+}
+
 /// Exports Rudis Observability [`SpanRecord`]s to Apache Parquet v1 bytes with the given codec.
 pub fn export_spans_to_parquet_with_codec(
     spans: &[SpanRecord],
@@ -580,6 +585,45 @@ pub fn export_logs_to_parquet_with_codec(logs: &[LogRecord], codec: CompressionC
         ParquetColumn::utf8("span_id", span_id),
         ParquetColumn::utf8("body", body),
         ParquetColumn::utf8("attrs_json", attrs_json),
+    ];
+    write_parquet_with_codec(&cols, codec)
+}
+
+/// Cold-tier Time-Series sample row stored in Apache Parquet v1 segments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TsColdSample {
+    pub series_key: String,
+    pub ts_ms: i64,
+    pub value: f64,
+}
+
+/// Exports Time-Series [`TsColdSample`]s to GZIP-compressed Apache Parquet v1 bytes.
+///
+/// Columns: `series_key` (`UTF8`), `ts_ms` (`INT64`), `value` (`DOUBLE`).
+pub fn write_ts_samples_to_parquet_gzip(samples: &[TsColdSample]) -> Vec<u8> {
+    write_ts_samples_to_parquet_with_codec(samples, CompressionCodec::Gzip)
+}
+
+/// Exports Time-Series [`TsColdSample`]s to Apache Parquet v1 bytes with the given codec.
+pub fn write_ts_samples_to_parquet_with_codec(
+    samples: &[TsColdSample],
+    codec: CompressionCodec,
+) -> Vec<u8> {
+    let n = samples.len();
+    let mut series_keys = Vec::with_capacity(n);
+    let mut ts_ms = Vec::with_capacity(n);
+    let mut values = Vec::with_capacity(n);
+
+    for s in samples {
+        series_keys.push(s.series_key.clone());
+        ts_ms.push(s.ts_ms);
+        values.push(s.value);
+    }
+
+    let cols = [
+        ParquetColumn::utf8("series_key", series_keys),
+        ParquetColumn::int64("ts_ms", ts_ms),
+        ParquetColumn::double("value", values),
     ];
     write_parquet_with_codec(&cols, codec)
 }
@@ -1224,6 +1268,187 @@ pub fn read_logs_from_parquet(raw: &[u8]) -> Result<Vec<LogRecord>, String> {
     Ok(out)
 }
 
+/// Pure-Rust Apache Parquet v1 reader for Rudis Observability [`SpanRecord`] files.
+///
+/// Supports both `UNCOMPRESSED` and `GZIP`-compressed `PLAIN` columns.
+pub fn read_spans_from_parquet(raw: &[u8]) -> Result<Vec<SpanRecord>, String> {
+    let meta = parse_parquet_footer(raw)?;
+    if meta.num_rows <= 0 || meta.row_groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let total_rows = usize::try_from(meta.num_rows).unwrap_or(0);
+    let mut out = Vec::with_capacity(total_rows.min(65_536));
+
+    for rg in &meta.row_groups {
+        let n =
+            usize::try_from(rg.num_rows).map_err(|_| "negative row_group num_rows".to_string())?;
+        if n == 0 {
+            continue;
+        }
+        let mut trace_id_col: Option<Vec<String>> = None;
+        let mut span_id_col: Option<Vec<String>> = None;
+        let mut parent_span_id_col: Option<Vec<String>> = None;
+        let mut service_col: Option<Vec<String>> = None;
+        let mut operation_col: Option<Vec<String>> = None;
+        let mut start_ns_col: Option<Vec<i64>> = None;
+        let mut end_ns_col: Option<Vec<i64>> = None;
+        let mut status_col: Option<Vec<String>> = None;
+        let mut attrs_col: Option<Vec<String>> = None;
+
+        for col in &rg.columns {
+            let Some(col_name) = col.path_in_schema.last().map(String::as_str) else {
+                continue;
+            };
+            match col_name {
+                "start_ns" | "end_ns" => {
+                    if col.physical_type != PARQUET_TYPE_INT64 {
+                        return Err(format!("{} column must be INT64", col_name));
+                    }
+                    let (ph, payload) = read_column_page_decoded(raw, col)?;
+                    if ph.num_values as usize != n {
+                        return Err(format!("{} page num_values mismatch", col_name));
+                    }
+                    let vals = decode_plain_i64_checked(&payload, n)?;
+                    if col_name == "start_ns" {
+                        start_ns_col = Some(vals);
+                    } else {
+                        end_ns_col = Some(vals);
+                    }
+                }
+                "trace_id" | "span_id" | "parent_span_id" | "service" | "operation" | "status"
+                | "attrs_json" => {
+                    if col.physical_type != PARQUET_TYPE_BYTE_ARRAY {
+                        return Err(format!("{} column must be BYTE_ARRAY", col_name));
+                    }
+                    let (ph, payload) = read_column_page_decoded(raw, col)?;
+                    if ph.num_values as usize != n {
+                        return Err(format!("{} page num_values mismatch", col_name));
+                    }
+                    let vals = decode_plain_utf8_checked(&payload, n)?;
+                    match col_name {
+                        "trace_id" => trace_id_col = Some(vals),
+                        "span_id" => span_id_col = Some(vals),
+                        "parent_span_id" => parent_span_id_col = Some(vals),
+                        "service" => service_col = Some(vals),
+                        "operation" => operation_col = Some(vals),
+                        "status" => status_col = Some(vals),
+                        "attrs_json" => attrs_col = Some(vals),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut trace_id_vals =
+            trace_id_col.ok_or_else(|| "missing trace_id column".to_string())?;
+        let mut span_id_vals = span_id_col.ok_or_else(|| "missing span_id column".to_string())?;
+        let mut parent_span_id_vals = parent_span_id_col.unwrap_or_else(|| vec![String::new(); n]);
+        let mut service_vals = service_col.unwrap_or_else(|| vec![String::new(); n]);
+        let mut operation_vals = operation_col.unwrap_or_else(|| vec![String::new(); n]);
+        let start_ns_vals = start_ns_col.ok_or_else(|| "missing start_ns column".to_string())?;
+        let end_ns_vals = end_ns_col.ok_or_else(|| "missing end_ns column".to_string())?;
+        let mut status_vals = status_col.unwrap_or_else(|| vec![String::new(); n]);
+        let mut attrs_vals = attrs_col.unwrap_or_else(|| vec![String::from("{}"); n]);
+
+        for i in 0..n {
+            let attrs: BTreeMap<String, String> =
+                serde_json::from_str(&attrs_vals[i]).unwrap_or_default();
+            out.push(SpanRecord {
+                trace_id: std::mem::take(&mut trace_id_vals[i]),
+                span_id: std::mem::take(&mut span_id_vals[i]),
+                parent_span_id: std::mem::take(&mut parent_span_id_vals[i]),
+                service: std::mem::take(&mut service_vals[i]),
+                operation: std::mem::take(&mut operation_vals[i]),
+                start_ns: start_ns_vals[i] as u64,
+                end_ns: end_ns_vals[i] as u64,
+                status: std::mem::take(&mut status_vals[i]),
+                attrs,
+            });
+            attrs_vals[i].clear();
+        }
+    }
+
+    Ok(out)
+}
+
+/// Pure-Rust Apache Parquet v1 reader for Time-Series [`TsColdSample`] files.
+///
+/// Supports both `UNCOMPRESSED` and `GZIP`-compressed `PLAIN` columns.
+pub fn read_ts_samples_from_parquet(raw: &[u8]) -> Result<Vec<TsColdSample>, String> {
+    let meta = parse_parquet_footer(raw)?;
+    if meta.num_rows <= 0 || meta.row_groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let total_rows = usize::try_from(meta.num_rows).unwrap_or(0);
+    let mut out = Vec::with_capacity(total_rows.min(65_536));
+
+    for rg in &meta.row_groups {
+        let n =
+            usize::try_from(rg.num_rows).map_err(|_| "negative row_group num_rows".to_string())?;
+        if n == 0 {
+            continue;
+        }
+        let mut series_key_col: Option<Vec<String>> = None;
+        let mut ts_ms_col: Option<Vec<i64>> = None;
+        let mut value_col: Option<Vec<f64>> = None;
+
+        for col in &rg.columns {
+            let Some(col_name) = col.path_in_schema.last().map(String::as_str) else {
+                continue;
+            };
+            match col_name {
+                "series_key" => {
+                    if col.physical_type != PARQUET_TYPE_BYTE_ARRAY {
+                        return Err("series_key column must be BYTE_ARRAY".to_string());
+                    }
+                    let (ph, payload) = read_column_page_decoded(raw, col)?;
+                    if ph.num_values as usize != n {
+                        return Err("series_key page num_values mismatch".to_string());
+                    }
+                    series_key_col = Some(decode_plain_utf8_checked(&payload, n)?);
+                }
+                "ts_ms" => {
+                    if col.physical_type != PARQUET_TYPE_INT64 {
+                        return Err("ts_ms column must be INT64".to_string());
+                    }
+                    let (ph, payload) = read_column_page_decoded(raw, col)?;
+                    if ph.num_values as usize != n {
+                        return Err("ts_ms page num_values mismatch".to_string());
+                    }
+                    ts_ms_col = Some(decode_plain_i64_checked(&payload, n)?);
+                }
+                "value" => {
+                    if col.physical_type != PARQUET_TYPE_DOUBLE {
+                        return Err("value column must be DOUBLE".to_string());
+                    }
+                    let (ph, payload) = read_column_page_decoded(raw, col)?;
+                    if ph.num_values as usize != n {
+                        return Err("value page num_values mismatch".to_string());
+                    }
+                    value_col = Some(decode_plain_f64_checked(&payload, n)?);
+                }
+                _ => {}
+            }
+        }
+
+        let mut series_key_vals =
+            series_key_col.ok_or_else(|| "missing series_key column".to_string())?;
+        let ts_ms_vals = ts_ms_col.ok_or_else(|| "missing ts_ms column".to_string())?;
+        let value_vals = value_col.ok_or_else(|| "missing value column".to_string())?;
+
+        for i in 0..n {
+            out.push(TsColdSample {
+                series_key: std::mem::take(&mut series_key_vals[i]),
+                ts_ms: ts_ms_vals[i],
+                value: value_vals[i],
+            });
+        }
+    }
+
+    Ok(out)
+}
+
 /// Summary of a single Parquet column chunk inside a row group (used by L2 footer cache).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParquetColumnChunkSummary {
@@ -1759,5 +1984,123 @@ mod tests {
                 assert_eq!(rec.attrs, orig.attrs);
             }
         }
+    }
+
+    #[test]
+    fn test_spans_parquet_gzip_roundtrip_and_compression_ratio() {
+        let mut spans = Vec::with_capacity(200);
+        for i in 0..200u64 {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("http.method".to_string(), "POST".to_string());
+            attrs.insert("region".to_string(), "us-west-2".to_string());
+            attrs.insert("idx".to_string(), i.to_string());
+            spans.push(SpanRecord {
+                trace_id: format!("trace-span-gzip-{:04}", i % 16),
+                span_id: format!("span-{:04}", i),
+                parent_span_id: if i % 4 == 0 {
+                    String::new()
+                } else {
+                    format!("span-{:04}", i - 1)
+                },
+                service: if i % 2 == 0 {
+                    "checkout".to_string()
+                } else {
+                    "payments".to_string()
+                },
+                operation: "POST /v1/authorize".to_string(),
+                start_ns: 1_700_000_000_000_000_000 + i * 1_000_000,
+                end_ns: 1_700_000_000_000_000_000 + i * 1_000_000 + 25_000_000,
+                status: if i % 15 == 0 {
+                    "ERROR".to_string()
+                } else {
+                    "OK".to_string()
+                },
+                attrs,
+            });
+        }
+
+        let raw_bytes = export_spans_to_parquet(&spans);
+        let gzip_bytes = export_spans_to_parquet_gzip(&spans);
+        assert!(
+            gzip_bytes.len() * 3 <= raw_bytes.len(),
+            "expected GZIP parquet to shrink repetitive spans by >= 3x (raw={}B, gzip={}B)",
+            raw_bytes.len(),
+            gzip_bytes.len()
+        );
+
+        let meta = parse_parquet_footer(&gzip_bytes).expect("valid gzip spans parquet footer");
+        assert_eq!(meta.num_rows, 200);
+        assert_eq!(meta.row_groups.len(), 1);
+        for col in &meta.row_groups[0].columns {
+            assert_eq!(col.codec, CompressionCodec::Gzip as i32);
+        }
+
+        let decoded_gzip = read_spans_from_parquet(&gzip_bytes).expect("decode gzip spans");
+        let decoded_raw = read_spans_from_parquet(&raw_bytes).expect("decode raw spans");
+        assert_eq!(decoded_gzip.len(), spans.len());
+        assert_eq!(decoded_raw.len(), spans.len());
+
+        for (orig, (g, r)) in spans
+            .iter()
+            .zip(decoded_gzip.iter().zip(decoded_raw.iter()))
+        {
+            for rec in [g, r] {
+                assert_eq!(rec.trace_id, orig.trace_id);
+                assert_eq!(rec.span_id, orig.span_id);
+                assert_eq!(rec.parent_span_id, orig.parent_span_id);
+                assert_eq!(rec.service, orig.service);
+                assert_eq!(rec.operation, orig.operation);
+                assert_eq!(rec.start_ns, orig.start_ns);
+                assert_eq!(rec.end_ns, orig.end_ns);
+                assert_eq!(rec.status, orig.status);
+                assert_eq!(rec.attrs, orig.attrs);
+            }
+        }
+
+        assert!(
+            read_spans_from_parquet(&export_spans_to_parquet_gzip(&[]))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_ts_samples_parquet_gzip_roundtrip() {
+        let mut samples = Vec::with_capacity(256);
+        for i in 0..256i64 {
+            samples.push(TsColdSample {
+                series_key: format!("cpu_usage:host-{}", i % 4),
+                ts_ms: 1_700_000_000_000 + i * 1_000,
+                value: 42.5 + (i as f64) * 0.25,
+            });
+        }
+
+        let raw_bytes =
+            write_ts_samples_to_parquet_with_codec(&samples, CompressionCodec::Uncompressed);
+        let gzip_bytes = write_ts_samples_to_parquet_gzip(&samples);
+        assert!(
+            gzip_bytes.len() < raw_bytes.len(),
+            "expected GZIP parquet to shrink TS samples (raw={}B, gzip={}B)",
+            raw_bytes.len(),
+            gzip_bytes.len()
+        );
+
+        let meta = parse_parquet_footer(&gzip_bytes).expect("valid gzip ts parquet footer");
+        assert_eq!(meta.num_rows, 256);
+        assert_eq!(meta.row_groups.len(), 1);
+        for col in &meta.row_groups[0].columns {
+            assert_eq!(col.codec, CompressionCodec::Gzip as i32);
+        }
+
+        let decoded_gzip = read_ts_samples_from_parquet(&gzip_bytes).expect("decode gzip ts");
+        let decoded_raw = read_ts_samples_from_parquet(&raw_bytes).expect("decode raw ts");
+        assert_eq!(decoded_gzip, samples);
+        assert_eq!(decoded_raw, samples);
+
+        assert!(
+            read_ts_samples_from_parquet(&write_ts_samples_to_parquet_gzip(&[]))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

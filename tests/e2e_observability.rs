@@ -1369,3 +1369,312 @@ fn test_observability_tail_based_sampling_and_health_summary_e2e() {
     assert!(health_json["recent_error_traces"].as_u64().unwrap_or(0) >= 1);
     assert!(health_json["traces_in_ram"].as_u64().unwrap_or(0) >= 2);
 }
+
+#[test]
+fn test_observability_traces_cold_parquet_bloom_pruning_and_hybrid_lookup_e2e() {
+    let _obs_guard = OBS_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let port = 16954;
+    let http_port = 19954;
+    let tmp_dir =
+        std::env::temp_dir().join(format!("rudis_obs_cold_traces_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let parquet_dir = tmp_dir.join("cold_spans_parquet");
+    std::fs::create_dir_all(&parquet_dir).unwrap();
+
+    struct TraceColdRestore {
+        port: u16,
+        tmp_dir: std::path::PathBuf,
+    }
+    impl Drop for TraceColdRestore {
+        fn drop(&mut self) {
+            rudis::observability::set_obs_max_traces_per_shard(0);
+            rudis::observability::set_obs_parquet_dir(self.port, None);
+            rudis::observability::clear_cold_span_segments();
+            let _ = std::fs::remove_dir_all(&self.tmp_dir);
+        }
+    }
+    let _restore = TraceColdRestore {
+        port,
+        tmp_dir: tmp_dir.clone(),
+    };
+
+    rudis::observability::clear_cold_span_segments();
+    rudis::observability::set_obs_max_traces_per_shard(2);
+    rudis::observability::set_obs_parquet_dir(port, Some(parquet_dir.clone()));
+
+    rudis::config::set_data_dir(port, tmp_dir.clone());
+    rudis::telemetry::bind_metrics_listener(
+        port,
+        format!("127.0.0.1:{}", http_port).parse().unwrap(),
+    )
+    .expect("bind metrics listener");
+    start_test_server(port, 2);
+
+    for _ in 0..40 {
+        if TcpStream::connect(format!("127.0.0.1:{}", http_port)).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // Ingest 220 distinct traces so >= 128 spans are evicted and automatically flushed to
+    // GZIP-compressed Parquet in the background.
+    let base_ns: u64 = 1_785_000_000_000_000_000;
+    for i in 0..220u64 {
+        rudis::observability::ingest_span_for_port(
+            port,
+            rudis::observability::SpanRecord {
+                trace_id: format!("e2e-cold-trace-{:04}", i),
+                span_id: format!("root-span-{:04}", i),
+                parent_span_id: String::new(),
+                service: "cold-checkout".to_string(),
+                operation: format!("POST /cold-order/{}", i),
+                start_ns: base_ns + i * 1_000_000,
+                end_ns: base_ns + i * 1_000_000 + 30_000_000,
+                status: "OK".to_string(),
+                attrs: std::collections::BTreeMap::new(),
+            },
+        );
+    }
+
+    // Wait for background auto-flush (or flush any remaining buffered spans).
+    for _ in 0..40 {
+        if !rudis::observability::cold_span_segments_snapshot().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let _ = rudis::observability::flush_cold_spans_to_parquet_for_port(port);
+
+    let segs = rudis::observability::cold_span_segments_snapshot();
+    assert!(
+        !segs.is_empty(),
+        "expected >= 1 cold span Parquet segment on disk"
+    );
+    let first_seg = &segs[0];
+    assert!(first_seg.path.exists());
+    let raw = std::fs::read(&first_seg.path).expect("read cold span parquet");
+    assert_eq!(&raw[0..4], b"PAR1");
+    assert_eq!(&raw[raw.len() - 4..], b"PAR1");
+    let decoded = rudis::parquet_export::read_spans_from_parquet(&raw)
+        .expect("decode cold span gzip parquet");
+    assert!(!decoded.is_empty());
+    let evicted_tid = decoded[0].trace_id.clone();
+    let evicted_op = decoded[0].operation.clone();
+
+    // 1. Bloom filter pruning: querying an absent trace_id via Tempo opens ZERO cold span files.
+    let reads_before = rudis::observability::OBS_COLD_SPAN_PARQUET_READS_TOTAL
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let pruned_before = rudis::observability::OBS_COLD_SPAN_BLOOM_PRUNED_TOTAL
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let absent_resp = http_call(
+        http_port,
+        "GET",
+        "/api/traces/e2e-definitely-absent-trace-999999",
+        None,
+    );
+    assert!(
+        absent_resp.starts_with("HTTP/1.1 404"),
+        "expected 404 for absent trace: {}",
+        absent_resp
+    );
+    assert_eq!(
+        rudis::observability::OBS_COLD_SPAN_PARQUET_READS_TOTAL
+            .load(std::sync::atomic::Ordering::Relaxed),
+        reads_before,
+        "absent trace_id should be pruned by 512-bit trace_id_bloom"
+    );
+    assert!(
+        rudis::observability::OBS_COLD_SPAN_BLOOM_PRUNED_TOTAL
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > pruned_before,
+        "expected cold_span_bloom_pruned counter to increment"
+    );
+
+    // 2. Hybrid trace lookup: add a NEW hot child span for `evicted_tid` and query Tempo!
+    rudis::observability::ingest_span_for_port(
+        port,
+        rudis::observability::SpanRecord {
+            trace_id: evicted_tid.clone(),
+            span_id: "hybrid-hot-child-span".to_string(),
+            parent_span_id: decoded[0].span_id.clone(),
+            service: "cold-checkout".to_string(),
+            operation: "SELECT hot_overlay".to_string(),
+            start_ns: decoded[0].start_ns + 5_000_000,
+            end_ns: decoded[0].end_ns - 5_000_000,
+            status: "OK".to_string(),
+            attrs: std::collections::BTreeMap::new(),
+        },
+    );
+    let hybrid_tempo = http_call(
+        http_port,
+        "GET",
+        &format!("/api/traces/{}", evicted_tid),
+        None,
+    );
+    assert!(
+        hybrid_tempo.starts_with("HTTP/1.1 200"),
+        "Tempo hybrid trace lookup failed: {}",
+        hybrid_tempo
+    );
+    assert!(
+        hybrid_tempo.contains(&evicted_op),
+        "missing cold Parquet span '{}' in hybrid Tempo response: {}",
+        evicted_op,
+        hybrid_tempo
+    );
+    assert!(
+        hybrid_tempo.contains("SELECT hot_overlay"),
+        "missing hot RAM span in hybrid Tempo response: {}",
+        hybrid_tempo
+    );
+
+    // 3. Health summary reports cold_span_segments, cold_span_bytes, cold_span_bloom_pruned.
+    let summary = rudis::observability::obs_health_summary_for_port(port);
+    assert!(summary["cold_span_segments"].as_u64().unwrap_or(0) >= 1);
+    assert!(summary["cold_span_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(summary["cold_span_bloom_pruned"].as_u64().unwrap_or(0) >= 1);
+}
+
+#[test]
+fn test_tsdb_cold_parquet_flush_bloom_pruning_and_hybrid_ts_range_e2e() {
+    let _obs_guard = OBS_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let port = 16956;
+    let http_port = 19956;
+    let tmp_dir =
+        std::env::temp_dir().join(format!("rudis_ts_cold_parquet_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let parquet_dir = tmp_dir.join("cold_ts_parquet");
+    std::fs::create_dir_all(&parquet_dir).unwrap();
+
+    struct TsColdE2eRestore {
+        port: u16,
+        tmp_dir: std::path::PathBuf,
+    }
+    impl Drop for TsColdE2eRestore {
+        fn drop(&mut self) {
+            rudis::timeseries::set_ts_parquet_dir(self.port, None);
+            rudis::timeseries::clear_cold_ts_segments();
+            let _ = std::fs::remove_dir_all(&self.tmp_dir);
+        }
+    }
+    let _restore = TsColdE2eRestore {
+        port,
+        tmp_dir: tmp_dir.clone(),
+    };
+
+    rudis::timeseries::clear_cold_ts_segments();
+    rudis::timeseries::set_ts_parquet_dir(port, Some(parquet_dir.clone()));
+
+    rudis::config::set_data_dir(port, tmp_dir.clone());
+    rudis::telemetry::bind_metrics_listener(
+        port,
+        format!("127.0.0.1:{}", http_port).parse().unwrap(),
+    )
+    .expect("bind metrics listener");
+    start_test_server(port, 2);
+
+    for _ in 0..40 {
+        if TcpStream::connect(format!("127.0.0.1:{}", http_port)).is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let series_key = "e2e_cold_ts:latency_ms";
+    let base_ms: u64 = 1_790_000_000_000;
+    // Isolate from samples left in the shared global TSDB by earlier E2E tests in this binary.
+    let _ = rudis::timeseries::flush_cold_samples_before(port, base_ms);
+    rudis::timeseries::clear_cold_ts_segments();
+    let mut labels = std::collections::BTreeMap::new();
+    labels.insert("__name__".to_string(), "e2e_cold_latency_ms".to_string());
+    labels.insert("service".to_string(), "cold-metrics-svc".to_string());
+
+    // Ingest 20 samples spaced 1s apart.
+    for i in 0..20u64 {
+        rudis::timeseries::try_ingest_labeled_sample(
+            port,
+            series_key,
+            base_ms + i * 1_000,
+            100.0 + (i as f64),
+            0,
+            &labels,
+        )
+        .unwrap();
+    }
+
+    // Flush the first 10 samples (< base_ms + 10_000) to a cold GZIP Parquet segment.
+    let seg = rudis::timeseries::flush_cold_samples_before(port, base_ms + 10_000)
+        .expect("expected TSDB cold flush to produce a Parquet segment");
+    assert!(seg.path.exists());
+    assert!(seg.sample_count >= 10);
+    let raw = std::fs::read(&seg.path).expect("read cold ts parquet");
+    assert_eq!(&raw[0..4], b"PAR1");
+    assert_eq!(&raw[raw.len() - 4..], b"PAR1");
+    let decoded = rudis::parquet_export::read_ts_samples_from_parquet(&raw)
+        .expect("decode cold ts gzip parquet");
+    assert!(decoded.iter().any(|s| s.series_key == series_key));
+
+    // 1. Bloom pruning on an absent series opens ZERO cold Parquet files.
+    let reads_before =
+        rudis::timeseries::TS_COLD_PARQUET_READS_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+    let pruned_before = rudis::timeseries::TS_COLD_PARQUET_BLOOM_PRUNED_TOTAL
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        rudis::timeseries::range_query("e2e_absent_ts_series_xyz", 0, u64::MAX, None, None, false)
+            .is_none()
+    );
+    assert_eq!(
+        rudis::timeseries::TS_COLD_PARQUET_READS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
+        reads_before,
+        "absent series should be pruned by 512-bit series_bloom"
+    );
+    assert!(
+        rudis::timeseries::TS_COLD_PARQUET_BLOOM_PRUNED_TOTAL
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > pruned_before
+    );
+
+    // 2. Hybrid `TS.RANGE` over RESP merges all 10 cold Parquet + 10 hot RAM samples in order!
+    let mut out = Vec::new();
+    rudis::timeseries::run_for_port(
+        port,
+        "TS.RANGE",
+        &[
+            bytes::Bytes::from(series_key.as_bytes().to_vec()),
+            bytes::Bytes::from(base_ms.to_string().into_bytes()),
+            bytes::Bytes::from((base_ms + 19_000).to_string().into_bytes()),
+        ],
+        &mut out,
+    );
+    let resp = String::from_utf8(out).unwrap();
+    assert!(
+        resp.starts_with("*20\r\n"),
+        "expected 20 merged cold+hot samples from TS.RANGE, got: {}",
+        resp
+    );
+    assert!(resp.contains(&format!(":{}\r\n", base_ms)));
+    assert!(resp.contains(&format!(":{}\r\n", base_ms + 19_000)));
+
+    // 3. Hybrid PromQL `/api/v1/query_range` also transparently merges cold + hot samples!
+    let prom_q = http_call(
+        http_port,
+        "GET",
+        &format!(
+            "/api/v1/query_range?query=e2e_cold_latency_ms&start={}&end={}&step=1",
+            base_ms / 1000,
+            (base_ms + 19_000) / 1000
+        ),
+        None,
+    );
+    assert!(
+        prom_q.starts_with("HTTP/1.1 200"),
+        "PromQL hybrid query_range failed: {}",
+        prom_q
+    );
+    assert!(
+        prom_q.contains("\"100\"") && prom_q.contains("\"119\""),
+        "PromQL hybrid query_range missing cold or hot boundary values: {}",
+        prom_q
+    );
+}
