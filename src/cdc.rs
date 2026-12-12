@@ -11,11 +11,14 @@
 
 use bytes::Bytes;
 use parking_lot::Mutex;
+use ring::digest::{Context as Sha256Context, SHA256, digest as ring_digest};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -190,6 +193,12 @@ impl<'a> Cursor<'a> {
             0xfe => self.read_u64_le(),
             other => Err(format!("invalid MySQL lenenc int prefix 0x{:02X}", other)),
         }
+    }
+
+    fn read_lenenc_string(&mut self) -> Result<String, String> {
+        let len = self.read_lenenc_int()? as usize;
+        let raw = self.read_bytes(len)?;
+        Ok(String::from_utf8_lossy(raw).into_owned())
     }
 
     fn read_u32(&mut self) -> Result<u32, String> {
@@ -561,6 +570,18 @@ enum CdcDialect {
     Mysql,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CdcTlsMode {
+    Disabled,
+    /// Encrypt over TLS without certificate verification (only when explicitly requested
+    /// via `sslmode=require`, `sslmode=verify-none`, `ssl=true`, or `ssl-mode=REQUIRED`).
+    RequireNoVerify,
+    /// Encrypt over TLS and verify the server certificate chain (without hostname check).
+    VerifyCa,
+    /// Encrypt over TLS and verify both certificate chain and server hostname.
+    VerifyFull,
+}
+
 #[derive(Debug, Clone)]
 struct CdcConnInfo {
     dialect: CdcDialect,
@@ -569,33 +590,121 @@ struct CdcConnInfo {
     host: String,
     port: u16,
     database: String,
+    tls_mode: CdcTlsMode,
+    ssl_root_cert: Option<PathBuf>,
 }
 
 fn parse_source_url(url: &str) -> Result<CdcConnInfo, String> {
-    let (dialect, rest, default_user, default_port, default_db) = if let Some(r) = url
+    let (dialect, rest, default_user, default_port, default_db, mut tls_mode) = if let Some(r) = url
+        .strip_prefix("postgres+tls://")
+        .or_else(|| url.strip_prefix("postgresql+tls://"))
+    {
+        (
+            CdcDialect::Postgres,
+            r,
+            "postgres",
+            5432u16,
+            "postgres",
+            CdcTlsMode::VerifyFull,
+        )
+    } else if let Some(r) = url
         .strip_prefix("postgres://")
         .or_else(|| url.strip_prefix("postgresql://"))
     {
-        (CdcDialect::Postgres, r, "postgres", 5432u16, "postgres")
+        (
+            CdcDialect::Postgres,
+            r,
+            "postgres",
+            5432u16,
+            "postgres",
+            CdcTlsMode::Disabled,
+        )
+    } else if let Some(r) = url.strip_prefix("mysql+tls://") {
+        (
+            CdcDialect::Mysql,
+            r,
+            "root",
+            3306u16,
+            "",
+            CdcTlsMode::VerifyFull,
+        )
     } else if let Some(r) = url.strip_prefix("mysql://") {
-        (CdcDialect::Mysql, r, "root", 3306u16, "")
+        (
+            CdcDialect::Mysql,
+            r,
+            "root",
+            3306u16,
+            "",
+            CdcTlsMode::Disabled,
+        )
     } else {
         return Err(format!(
-            "invalid CDC source URL '{}': must start with postgres://, postgresql://, or mysql://",
+            "invalid CDC source URL '{}': must start with postgres://, postgresql://, postgres+tls://, postgresql+tls://, mysql://, or mysql+tls://",
             url
         ));
     };
 
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx + 1..]),
-        None => (rest, default_db),
+    let (before_query, query_opt) = match rest.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (rest, None),
     };
-    let database = path_and_query
-        .split('?')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_db)
-        .to_string();
+
+    let (authority, path_part) = match before_query.find('/') {
+        Some(idx) => (&before_query[..idx], &before_query[idx + 1..]),
+        None => (before_query, default_db),
+    };
+    let database = if path_part.is_empty() {
+        default_db.to_string()
+    } else {
+        path_part.to_string()
+    };
+
+    let mut ssl_root_cert: Option<PathBuf> = None;
+    if let Some(query) = query_opt {
+        for pair in query.split('&').filter(|s| !s.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let key_lc = k.to_ascii_lowercase();
+            let val_lc = v.to_ascii_lowercase();
+            match key_lc.as_str() {
+                "sslmode" | "ssl-mode" | "ssl_mode" => match val_lc.as_str() {
+                    "disable" | "disabled" | "false" | "0" => tls_mode = CdcTlsMode::Disabled,
+                    "require" | "required" | "verify-none" | "verify_none" | "prefer" | "allow" => {
+                        tls_mode = CdcTlsMode::RequireNoVerify;
+                    }
+                    "verify-ca" | "verify_ca" => tls_mode = CdcTlsMode::VerifyCa,
+                    "verify-full" | "verify_full" | "verify-identity" | "verify_identity" => {
+                        tls_mode = CdcTlsMode::VerifyFull;
+                    }
+                    other => {
+                        return Err(format!(
+                            "invalid CDC TLS sslmode '{}' in URL '{}'",
+                            other, url
+                        ));
+                    }
+                },
+                "ssl" => match val_lc.as_str() {
+                    "true" | "1" | "yes" | "require" | "required" => {
+                        if tls_mode == CdcTlsMode::Disabled {
+                            tls_mode = CdcTlsMode::RequireNoVerify;
+                        }
+                    }
+                    "false" | "0" | "no" | "disable" | "disabled" => {
+                        tls_mode = CdcTlsMode::Disabled;
+                    }
+                    other => {
+                        return Err(format!("invalid CDC ssl parameter '{}' in URL", other));
+                    }
+                },
+                "sslrootcert" | "ssl-ca" | "ssl_ca" if !v.is_empty() => {
+                    ssl_root_cert = Some(PathBuf::from(v));
+                    if tls_mode == CdcTlsMode::Disabled {
+                        tls_mode = CdcTlsMode::VerifyFull;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 
     let (userinfo, hostport) = match authority.rsplit_once('@') {
         Some((u, h)) => (Some(u), h),
@@ -642,7 +751,250 @@ fn parse_source_url(url: &str) -> Result<CdcConnInfo, String> {
         host,
         port,
         database,
+        tls_mode,
+        ssl_root_cert,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Unified CDC Transport Stream (Plain TCP or rustls ClientConnection)
+// ---------------------------------------------------------------------------
+
+/// Permissive certificate verifier used ONLY when the user explicitly requests
+/// `sslmode=require` / `sslmode=verify-none` / `ssl=true` / `ssl-mode=REQUIRED`.
+#[derive(Debug)]
+struct DangerousServerCertVerifier;
+
+impl rustls::client::danger::ServerCertVerifier for DangerousServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![
+            rustls::SignatureScheme::RSA_PKCS1_SHA256,
+            rustls::SignatureScheme::RSA_PKCS1_SHA384,
+            rustls::SignatureScheme::RSA_PKCS1_SHA512,
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+            rustls::SignatureScheme::ECDSA_NISTP521_SHA512,
+            rustls::SignatureScheme::RSA_PSS_SHA256,
+            rustls::SignatureScheme::RSA_PSS_SHA384,
+            rustls::SignatureScheme::RSA_PSS_SHA512,
+            rustls::SignatureScheme::ED25519,
+        ]
+    }
+}
+
+/// Verifies certificate chain against trusted CA roots without checking hostname (`verify-ca`).
+#[derive(Debug)]
+struct CdcChainOnlyVerifier(Arc<rustls::client::WebPkiServerVerifier>);
+
+impl rustls::client::danger::ServerCertVerifier for CdcChainOnlyVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        match self
+            .0
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName
+                | rustls::CertificateError::NotValidForNameContext { .. },
+            )) => Ok(rustls::client::danger::ServerCertVerified::assertion()),
+            other => other,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+
+fn load_cdc_root_certs(ssl_root_cert: Option<&Path>) -> Result<rustls::RootCertStore, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    let add_pem_or_der =
+        |roots: &mut rustls::RootCertStore, bytes: &[u8], label: &str| -> Result<usize, String> {
+            let mut added = 0usize;
+            if bytes.windows(11).any(|w| w == b"-----BEGIN ") {
+                for cert_res in CertificateDer::pem_slice_iter(bytes) {
+                    let cert =
+                        cert_res.map_err(|e| format!("invalid PEM cert in {}: {}", label, e))?;
+                    if roots.add(cert).is_ok() {
+                        added += 1;
+                    }
+                }
+            } else {
+                roots
+                    .add(CertificateDer::from(bytes.to_vec()))
+                    .map_err(|e| format!("invalid DER cert in {}: {}", label, e))?;
+                added += 1;
+            }
+            Ok(added)
+        };
+
+    if let Some(ca_path) = ssl_root_cert {
+        let bytes = std::fs::read(ca_path)
+            .map_err(|e| format!("cannot read sslrootcert {}: {}", ca_path.display(), e))?;
+        let added = add_pem_or_der(&mut roots, &bytes, &ca_path.display().to_string())?;
+        if added == 0 {
+            return Err(format!("no CA certificates found in {}", ca_path.display()));
+        }
+        return Ok(roots);
+    }
+
+    // Fall back to standard OS CA certificate bundles.
+    const SYSTEM_CA_PATHS: &[&str] = &[
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/ca-bundle.pem",
+    ];
+    for p in SYSTEM_CA_PATHS {
+        if let Ok(bytes) = std::fs::read(p)
+            && add_pem_or_der(&mut roots, &bytes, p).unwrap_or(0) > 0
+        {
+            return Ok(roots);
+        }
+    }
+    Err("no CA certificates found; specify sslrootcert=<path> or sslmode=require".into())
+}
+
+fn build_cdc_tls_client_config(conn: &CdcConnInfo) -> Result<Arc<rustls::ClientConfig>, String> {
+    match conn.tls_mode {
+        CdcTlsMode::Disabled => Err("TLS is disabled for this CDC connection".into()),
+        CdcTlsMode::RequireNoVerify => {
+            let cfg = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(DangerousServerCertVerifier))
+                .with_no_client_auth();
+            Ok(Arc::new(cfg))
+        }
+        CdcTlsMode::VerifyCa => {
+            let roots = load_cdc_root_certs(conn.ssl_root_cert.as_deref())?;
+            let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+                .build()
+                .map_err(|e| format!("failed to build WebPKI verifier: {}", e))?;
+            let cfg = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(CdcChainOnlyVerifier(inner)))
+                .with_no_client_auth();
+            Ok(Arc::new(cfg))
+        }
+        CdcTlsMode::VerifyFull => {
+            let roots = load_cdc_root_certs(conn.ssl_root_cert.as_deref())?;
+            let cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Ok(Arc::new(cfg))
+        }
+    }
+}
+
+enum CdcStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl CdcStream {
+    fn upgrade_tls(tcp: TcpStream, conn: &CdcConnInfo) -> Result<Self, String> {
+        let cfg = build_cdc_tls_client_config(conn)?;
+        let server_name = ServerName::try_from(conn.host.clone())
+            .map_err(|_| format!("invalid TLS server name '{}'", conn.host))?;
+        let client_conn = rustls::ClientConnection::new(cfg, server_name)
+            .map_err(|e| format!("rustls ClientConnection error: {}", e))?;
+        let mut tls = rustls::StreamOwned::new(client_conn, tcp);
+        while tls.conn.is_handshaking() {
+            tls.conn
+                .complete_io(&mut tls.sock)
+                .map_err(|e| format!("TLS handshake failed: {}", e))?;
+        }
+        Ok(Self::Tls(Box::new(tls)))
+    }
+
+    fn is_tls(&self) -> bool {
+        matches!(self, Self::Tls(_))
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_read_timeout(dur),
+            Self::Tls(s) => s.get_ref().set_read_timeout(dur),
+        }
+    }
+}
+
+impl Read for CdcStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for CdcStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -954,6 +1306,7 @@ struct CdcSubscription {
     state: AtomicU8,
     applied_lsn: AtomicU64,
     events_applied: AtomicU64,
+    snapshot_rows: AtomicU64,
     errors: AtomicU64,
     lag_ms: AtomicI64,
     paused: AtomicBool,
@@ -970,6 +1323,7 @@ impl CdcSubscription {
             state: AtomicU8::new(CdcState::Starting as u8),
             applied_lsn: AtomicU64::new(initial_lsn),
             events_applied: AtomicU64::new(0),
+            snapshot_rows: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             lag_ms: AtomicI64::new(0),
             paused: AtomicBool::new(false),
@@ -1170,7 +1524,7 @@ fn pg_now_us() -> i64 {
     unix_us - PG_EPOCH_UNIX_US
 }
 
-fn write_startup_message(stream: &mut TcpStream, conn: &CdcConnInfo) -> io::Result<()> {
+fn write_startup_message(stream: &mut CdcStream, conn: &CdcConnInfo) -> io::Result<()> {
     let mut body = Vec::with_capacity(128);
     // Protocol 3.0 = 196608 (0x0003_0000)
     body.extend_from_slice(&196608_i32.to_be_bytes());
@@ -1192,7 +1546,7 @@ fn write_startup_message(stream: &mut TcpStream, conn: &CdcConnInfo) -> io::Resu
     stream.flush()
 }
 
-fn write_password_message(stream: &mut TcpStream, password: &str) -> io::Result<()> {
+fn write_password_message(stream: &mut CdcStream, password: &str) -> io::Result<()> {
     let len = (4 + password.len() + 1) as i32;
     let mut buf = Vec::with_capacity(1 + len as usize);
     buf.push(b'p');
@@ -1203,7 +1557,7 @@ fn write_password_message(stream: &mut TcpStream, password: &str) -> io::Result<
     stream.flush()
 }
 
-fn write_simple_query(stream: &mut TcpStream, sql: &str) -> io::Result<()> {
+fn write_simple_query(stream: &mut CdcStream, sql: &str) -> io::Result<()> {
     let len = (4 + sql.len() + 1) as i32;
     let mut buf = Vec::with_capacity(1 + len as usize);
     buf.push(b'Q');
@@ -1214,7 +1568,7 @@ fn write_simple_query(stream: &mut TcpStream, sql: &str) -> io::Result<()> {
     stream.flush()
 }
 
-fn write_standby_status_update(stream: &mut TcpStream, lsn: u64) -> io::Result<()> {
+fn write_standby_status_update(stream: &mut CdcStream, lsn: u64) -> io::Result<()> {
     // CopyData ('d') containing Standby Status Update ('r', 34 bytes).
     let mut payload = [0u8; 34];
     payload[0] = b'r';
@@ -1233,7 +1587,7 @@ fn write_standby_status_update(stream: &mut TcpStream, lsn: u64) -> io::Result<(
     stream.flush()
 }
 
-fn read_pg_message(stream: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
+fn read_pg_message(stream: &mut CdcStream) -> io::Result<(u8, Vec<u8>)> {
     let mut hdr = [0u8; 5];
     stream.read_exact(&mut hdr)?;
     let tag = hdr[0];
@@ -1504,7 +1858,7 @@ fn parse_pg_data_row(payload: &[u8]) -> Result<Vec<PgTupleValue>, String> {
 }
 
 fn run_pg_initial_snapshot(
-    stream: &mut TcpStream,
+    stream: &mut CdcStream,
     sub: &CdcSubscription,
     resp: &mut RespClient,
 ) -> Result<(), String> {
@@ -1554,18 +1908,45 @@ fn run_pg_initial_snapshot(
 
     if applied > 0 {
         sub.events_applied.fetch_add(applied, Ordering::Relaxed);
+        sub.snapshot_rows.fetch_add(applied, Ordering::Relaxed);
     }
     sub.snapshot_done.store(true, Ordering::Release);
     Ok(())
 }
 
-fn run_single_session(port: u16, sub: &CdcSubscription, conn: &CdcConnInfo) -> Result<(), String> {
+fn pg_connect_stream(conn: &CdcConnInfo) -> Result<CdcStream, String> {
     let addr = format!("{}:{}", conn.host, conn.port);
-    let mut stream =
+    let mut tcp =
         TcpStream::connect(&addr).map_err(|e| format!("PG connect to {} failed: {}", addr, e))?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+
+    if conn.tls_mode == CdcTlsMode::Disabled {
+        return Ok(CdcStream::Plain(tcp));
+    }
+
+    // PostgreSQL SSLRequest: 8 bytes [length=8 (4B BE), SSLRequest code=80877103 (4B BE)].
+    const PG_SSL_REQUEST: [u8; 8] = [0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f];
+    tcp.write_all(&PG_SSL_REQUEST)
+        .and_then(|_| tcp.flush())
+        .map_err(|e| format!("PG SSLRequest write failed: {}", e))?;
+
+    let mut reply = [0u8; 1];
+    tcp.read_exact(&mut reply)
+        .map_err(|e| format!("PG SSLRequest response read failed: {}", e))?;
+    match reply[0] {
+        b'S' => CdcStream::upgrade_tls(tcp, conn),
+        b'N' => Err("PostgreSQL server refused SSL/TLS connection".into()),
+        other => Err(format!(
+            "unexpected PG SSLRequest response byte 0x{:02X}",
+            other
+        )),
+    }
+}
+
+fn run_single_session(port: u16, sub: &CdcSubscription, conn: &CdcConnInfo) -> Result<(), String> {
+    let mut stream = pg_connect_stream(conn)?;
 
     write_startup_message(&mut stream, conn)
         .map_err(|e| format!("PG startup write failed: {}", e))?;
@@ -1782,8 +2163,11 @@ fn run_single_session(port: u16, sub: &CdcSubscription, conn: &CdcConnInfo) -> R
 const MYSQL_CLIENT_LONG_PASSWORD: u32 = 0x0000_0001;
 const MYSQL_CLIENT_CONNECT_WITH_DB: u32 = 0x0000_0008;
 const MYSQL_CLIENT_PROTOCOL_41: u32 = 0x0000_0200;
+const MYSQL_CLIENT_SSL: u32 = 0x0000_0800;
 const MYSQL_CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000;
+const MYSQL_CLIENT_PLUGIN_AUTH: u32 = 0x0008_0000;
 
+const MYSQL_COM_QUERY: u8 = 0x03;
 const MYSQL_COM_BINLOG_DUMP: u8 = 0x12;
 
 const BINLOG_QUERY_EVENT: u8 = 2;
@@ -1835,7 +2219,27 @@ pub fn mysql_native_password_scramble(password: &str, scramble: &[u8]) -> Vec<u8
         .collect()
 }
 
-fn read_mysql_packet(stream: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
+/// Computes the MySQL 8.0+ `caching_sha2_password` authentication token:
+/// `XOR(SHA256(password), SHA256(SHA256(SHA256(password)) || nonce))`.
+pub fn caching_sha2_password_scramble(password: &str, nonce: &[u8]) -> Vec<u8> {
+    if password.is_empty() {
+        return Vec::new();
+    }
+    let stage1 = ring_digest(&SHA256, password.as_bytes());
+    let stage2 = ring_digest(&SHA256, stage1.as_ref());
+    let mut ctx = Sha256Context::new(&SHA256);
+    ctx.update(stage2.as_ref());
+    ctx.update(nonce);
+    let stage3 = ctx.finish();
+    stage1
+        .as_ref()
+        .iter()
+        .zip(stage3.as_ref().iter())
+        .map(|(a, b)| a ^ b)
+        .collect()
+}
+
+fn read_mysql_packet<R: Read>(stream: &mut R) -> io::Result<(u8, Vec<u8>)> {
     let mut hdr = [0u8; 4];
     stream.read_exact(&mut hdr)?;
     let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
@@ -1847,7 +2251,7 @@ fn read_mysql_packet(stream: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
     Ok((seq_id, payload))
 }
 
-fn write_mysql_packet(stream: &mut TcpStream, seq_id: u8, payload: &[u8]) -> io::Result<()> {
+fn write_mysql_packet<W: Write>(stream: &mut W, seq_id: u8, payload: &[u8]) -> io::Result<()> {
     let len = payload.len();
     let hdr = [
         (len & 0xff) as u8,
@@ -1874,8 +2278,16 @@ fn parse_mysql_err_packet(payload: &[u8]) -> String {
     format!("MySQL error {}: {}", code, msg)
 }
 
-/// Parses a MySQL v10 Initial Handshake Packet and extracts the 20-byte auth scramble.
-fn parse_mysql_handshake_v10(payload: &[u8]) -> Result<Vec<u8>, String> {
+#[derive(Debug, Clone)]
+struct MysqlHandshakeV10 {
+    scramble: Vec<u8>,
+    capabilities: u32,
+    auth_plugin_name: String,
+}
+
+/// Parses a MySQL v10 Initial Handshake Packet and extracts scramble, server capabilities,
+/// and the advertised authentication plugin name (if `CLIENT_PLUGIN_AUTH` is set).
+fn parse_mysql_handshake_v10(payload: &[u8]) -> Result<MysqlHandshakeV10, String> {
     let mut c = Cursor::new(payload);
     let proto = c.read_u8()?;
     if proto != 10 {
@@ -1889,34 +2301,94 @@ fn parse_mysql_handshake_v10(payload: &[u8]) -> Result<Vec<u8>, String> {
 
     let mut scramble = Vec::with_capacity(20);
     scramble.extend_from_slice(part1);
+    let mut capabilities = cap_lo;
+    let mut auth_plugin_name = String::new();
 
     if c.remaining() >= 16 {
         let _charset = c.read_u8()?;
         let _status = c.read_u16_le()?;
         let cap_hi = c.read_u16_le()? as u32;
-        let cap = cap_lo | (cap_hi << 16);
+        capabilities = cap_lo | (cap_hi << 16);
         let auth_len = c.read_u8()? as usize;
         let _reserved = c.read_bytes(10)?;
-        if (cap & MYSQL_CLIENT_SECURE_CONNECTION) != 0 && c.remaining() > 0 {
+        if (capabilities & MYSQL_CLIENT_SECURE_CONNECTION) != 0 && c.remaining() > 0 {
             let part2_len = auth_len.saturating_sub(8).max(13).min(c.remaining());
             let part2 = c.read_bytes(part2_len)?;
             let trimmed = part2.strip_suffix(&[0]).unwrap_or(part2);
             let take = trimmed.len().min(12);
             scramble.extend_from_slice(&trimmed[..take]);
         }
+        if (capabilities & MYSQL_CLIENT_PLUGIN_AUTH) != 0 && c.remaining() > 0 {
+            let rest = c.read_bytes(c.remaining())?;
+            let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+            auth_plugin_name = String::from_utf8_lossy(&rest[..end]).into_owned();
+        }
     }
-    Ok(scramble)
+    Ok(MysqlHandshakeV10 {
+        scramble,
+        capabilities,
+        auth_plugin_name,
+    })
 }
 
-fn build_mysql_handshake_response41(conn: &CdcConnInfo, scramble: &[u8]) -> Vec<u8> {
+fn mysql_client_flags(conn: &CdcConnInfo, server_caps: u32, use_tls: bool) -> u32 {
     let mut flags =
         MYSQL_CLIENT_LONG_PASSWORD | MYSQL_CLIENT_PROTOCOL_41 | MYSQL_CLIENT_SECURE_CONNECTION;
     if !conn.database.is_empty() {
         flags |= MYSQL_CLIENT_CONNECT_WITH_DB;
     }
+    if use_tls {
+        flags |= MYSQL_CLIENT_SSL;
+    }
+    if (server_caps & MYSQL_CLIENT_PLUGIN_AUTH) != 0 {
+        flags |= MYSQL_CLIENT_PLUGIN_AUTH;
+    }
+    flags
+}
 
-    let auth = mysql_native_password_scramble(&conn.password, scramble);
-    let mut buf = Vec::with_capacity(64 + conn.user.len() + conn.database.len() + auth.len());
+/// Builds the 32-byte MySQL `SSLRequest` packet sent before upgrading the TCP stream to TLS.
+fn build_mysql_ssl_request(conn: &CdcConnInfo, server_caps: u32) -> Vec<u8> {
+    let flags = mysql_client_flags(conn, server_caps, true);
+    let mut buf = Vec::with_capacity(32);
+    buf.extend_from_slice(&flags.to_le_bytes());
+    buf.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes()); // max_packet_size
+    buf.push(45); // utf8mb4_general_ci
+    buf.extend_from_slice(&[0u8; 23]); // reserved
+    buf
+}
+
+fn mysql_auth_token_for_plugin(
+    plugin: &str,
+    password: &str,
+    nonce: &[u8],
+) -> Result<Vec<u8>, String> {
+    match plugin {
+        "" | "mysql_native_password" => Ok(mysql_native_password_scramble(password, nonce)),
+        "caching_sha2_password" => Ok(caching_sha2_password_scramble(password, nonce)),
+        other => Err(format!("unsupported MySQL auth plugin '{}'", other)),
+    }
+}
+
+fn build_mysql_handshake_response41(
+    conn: &CdcConnInfo,
+    hs: &MysqlHandshakeV10,
+    use_tls: bool,
+) -> Result<Vec<u8>, String> {
+    let flags = mysql_client_flags(conn, hs.capabilities, use_tls);
+    let plugin = if (flags & MYSQL_CLIENT_PLUGIN_AUTH) != 0 {
+        if hs.auth_plugin_name.is_empty() {
+            "mysql_native_password"
+        } else {
+            hs.auth_plugin_name.as_str()
+        }
+    } else {
+        "mysql_native_password"
+    };
+
+    let auth = mysql_auth_token_for_plugin(plugin, &conn.password, &hs.scramble)?;
+    let mut buf = Vec::with_capacity(
+        64 + conn.user.len() + conn.database.len() + auth.len() + plugin.len() + 1,
+    );
     buf.extend_from_slice(&flags.to_le_bytes());
     buf.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes()); // max_packet_size
     buf.push(45); // utf8mb4_general_ci
@@ -1929,7 +2401,11 @@ fn build_mysql_handshake_response41(conn: &CdcConnInfo, scramble: &[u8]) -> Vec<
         buf.extend_from_slice(conn.database.as_bytes());
         buf.push(0);
     }
-    buf
+    if (flags & MYSQL_CLIENT_PLUGIN_AUTH) != 0 {
+        buf.extend_from_slice(plugin.as_bytes());
+        buf.push(0);
+    }
+    Ok(buf)
 }
 
 fn build_mysql_binlog_dump(binlog_pos: u32, server_id: u32, filename: &str) -> Vec<u8> {
@@ -2175,49 +2651,261 @@ pub fn parse_mysql_rows_event(
     Ok(ops)
 }
 
-fn run_mysql_session(port: u16, sub: &CdcSubscription, conn: &CdcConnInfo) -> Result<(), String> {
-    let addr = format!("{}:{}", conn.host, conn.port);
-    let mut stream = TcpStream::connect(&addr)
-        .map_err(|e| format!("MySQL connect to {} failed: {}", addr, e))?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
-    // 1. Read Initial Handshake Packet (v10).
-    let (seq, handshake_payload) = read_mysql_packet(&mut stream)
-        .map_err(|e| format!("MySQL handshake read failed: {}", e))?;
-    if handshake_payload.first() == Some(&0xff) {
-        return Err(parse_mysql_err_packet(&handshake_payload));
+fn parse_mysql_column_def41(payload: &[u8], idx: usize) -> Result<PgColumn, String> {
+    let mut c = Cursor::new(payload);
+    let _catalog = c.read_lenenc_string()?;
+    let _schema = c.read_lenenc_string()?;
+    let _table = c.read_lenenc_string()?;
+    let _org_table = c.read_lenenc_string()?;
+    let name = c.read_lenenc_string()?;
+    let _org_name = c.read_lenenc_string()?;
+    let mut type_oid = 0u32;
+    if c.remaining() >= 8 {
+        let _fixed_len = c.read_lenenc_int()?;
+        let _charset = c.read_u16_le()?;
+        let _col_len = c.read_u32_le()?;
+        type_oid = c.read_u8()? as u32;
     }
-    let scramble = parse_mysql_handshake_v10(&handshake_payload)?;
+    Ok(PgColumn {
+        name,
+        type_oid,
+        is_key: idx == 0,
+    })
+}
 
-    // 2. Send HandshakeResponse41.
-    let resp41 = build_mysql_handshake_response41(conn, &scramble);
-    write_mysql_packet(&mut stream, seq.wrapping_add(1), &resp41)
-        .map_err(|e| format!("MySQL handshake response write failed: {}", e))?;
+fn parse_mysql_text_row(payload: &[u8], col_count: usize) -> Result<Vec<PgTupleValue>, String> {
+    let mut c = Cursor::new(payload);
+    let mut vals = Vec::with_capacity(col_count);
+    for _ in 0..col_count {
+        if c.remaining() == 0 {
+            return Err("truncated MySQL text ResultsetRow".into());
+        }
+        if c.buf[c.pos] == 0xfb {
+            c.pos += 1;
+            vals.push(PgTupleValue::Null);
+        } else {
+            let s = c.read_lenenc_string()?;
+            vals.push(PgTupleValue::Text(s));
+        }
+    }
+    Ok(vals)
+}
 
-    // 3. Read auth response (expect 0x00 OK).
-    let (_, auth_resp) =
-        read_mysql_packet(&mut stream).map_err(|e| format!("MySQL auth read failed: {}", e))?;
-    match auth_resp.first().copied() {
-        Some(0x00) => {}
-        Some(0xff) => return Err(parse_mysql_err_packet(&auth_resp)),
-        other => {
-            return Err(format!(
-                "unexpected MySQL auth response packet header {:?}",
-                other
-            ));
+fn is_mysql_eof_packet(payload: &[u8]) -> bool {
+    payload.first() == Some(&0xfe) && payload.len() < 9
+}
+
+fn run_mysql_initial_snapshot(
+    stream: &mut CdcStream,
+    sub: &CdcSubscription,
+    resp: &mut RespClient,
+) -> Result<Vec<String>, String> {
+    if sub.config.table == "*" {
+        sub.snapshot_done.store(true, Ordering::Release);
+        return Ok(Vec::new());
+    }
+
+    let sql = if sub.config.columns.is_empty() {
+        format!("SELECT * FROM {}", sub.config.table)
+    } else {
+        format!(
+            "SELECT {} FROM {}",
+            sub.config.columns.join(", "),
+            sub.config.table
+        )
+    };
+    let mut query_pkt = Vec::with_capacity(1 + sql.len());
+    query_pkt.push(MYSQL_COM_QUERY);
+    query_pkt.extend_from_slice(sql.as_bytes());
+    write_mysql_packet(stream, 0, &query_pkt)
+        .map_err(|e| format!("MySQL snapshot COM_QUERY write failed: {}", e))?;
+
+    let (_, first_pkt) = read_mysql_packet(stream)
+        .map_err(|e| format!("MySQL snapshot response read failed: {}", e))?;
+    match first_pkt.first().copied() {
+        Some(0xff) => return Err(parse_mysql_err_packet(&first_pkt)),
+        Some(0x00) => {
+            sub.snapshot_done.store(true, Ordering::Release);
+            return Ok(Vec::new());
+        }
+        None => return Err("empty MySQL snapshot response packet".into()),
+        _ => {}
+    }
+
+    let col_count = Cursor::new(&first_pkt).read_lenenc_int()? as usize;
+    let mut columns = Vec::with_capacity(col_count);
+    for idx in 0..col_count {
+        let (_, col_pkt) = read_mysql_packet(stream)
+            .map_err(|e| format!("MySQL snapshot column def read failed: {}", e))?;
+        if col_pkt.first() == Some(&0xff) {
+            return Err(parse_mysql_err_packet(&col_pkt));
+        }
+        columns.push(parse_mysql_column_def41(&col_pkt, idx)?);
+    }
+
+    // Read intermediate EOF packet after ColumnDefinition41 packets.
+    let (_, eof_pkt) = read_mysql_packet(stream)
+        .map_err(|e| format!("MySQL snapshot column EOF read failed: {}", e))?;
+    if eof_pkt.first() == Some(&0xff) {
+        return Err(parse_mysql_err_packet(&eof_pkt));
+    }
+    if !is_mysql_eof_packet(&eof_pkt) {
+        return Err("expected EOF packet after MySQL ColumnDefinition41 list".into());
+    }
+
+    let mut applied = 0u64;
+    let mut pending = 0usize;
+    let mut rel_map = HashMap::with_capacity(1);
+    let col_names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+    rel_map.insert(
+        0u32,
+        RelationMeta {
+            namespace: String::new(),
+            name: sub.config.table.clone(),
+            columns,
+        },
+    );
+    let mut batch_ops: Vec<PgOutputMsg> = Vec::with_capacity(256);
+
+    loop {
+        let (_, row_pkt) = read_mysql_packet(stream)
+            .map_err(|e| format!("MySQL snapshot row read failed: {}", e))?;
+        if row_pkt.first() == Some(&0xff) {
+            return Err(parse_mysql_err_packet(&row_pkt));
+        }
+        if is_mysql_eof_packet(&row_pkt) {
+            break;
+        }
+        let values = parse_mysql_text_row(&row_pkt, col_count)?;
+        batch_ops.push(PgOutputMsg::Insert { rel_id: 0, values });
+        pending += 1;
+        if pending >= 256 {
+            applied += apply_tx_ops(sub, &rel_map, &batch_ops, resp)?;
+            batch_ops.clear();
+            pending = 0;
         }
     }
 
-    // 4. Send COM_BINLOG_DUMP.
+    if !batch_ops.is_empty() {
+        applied += apply_tx_ops(sub, &rel_map, &batch_ops, resp)?;
+    }
+
+    if applied > 0 {
+        sub.events_applied.fetch_add(applied, Ordering::Relaxed);
+        sub.snapshot_rows.fetch_add(applied, Ordering::Relaxed);
+    }
+    sub.snapshot_done.store(true, Ordering::Release);
+    Ok(col_names)
+}
+
+fn run_mysql_session(port: u16, sub: &CdcSubscription, conn: &CdcConnInfo) -> Result<(), String> {
+    let addr = format!("{}:{}", conn.host, conn.port);
+    let mut tcp = TcpStream::connect(&addr)
+        .map_err(|e| format!("MySQL connect to {} failed: {}", addr, e))?;
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+
+    // 1. Read Initial Handshake Packet (v10) over plain TCP.
+    let (seq, handshake_payload) =
+        read_mysql_packet(&mut tcp).map_err(|e| format!("MySQL handshake read failed: {}", e))?;
+    if handshake_payload.first() == Some(&0xff) {
+        return Err(parse_mysql_err_packet(&handshake_payload));
+    }
+    let hs = parse_mysql_handshake_v10(&handshake_payload)?;
+
+    // 2. Optional TLS upgrade via 32-byte MySQL SSLRequest packet.
+    let (mut stream, resp_seq) = if conn.tls_mode != CdcTlsMode::Disabled {
+        let ssl_req = build_mysql_ssl_request(conn, hs.capabilities);
+        let ssl_seq = seq.wrapping_add(1);
+        write_mysql_packet(&mut tcp, ssl_seq, &ssl_req)
+            .map_err(|e| format!("MySQL SSLRequest write failed: {}", e))?;
+        let tls_stream = CdcStream::upgrade_tls(tcp, conn)?;
+        (tls_stream, ssl_seq.wrapping_add(1))
+    } else {
+        (CdcStream::Plain(tcp), seq.wrapping_add(1))
+    };
+
+    // 3. Send HandshakeResponse41 (over TLS if upgraded).
+    let resp41 = build_mysql_handshake_response41(conn, &hs, stream.is_tls())?;
+    write_mysql_packet(&mut stream, resp_seq, &resp41)
+        .map_err(|e| format!("MySQL handshake response write failed: {}", e))?;
+
+    // 4. Authentication loop: OK (0x00), ERR (0xFF), AuthSwitchRequest (0xFE),
+    //    and caching_sha2_password AuthMoreData (0x01: 0x03 fast auth / 0x04 full auth).
+    loop {
+        let (srv_seq, auth_pkt) =
+            read_mysql_packet(&mut stream).map_err(|e| format!("MySQL auth read failed: {}", e))?;
+        match auth_pkt.first().copied() {
+            Some(0x00) => break, // Auth OK
+            Some(0xff) => return Err(parse_mysql_err_packet(&auth_pkt)),
+            Some(0xfe) => {
+                // AuthSwitchRequest: [0xFE, plugin_name\0, auth_plugin_data...]
+                let rest = &auth_pkt[1..];
+                let nul_pos = rest.iter().position(|&b| b == 0).ok_or_else(|| {
+                    "unterminated plugin name in MySQL AuthSwitchRequest".to_string()
+                })?;
+                let plugin_name = String::from_utf8_lossy(&rest[..nul_pos]).into_owned();
+                let raw_nonce = &rest[nul_pos + 1..];
+                let nonce = raw_nonce.strip_suffix(&[0]).unwrap_or(raw_nonce);
+                let token = mysql_auth_token_for_plugin(&plugin_name, &conn.password, nonce)?;
+                write_mysql_packet(&mut stream, srv_seq.wrapping_add(1), &token)
+                    .map_err(|e| format!("MySQL AuthSwitchResponse write failed: {}", e))?;
+            }
+            Some(0x01) => {
+                // AuthMoreData for caching_sha2_password
+                match auth_pkt.get(1).copied() {
+                    Some(0x03) => {
+                        // Fast auth succeeded; expect OK packet next.
+                        continue;
+                    }
+                    Some(0x04) => {
+                        // Full auth requested: send cleartext password\0 over TLS.
+                        if !stream.is_tls() {
+                            return Err(
+                                "MySQL caching_sha2_password full auth requires TLS (use mysql+tls:// or ?ssl-mode=REQUIRED)"
+                                    .into(),
+                            );
+                        }
+                        let mut pw_nul = Vec::with_capacity(conn.password.len() + 1);
+                        pw_nul.extend_from_slice(conn.password.as_bytes());
+                        pw_nul.push(0);
+                        write_mysql_packet(&mut stream, srv_seq.wrapping_add(1), &pw_nul)
+                            .map_err(|e| format!("MySQL full auth password write failed: {}", e))?;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unexpected MySQL AuthMoreData payload byte {:?}",
+                            other
+                        ));
+                    }
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unexpected MySQL auth response packet header {:?}",
+                    other
+                ));
+            }
+        }
+    }
+
+    let mut resp = RespClient::new(port);
     let resume_pos = sub.applied_lsn.load(Ordering::Acquire) as u32;
+
+    // 5. Optional initial table snapshot before COM_BINLOG_DUMP.
+    let mut snapshot_columns: Vec<String> = Vec::new();
+    if sub.config.snapshot && resume_pos == 0 && !sub.snapshot_done.load(Ordering::Acquire) {
+        snapshot_columns = run_mysql_initial_snapshot(&mut stream, sub, &mut resp)?;
+    }
+
+    // 6. Send COM_BINLOG_DUMP.
     let server_id = 10_000u32 + (port as u32);
     let dump_pkt = build_mysql_binlog_dump(resume_pos, server_id, &sub.config.slot);
     write_mysql_packet(&mut stream, 0, &dump_pkt)
         .map_err(|e| format!("MySQL COM_BINLOG_DUMP write failed: {}", e))?;
 
-    // 5. Stream Binlog v4 events.
+    // 7. Stream Binlog v4 events.
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     if sub.paused.load(Ordering::Acquire) {
         sub.set_state(CdcState::Paused);
@@ -2228,7 +2916,6 @@ fn run_mysql_session(port: u16, sub: &CdcSubscription, conn: &CdcConnInfo) -> Re
     let mut table_maps: HashMap<u64, MysqlTableMap> = HashMap::new();
     let mut relations: HashMap<u32, RelationMeta> = HashMap::new();
     let mut tx_ops: Vec<PgOutputMsg> = Vec::new();
-    let mut resp = RespClient::new(port);
     let mut checksum_len: usize = 0;
 
     while !sub.stopped.load(Ordering::Acquire) {
@@ -2305,6 +2992,7 @@ fn run_mysql_session(port: u16, sub: &CdcSubscription, conn: &CdcConnInfo) -> Re
                             .config
                             .columns
                             .get(idx)
+                            .or_else(|| snapshot_columns.get(idx))
                             .cloned()
                             .unwrap_or_else(|| format!("c{}", idx));
                         PgColumn {
@@ -2676,11 +3364,12 @@ fn exec_status(port: u16, args: &[Bytes], out: &mut Vec<u8>) {
 
     let applied_lsn = format_lsn(sub.applied_lsn.load(Ordering::Acquire));
     let events_applied = sub.events_applied.load(Ordering::Relaxed).to_string();
+    let snapshot_rows = sub.snapshot_rows.load(Ordering::Relaxed).to_string();
     let errors = sub.errors.load(Ordering::Relaxed).to_string();
     let lag_ms = sub.lag_ms.load(Ordering::Relaxed).to_string();
     let consistency = sub.config.consistency.format();
 
-    out.extend_from_slice(b"*18\r\n");
+    out.extend_from_slice(b"*20\r\n");
     write_bulk(out, "name");
     write_bulk(out, &sub.config.name);
     write_bulk(out, "state");
@@ -2695,6 +3384,8 @@ fn exec_status(port: u16, args: &[Bytes], out: &mut Vec<u8>) {
     write_bulk(out, &applied_lsn);
     write_bulk(out, "events_applied");
     write_bulk(out, &events_applied);
+    write_bulk(out, "snapshot_rows");
+    write_bulk(out, &snapshot_rows);
     write_bulk(out, "errors");
     write_bulk(out, &errors);
     write_bulk(out, "lag_ms");
@@ -3220,5 +3911,121 @@ mod tests {
         assert_eq!(load_checkpoint_lsn(port, "users"), Some(0x42));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_caching_sha2_password_scramble() {
+        assert!(caching_sha2_password_scramble("", &[0x41u8; 20]).is_empty());
+
+        let nonce = b"12345678901234567890";
+        let token = caching_sha2_password_scramble("secret", nonce);
+        assert_eq!(token.len(), 32);
+
+        // Verify exact MySQL 8.0 formula:
+        // XOR(SHA256(password), SHA256(SHA256(SHA256(password)) || nonce))
+        let s1 = ring_digest(&SHA256, b"secret");
+        let s2 = ring_digest(&SHA256, s1.as_ref());
+        let mut ctx = Sha256Context::new(&SHA256);
+        ctx.update(s2.as_ref());
+        ctx.update(nonce);
+        let s3 = ctx.finish();
+        let expected: Vec<u8> = s1
+            .as_ref()
+            .iter()
+            .zip(s3.as_ref().iter())
+            .map(|(a, b)| a ^ b)
+            .collect();
+        assert_eq!(token, expected);
+
+        // Verify algebraic inverse recovers SHA256(password).
+        let recovered: Vec<u8> = token
+            .iter()
+            .zip(s3.as_ref().iter())
+            .map(|(a, b)| a ^ b)
+            .collect();
+        assert_eq!(recovered.as_slice(), s1.as_ref());
+    }
+
+    #[test]
+    fn test_url_tls_parsing() {
+        let plain_pg = parse_source_url("postgres://u:p@127.0.0.1:5432/app").unwrap();
+        assert_eq!(plain_pg.dialect, CdcDialect::Postgres);
+        assert_eq!(plain_pg.tls_mode, CdcTlsMode::Disabled);
+        assert_eq!(plain_pg.ssl_root_cert, None);
+
+        let pg_req =
+            parse_source_url("postgres://u:p@db.example.com:5432/app?sslmode=require").unwrap();
+        assert_eq!(pg_req.dialect, CdcDialect::Postgres);
+        assert_eq!(pg_req.tls_mode, CdcTlsMode::RequireNoVerify);
+        assert_eq!(pg_req.database, "app");
+
+        let pg_none =
+            parse_source_url("postgresql://u:p@db.example.com/app?sslmode=verify-none").unwrap();
+        assert_eq!(pg_none.tls_mode, CdcTlsMode::RequireNoVerify);
+
+        let pg_tls = parse_source_url("postgresql+tls://u:p@db.example.com:5432/app").unwrap();
+        assert_eq!(pg_tls.dialect, CdcDialect::Postgres);
+        assert_eq!(pg_tls.tls_mode, CdcTlsMode::VerifyFull);
+
+        let pg_ca = parse_source_url(
+            "postgres+tls://u:p@db.example.com/app?sslmode=verify-ca&sslrootcert=/etc/rds-ca.pem",
+        )
+        .unwrap();
+        assert_eq!(pg_ca.tls_mode, CdcTlsMode::VerifyCa);
+        assert_eq!(pg_ca.ssl_root_cert, Some(PathBuf::from("/etc/rds-ca.pem")));
+
+        let my_tls = parse_source_url("mysql+tls://root:pw@127.0.0.1:3306/shop").unwrap();
+        assert_eq!(my_tls.dialect, CdcDialect::Mysql);
+        assert_eq!(my_tls.tls_mode, CdcTlsMode::VerifyFull);
+        assert_eq!(my_tls.database, "shop");
+
+        let my_ssl = parse_source_url("mysql://root:pw@127.0.0.1:3306/shop?ssl=true").unwrap();
+        assert_eq!(my_ssl.tls_mode, CdcTlsMode::RequireNoVerify);
+
+        let my_req =
+            parse_source_url("mysql://root:pw@127.0.0.1:3306/shop?ssl-mode=REQUIRED").unwrap();
+        assert_eq!(my_req.tls_mode, CdcTlsMode::RequireNoVerify);
+
+        let my_tls_req =
+            parse_source_url("mysql+tls://root:pw@127.0.0.1:3306/shop?sslmode=require").unwrap();
+        assert_eq!(my_tls_req.tls_mode, CdcTlsMode::RequireNoVerify);
+    }
+
+    #[test]
+    fn test_mysql_column_def41_and_text_row_parse() {
+        let mut col_pkt = Vec::new();
+        for s in ["def", "app", "users", "users", "email", "email"] {
+            col_pkt.push(s.len() as u8);
+            col_pkt.extend_from_slice(s.as_bytes());
+        }
+        col_pkt.push(0x0c); // fixed-length fields length
+        col_pkt.extend_from_slice(&45u16.to_le_bytes()); // charset
+        col_pkt.extend_from_slice(&255u32.to_le_bytes()); // column length
+        col_pkt.push(MYSQL_TYPE_VAR_STRING); // type
+        col_pkt.extend_from_slice(&0u16.to_le_bytes()); // flags
+        col_pkt.push(0); // decimals
+        col_pkt.extend_from_slice(&0u16.to_le_bytes()); // filler
+
+        let col = parse_mysql_column_def41(&col_pkt, 1).unwrap();
+        assert_eq!(col.name, "email");
+        assert_eq!(col.type_oid, MYSQL_TYPE_VAR_STRING as u32);
+        assert!(!col.is_key);
+
+        let mut row_pkt = Vec::new();
+        row_pkt.push(2);
+        row_pkt.extend_from_slice(b"42");
+        row_pkt.push(0xfb); // NULL
+        row_pkt.push(5);
+        row_pkt.extend_from_slice(b"Alice");
+
+        let row = parse_mysql_text_row(&row_pkt, 3).unwrap();
+        assert_eq!(
+            row,
+            vec![
+                PgTupleValue::Text("42".into()),
+                PgTupleValue::Null,
+                PgTupleValue::Text("Alice".into()),
+            ]
+        );
     }
 }

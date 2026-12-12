@@ -462,7 +462,7 @@ fn test_cdc_hash_invalidate_wait_and_lifecycle() {
 
     let status_resp = send_and_read(&mut conn, b"CDC.STATUS users\r\n");
     assert!(
-        status_resp.starts_with("*18\r\n"),
+        status_resp.starts_with("*20\r\n"),
         "CDC.STATUS: {}",
         status_resp
     );
@@ -535,7 +535,7 @@ fn test_cdc_hash_invalidate_wait_and_lifecycle() {
 // Mock MySQL v10 + Binlog v4 E2E Test
 // ---------------------------------------------------------------------------
 
-fn mysql_write_packet(stream: &mut TcpStream, seq_id: u8, payload: &[u8]) -> std::io::Result<()> {
+fn mysql_write_packet<W: Write>(stream: &mut W, seq_id: u8, payload: &[u8]) -> std::io::Result<()> {
     let len = payload.len();
     let hdr = [
         (len & 0xff) as u8,
@@ -548,7 +548,7 @@ fn mysql_write_packet(stream: &mut TcpStream, seq_id: u8, payload: &[u8]) -> std
     stream.flush()
 }
 
-fn mysql_read_packet(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+fn mysql_read_packet<R: Read>(stream: &mut R) -> std::io::Result<(u8, Vec<u8>)> {
     let mut hdr = [0u8; 4];
     stream.read_exact(&mut hdr)?;
     let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
@@ -883,4 +883,385 @@ fn test_cdc_pg_initial_snapshot_and_checkpoint_resume() {
     );
 
     let _ = std::fs::remove_dir_all(&ckpt_dir);
+}
+
+fn mysql_encode_col_def41(name: &str, col_type: u8) -> Vec<u8> {
+    let mut pkt = Vec::new();
+    for s in ["def", "app", "users", "users", name, name] {
+        pkt.push(s.len() as u8);
+        pkt.extend_from_slice(s.as_bytes());
+    }
+    pkt.push(0x0c); // fixed-length fields length
+    pkt.extend_from_slice(&45u16.to_le_bytes()); // charset utf8mb4
+    pkt.extend_from_slice(&255u32.to_le_bytes()); // column length
+    pkt.push(col_type);
+    pkt.extend_from_slice(&0u16.to_le_bytes()); // flags
+    pkt.push(0); // decimals
+    pkt.extend_from_slice(&0u16.to_le_bytes()); // filler
+    pkt
+}
+
+fn mysql_encode_text_row(vals: &[Option<&str>]) -> Vec<u8> {
+    let mut pkt = Vec::new();
+    for v in vals {
+        match v {
+            None => pkt.push(0xfb),
+            Some(s) => {
+                pkt.push(s.len() as u8);
+                pkt.extend_from_slice(s.as_bytes());
+            }
+        }
+    }
+    pkt
+}
+
+#[test]
+fn test_e2e_cdc_mysql8_tls_caching_sha2_and_initial_snapshot() {
+    let port = 16964;
+    start_test_server(port, 2);
+
+    let (cert_der, key_der) =
+        rudis::tls::generate_self_signed_cert(vec!["localhost".into(), "127.0.0.1".into()])
+            .expect("generate self-signed cert");
+    let server_cfg =
+        rudis::tls::create_server_config(&cert_der, &key_der).expect("create ServerConfig");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock MySQL 8 TLS");
+    let mysql_port = listener.local_addr().unwrap().port();
+
+    let server_handle = thread::spawn(move || {
+        let Ok((mut tcp, _)) = listener.accept() else {
+            return;
+        };
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+
+        // 1. Send MySQL 8.0 Initial Handshake v10 advertising CLIENT_SSL + CLIENT_PLUGIN_AUTH
+        //    with caching_sha2_password.
+        let nonce_part1 = b"12345678";
+        let nonce_part2 = b"abcdefghijkl";
+        let full_nonce: Vec<u8> = [nonce_part1.as_slice(), nonce_part2.as_slice()].concat();
+
+        let mut hs = Vec::new();
+        hs.push(10u8);
+        hs.extend_from_slice(b"8.0.36-rudis-tls-mock\0");
+        hs.extend_from_slice(&7u32.to_le_bytes()); // connection_id
+        hs.extend_from_slice(nonce_part1);
+        hs.push(0x00); // filler
+        // cap_lo: LONG_PW (0x0001) | PROTOCOL_41 (0x0200) | SSL (0x0800) | SECURE_CONN (0x8000)
+        hs.extend_from_slice(&0x8A01u16.to_le_bytes());
+        hs.push(45u8); // utf8mb4
+        hs.extend_from_slice(&0x0002u16.to_le_bytes()); // status_flags
+        // cap_hi: CLIENT_PLUGIN_AUTH (0x0008_0000 -> upper 16 bits = 0x0008)
+        hs.extend_from_slice(&0x0008u16.to_le_bytes());
+        hs.push(21u8); // auth_plugin_data_len
+        hs.extend_from_slice(&[0u8; 10]); // reserved
+        hs.extend_from_slice(nonce_part2);
+        hs.push(0x00); // trailing NUL of part2 (13 bytes total)
+        hs.extend_from_slice(b"caching_sha2_password\0");
+        mysql_write_packet(&mut tcp, 0, &hs).expect("write handshake v10");
+
+        // 2. Read 32-byte SSLRequest (seq=1) and verify CLIENT_SSL (0x0800) is set.
+        let (ssl_seq, ssl_req) = mysql_read_packet(&mut tcp).expect("read SSLRequest");
+        assert_eq!(ssl_seq, 1, "expected SSLRequest seq=1");
+        assert_eq!(ssl_req.len(), 32, "expected 32-byte SSLRequest");
+        let ssl_flags = u32::from_le_bytes(ssl_req[0..4].try_into().unwrap());
+        assert_ne!(ssl_flags & 0x0800, 0, "expected CLIENT_SSL in SSLRequest");
+
+        // 3. Upgrade TCP stream to rustls ServerConnection.
+        let server_conn =
+            rustls::ServerConnection::new(server_cfg).expect("rustls ServerConnection");
+        let mut tls = rustls::StreamOwned::new(server_conn, tcp);
+        while tls.conn.is_handshaking() {
+            tls.conn
+                .complete_io(&mut tls.sock)
+                .expect("mock MySQL TLS handshake");
+        }
+
+        // 4. Over TLS, read HandshakeResponse41 (seq=2) and verify caching_sha2_password token.
+        let (resp_seq, resp41) = mysql_read_packet(&mut tls).expect("read HandshakeResponse41");
+        assert_eq!(resp_seq, 2, "expected HandshakeResponse41 seq=2");
+        let client_flags = u32::from_le_bytes(resp41[0..4].try_into().unwrap());
+        assert_ne!(client_flags & 0x0800, 0, "expected CLIENT_SSL");
+        assert_ne!(client_flags & 0x0008_0000, 0, "expected CLIENT_PLUGIN_AUTH");
+
+        // Parse username + auth token from HandshakeResponse41 (starts at offset 32).
+        let mut pos = 32;
+        while pos < resp41.len() && resp41[pos] != 0 {
+            pos += 1;
+        }
+        assert_eq!(&resp41[32..pos], b"root");
+        pos += 1; // skip NUL
+        let auth_len = resp41[pos] as usize;
+        pos += 1;
+        let auth_token = &resp41[pos..pos + auth_len];
+        let expected_token = rudis::cdc::caching_sha2_password_scramble("s3cr3t", &full_nonce);
+        assert_eq!(
+            auth_token,
+            expected_token.as_slice(),
+            "caching_sha2_password scramble mismatch"
+        );
+
+        // 5. Over TLS, send AuthMoreData 0x03 (fast auth succeeded) + OK packet.
+        mysql_write_packet(&mut tls, 3, &[0x01, 0x03]).expect("write AuthMoreData 0x03");
+        mysql_write_packet(&mut tls, 4, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])
+            .expect("write auth OK");
+
+        // 6. Over TLS, read COM_QUERY (0x03) `SELECT * FROM users` for initial snapshot.
+        let (q_seq, q_pkt) = mysql_read_packet(&mut tls).expect("read COM_QUERY");
+        assert_eq!(q_seq, 0);
+        assert_eq!(q_pkt.first().copied(), Some(0x03), "expected COM_QUERY");
+        let sql = String::from_utf8_lossy(&q_pkt[1..]);
+        assert_eq!(sql, "SELECT * FROM users");
+
+        // Send text resultset: 3 columns (id, name, tier), EOF, 3 rows, EOF.
+        let eof_pkt = [0xfe, 0x00, 0x00, 0x02, 0x00];
+        mysql_write_packet(&mut tls, 1, &[3u8]).expect("write col count");
+        mysql_write_packet(&mut tls, 2, &mysql_encode_col_def41("id", 3)).expect("col id");
+        mysql_write_packet(&mut tls, 3, &mysql_encode_col_def41("name", 15)).expect("col name");
+        mysql_write_packet(&mut tls, 4, &mysql_encode_col_def41("tier", 15)).expect("col tier");
+        mysql_write_packet(&mut tls, 5, &eof_pkt).expect("col EOF");
+        mysql_write_packet(
+            &mut tls,
+            6,
+            &mysql_encode_text_row(&[Some("1"), Some("Alice"), Some("pro")]),
+        )
+        .expect("row 1");
+        mysql_write_packet(
+            &mut tls,
+            7,
+            &mysql_encode_text_row(&[Some("2"), Some("Bob"), Some("free")]),
+        )
+        .expect("row 2");
+        mysql_write_packet(
+            &mut tls,
+            8,
+            &mysql_encode_text_row(&[Some("3"), Some("Carol"), Some("enterprise")]),
+        )
+        .expect("row 3");
+        mysql_write_packet(&mut tls, 9, &eof_pkt).expect("rows EOF");
+
+        // 7. Over TLS, read COM_BINLOG_DUMP (0x12) and stream a live binlog insert.
+        let (_, dump_req) = mysql_read_packet(&mut tls).expect("read COM_BINLOG_DUMP");
+        assert_eq!(
+            dump_req.first().copied(),
+            Some(0x12),
+            "expected COM_BINLOG_DUMP"
+        );
+
+        let mut tm = Vec::new();
+        tm.extend_from_slice(&88u64.to_le_bytes()[..6]);
+        tm.extend_from_slice(&0u16.to_le_bytes());
+        tm.push(3);
+        tm.extend_from_slice(b"app");
+        tm.push(0);
+        tm.push(5);
+        tm.extend_from_slice(b"users");
+        tm.push(0);
+        tm.push(3);
+        tm.extend_from_slice(&[3u8, 15u8, 15u8]);
+        tm.push(4);
+        tm.extend_from_slice(&200u16.to_le_bytes());
+        tm.extend_from_slice(&100u16.to_le_bytes());
+        tm.push(0x07);
+
+        let mut wr = Vec::new();
+        wr.extend_from_slice(&88u64.to_le_bytes()[..6]);
+        wr.extend_from_slice(&0u16.to_le_bytes());
+        wr.extend_from_slice(&2u16.to_le_bytes());
+        wr.push(3);
+        wr.push(0x07);
+        wr.push(0x00);
+        wr.extend_from_slice(&4i32.to_le_bytes());
+        wr.push(4);
+        wr.extend_from_slice(b"Dave");
+        wr.push(3);
+        wr.extend_from_slice(b"vip");
+
+        mysql_write_packet(&mut tls, 1, &mysql_binlog_event_packet(19, 0x100, &tm))
+            .expect("write TABLE_MAP");
+        mysql_write_packet(&mut tls, 2, &mysql_binlog_event_packet(30, 0x180, &wr))
+            .expect("write WRITE_ROWS_V2");
+        mysql_write_packet(
+            &mut tls,
+            3,
+            &mysql_binlog_event_packet(16, 0x200, &1u64.to_le_bytes()),
+        )
+        .expect("write XID");
+
+        thread::sleep(Duration::from_millis(500));
+    });
+
+    let mut conn = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    let create_cmd = format!(
+        "CDC.CREATE mysql8_tls SOURCE mysql+tls://root:s3cr3t@127.0.0.1:{}/app?sslmode=require TABLE users KEY user:{{id}} FORMAT HASH SNAPSHOT yes\r\n",
+        mysql_port
+    );
+    assert_eq!(send_and_read(&mut conn, create_cmd.as_bytes()), "+OK\r\n");
+
+    assert_eq!(
+        send_and_read(&mut conn, b"CDC.WAIT mysql8_tls 0/200 5000\r\n"),
+        ":1\r\n"
+    );
+
+    // Verify all 3 initial snapshot rows landed in Rudis Hashes over TLS.
+    assert_eq!(
+        send_and_read(&mut conn, b"HGET user:1 name\r\n"),
+        "$5\r\nAlice\r\n"
+    );
+    assert_eq!(
+        send_and_read(&mut conn, b"HGET user:1 tier\r\n"),
+        "$3\r\npro\r\n"
+    );
+    assert_eq!(
+        send_and_read(&mut conn, b"HGET user:2 name\r\n"),
+        "$3\r\nBob\r\n"
+    );
+    assert_eq!(
+        send_and_read(&mut conn, b"HGET user:3 tier\r\n"),
+        "$10\r\nenterprise\r\n"
+    );
+
+    // Verify live binlog row landed with column names auto-discovered from snapshot!
+    assert_eq!(
+        send_and_read(&mut conn, b"HGET user:4 name\r\n"),
+        "$4\r\nDave\r\n"
+    );
+    assert_eq!(
+        send_and_read(&mut conn, b"HGET user:4 tier\r\n"),
+        "$3\r\nvip\r\n"
+    );
+
+    // Verify CDC.STATUS tracks snapshot_rows = 3 and events_applied = 4.
+    let status = send_and_read(&mut conn, b"CDC.STATUS mysql8_tls\r\n");
+    assert!(
+        status.contains("snapshot_rows\r\n$1\r\n3\r\n"),
+        "expected snapshot_rows=3 in CDC.STATUS, got {}",
+        status
+    );
+    assert!(
+        status.contains("events_applied\r\n$1\r\n4\r\n"),
+        "expected events_applied=4 in CDC.STATUS, got {}",
+        status
+    );
+
+    assert_eq!(
+        send_and_read(&mut conn, b"CDC.DROP mysql8_tls\r\n"),
+        "+OK\r\n"
+    );
+    server_handle
+        .join()
+        .expect("mock MySQL 8 TLS server thread");
+}
+
+#[test]
+fn test_e2e_cdc_postgres_tls_sslrequest_upgrade() {
+    let port = 16965;
+    start_test_server(port, 2);
+
+    let (cert_der, key_der) =
+        rudis::tls::generate_self_signed_cert(vec!["localhost".into(), "127.0.0.1".into()])
+            .expect("generate self-signed cert");
+    let server_cfg =
+        rudis::tls::create_server_config(&cert_der, &key_der).expect("create ServerConfig");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock PG TLS");
+    let pg_port = listener.local_addr().unwrap().port();
+
+    let server_handle = thread::spawn(move || {
+        let Ok((mut tcp, _)) = listener.accept() else {
+            return;
+        };
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+
+        // 1. Expect 8-byte PG SSLRequest and reply 'S'.
+        let mut ssl_req = [0u8; 8];
+        tcp.read_exact(&mut ssl_req).expect("read PG SSLRequest");
+        assert_eq!(ssl_req, [0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f]);
+        tcp.write_all(b"S")
+            .and_then(|_| tcp.flush())
+            .expect("write 'S'");
+
+        // 2. Upgrade to TLS.
+        let server_conn =
+            rustls::ServerConnection::new(server_cfg).expect("rustls ServerConnection");
+        let mut tls = rustls::StreamOwned::new(server_conn, tcp);
+        while tls.conn.is_handshaking() {
+            tls.conn
+                .complete_io(&mut tls.sock)
+                .expect("mock PG TLS handshake");
+        }
+
+        // 3. Read StartupMessage over TLS.
+        let mut len_buf = [0u8; 4];
+        tls.read_exact(&mut len_buf).expect("read startup len");
+        let startup_len = i32::from_be_bytes(len_buf) as usize;
+        let mut startup_body = vec![0u8; startup_len.saturating_sub(4)];
+        tls.read_exact(&mut startup_body)
+            .expect("read startup body");
+        assert_eq!(
+            i32::from_be_bytes(startup_body[0..4].try_into().unwrap()),
+            196608
+        );
+
+        tls.write_all(&pg_frame(b'R', &0i32.to_be_bytes())).unwrap();
+        tls.write_all(&pg_frame(b'Z', b"I")).unwrap();
+        tls.flush().unwrap();
+
+        // 4. Read START_REPLICATION over TLS.
+        let mut qhdr = [0u8; 5];
+        tls.read_exact(&mut qhdr).expect("read query hdr");
+        assert_eq!(qhdr[0], b'Q');
+        let qlen = i32::from_be_bytes([qhdr[1], qhdr[2], qhdr[3], qhdr[4]]) as usize;
+        let mut qbody = vec![0u8; qlen.saturating_sub(4)];
+        tls.read_exact(&mut qbody).expect("read query body");
+        assert!(String::from_utf8_lossy(&qbody).starts_with("START_REPLICATION SLOT "));
+
+        tls.write_all(&pg_frame(b'W', &[0u8, 0, 0])).unwrap();
+        let rel = encode_relation(
+            2001,
+            "public",
+            "orders",
+            &[("id", 23, true), ("item", 25, false)],
+        );
+        tls.write_all(&pg_copy_xlog_data(0x10, 0x80, &rel)).unwrap();
+        tls.write_all(&pg_copy_xlog_data(0x11, 0x80, &encode_begin(0x80, 1)))
+            .unwrap();
+        tls.write_all(&pg_copy_xlog_data(
+            0x12,
+            0x80,
+            &encode_insert(2001, &[Some("55"), Some("Keyboard")]),
+        ))
+        .unwrap();
+        tls.write_all(&pg_copy_xlog_data(0x13, 0x80, &encode_commit(0x80, 0x80)))
+            .unwrap();
+        tls.flush().unwrap();
+
+        thread::sleep(Duration::from_millis(500));
+    });
+
+    let mut conn = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    let create_cmd = format!(
+        "CDC.CREATE pg_tls SOURCE postgresql+tls://postgres@127.0.0.1:{}/app?sslmode=require SLOT tls_slot PUBLICATION tls_pub TABLE orders KEY order:{{id}} FORMAT HASH\r\n",
+        pg_port
+    );
+    assert_eq!(send_and_read(&mut conn, create_cmd.as_bytes()), "+OK\r\n");
+
+    assert_eq!(
+        send_and_read(&mut conn, b"CDC.WAIT pg_tls 0/80 5000\r\n"),
+        ":1\r\n"
+    );
+    assert_eq!(
+        send_and_read(&mut conn, b"HGET order:55 item\r\n"),
+        "$8\r\nKeyboard\r\n"
+    );
+    assert_eq!(send_and_read(&mut conn, b"CDC.DROP pg_tls\r\n"), "+OK\r\n");
+    server_handle.join().expect("mock PG TLS server thread");
 }
