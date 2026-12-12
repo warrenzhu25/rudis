@@ -6,9 +6,11 @@
 //! interoperable with Redis Streams (`XREAD`, `XRANGE`, `XLEN`) and Rudis
 //! persistence (AOF / RDB / replication).
 
+pub mod governance;
 pub mod log;
 pub mod protocol;
 
+pub use governance::{CoalescedProduceBatch, coalesce_produce_batches, hot_partitions_report};
 pub use log::{
     get_compaction_delete_retention_ms, is_topic_compacted, set_compaction_delete_retention_ms,
     set_topic_compacted,
@@ -1975,6 +1977,26 @@ async fn handle_produce(
                     part_responses.push((partition, code, -1, -1, -1));
                     continue;
                 }
+                let raw_slice = if governance::has_multiple_frames(&raw_slice) {
+                    match governance::coalesce_produce_batches(&[raw_slice]) {
+                        Ok(coalesced) => {
+                            if coalesced.input_batches > 1 {
+                                governance::record_coalesced_batches(
+                                    &topic_name,
+                                    partition,
+                                    (coalesced.input_batches - 1) as u64,
+                                );
+                            }
+                            coalesced.payload
+                        }
+                        Err(code) => {
+                            part_responses.push((partition, code, -1, -1, -1));
+                            continue;
+                        }
+                    }
+                } else {
+                    raw_slice
+                };
                 let key = kafka_stream_key(&topic_name, partition);
                 match router.kafka_produce_raw(key, raw_slice).await {
                     Ok(outcome) => part_responses.push((
@@ -1990,21 +2012,42 @@ async fn handle_produce(
             topic_responses.push((topic_name, part_responses));
         }
     } else {
-        // Multi-partition parallel cross-shard fan-out: dispatch all remote shard
-        // messages concurrently first (O(1) cross-shard RTT instead of O(P)!).
-        enum PendingProduce {
+        // Multi-partition parallel cross-shard fan-out with per-(topic, partition)
+        // micro-batch coalescing: merge multiple batches targeting the same
+        // (topic, partition) into a single contiguous append/replication frame, then
+        // dispatch all remote shard messages concurrently (O(1) cross-shard RTT!).
+        enum PendingSlot {
             Ready(i32, i16, i64, i64, i64),
-            Local(i32, Bytes, Bytes),
-            Remote(i32, flume::Receiver<Result<KafkaProduceOutcome, i16>>),
+            Dispatched {
+                partition: i32,
+                dispatch_idx: usize,
+                rel_offset: u64,
+            },
         }
+        enum DispatchOp {
+            Local(Bytes, Bytes),
+            Remote(flume::Receiver<Result<KafkaProduceOutcome, i16>>),
+            Failed(i16),
+        }
+        struct GroupedPartition {
+            topic: String,
+            partition: i32,
+            slices: Vec<Bytes>,
+            slots: Vec<(usize, usize)>, // (topic_idx, part_idx)
+        }
+
         let frame_ref = frame_opt.as_ref().unwrap();
-        let mut dispatched = Vec::with_capacity(parsed_topics.len());
-        for (topic_name, parts) in parsed_topics {
-            let mut p_items = Vec::with_capacity(parts.len());
-            for (partition, range_opt) in parts {
+        let mut slot_matrix: Vec<(String, Vec<PendingSlot>)> =
+            Vec::with_capacity(parsed_topics.len());
+        let mut group_index: HashMap<(String, i32), usize> = HashMap::new();
+        let mut groups: Vec<GroupedPartition> = Vec::new();
+
+        for (t_idx, (topic_name, parts)) in parsed_topics.into_iter().enumerate() {
+            let mut p_slots = Vec::with_capacity(parts.len());
+            for (p_idx, (partition, range_opt)) in parts.into_iter().enumerate() {
                 let _ = get_or_create_topic(router.base_port(), &topic_name, partition + 1);
                 if partition < 0 {
-                    p_items.push(PendingProduce::Ready(
+                    p_slots.push(PendingSlot::Ready(
                         partition,
                         ERR_UNKNOWN_TOPIC_OR_PARTITION,
                         -1,
@@ -2014,7 +2057,7 @@ async fn handle_produce(
                     continue;
                 }
                 let Some((start, end)) = range_opt else {
-                    p_items.push(PendingProduce::Ready(partition, ERR_NONE, 0, -1, 0));
+                    p_slots.push(PendingSlot::Ready(partition, ERR_NONE, 0, -1, 0));
                     continue;
                 };
                 let raw_slice = frame_ref.slice(start..end);
@@ -2023,47 +2066,116 @@ async fn handle_produce(
                     transactional_id.as_deref(),
                     &raw_slice,
                 ) {
-                    p_items.push(PendingProduce::Ready(partition, code, -1, -1, -1));
+                    p_slots.push(PendingSlot::Ready(partition, code, -1, -1, -1));
                     continue;
                 }
-                let key = kafka_stream_key(&topic_name, partition);
-                match router.try_dispatch_kafka_produce_raw_remote(key.clone(), raw_slice.clone()) {
-                    Ok(Some(rx)) => p_items.push(PendingProduce::Remote(partition, rx)),
-                    Ok(None) => p_items.push(PendingProduce::Local(partition, key, raw_slice)),
-                    Err(code) => p_items.push(PendingProduce::Ready(partition, code, -1, -1, -1)),
-                }
+                let g_idx =
+                    if let Some(&existing) = group_index.get(&(topic_name.clone(), partition)) {
+                        existing
+                    } else {
+                        let idx = groups.len();
+                        group_index.insert((topic_name.clone(), partition), idx);
+                        groups.push(GroupedPartition {
+                            topic: topic_name.clone(),
+                            partition,
+                            slices: Vec::with_capacity(1),
+                            slots: Vec::with_capacity(1),
+                        });
+                        idx
+                    };
+                groups[g_idx].slices.push(raw_slice);
+                groups[g_idx].slots.push((t_idx, p_idx));
+                p_slots.push(PendingSlot::Dispatched {
+                    partition,
+                    dispatch_idx: g_idx,
+                    rel_offset: 0,
+                });
             }
-            dispatched.push((topic_name, p_items));
+            slot_matrix.push((topic_name, p_slots));
         }
         drop(frame_opt);
 
-        for (topic_name, p_items) in dispatched {
-            let mut part_responses = Vec::with_capacity(p_items.len());
-            for item in p_items {
-                match item {
-                    PendingProduce::Ready(p, e, b, t, s) => part_responses.push((p, e, b, t, s)),
-                    PendingProduce::Local(p, key, raw_slice) => {
-                        match router.kafka_produce_raw(key, raw_slice).await {
-                            Ok(o) => part_responses.push((
-                                p,
-                                ERR_NONE,
-                                o.base_offset,
-                                o.log_append_time_ms,
-                                o.log_start_offset,
-                            )),
-                            Err(c) => part_responses.push((p, c, -1, -1, -1)),
+        let mut dispatch_ops: Vec<DispatchOp> = Vec::with_capacity(groups.len());
+        for (g_idx, group) in groups.into_iter().enumerate() {
+            let needs_coalesce = group.slices.len() > 1
+                || group
+                    .slices
+                    .first()
+                    .is_some_and(|s| governance::has_multiple_frames(s));
+            let payload = if needs_coalesce {
+                match governance::coalesce_produce_batches(&group.slices) {
+                    Ok(coalesced) => {
+                        if coalesced.input_batches > 1 {
+                            governance::record_coalesced_batches(
+                                &group.topic,
+                                group.partition,
+                                (coalesced.input_batches - 1) as u64,
+                            );
                         }
+                        for ((t_idx, p_idx), rel_off) in group
+                            .slots
+                            .iter()
+                            .zip(coalesced.entry_record_offsets.iter())
+                        {
+                            if let PendingSlot::Dispatched { rel_offset, .. } =
+                                &mut slot_matrix[*t_idx].1[*p_idx]
+                            {
+                                *rel_offset = *rel_off;
+                            }
+                        }
+                        coalesced.payload
                     }
-                    PendingProduce::Remote(p, rx) => match rx.recv_async().await {
-                        Ok(Ok(o)) => part_responses.push((
-                            p,
+                    Err(code) => {
+                        dispatch_ops.push(DispatchOp::Failed(code));
+                        continue;
+                    }
+                }
+            } else {
+                group.slices.into_iter().next().unwrap()
+            };
+
+            let key = kafka_stream_key(&group.topic, group.partition);
+            let _ = g_idx;
+            match router.try_dispatch_kafka_produce_raw_remote(key.clone(), payload.clone()) {
+                Ok(Some(rx)) => dispatch_ops.push(DispatchOp::Remote(rx)),
+                Ok(None) => dispatch_ops.push(DispatchOp::Local(key, payload)),
+                Err(code) => dispatch_ops.push(DispatchOp::Failed(code)),
+            }
+        }
+
+        let mut dispatch_results: Vec<Result<KafkaProduceOutcome, i16>> =
+            Vec::with_capacity(dispatch_ops.len());
+        for op in dispatch_ops {
+            match op {
+                DispatchOp::Local(key, payload) => {
+                    dispatch_results.push(router.kafka_produce_raw(key, payload).await);
+                }
+                DispatchOp::Remote(rx) => match rx.recv_async().await {
+                    Ok(res) => dispatch_results.push(res),
+                    Err(_) => dispatch_results.push(Err(ERR_INVALID_REQUEST)),
+                },
+                DispatchOp::Failed(code) => dispatch_results.push(Err(code)),
+            }
+        }
+
+        for (topic_name, p_slots) in slot_matrix {
+            let mut part_responses = Vec::with_capacity(p_slots.len());
+            for slot in p_slots {
+                match slot {
+                    PendingSlot::Ready(p, e, b, t, s) => part_responses.push((p, e, b, t, s)),
+                    PendingSlot::Dispatched {
+                        partition,
+                        dispatch_idx,
+                        rel_offset,
+                    } => match &dispatch_results[dispatch_idx] {
+                        Ok(o) => part_responses.push((
+                            partition,
                             ERR_NONE,
-                            o.base_offset,
+                            o.base_offset.saturating_add(rel_offset as i64),
                             o.log_append_time_ms,
                             o.log_start_offset,
                         )),
-                        Ok(Err(c)) => part_responses.push((p, c, -1, -1, -1)),
-                        Err(_) => part_responses.push((p, ERR_INVALID_REQUEST, -1, -1, -1)),
+                        Err(c) => part_responses.push((partition, *c, -1, -1, -1)),
                     },
                 }
             }
@@ -2420,6 +2532,13 @@ async fn execute_fetch_pass(
                             isolation_level,
                             outcome,
                         );
+                        governance::record_fetch(
+                            &tr.topic,
+                            pr.partition,
+                            fetch_off,
+                            res.batch_bytes.len() as u64,
+                            res.hwm.max(0) as u64,
+                        );
                         total_bytes += res.batch_bytes.len();
                         remaining_budget = remaining_budget.saturating_sub(res.batch_bytes.len());
                         part_out.push(res);
@@ -2496,6 +2615,13 @@ async fn execute_fetch_pass(
                                 isolation_level,
                                 o,
                             );
+                            governance::record_fetch(
+                                &topic,
+                                p,
+                                off,
+                                res.batch_bytes.len() as u64,
+                                res.hwm.max(0) as u64,
+                            );
                             total_bytes += res.batch_bytes.len();
                             part_out.push(res);
                         }
@@ -2511,6 +2637,13 @@ async fn execute_fetch_pass(
                             off,
                             isolation_level,
                             o,
+                        );
+                        governance::record_fetch(
+                            &topic,
+                            p,
+                            off,
+                            res.batch_bytes.len() as u64,
+                            res.hwm.max(0) as u64,
                         );
                         total_bytes += res.batch_bytes.len();
                         part_out.push(res);
@@ -3521,6 +3654,7 @@ async fn handle_offset_commit(
             router
                 .set(key, Bytes::from(committed_offset.to_string()), None)
                 .await;
+            governance::record_offset_commit(&topic, partition, committed_offset);
             part_resps.push((partition, ERR_NONE));
         }
         if flex {

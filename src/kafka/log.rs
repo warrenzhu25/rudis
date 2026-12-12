@@ -2254,6 +2254,13 @@ pub fn produce_raw_on_shard(
         log.hot_bytes += batch_len;
         log.next_offset += rec_count as u64;
         log.dirty_batches += 1;
+        crate::kafka::governance::record_produce_for_key(
+            key,
+            rec_count as u64,
+            batch_len as u64,
+            log.next_offset,
+            0,
+        );
         let trigger_compact = topic_compacted
             && compact_threshold > 0
             && !log.compacting

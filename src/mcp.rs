@@ -729,6 +729,7 @@ pub fn try_execute_ops_tool(base_port: u16, tool: &str, args: &Value) -> Option<
                 "active": crate::hotkeys::active(),
                 "snapshot": hotkeys_snapshot_json(base_port),
             });
+            let kafka_hot_partitions = crate::kafka::hot_partitions_report(10);
             let (tsdb_cardinality, total_series, max_series) = tsdb_cardinality_json(base_port, 5);
             let observability = crate::observability::obs_health_summary_for_port(base_port);
             let (replication, repl_snap) = replica_health_json(base_port);
@@ -892,6 +893,36 @@ pub fn try_execute_ops_tool(base_port: u16, tool: &str, args: &Value) -> Option<
                 push_rec(rec);
             }
 
+            // 8. Kafka Hot Partition skew governance
+            if include("hotspots") {
+                let kafka_skew = kafka_hot_partitions
+                    .get("skew_ratio")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let kafka_produce_reqs = kafka_hot_partitions
+                    .get("total_produce_reqs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if kafka_skew >= 3.0 && kafka_produce_reqs > 0 {
+                    let tracked = kafka_hot_partitions
+                        .get("total_partitions_tracked")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let rec = "Kafka hot partition skew >= 3.0x: consider partition expansion, Key-Shared consumption, or Hot-Slot isolation (inspect via rudis_inspect_hotspots)".to_string();
+                    findings.push(json!({
+                        "severity": "WARN",
+                        "category": "hotspots",
+                        "summary": format!(
+                            "Kafka partition skew detected ({:.2}x across {} tracked partitions)",
+                            kafka_skew, tracked
+                        ),
+                        "evidence": kafka_hot_partitions.clone(),
+                        "recommendation": rec,
+                    }));
+                    push_rec(rec);
+                }
+            }
+
             // Unapplied AutoTune suggestions
             if let Some(actions) = autotune.get("actions").and_then(|v| v.as_array()) {
                 for a in actions.iter().take(5) {
@@ -933,6 +964,7 @@ pub fn try_execute_ops_tool(base_port: u16, tool: &str, args: &Value) -> Option<
                         "autotune": autotune,
                         "slowlog": slowlog,
                         "hotkeys": hotkeys,
+                        "kafka_hot_partitions": kafka_hot_partitions,
                         "tsdb_cardinality": tsdb_cardinality,
                         "observability": observability,
                         "replication": replication,
@@ -948,12 +980,14 @@ pub fn try_execute_ops_tool(base_port: u16, tool: &str, args: &Value) -> Option<
         }
         "rudis_inspect_hotspots" => {
             let hotkeys = hotkeys_snapshot_json(base_port);
+            let kafka_hot_partitions = crate::kafka::hot_partitions_report(10);
             Some((
                 json!({
                     "hot_key_cache_enabled": crate::hot_cache::enabled(),
                     "hot_slot_rebalance_enabled": crate::router::hot_slot_rebalance_enabled(),
                     "hotkeys_tracking_active": crate::hotkeys::active(),
                     "hotkeys": hotkeys,
+                    "kafka_hot_partitions": kafka_hot_partitions,
                 }),
                 false,
             ))
@@ -1939,6 +1973,8 @@ mod tests {
         assert!(!is_err);
         assert!(hs["hot_key_cache_enabled"].is_boolean());
         assert!(hs["hot_slot_rebalance_enabled"].is_boolean());
+        assert!(hs["kafka_hot_partitions"].is_object());
+        assert!(hs["kafka_hot_partitions"]["top_hot_partitions"].is_array());
 
         // rudis_inspect_slowlog
         let (sl, is_err) =
@@ -2029,5 +2065,37 @@ mod tests {
         assert_eq!(status, 200);
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn test_mcp_kafka_hot_partitions_integration() {
+        // Record skewed produce traffic: 1 hot partition receives 90%+ of bytes across 4 partitions.
+        crate::kafka::governance::record_produce("mcp-hot-orders", 0, 900, 900_000, 900, 4);
+        crate::kafka::governance::record_produce("mcp-hot-orders", 1, 10, 10_000, 10, 0);
+        crate::kafka::governance::record_produce("mcp-hot-orders", 2, 10, 10_000, 10, 0);
+        crate::kafka::governance::record_produce("mcp-hot-orders", 3, 10, 10_000, 10, 0);
+
+        let (hs, is_err) = try_execute_ops_tool(0, "rudis_inspect_hotspots", &json!({})).unwrap();
+        assert!(!is_err);
+        let kp = &hs["kafka_hot_partitions"];
+        assert!(kp["total_partitions_tracked"].as_u64().unwrap() >= 4);
+        assert!(kp["skew_ratio"].as_f64().unwrap() >= 3.0);
+        let top = kp["top_hot_partitions"].as_array().unwrap();
+        assert!(top.iter().any(|p| {
+            p["topic"] == "mcp-hot-orders" && p["partition"] == 0 && p["status"] == "HOT_PARTITION"
+        }));
+
+        let (diag, is_err) =
+            try_execute_ops_tool(0, "rudis_diagnose_all", &json!({"focus": "hotspots"})).unwrap();
+        assert!(!is_err);
+        let findings = diag["findings"].as_array().unwrap();
+        assert!(findings.iter().any(|f| {
+            f["severity"] == "WARN"
+                && f["category"] == "hotspots"
+                && f["recommendation"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Key-Shared")
+        }));
     }
 }
