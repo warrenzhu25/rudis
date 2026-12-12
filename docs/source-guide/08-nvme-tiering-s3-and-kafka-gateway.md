@@ -94,13 +94,13 @@
 | `src/kafka/log.rs:L795-L827` | `ShardWal::append` | 单次 `writev()` 原子拼写 3 段离散内存写入 `KWAL` 帧 |
 | `src/kafka/log.rs:L1430-L1910` | `recover_shard_wal_on_shard` | 零 RAM 恢复 `WalBatchRef` 索引、幂等生产者状态并截断撕裂尾帧 |
 | `src/kafka/log.rs:L1972-L2026` | `validate_and_patch_raw_batches` | 校验 `RecordBatch v2` CRC32C 并原地修补 `base_offset` |
-| `src/kafka/log.rs:L2102-L2384` | `produce_raw_on_shard` | 幂等生产者去重、`KAFKA.REPLICATE` 主从复制与 WAL-as-Segment 零双写驱逐 |
-| `src/kafka/log.rs:L3141-L3161` | `compact_partition_on_shard` | Kafka `cleanup.policy=compact` 键去重、墓碑删除、WAL 滚段 + `KDEL` 崩溃标记与旧段 GC |
-| `src/kafka/log.rs:L3443-L3471` | `find_offset_by_timestamp_on_shard` | 基于 `partition_point` 的 O(log N) 时间戳二分定位 |
-| `src/kafka/mod.rs:L1036-L1148` | `handle_kafka_connection` | Kafka 9092 连接循环、复用 `read_buf` 与单端口粘性迁移（`AdoptKafkaConnection`） |
-| `src/kafka/mod.rs:L1754-L1890` | `handle_metadata` | 每核虚拟 Broker 广播（`kafka_port + shard_id`）与零跳 Leader 路由 |
-| `src/kafka/mod.rs:L1896-L2125` | `handle_produce`（`acks=-1`） | 等待 `PSYNC2` 从节点 ACK 并在超时时返回 `ERR_REQUEST_TIMED_OUT` |
-| `src/kafka/mod.rs:L2615-L2710` | `handle_create_topics`（`cleanup.policy`） | 解析 `cleanup.policy=compact` 配置并启用分区日志压缩 |
+| `src/kafka/log.rs:L2102-L2391` | `produce_raw_on_shard` | 幂等生产者去重、`KAFKA.REPLICATE` 主从复制与 WAL-as-Segment 零双写驱逐 |
+| `src/kafka/log.rs:L3148-L3168` | `compact_partition_on_shard` | Kafka `cleanup.policy=compact` 键去重、墓碑删除、WAL 滚段 + `KDEL` 崩溃标记与旧段 GC |
+| `src/kafka/log.rs:L3450-L3478` | `find_offset_by_timestamp_on_shard` | 基于 `partition_point` 的 O(log N) 时间戳二分定位 |
+| `src/kafka/mod.rs:L1038-L1150` | `handle_kafka_connection` | Kafka 9092 连接循环、复用 `read_buf` 与单端口粘性迁移（`AdoptKafkaConnection`） |
+| `src/kafka/mod.rs:L1756-L1892` | `handle_metadata` | 每核虚拟 Broker 广播（`kafka_port + shard_id`）与零跳 Leader 路由 |
+| `src/kafka/mod.rs:L1898-L2237` | `handle_produce`（`acks=-1`） | 等待 `PSYNC2` 从节点 ACK 并在超时时返回 `ERR_REQUEST_TIMED_OUT` |
+| `src/kafka/mod.rs:L2748-L2843` | `handle_create_topics`（`cleanup.policy`） | 解析 `cleanup.policy=compact` 配置并启用分区日志压缩 |
 
 ---
 
@@ -334,7 +334,7 @@ fn append(
 
 ### 片段 4：`WAL-as-Segment` 零双写驱逐与崩溃恢复截断
 
-**源码位置**：`src/kafka/log.rs:L2248-L2282` & `src/kafka/log.rs:L1843-L1850`
+**源码位置**：`src/kafka/log.rs:L2248-L2289` & `src/kafka/log.rs:L1843-L1850`
 
 ```rust
 // --- 1. 热路径：WAL 即 Segment，驱逐时不再写第二次 ---
@@ -469,7 +469,7 @@ if wal_mode != KafkaWalSync::None {
 
 ### 片段 6：确定性分区放置、虚拟 Broker 与单端口粘性连接迁移
 
-**源码位置**：`src/router.rs:L841-L860` & `src/kafka/mod.rs:L1120-L1144`
+**源码位置**：`src/router.rs:L841-L860` & `src/kafka/mod.rs:L1122-L1146`
 
 ```rust
 // --- 1. src/router.rs —— (hash(topic) + partition) % num_shards 确定性轮询放置 ---
@@ -761,6 +761,88 @@ if use_wal {
 }
 ```
 
+### 片段 6：`HotPartitionTracker` 与 `coalesce_produce_batches` — 热点分区治理、微批合并与 Ops MCP 告警
+
+为治理 Kafka 单分区偏斜写入，Rudis 在 `src/kafka/governance.rs` 实现了 64 分片无锁 `HotPartitionTracker`（按 `(topic, partition)` 统计写入/消费与积压，当 `skew_ratio >= 3.0` 时标记 `HOT_PARTITION`），并提供 `coalesce_produce_batches` 将同分区多个未压缩 RecordBatch v2 帧合并为单帧并重算 CRC32C；统计结果同步接入 `src/mcp.rs` 的 `rudis_inspect_hotspots` 与 `rudis_diagnose_all`（触发 `WARN` 告警）。
+
+**源码位置**：`src/kafka/governance.rs:L20-L59`
+
+```rust
+const HOTSPOT_SHARDS: usize = 64;
+/// Skew ratio (`max_partition_produce_bytes / avg_partition_produce_bytes`) at or
+/// above which a partition is flagged as `HOT_PARTITION`.
+pub const HOT_PARTITION_SKEW_THRESHOLD: f64 = 3.0;
+/// Maximum combined byte size for merging multiple uncompressed RecordBatch v2
+/// frames into a single RecordBatch v2 header (4 MiB).
+const MAX_COALESCED_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Lock-free atomic telemetry counters for a single `(topic, partition)`.
+#[derive(Debug, Default)]
+pub struct PartitionHotspotCounters {
+    pub produce_reqs: AtomicU64,
+    pub produce_records: AtomicU64,
+    pub produce_bytes: AtomicU64,
+    pub coalesced_batches: AtomicU64,
+    pub fetch_reqs: AtomicU64,
+    pub fetch_bytes: AtomicU64,
+    pub high_watermark: AtomicU64,
+    pub max_consumer_lag: AtomicU64,
+}
+
+type ShardMap = HashMap<String, HashMap<i32, Arc<PartitionHotspotCounters>>>;
+
+/// 64-shard striped tracker for per-`(topic, partition)` hotspot telemetry.
+pub struct HotPartitionTracker {
+    shards: Vec<RwLock<ShardMap>>,
+}
+
+impl HotPartitionTracker {
+    pub fn new() -> Self {
+        let mut shards = Vec::with_capacity(HOTSPOT_SHARDS);
+        for _ in 0..HOTSPOT_SHARDS {
+            shards.push(RwLock::new(HashMap::new()));
+        }
+        Self { shards }
+    }
+
+    #[inline]
+    fn shard_idx(topic: &str, partition: i32) -> usize {
+        (fxhash::hash(&(topic, partition))) & (HOTSPOT_SHARDS - 1)
+    }
+```
+
+**源码位置**：`src/kafka/governance.rs:L404-L428`
+
+```rust
+pub fn coalesce_produce_batches(batches: &[Bytes]) -> Result<CoalescedProduceBatch, i16> {
+    if batches.is_empty() {
+        return Err(ERR_CORRUPT_MESSAGE);
+    }
+
+    // Fast path: 1 slice containing 1 frame -> zero-copy return.
+    if batches.len() == 1 && !has_multiple_frames(&batches[0]) {
+        let raw = &batches[0];
+        if raw.len() < 61 {
+            return Err(ERR_CORRUPT_MESSAGE);
+        }
+        let batch_len_i32 = i32::from_be_bytes(raw[8..12].try_into().unwrap());
+        if batch_len_i32 < 49 || 12usize.saturating_add(batch_len_i32 as usize) != raw.len() {
+            return Err(ERR_CORRUPT_MESSAGE);
+        }
+        let records_count = i32::from_be_bytes(raw[57..61].try_into().unwrap());
+        if records_count <= 0 {
+            return Err(ERR_CORRUPT_MESSAGE);
+        }
+        return Ok(CoalescedProduceBatch {
+            payload: batches[0].clone(),
+            total_records: records_count as u32,
+            input_batches: 1,
+            merged_into_single_frame: false,
+            entry_record_offsets: vec![0],
+        });
+    }
+```
+
 ---
 
 ## 三、动手验证
@@ -772,8 +854,9 @@ cargo test --lib tiering::tests
 # 2. 不依赖外部 SDK 的 S3 客户端单元测试（AWS SigV4 确定性签名、Mock HTTP PUT/GET/DELETE 与 RDB 冷恢复）
 cargo test --lib s3::tests
 
-# 3. Kafka 二进制协议单元测试（SSE4.2/软件 CRC32C、ZigZag Varint、RecordBatch v2、LZ4 解压）
+# 3. Kafka 二进制协议与热点分区治理单元测试（CRC32C、RecordBatch v2、HotPartitionTracker、微批合并）
 cargo test --lib kafka::protocol::tests
+cargo test --lib kafka::governance::tests
 
 # 4. Kafka 9092 端到端集成测试（Produce/Fetch 透传、WAL 崩溃恢复、Consumer Group、NVMe/S3 分层与 Stream 互通）
 cargo test --test e2e_kafka

@@ -72,14 +72,14 @@ In a shared-nothing engine, partition-key selection determines both correlation 
 - **Tempo:** `GET /api/traces/{id}` (with S3 cold fallback), **TraceQL** `GET /api/search?q={...}`, and automatic **RED** (`traces_spanmetrics_*`) + **Service Graph** (`traces_service_graph_request_total`) metric generation into TSDB.
 - **Upstream-aligned `/metrics` (`src/telemetry.rs`):** Exposes `kafka_server_*`, `prometheus_tsdb_*`, and `otelcol_*` metric names for drop-in Grafana dashboard compatibility.
 
-### 3.4 Auto-Flushed GZIP Parquet Cold Log Tiering, Trace Tail-Based Sampling & TSDB Cardinality Diagnostics
+### 3.4 Symmetric GZIP Parquet Cold Tiering (Logs, Traces & TSDB Metrics), Trace Tail-Based Sampling & TSDB Cardinality Diagnostics
 
-For long-running production clusters, three additional mechanisms bound storage cost while preserving full diagnostic fidelity (`src/observability/mod.rs`, `src/parquet_export.rs`, `src/timeseries/mod.rs`):
+For long-running production clusters, Rudis achieves full **3-signal cold-tiering symmetry** across Logs, Traces, and TSDB Metrics alongside tail sampling and cardinality diagnostics (`src/observability/mod.rs`, `src/parquet_export.rs`, `src/timeseries/mod.rs`):
 
-1. **Auto-Flushed GZIP Parquet Cold Log Tiering + Transparent Hybrid LogQL:**
-   - Cold log chunks are automatically flushed in the background to standard **Apache Parquet v1 with GZIP compression**, achieving **21.1×** compression over raw JSON and verified readable by upstream **`parquet-go v0.25.0`**.
-   - Each cold segment keeps a tiny in-memory manifest containing timestamp min/max bounds, service set, and a **512-bit 2-hash xxh3 token Bloom filter**.
-   - On `GET /loki/api/v1/query_range`, Rudis prunes non-matching cold segments with zero disk I/O via timestamp and Bloom-filter checks, then transparently merges matching cold Parquet rows with hot in-RAM logs through the same LogQL pipeline.
+1. **Auto-Flushed GZIP Parquet Cold Tiering + 512-Bit Bloom Pruning + Transparent Hot/Cold Hybrid Queries:**
+   - **Cold Logs:** Cold log chunks flush in the background to standard **GZIP Apache Parquet v1** (**21.1×** compression vs. JSON, verified by **`parquet-go v0.25.0`**) with timestamp min/max bounds, service set, and a **512-bit 2-hash xxh3 token Bloom filter** for zero-I/O pruning and transparent hybrid LogQL (`GET /loki/api/v1/query_range`).
+   - **Cold Traces:** Evicted spans flush symmetrically to GZIP Parquet segments (`ColdParquetSpanSegment`) indexed by timestamp bounds and dual 512-bit Bloom filters (**`trace_id_bloom`** and **`service_bloom`**). Both `get_trace_spans` (`GET /api/traces/{id}`) and `search_traces_traceql` (`GET /api/search?q={...}`) prune non-matching segments and transparently merge hot RAM spans with cold Parquet spans.
+   - **Cold TSDB Metrics:** Samples spilling past the per-series chunk cap or cold cutoff flush to GZIP Parquet segments (`ColdParquetTsSegment`) guarded by timestamp bounds and a **512-bit `series_bloom`**. `TS.RANGE`, `TS.MRANGE`, and PromQL (`/api/v1/query`, `/api/v1/query_range`) transparently prune cold segments and merge cold Parquet samples with hot Gorilla-compressed RAM samples (`merge_hot_and_cold_samples`).
 2. **Trace Tail-Based Sampling:**
    - Head-based sampling randomly drops requests at ingress and frequently discards the exact error or slow traces needed for incident triage.
    - Rudis implements live-tunable tail-based sampling (`GET/POST /api/v1/observability/sampling` for `rate_pct` and `slow_threshold_ms`, plus `obs-tail-sample-rate-pct` via `rudis_safe_remediate`): it **always retains 100% of error traces (`status == "ERROR"`) and slow traces exceeding `slow_threshold_ms`**, while deterministically sampling healthy traces at `rate_pct` (`0..=100`).

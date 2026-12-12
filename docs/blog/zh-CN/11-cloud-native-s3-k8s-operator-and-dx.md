@@ -101,9 +101,9 @@ spec:
 - **`rudis support-bundle`**：一键打包宿主机信息、`INFO ALL`、慢查询、延迟记录与运行时配置为单个可分享文件，并在落盘前自动把密码、密钥口令与 S3 路径等敏感字段脱敏为 `<REDACTED>`。
 - **一条命令拉起本地环境**：`docker compose -f docker-compose.dev.yml up --build` 会同时启动 Rudis（开放 RESP、Kafka 和监控端口，已加载 `io_uring` 的 seccomp 配置）、自动建好桶的 MinIO、Prometheus，以及装好仪表盘的 Grafana。macOS 和 Linux 上也可以用 Homebrew 安装。
 
-### 3.4 Rudis Serverless 模式：多租户隔离、Scale-to-Zero 与秒级跨节点切换（`src/serverless.rs`）
+### 3.4 Rudis Serverless 模式：多租户隔离、Scale-to-Zero 与在线零停机迁移（`src/serverless.rs`）
 
-针对云原生 Serverless 缓存（类似 Upstash Redis）场景，Rudis 在单二进制内实现了完整的三阶段 Serverless 架构（详设见 [`docs/serverless-design.md`](../../serverless-design.md)）：
+针对云原生 Serverless 缓存（类似 Upstash Redis）场景，Rudis 在单二进制内实现了完整的四阶段 Serverless 架构（详设见 [`docs/serverless-design.md`](../../serverless-design.md)）：
 
 1. **Phase 1：多租户隔离、配额计量与 Upstash 兼容 HTTP REST API**
    - **6 字节二进制命名空间**：每个租户的键自动编码为 `[0xFE, tid_be4, 0x00] || user_key`，在共享 `DashTable` 内存池中零冲突隔离，无需为每个租户拉起独立进程或分片。
@@ -119,6 +119,11 @@ spec:
    - **共享组提交 WAL（`RWL1` + CRC32）**：写命令按批次刷盘为带 CRC32 校验的 `RWL1` 段文件（支持 `TENANT.FLUSHWAL` 手动刷盘，以及可选 `SYNC_WAL yes` 实现 RPO=0）。
    - **原子 `lease.json` Fencing Epoch 防脑裂**：租户所有权由单调递增的 Fencing Epoch 保护；一旦共享目录中出现更高 epoch 的租约，旧节点在下一次请求或刷盘时自动降级为 `FENCED` 并返回 HTTP `409 FENCED_EPOCH`，彻底杜绝双写脑裂。
    - **亚秒级跨节点 `TENANT.TAKEOVER`**：新节点 CAS 推进 `lease.json` epoch、加载最新分段快照并顺序重放其后的 `RWL1` WAL 段，实测跨节点故障切换 RTO 仅 **3.00 ms**、**RPO=0**。
+
+4. **Phase 4：在线零停机租户迁移（`TENANT.MIGRATE` 与 HTTP `307` 重定向）**
+   - **三阶段在线迁移（`TENANT.MIGRATE <slug> TO <host>:<port> [CHUNK_SIZE <n>]`）**：在租户保持读写服务的前提下，通过增量缓冲（`migration_delta`）完成跨节点热迁移，无需停服或先冻结到冷存储。
+   - **普通键 64 KiB `RESTORE` 批流水线 + 大集合非阻塞分块流式传输**：普通键按 64 KiB 批次打包 `DUMP`/`RESTORE` 流水线发送；超过 `CHUNK_SIZE` 的大型 Hash/List/Set/ZSet 自动切换至非阻塞分块流式传输（`HSCAN` / `LRANGE` / `SSCAN` / `ZSCAN`），避免单次 `DUMP` 阻塞事件循环或触发大包尖刺。
+   - **Delta WAL 追平与毫秒级原子切换**：第一阶段扫描结束后循环追平并发增量写（`replay_delta_records_to_dst`），待增量收敛后进入短暂写屏障完成原子切换与 `lease.json` 租约推进，并向旧节点 HTTP 客户端返回 **`307 Temporary Redirect`** 与 **`X-Rudis-Owner`** 响应头引导透明重定向。实测迁移 100 个 String + 600 字段 Hash + 500 元素 List 总耗时仅 **43.4 ms**，其中原子切换停顿低至 **1.46 ms**。
 
 ---
 

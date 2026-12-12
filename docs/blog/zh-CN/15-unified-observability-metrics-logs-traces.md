@@ -177,14 +177,14 @@ pub fn correlate_by_trace_id(trace_id: &str, metric_window_pad_ms: u64) -> Corre
   - TSDB 指标用 `prometheus_tsdb_*`（如 `prometheus_tsdb_head_samples_appended_total`、`prometheus_tsdb_s3_cold_reads_total`）；
   - 可观测性管道指标用 `otelcol_*`（如 `otelcol_receiver_accepted_spans_total`、`otelcol_exporter_s3_cold_reads_total`）。
 
-### 4.6 自动落盘 GZIP Parquet 冷日志分层、Trace 尾部采样与 TSDB 基数排障
+### 4.6 全信号对称 GZIP Parquet 冷分层（Logs + Traces + TSDB Metrics）、Trace 尾部采样与 TSDB 基数排障
 
-面向长时间运行的生产集群，我们在三合一引擎上补齐了三项成本控制与排障能力（`src/observability/mod.rs`、`src/parquet_export.rs`、`src/timeseries/mod.rs`）：
+面向长时间运行的生产集群，我们在三合一引擎上实现了 Logs、Traces 与 TSDB Metrics **全信号对称**的冷热分层与排障能力（`src/observability/mod.rs`、`src/parquet_export.rs`、`src/timeseries/mod.rs`）：
 
-1. **自动落盘 GZIP Parquet 冷日志分层与透明冷热混合 LogQL**：
-   - 当内存里的日志分片达到冷落盘水位时，后台任务自动把冷日志块刷写为标准 **Apache Parquet v1**（GZIP 压缩）列存段——相比原始 JSON 体积压缩高达 **21.1×**，且实测可被第三方 **`parquet-go v0.25.0`** 零报错直读；
-   - 每个冷段在内存中只保留极轻量的 Manifest 元数据：起止时间戳（min/max）、服务集合，以及一枚 **512-bit 双哈希 xxh3 Token Bloom Filter**；
-   - 执行 `GET /loki/api/v1/query_range` 时，查询引擎先靠时间范围与 Bloom Filter 跳过无关冷段（零磁盘 I/O 剪枝），再把命中的冷 Parquet 段与内存热日志透明合并，统一过 LogQL 管道返回结果。
+1. **全信号自动落盘 GZIP Parquet 冷分层 + 512-bit Bloom Filter 剪枝 + 透明冷热混合查询**：
+   - **冷日志分层**：内存日志块达到冷落盘水位时，后台自动刷写为标准 **GZIP Apache Parquet v1** 列存段（相比 JSON 压缩 **21.1×**，`parquet-go v0.25.0` 实测直读），每段保留时间范围、服务集合与 **512-bit 双哈希 xxh3 Token Bloom Filter**；`GET /loki/api/v1/query_range` 先做零 I/O 剪枝，再透明合并冷热日志。
+   - **冷链路（Traces）对称分层**：被逐出热内存的 Span 同样自动落盘为 GZIP Parquet 冷段（`ColdParquetSpanSegment`），每段附带起止时间戳与双枚 512-bit Bloom Filter（**`trace_id_bloom`** 与 **`service_bloom`**）；`get_trace_spans`（`GET /api/traces/{id}`）与 `search_traces_traceql`（`GET /api/search?q={...}`）均自动完成 Bloom 剪枝并透明合并内存热 Span 与磁盘冷 Parquet Span，消除冷热可见性断层。
+   - **TSDB 指标（Metrics）对称分层**：超过每序列分块上限或保留水位的历史采样自动溢写为 GZIP Parquet 冷段（`ColdParquetTsSegment`），每段附带时间范围与 **512-bit `series_bloom`**；`TS.RANGE`、`TS.MRANGE` 与 PromQL 查询（`/api/v1/query`、`/api/v1/query_range`）自动跳过无关冷段，并将命中的冷采样与热 Gorilla 内存采样按时间戳透明合并（`merge_hot_and_cold_samples`）。
 2. **Trace 尾部采样**（Tail-Based Sampling）：
    - 传统头部采样（Head Sampling）在请求入口随机丢弃链路，极易把真正报错或超慢的异常 Trace 一起丢掉；
    - Rudis 在 Trace 汇聚阶段支持动态尾部采样（通过 `GET/POST /api/v1/observability/sampling` 实时调节 `rate_pct` 与慢链路阈值 `slow_threshold_ms`，也可经 `rudis_safe_remediate` 调节 `obs-tail-sample-rate-pct`）：**100% 保留所有包含 `ERROR` Span 的错误链路以及耗时超过 `slow_threshold_ms` 的慢链路**，仅对健康快链路按 `rate_pct` 做确定性采样，兼顾异常全量可查与内存成本可控。

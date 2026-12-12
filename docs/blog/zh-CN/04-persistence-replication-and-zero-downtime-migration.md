@@ -263,31 +263,33 @@ cargo test --release --test e2e_replication -- --test-threads=1
 Rudis 直接把轻量级 CDC 客户端内建在主进程中（`src/cdc.rs`），通过 `CDC.CREATE` / `CDC.STATUS` / `CDC.LIST` / `CDC.PAUSE` / `CDC.RESUME` / `CDC.DROP` / `CDC.WAIT` 一组 RESP 命令完成全生命周期管理，彻底省掉 Debezium 与 Kafka 中间层：
 
 ```text
-  PostgreSQL (pgoutput v1 + 可选 SNAPSHOT yes) ──┐
-                                                  ├──► 统一传输无关 IR (CdcChange)
-  MySQL (v10 Row-Based Binlog v4) ───────────────┘          │
-                                                            ▼
-                                            BufReader + 事务级 Pipelined 环回 RESP 写入
-                                               （本地实测 90,840 rows/s 持续吞吐）
-                                                            │
-                                      ┌─────────────────────┴─────────────────────┐
-                                      ▼                                           ▼
-                            MODE hash | invalidate                   原子 LSN 检查点落盘
-                          + CDC.WAIT <name> <lsn>             (rudis_cdc_checkpoints_<port>.json)
+  PostgreSQL (pgoutput v1 + rustls TLS + SNAPSHOT yes) ──┐
+                                                         ├──► 统一传输无关 IR (CdcChange)
+  MySQL (v10 Binlog v4 + rustls TLS + caching_sha2 +     │             │
+         SNAPSHOT yes) ──────────────────────────────────┘             ▼
+                                                        BufReader + 事务级 Pipelined 环回 RESP 写入
+                                                           （本地实测 90,840 rows/s 持续吞吐）
+                                                                       │
+                                                 ┌─────────────────────┴─────────────────────┐
+                                                 ▼                                           ▼
+                                       MODE hash | invalidate                   原子 LSN 检查点落盘
+                                     + CDC.WAIT <name> <lsn>             (rudis_cdc_checkpoints_<port>.json)
 ```
 
-核心工程设计包括四点：
+核心工程设计包括五点：
 
 1. **双源原生协议解析，零外部驱动依赖**：
    - **PostgreSQL `pgoutput` 逻辑复制**（v1 协议）：原生解析 `Relation`、`Insert`、`Update`、`Delete`、`Commit` 消息，支持可选 **`SNAPSHOT yes`** 在建立逻辑复制槽时自动执行首轮全量表快照，随后无缝衔接增量流；
-   - **MySQL v10 行级 Binlog v4**：纯 Rust 实现 `mysql_native_password` 握手与 `COM_BINLOG_DUMP`，解析 `TABLE_MAP_EVENT`、`WRITE_ROWS_EVENT_V2`、`UPDATE_ROWS_EVENT_V2`、`DELETE_ROWS_EVENT_V2` 与 `XID_EVENT`，并支持通过可选 **`COLUMNS`** 参数显式映射列名。
-2. **统一 `CdcChange` 中间表示与事务级 Pipelined 写入**：
+   - **MySQL v10 行级 Binlog v4**：纯 Rust 实现 `mysql_native_password` 与 MySQL 8 默认 **`caching_sha2_password`**（基于 `ring::digest::SHA256`）认证握手及 `COM_BINLOG_DUMP`，解析 `TABLE_MAP_EVENT`、`WRITE_ROWS_EVENT_V2`、`UPDATE_ROWS_EVENT_V2`、`DELETE_ROWS_EVENT_V2` 与 `XID_EVENT`，支持可选 **`COLUMNS`** 列名映射，以及 **`SNAPSHOT yes`** 初始全量表快照（通过 `COM_QUERY` + `ColumnDefinition41` 拉取存量行并在 `CDC.STATUS` 中上报 `snapshot_rows`）。
+2. **原生 `rustls` TLS 云数据库直连能力**：
+   - 统一抽象 **`CdcStream`** 传输层，分别支持 PostgreSQL `SSLRequest` 升级握手与 MySQL `CLIENT_SSL` 能力协商，原生兼容 **`sslmode=require|verify-ca|verify-full`** 与自定义 CA 证书路径 **`sslrootcert`**，无需外挂代理即可直连 RDS / Cloud SQL / Aurora 等托管云库。
+3. **统一 `CdcChange` 中间表示与事务级 Pipelined 写入**：
    - PostgreSQL 与 MySQL 两个协议适配器在解码后都输出统一的、传输无关的 **`CdcChange`** 中间表示（IR），复用同一套下游缓存写入管线；
    - 读取端使用 **`BufReader`** 减少系统调用，应用端按事务边界将整批变更打包为 **Pipelined 环回 RESP 命令**一次性提交。本地压测中，单订阅持续写入吞吐达到 **90,840 rows/s**。
-3. **双缓存模式与读己之写一致性**（`CDC.WAIT`）：
+4. **双缓存模式与读己之写一致性**（`CDC.WAIT`）：
    - 支持 **`MODE hash`**（将数据库行字段实时物化为 Redis Hash，删行自动 `DEL`）与 **`MODE invalidate`**（任意行变更自动精准 `DEL` 对应缓存键，适配 Cache-Aside 模式）；
    - 提供 **`CDC.WAIT <name> <lsn> [timeout_ms]`** 命令：业务向数据库提交事务拿到 LSN 后，可阻塞等待 Rudis CDC 追平到该位点再读取缓存，以极简方式提供 **Read-Your-Writes**（读己之写）语义。
-4. **原子检查点持久化与崩溃续传**：
+5. **原子检查点持久化与崩溃续传**：
    - 每次事务提交位点推进后，引擎以写临时文件加原子重命名的方式持久化到 **`rudis_cdc_checkpoints_<port>.json`**；进程崩溃或滚动重启后自动从上次已落盘的 LSN 断点续传，避免丢数据或重复全量回放。
 
 ```bash

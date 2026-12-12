@@ -270,31 +270,33 @@ The conventional pipeline strings together four separate systems: **Database →
 Rudis embeds a zero-dependency native CDC engine directly in the server (`src/cdc.rs`), managed via standard RESP commands (`CDC.CREATE`, `CDC.STATUS`, `CDC.LIST`, `CDC.PAUSE`, `CDC.RESUME`, `CDC.DROP`, `CDC.WAIT`) with no Debezium or Kafka middleware:
 
 ```text
-  PostgreSQL (pgoutput v1 + optional SNAPSHOT yes) ──┐
-                                                     ├──► Shared Transport-Agnostic IR (CdcChange)
-  MySQL (v10 Row-Based Binlog v4) ───────────────────┘               │
-                                                                     ▼
-                                                      BufReader + Tx-Level Pipelined Loopback RESP
-                                                         (90,840 rows/s sustained in local bench)
-                                                                     │
-                                               ┌─────────────────────┴─────────────────────┐
-                                               ▼                                           ▼
-                                     MODE hash | invalidate                 Atomic LSN Checkpoint Persistence
-                                   + CDC.WAIT <name> <lsn>                 (rudis_cdc_checkpoints_<port>.json)
+  PostgreSQL (pgoutput v1 + rustls TLS + SNAPSHOT yes) ──┐
+                                                         ├──► Shared Transport-Agnostic IR (CdcChange)
+  MySQL (v10 Binlog v4 + rustls TLS + caching_sha2 +     │                    │
+         SNAPSHOT yes) ──────────────────────────────────┘                    ▼
+                                                               BufReader + Tx-Level Pipelined Loopback RESP
+                                                                  (90,840 rows/s sustained in local bench)
+                                                                              │
+                                                        ┌─────────────────────┴─────────────────────┐
+                                                        ▼                                           ▼
+                                              MODE hash | invalidate                 Atomic LSN Checkpoint Persistence
+                                            + CDC.WAIT <name> <lsn>                 (rudis_cdc_checkpoints_<port>.json)
 ```
 
-Four design choices power the subsystem:
+Five design choices power the subsystem:
 
 1. **Dual-Engine Native Wire Protocols (Zero External Drivers):**
    - **PostgreSQL `pgoutput` logical replication (v1):** Natively decodes `Relation`, `Insert`, `Update`, `Delete`, and `Commit` messages, with optional **`SNAPSHOT yes`** to run an initial consistent table snapshot before streaming live changes.
-   - **MySQL v10 Row-Based Binlog v4:** Pure-Rust `mysql_native_password` handshake and `COM_BINLOG_DUMP` stream decoding `TABLE_MAP_EVENT`, `WRITE_ROWS_EVENT_V2`, `UPDATE_ROWS_EVENT_V2`, `DELETE_ROWS_EVENT_V2`, and `XID_EVENT`, plus optional **`COLUMNS`** mapping for explicit hash field names.
-2. **Shared `CdcChange` IR & Transaction-Level Pipelined Apply:**
+   - **MySQL v10 Row-Based Binlog v4:** Pure-Rust `mysql_native_password` and MySQL 8 default **`caching_sha2_password`** (`ring::digest::SHA256`) handshake plus `COM_BINLOG_DUMP` stream decoding `TABLE_MAP_EVENT`, `WRITE_ROWS_EVENT_V2`, `UPDATE_ROWS_EVENT_V2`, `DELETE_ROWS_EVENT_V2`, and `XID_EVENT`, optional **`COLUMNS`** mapping, and **`SNAPSHOT yes`** initial table snapshot via `COM_QUERY` + `ColumnDefinition41` (reporting progress via `snapshot_rows` in `CDC.STATUS`).
+2. **Native `rustls` TLS for Managed Cloud Databases:**
+   - A unified **`CdcStream`** transport handles PostgreSQL `SSLRequest` upgrades and MySQL `CLIENT_SSL` negotiation with **`sslmode=require|verify-ca|verify-full`** and custom CA bundles via **`sslrootcert`**, connecting directly to RDS, Cloud SQL, or Aurora without external TLS proxies.
+3. **Shared `CdcChange` IR & Transaction-Level Pipelined Apply:**
    - Both PostgreSQL and MySQL decoders emit a single transport-agnostic **`CdcChange`** intermediate representation, sharing one downstream cache-apply pipeline.
    - Stream reads use **`BufReader`** to amortize syscalls, and each committed transaction is applied as a **transaction-level pipelined loopback RESP batch**, sustaining **90,840 rows/s** in local benchmarks.
-3. **Cache Modes & Read-Your-Writes (`CDC.WAIT`):**
+4. **Cache Modes & Read-Your-Writes (`CDC.WAIT`):**
    - Supports **`MODE hash`** (materializes each row into a Redis Hash and `DEL`s on delete) and **`MODE invalidate`** (precisely `DEL`s the target key on any mutation for cache-aside workloads).
    - **`CDC.WAIT <name> <lsn> [timeout_ms]`** blocks until the subscription's applied LSN reaches or passes `<lsn>`, giving applications lightweight **read-your-writes** consistency without polling.
-4. **Crash-Safe Atomic LSN Checkpoints:**
+5. **Crash-Safe Atomic LSN Checkpoints:**
    - Committed LSN checkpoints are atomically persisted to **`rudis_cdc_checkpoints_<port>.json`** (write-temp + rename), enabling exact crash-safe resume across restarts without data loss or full re-scans.
 
 ```bash

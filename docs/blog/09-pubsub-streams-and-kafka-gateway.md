@@ -197,6 +197,14 @@ Durable `PUBLISH` persists **3.87M messages** to NVMe in 6 seconds using only **
 | **Streams `XADD`, P16 (M ops/s)** | **1.41** | 0.322 | 1.13 | **4.38×** |
 | **Streams `XREAD`, P16 (M ops/s)** | **0.894** | 0.189 | 0.250 | **4.73×** |
 
+### 5.4 Kafka Hot Partition Governance, Micro-Batch Coalescing & Ops MCP Alerts (`src/kafka/governance.rs`, `src/mcp.rs`)
+
+Skewed traffic to a single Kafka partition can saturate a single core with small-frame WAL amplification and runaway consumer lag. Rudis builds lightweight governance directly into the Kafka gateway:
+
+- **64-shard lock-free `HotPartitionTracker`:** Tracks per-`(topic, partition)` atomic counters (`produce_reqs`, `produce_records`, `produce_bytes`, `coalesced_batches`, `fetch_reqs`, `fetch_bytes`, `high_watermark`, `max_consumer_lag`). Any partition whose produce-byte skew hits **`skew_ratio >= 3.0`** against the topic average is automatically flagged as **`HOT_PARTITION`**.
+- **Produce micro-batch coalescing (`coalesce_produce_batches`):** Merges multiple uncompressed RecordBatch v2 frames targeting the same `(topic, partition)` (up to 4 MiB) into a single valid RecordBatch v2 frame with recomputed **CRC32C**, preserving frame boundaries for transactional or compressed batches while cutting per-frame WAL overhead.
+- **Ops MCP integration:** `rudis_inspect_hotspots` surfaces per-partition skew telemetry and `rudis_diagnose_all` automatically emits **`WARN`** alerts whenever `HOT_PARTITION` skew is detected.
+
 ### Reproducing Locally
 
 ```bash

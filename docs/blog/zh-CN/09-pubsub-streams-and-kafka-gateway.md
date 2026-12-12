@@ -307,7 +307,15 @@ python3 scripts/benchmark_pubsub.py
 | **日志压缩（Log Compaction）** | 完整支持 | 完整支持 | 不支持 | **已实现（`cleanup.policy=compact`）** |
 | **精准一次事务（EOS）** | 完整支持 | 完整支持 | 不支持 | 路线图待补齐 |
 
-### 6.3 坦诚的 Gap 与演进路线图
+### 6.3 热点分区治理、微批合并与 Ops MCP 联动（`src/kafka/governance.rs`、`src/mcp.rs`）
+
+在真实 Kafka 集群里，单一热点分区（Hot Partition）往往会拖垮整个 Broker 节点：单核 `Produce` 写入打满、小包频繁落盘触发写放大、消费者积压（Lag）飙升。Rudis 在网关层内建了低开销的热点治理链路：
+
+1. **64 分片无锁 `HotPartitionTracker`**：按 `(topic, partition)` 哈希映射到 64 个分片槽位，使用 `AtomicU64` 实时统计每个分区的 `produce_reqs`、`produce_records`、`produce_bytes`、`coalesced_batches`、`fetch_reqs`、`fetch_bytes`、`high_watermark` 与 `max_consumer_lag`。当某分区相对同主题均值的写入偏斜比达到 **`skew_ratio >= 3.0`** 时，自动标记为 **`HOT_PARTITION`**。
+2. **Produce 微批合并（`coalesce_produce_batches`）**：针对发往同一 `(topic, partition)` 的多个非压缩 RecordBatch v2 帧，在 4 MiB 上限内合并为单一 RecordBatch v2 帧并重算合法的 **CRC32C** 校验和（事务或压缩批次保持原帧边界），显著降低单分区热点写入的元数据与 WAL 落盘开销。
+3. **Ops MCP 自动告警联动**：`rudis_inspect_hotspots` 直接暴露热点分区排行与偏斜比，`rudis_diagnose_all` 在检测到 `HOT_PARTITION` 时自动输出 **`WARN`** 级告警与治理建议，方便 AI 运维助手或值班工程师秒级定位偏斜分区。
+
+### 6.4 坦诚的 Gap 与演进路线图
 
 为了帮助架构师准确判断选型边界，以下是当前尚未覆盖、列在演进路线图上的关键 Gap：
 

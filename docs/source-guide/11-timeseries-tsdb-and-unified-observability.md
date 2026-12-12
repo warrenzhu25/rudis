@@ -13,12 +13,12 @@
 >
 > **涉及源码**：
 > - `src/timeseries/gorilla.rs`（343 行）：纯 Rust `BitWriter`/`BitReader`、Gorilla Delta-of-Delta 时间戳编码与 IEEE-754 `f64` XOR 有效位窗口压缩
-> - `src/timeseries/mod.rs`（约 2,480 行）：32 分片锁条带存储（`TsEngine`）、倒排标签索引（`InvertedLabelIndex`）、Top-K 基数诊断（`TsCardinalityReport`）、流式降采样聚合规则（`CompactionRule`）、二进制 `TSCH` WAL 持久化与 S3 冷块透明回源
+> - `src/timeseries/mod.rs`（约 3,150 行）：32 分片锁条带存储（`TsEngine`）、倒排标签索引（`InvertedLabelIndex`）、Top-K 基数诊断（`TsCardinalityReport`）、流式降采样聚合规则（`CompactionRule`）、二进制 `TSCH` WAL 持久化与 S3 冷块透明回源
 > - `src/timeseries/http.rs`（2,025 行）：零外部依赖 Snappy 解压、Prometheus Remote Write、InfluxDB Line Protocol 与递归下降 PromQL AST（`PromExpr`、`histogram_quantile`、二元运算、`by`/`without`、`topk`/`bottomk`、`offset` 与子查询，CNCF PromQL 类别覆盖 23/23）
-> - `src/observability/mod.rs`（约 2,300 行）：`hash(trace_id) % 32` Span+Log 同分片共置、日志词元倒排索引（`token_index`）、Trace 尾部采样（`should_keep_trace_tail`）、自动 GZIP Parquet 日志冷分层与 512-bit Bloom 混合 LogQL、Span 写入自动派生 RED/服务依赖图指标（`record_span_red_metrics`）、64 KiB `BufWriter` 二进制 `OBSS`/`OBSL` WAL、TTL 保留期 GC、`OBSB` S3 冷 Trace 归档包与透明冷读回源、三合一关联查询 `correlate_by_trace_id_for_port`
+> - `src/observability/mod.rs`（约 2,920 行）：`hash(trace_id) % 32` Span+Log 同分片共置、日志词元倒排索引（`token_index`）、Trace 尾部采样（`should_keep_trace_tail`）、自动 GZIP Parquet 日志冷分层与 512-bit Bloom 混合 LogQL、Span 写入自动派生 RED/服务依赖图指标（`record_span_red_metrics`）、64 KiB `BufWriter` 二进制 `OBSS`/`OBSL` WAL、TTL 保留期 GC、`OBSB` S3 冷 Trace 归档包与透明冷读回源、三合一关联查询 `correlate_by_trace_id_for_port`
 > - `src/observability/http.rs`（1,694 行）& `src/telemetry.rs`（`Transfer-Encoding: chunked` 解码）：纯 Rust `OtlpPb` Protobuf 线协议解码、`flate2` gzip 解压、OTLP/HTTP、Loki Snappy Protobuf 推送（`ingest_loki_push_pb`）、LogQL 流水线、Tempo TraceQL（`parse_traceql`）与 `/api/v1/correlate` 接口
 > - `src/observability/grpc.rs`（约 980 行）：零外部 `tonic`/`h2`/`prost` 依赖的纯 Rust OTLP gRPC 服务器（HTTP/2 h2c 帧状态机、`HEADERS` + `CONTINUATION` 头块重组、RFC 7541 HPACK 动态表与 `OnceLock` Huffman Trie 解码 + gRPC 5 字节帧与 gzip 解压）
-> - `src/parquet_export.rs`（约 1,760 行）：零外部依赖的纯 Rust Parquet v1 读写引擎（手写 `PAR1` 魔数、GZIP/Uncompressed 列页与 Thrift Compact 编解码），支持将 Span、Log 与 Kafka 记录导出为 `.parquet` 并透明回读 GZIP 冷日志段
+> - `src/parquet_export.rs`（约 2,110 行）：零外部依赖的纯 Rust Parquet v1 读写引擎（手写 `PAR1` 魔数、GZIP/Uncompressed 列页与 Thrift Compact 编解码），支持将 Span、Log 与 Kafka 记录导出为 `.parquet` 并透明回读 GZIP 冷日志段
 > - `src/lakehouse.rs`（约 3,220 行）& `src/lakehouse_sql.rs`（约 230 行，可选 `--features lakehouse-sql`）：原生 Delta Lake / Apache Iceberg 查询加速器（`LH.*`）、SQL 子集解析与 Min/Max 统计裁剪、三层快照感知缓存、`LH.MATERIALIZE` 增量物化以及隔离 2 线程 Tokio 池 + 256 MiB `GreedyMemoryPool` 的 DataFusion 54 后端
 
 ---
@@ -126,23 +126,23 @@ TSDB v2 同时服务三类用户：Redis 的 `TS.*` 命令、Rudis 自己的秒�
 | 位置 | 符号 | 职责 |
 |---|---|---|
 | `src/timeseries/gorilla.rs:L88-L190` | `encode_chunk` / `encode_xor_value` | Gorilla Delta-of-Delta 时间戳 + IEEE-754 `f64` XOR 有效位窗口压缩 |
-| `src/timeseries/mod.rs:L130-L152` | `CompactionRule::observe` | 流式时间桶累加器，跨桶自动闭合产出降采样点 |
-| `src/timeseries/mod.rs:L248-L377` | `Series::push` / `collect_range_with_port` | 活跃缓冲维护、256 点封块、保留期裁剪与 S3 冷块透明回源 |
-| `src/timeseries/mod.rs:L585-L646` | `InvertedLabelIndex::query` | 正向标签倒排交集 + 负向/正则二次过滤 |
-| `src/timeseries/mod.rs:L695-L744` | `TsEngine::upsert_sample` | 32 分片写入、新序列建倒排、WAL 持久化与降采样级联写入 |
-| `src/timeseries/mod.rs:L1057-L1089` | `TsEngine::cardinality_report` | 扫描 `InvertedLabelIndex::by_pair` 产出 Top-K 高基数指标与标签报告 |
+| `src/timeseries/mod.rs:L158-L180` | `CompactionRule::observe` | 流式时间桶累加器，跨桶自动闭合产出降采样点 |
+| `src/timeseries/mod.rs:L276-L421` | `Series::push` / `collect_range_with_port` | 活跃缓冲维护、256 点封块、保留期裁剪与 S3 冷块透明回源 |
+| `src/timeseries/mod.rs:L629-L690` | `InvertedLabelIndex::query` | 正向标签倒排交集 + 负向/正则二次过滤 |
+| `src/timeseries/mod.rs:L749-L816` | `TsEngine::upsert_sample` | 32 分片写入、新序列建倒排、WAL 持久化与降采样级联写入 |
+| `src/timeseries/mod.rs:L1433-L1465` | `TsEngine::cardinality_report` | 扫描 `InvertedLabelIndex::by_pair` 产出 Top-K 高基数指标与标签报告 |
 | `src/timeseries/http.rs:L505-L546` | `PromExpr` | 递归下降 PromQL AST（选择器、子查询、`by`/`without`、`topk`、`histogram_quantile`、二元运算） |
 | `src/timeseries/http.rs:L954-L1188` | `parse_promql_expr` | 按优先级递归解析 PromQL 表达式为 `PromExpr` AST |
 | `src/timeseries/http.rs:L1343-L1398` | `compute_histogram_quantile` | `+Inf` 边界校验、累计单调修正与桶内线性插值分位数计算 |
-| `src/observability/mod.rs:L172-L199` | `should_keep_trace_tail` | Trace 尾部采样判定：100% 保错/保慢，其余按 `xxh3_64(trace_id)` 确定性采样 |
-| `src/observability/mod.rs:L262-L272` | `bloom_insert` / `bloom_may_contain` | 512-bit 双哈希 `xxh3_128` 词元 Bloom 过滤器，用于冷 Parquet 段零 I/O 剪枝 |
-| `src/observability/mod.rs:L451-L545` | `ObsShard::insert_log` / `evict_expired` | 日志写入同步构建 `token_index` 词元倒排与 TTL 过期裁剪 |
-| `src/observability/mod.rs:L619-L679` | `flush_batch_to_parquet` | 将淘汰日志批量压缩为 GZIP Parquet 原子落盘并登记 `ColdParquetLogSegment` |
-| `src/observability/mod.rs:L1104-L1205` | `record_span_red_metrics` | Span 写入自动派生 RED 计数/直方图桶与 Service Graph 边指标入 TSDB |
-| `src/observability/mod.rs:L1629-L1637` | `query_logs`（词元倒排加速） | 单词元查 `token_index` 并用 `seq - first_seq` O(1) 定位日志 |
-| `src/observability/mod.rs:L1748-L1815` | `append_matching_cold_logs` | 混合 LogQL 冷读：扫描待刷队列 + 时间/服务/512-bit Bloom 剪枝后回读 Parquet |
+| `src/observability/mod.rs:L175-L202` | `should_keep_trace_tail` | Trace 尾部采样判定：100% 保错/保慢，其余按 `xxh3_64(trace_id)` 确定性采样 |
+| `src/observability/mod.rs:L279-L289` | `bloom_insert` / `bloom_may_contain` | 512-bit 双哈希 `xxh3_128` 词元 Bloom 过滤器，用于冷 Parquet 段零 I/O 剪枝 |
+| `src/observability/mod.rs:L474-L568` | `ObsShard::insert_log` / `evict_expired` | 日志写入同步构建 `token_index` 词元倒排与 TTL 过期裁剪 |
+| `src/observability/mod.rs:L646-L706` | `flush_batch_to_parquet` | 将淘汰日志批量压缩为 GZIP Parquet 原子落盘并登记 `ColdParquetLogSegment` |
+| `src/observability/mod.rs:L1239-L1340` | `record_span_red_metrics` | Span 写入自动派生 RED 计数/直方图桶与 Service Graph 边指标入 TSDB |
+| `src/observability/mod.rs:L2054-L2062` | `query_logs`（词元倒排加速） | 单词元查 `token_index` 并用 `seq - first_seq` O(1) 定位日志 |
+| `src/observability/mod.rs:L2173-L2240` | `append_matching_cold_logs` | 混合 LogQL 冷读：扫描待刷队列 + 时间/服务/512-bit Bloom 剪枝后回读 Parquet |
 | `src/parquet_export.rs:L426-L483` | `write_parquet_with_codec` | 纯 Rust Parquet v1 编码器，支持 `Uncompressed` 与 `Gzip` 列页压缩 |
-| `src/parquet_export.rs:L1140-L1225` | `read_logs_from_parquet` | 纯 Rust Parquet v1 解码器：解析 Thrift Footer、GZIP 解压列页并还原 `LogRecord` |
+| `src/parquet_export.rs:L1184-L1269` | `read_logs_from_parquet` | 纯 Rust Parquet v1 解码器：解析 Thrift Footer、GZIP 解压列页并还原 `LogRecord` |
 | `src/observability/http.rs:L30-L102` | `OtlpPb` | 零外部依赖的 Protobuf 线协议解码器（Varint/Fixed64/Bytes/Skip） |
 | `src/observability/http.rs:L747-L846` | `ingest_loki_push_pb` | Loki Snappy 压缩 `logproto.PushRequest` Protobuf 零依赖解析 |
 | `src/observability/http.rs:L1118-L1220` | LogQL 流水线解析 | `count_over_time`/`rate`、`\|=`/`!=`、`\| json`/`\| logfmt` 与字段过滤 |
@@ -244,7 +244,7 @@ fn encode_xor_value(
 
 ### 片段 2：TSDB 32 分片写入、倒排标签索引交集与 S3 冷块回源
 
-**源码位置**：`src/timeseries/mod.rs:L665-L740`, `L570-L630` & `L270-L296`
+**源码位置**：`src/timeseries/mod.rs:L709-L812`, `L570-L630` & `L270-L296`
 
 ```rust
 // --- 1. 32 分片锁条带引擎与写入路径（src/timeseries/mod.rs） ---
@@ -375,7 +375,7 @@ pub fn collect_range_with_port(&self, base_port: u16, from_ms: u64, to_ms: u64) 
 
 ### 片段 3：64 KiB `BufWriter` 观测 WAL 与 `OBSB` S3 冷归档淘汰
 
-**源码位置**：`src/observability/mod.rs:L754-L777`, `L280-L305` & `L429-L441`
+**源码位置**：`src/observability/mod.rs:L889-L912`, `L280-L305` & `L429-L441`
 
 ```rust
 // --- 1. 持久 64 KiB BufWriter 二进制 WAL（src/observability/mod.rs） ---
@@ -448,7 +448,7 @@ pub fn encode_trace_bundle(spans: &[SpanRecord], logs: &[LogRecord]) -> Vec<u8> 
 
 ### 片段 4：单分片零跳查询、S3 透明冷读与三合一关联查询
 
-**源码位置**：`src/observability/mod.rs:L1868-L1948` & `L884-L948`
+**源码位置**：`src/observability/mod.rs:L2293-L2373` & `L884-L948`
 
 ```rust
 // --- 1. 单分片同时取出 Span + Log，未命中时透明回源 S3（src/observability/mod.rs） ---
@@ -1029,7 +1029,7 @@ fn record_span_red_metrics(base_port: u16, span: &SpanRecord, parent_service: Op
 
 ### 片段 10：`should_keep_trace_tail` 与 `append_matching_cold_logs` — Trace 尾部采样与 512-bit Bloom 混合冷热 LogQL
 
-**源码位置**：`src/observability/mod.rs:L172-L198`
+**源码位置**：`src/observability/mod.rs:L175-L201`
 
 ```rust
 pub fn should_keep_trace_tail(trace_id: &str, spans: &[SpanRecord]) -> bool {
@@ -1064,7 +1064,7 @@ pub fn should_keep_trace_tail(trace_id: &str, spans: &[SpanRecord]) -> bool {
 }
 ```
 
-**源码位置**：`src/observability/mod.rs:L1775-L1811`
+**源码位置**：`src/observability/mod.rs:L2200-L2236`
 
 ```rust
     let matching_paths: Vec<PathBuf> = {
@@ -1201,6 +1201,106 @@ pub fn execute_datafusion_sql(
                     files_scanned += 1;
                 }
                 // ... 注册 MemTable 并执行完整 SQL（支持多表 JOIN 与 WITH CTE）
+```
+
+### 片段 10：`ColdParquetSpanSegment` 与 `ColdParquetTsSegment` — Traces 与 TSDB Metrics 的 GZIP Parquet 对称冷分层
+
+在冷日志 Parquet 分层基础上，Rudis 把同一套 **GZIP Apache Parquet v1 + 512-bit Bloom Filter 剪枝 + 透明冷热混合查询** 对称推广到 Traces 与 TSDB Metrics：`ColdParquetSpanSegment` 用 `trace_id_bloom` / `service_bloom` 加速 `get_trace_spans` 与 `search_traces_traceql`；`ColdParquetTsSegment` 用 `series_bloom` 配合 `merge_hot_and_cold_samples` 让 `TS.RANGE`、`TS.MRANGE` 与 PromQL 无缝跨越热 Gorilla 内存与冷 Parquet 段。
+
+**源码位置**：`src/observability/mod.rs:L204-L258`
+
+```rust
+#[derive(Debug, Clone)]
+pub struct ColdParquetSpanSegment {
+    pub path: PathBuf,
+    pub min_ts_ns: u64,
+    pub max_ts_ns: u64,
+    pub span_count: usize,
+    pub compressed_bytes: usize,
+    pub trace_id_bloom: [u64; 8],
+    pub service_bloom: [u64; 8],
+}
+```
+
+**源码位置**：`src/observability/mod.rs:L1583-L1635`
+
+```rust
+fn append_matching_cold_spans_for_trace(
+    eng: &ObsEngine,
+    trace_id: &str,
+    out: &mut Vec<SpanRecord>,
+) {
+    let mut seen_span_ids: HashSet<String> = out
+        .iter()
+        .filter(|s| !s.span_id.is_empty())
+        .map(|s| s.span_id.clone())
+        .collect();
+
+    // 1. Check any evicted spans still buffered in `pending_cold_spans` (zero visibility gap).
+    {
+        let pending = eng.pending_cold_spans.lock();
+        if !pending.is_empty() {
+            for s in pending.iter() {
+                if s.trace_id == trace_id
+                    && (s.span_id.is_empty() || seen_span_ids.insert(s.span_id.clone()))
+                {
+                    out.push(s.clone());
+                }
+            }
+        }
+    }
+
+    // 2. Prune `cold_span_segments` by 512-bit `trace_id_bloom` before touching disk.
+    let matching_paths: Vec<PathBuf> = {
+        let segs = eng.cold_span_segments.read();
+        if segs.is_empty() {
+            return;
+        }
+        let mut paths = Vec::new();
+        for seg in segs.iter() {
+            if !bloom_may_contain(&seg.trace_id_bloom, trace_id) {
+                OBS_COLD_SPAN_BLOOM_PRUNED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            paths.push(seg.path.clone());
+        }
+        paths
+    };
+```
+
+**源码位置**：`src/timeseries/mod.rs:L105-L125`
+
+```rust
+#[derive(Debug, Clone)]
+pub struct ColdParquetTsSegment {
+    pub path: PathBuf,
+    pub min_ts_ms: u64,
+    pub max_ts_ms: u64,
+    pub sample_count: usize,
+    pub compressed_bytes: usize,
+    pub series_bloom: [u64; 8],
+}
+```
+
+**源码位置**：`src/timeseries/mod.rs:L1717-L1730`
+
+```rust
+fn merge_hot_and_cold_samples(hot: Vec<Sample>, cold: Vec<Sample>) -> Vec<Sample> {
+    if cold.is_empty() {
+        return hot;
+    }
+    let mut merged: BTreeMap<u64, f64> = BTreeMap::new();
+    for s in cold {
+        merged.insert(s.ts_ms, s.value);
+    }
+    for s in hot {
+        merged.insert(s.ts_ms, s.value);
+    }
+    merged
+        .into_iter()
+        .map(|(ts_ms, value)| Sample { ts_ms, value })
+        .collect()
+}
 ```
 
 ---

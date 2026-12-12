@@ -15,7 +15,7 @@
 > - `src/aof.rs`（约 3,400 行）：每核 `AofWriter` 双缓冲与 `pwrite` 写穿、`appendfsync always` 组提交、`MappedFile` 零拷贝 `mmap` 回放、无阻塞增量重写与后台截断关闭
 > - `src/replication.rs`（约 4,900 行）：`ReplicationHub`、`ReplicationBacklog` 环形积压缓冲、`FullSyncCut` 无 Fork 每核切点与 `psync_holes`、`RdbSpool` 四后端落盘、双通道复制与每核并行 `DFLY FLOW`
 > - `src/replication/sync.rs`：全量同步数据的接收与装载，包括 `RdbSpool`（含 `memfd_create` 内存文件）与每核并行的 `DFLY FLOW`（原在 `src/replication.rs`，已拆出）
-> - `src/cdc.rs`（约 3,220 行）：原生数据库 CDC 引擎，内置 PostgreSQL v3 `pgoutput` 逻辑复制、MySQL v10 行级 Binlog v4 解码、统一 `PgOutputMsg` 变更中间表示、`BufReader` 流水线回环写入、`CDC.WAIT` 零自旋 LSN 屏障与原子检查点持久化
+> - `src/cdc.rs`（约 4,030 行）：原生数据库 CDC 引擎，内置 PostgreSQL v3 `pgoutput` 逻辑复制、MySQL v10 行级 Binlog v4 解码、统一 `PgOutputMsg` 变更中间表示、`BufReader` 流水线回环写入、`CDC.WAIT` 零自旋 LSN 屏障与原子检查点持久化
 
 ---
 
@@ -108,16 +108,16 @@ Rudis 完全不用 `fork()`，把持久化和复制拆成三条在用户态运�
 | `src/replication.rs:L2730-L2952` | `deliver` / `append_locked` | 主节点复制分发核心：锁内定序写 backlog 与副本缓冲，锁外唤醒写协程 |
 | `src/replication/sync.rs:L116-L469` | `RdbSpool` | 全量同步 RDB 接收器：统一封装 `Streaming`/`Memfd`/`File`/`Memory` 四种后端 |
 | `src/replication/sync.rs:L1034-L1247` | `run_shard_dfly_flow` | 单核原生 `DFLY FLOW` 协程：在本核 `io_uring` 建连、收块、装载并消费增量流 |
-| `src/cdc.rs:L281-L395` | `parse_pgoutput_message` | 解码 PostgreSQL `pgoutput` 逻辑复制帧为统一 `PgOutputMsg` 中间表示 |
-| `src/cdc.rs:L800-L835` | `RespClient::flush_pipeline` | 通过 `BufReader<TcpStream>` 将事务内排队的 RESP2 命令一次写出并批量读回 |
-| `src/cdc.rs:L1078-L1116` | `persist_checkpoints` | 1 秒节流原子持久化各订阅 `applied_lsn`（`.json.tmp` + `rename`） |
-| `src/cdc.rs:L1124-L1159` | `wait_for_lsn` | `CDC.WAIT` 零自旋 LSN 屏障：原子快路径 + `flume::bounded(1)` 超时等待 |
-| `src/cdc.rs:L1299-L1381` | `apply_tx_ops` | 消费统一 `PgOutputMsg` 事务批次，插值键名并按 `CdcFormat` 排队刷入回环 |
-| `src/cdc.rs:L1506-L1560` | `run_pg_initial_snapshot` | PG `SNAPSHOT yes` 初始全量表扫描，每 256 行刷新一次回环流水线 |
-| `src/cdc.rs:L1562-L1776` | `run_single_session` | PG v3 流式复制主循环：认证、可选快照、`START_REPLICATION` 与心跳回执 |
-| `src/cdc.rs:L1956-L2020` | `parse_mysql_table_map_event` | 解析 MySQL Binlog v4 `TABLE_MAP_EVENT`（表 ID、库表名、列类型与元数据） |
-| `src/cdc.rs:L2109-L2176` | `parse_mysql_rows_event` | 解析 MySQL V1/V2 行变更事件并归一为 `Vec<PgOutputMsg>` |
-| `src/cdc.rs:L2178-L2356` | `run_mysql_session` | MySQL v10 握手认证、`COM_BINLOG_DUMP` 与 Binlog v4 事件消费主循环 |
+| `src/cdc.rs:L290-L404` | `parse_pgoutput_message` | 解码 PostgreSQL `pgoutput` 逻辑复制帧为统一 `PgOutputMsg` 中间表示 |
+| `src/cdc.rs:L1152-L1187` | `RespClient::flush_pipeline` | 通过 `BufReader<TcpStream>` 将事务内排队的 RESP2 命令一次写出并批量读回 |
+| `src/cdc.rs:L1432-L1470` | `persist_checkpoints` | 1 秒节流原子持久化各订阅 `applied_lsn`（`.json.tmp` + `rename`） |
+| `src/cdc.rs:L1478-L1513` | `wait_for_lsn` | `CDC.WAIT` 零自旋 LSN 屏障：原子快路径 + `flume::bounded(1)` 超时等待 |
+| `src/cdc.rs:L1653-L1735` | `apply_tx_ops` | 消费统一 `PgOutputMsg` 事务批次，插值键名并按 `CdcFormat` 排队刷入回环 |
+| `src/cdc.rs:L1860-L1915` | `run_pg_initial_snapshot` | PG `SNAPSHOT yes` 初始全量表扫描，每 256 行刷新一次回环流水线 |
+| `src/cdc.rs:L1948-L2157` | `run_single_session` | PG v3 流式复制主循环：认证、可选快照、`START_REPLICATION` 与心跳回执 |
+| `src/cdc.rs:L2432-L2496` | `parse_mysql_table_map_event` | 解析 MySQL Binlog v4 `TABLE_MAP_EVENT`（表 ID、库表名、列类型与元数据） |
+| `src/cdc.rs:L2585-L2652` | `parse_mysql_rows_event` | 解析 MySQL V1/V2 行变更事件并归一为 `Vec<PgOutputMsg>` |
+| `src/cdc.rs:L2801-L3044` | `run_mysql_session` | MySQL v10 握手认证、`COM_BINLOG_DUMP` 与 Binlog v4 事件消费主循环 |
 
 ---
 
@@ -399,7 +399,7 @@ Rudis 完全不用 `fork()`，把持久化和复制拆成三条在用户态运�
 
 ### 片段 6：`RespClient::flush_pipeline` 与 `wait_for_lsn` — 事务流水线回环落盘与零自旋 LSN 屏障
 
-**源码位置**：`src/cdc.rs:L800-L857`
+**源码位置**：`src/cdc.rs:L1152-L1209`
 
 ```rust
     fn flush_pipeline(&mut self) -> Result<(), String> {
@@ -443,7 +443,7 @@ Rudis 完全不用 `fork()`，把持久化和复制拆成三条在用户态运�
     }
 ```
 
-**源码位置**：`src/cdc.rs:L1124-L1157`
+**源码位置**：`src/cdc.rs:L1478-L1511`
 
 ```rust
 pub async fn wait_for_lsn(
@@ -481,6 +481,69 @@ pub async fn wait_for_lsn(
         Ok(Err(_)) => Ok(sub.applied_lsn.load(Ordering::Acquire) >= target_lsn),
         Err(_) => Ok(sub.applied_lsn.load(Ordering::Acquire) >= target_lsn),
     }
+}
+```
+
+### 片段 6：`CdcStream::upgrade_tls` 与 `caching_sha2_password_scramble` — 原生 `rustls` TLS 与 MySQL 8 云库直连
+
+面向托管云数据库（RDS / Cloud SQL / Aurora），`src/cdc.rs` 通过统一的 `CdcStream` 枚举在 TCP 连接上原生完成 PostgreSQL `SSLRequest` 与 MySQL `CLIENT_SSL` 升级握手（支持 `sslmode=require|verify-ca|verify-full` 与 `sslrootcert`），并用 `ring::digest::SHA256` 实现 MySQL 8 默认的 `caching_sha2_password` 认证；MySQL 通道同时支持 `SNAPSHOT yes`（通过 `COM_QUERY` + `ColumnDefinition41` 拉取初始表快照并在 `CDC.STATUS` 暴露 `snapshot_rows`）。
+
+**源码位置**：`src/cdc.rs:L942-L970`
+
+```rust
+enum CdcStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl CdcStream {
+    fn upgrade_tls(tcp: TcpStream, conn: &CdcConnInfo) -> Result<Self, String> {
+        let cfg = build_cdc_tls_client_config(conn)?;
+        let server_name = ServerName::try_from(conn.host.clone())
+            .map_err(|_| format!("invalid TLS server name '{}'", conn.host))?;
+        let client_conn = rustls::ClientConnection::new(cfg, server_name)
+            .map_err(|e| format!("rustls ClientConnection error: {}", e))?;
+        let mut tls = rustls::StreamOwned::new(client_conn, tcp);
+        while tls.conn.is_handshaking() {
+            tls.conn
+                .complete_io(&mut tls.sock)
+                .map_err(|e| format!("TLS handshake failed: {}", e))?;
+        }
+        Ok(Self::Tls(Box::new(tls)))
+    }
+
+    fn is_tls(&self) -> bool {
+        matches!(self, Self::Tls(_))
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_read_timeout(dur),
+            Self::Tls(s) => s.get_ref().set_read_timeout(dur),
+        }
+    }
+}
+```
+
+**源码位置**：`src/cdc.rs:L2206-L2238`
+
+```rust
+pub fn caching_sha2_password_scramble(password: &str, nonce: &[u8]) -> Vec<u8> {
+    if password.is_empty() {
+        return Vec::new();
+    }
+    let stage1 = ring_digest(&SHA256, password.as_bytes());
+    let stage2 = ring_digest(&SHA256, stage1.as_ref());
+    let mut ctx = Sha256Context::new(&SHA256);
+    ctx.update(stage2.as_ref());
+    ctx.update(nonce);
+    let stage3 = ctx.finish();
+    stage1
+        .as_ref()
+        .iter()
+        .zip(stage3.as_ref().iter())
+        .map(|(a, b)| a ^ b)
+        .collect()
 }
 ```
 

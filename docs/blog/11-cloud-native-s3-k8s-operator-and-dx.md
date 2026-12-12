@@ -99,9 +99,9 @@ Implemented in `src/doctor.rs` (Rudis's built-in diagnostics subcommand suite):
 
 ---
 
-## 5. Rudis Serverless Mode: Multi-Tenancy, Scale-to-Zero & Sub-Second Failover (`src/serverless.rs`)
+## 5. Rudis Serverless Mode: Multi-Tenancy, Scale-to-Zero & Live Zero-Downtime Migration (`src/serverless.rs`)
 
-For cloud-native serverless caching (Upstash Redis style), Rudis ships a complete 3-phase Serverless Mode inside the same single binary (see the architecture spec in [`docs/serverless-design.md`](../serverless-design.md)):
+For cloud-native serverless caching (Upstash Redis style), Rudis ships a complete 4-phase Serverless Mode inside the same single binary (see the architecture spec in [`docs/serverless-design.md`](../serverless-design.md)):
 
 1. **Phase 1 — Multi-Tenant Namespace Isolation, Quotas/Metering & Upstash-Compatible HTTP REST:**
    - **6-byte binary tenant namespace:** Every tenant key is prefixed with `[0xFE, tid_be4, 0x00]`, giving strict keyspace isolation across a shared thread-per-core pool with zero per-tenant process overhead.
@@ -117,6 +117,11 @@ For cloud-native serverless caching (Upstash Redis style), Rudis ships a complet
    - **Shared group-commit WAL (`RWL1` + CRC32):** Mutating commands batch into CRC32-verified `RWL1` segments (`TENANT.FLUSHWAL`, plus optional `SYNC_WAL yes` for **RPO=0**).
    - **Atomic `lease.json` Fencing Epoch:** Ownership is guarded by a monotonic fencing epoch; any stale node observing a higher epoch immediately self-demotes to `FENCED` and rejects traffic with HTTP `409 FENCED_EPOCH`.
    - **Sub-second `TENANT.TAKEOVER`:** A standby node advances the `lease.json` epoch via CAS, restores the latest snapshot, and replays subsequent `RWL1` WAL segments — measured at **3.00 ms RTO** with **RPO=0**.
+
+4. **Phase 4 — Online Zero-Downtime Tenant Migration (`TENANT.MIGRATE` & HTTP `307` Redirect):**
+   - **3-phase live migration (`TENANT.MIGRATE <slug> TO <host>:<port> [CHUNK_SIZE <n>]`):** Moves an active tenant across nodes without downtime or cold-freeze round-trips by recording concurrent writes into `migration_delta` before scanning begins.
+   - **64 KiB `RESTORE` batches + non-blocking chunked big-key streaming:** Normal keys stream in pipelined 64 KiB `DUMP`/`RESTORE` batches, while large collections exceeding `CHUNK_SIZE` automatically switch to non-blocking chunked streaming (`HSCAN` / `LRANGE` / `SSCAN` / `ZSCAN`) so big hashes, lists, sets, or zsets never stall the event loop.
+   - **Delta WAL catch-up & millisecond atomic cutover:** Concurrent writes drain iteratively via `replay_delta_records_to_dst` before a brief atomic cutover advances ownership; HTTP clients hitting the former owner receive **`307 Temporary Redirect`** with **`X-Rudis-Owner`** pointing to the new node. Measured on 100 Strings + a 600-field Hash + a 500-element List: **43.4 ms** total migration time with a **1.46 ms** atomic cutover pause.
 
 ---
 

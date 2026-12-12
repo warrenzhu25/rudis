@@ -60,11 +60,12 @@ table on the request path, and no `fork()` for snapshots.
   (`--kafka-port 9092`, `--kafka-per-shard-ports`, RecordBatch v2 + CRC32C + LZ4, Idempotent
   Producer dedup, EOS transactions with `READ_COMMITTED` LSO barrier + `KTXN` WAL, Multi-Replica
   `acks=-1`, KIP-848 two-phase sticky rebalance + epoch fencing, 3-phase async log compaction with
-  atomic `KCMP` WAL & `delete.retention.ms`, zero-spin `BlockHub` long-poll, live Redis Stream &
-  Durable Pub/Sub interop) with immutable chunked `O_DIRECT` NVMe tiering (**4.35M msgs/s Produce**
-  / **5.74M msgs/s Fetch** on 4 cores — **3.08× / 5.74×** vs. official Apache Iggy `v0.10.0`;
-  **10.90M msgs/s Fetch** on 8 cores; **1.63×–2.83×** vs. Dragonfly `v2.1` on NVMe tiered KV) and
-  zero-dependency AWS SigV4 S3 backup/archival (`--s3-snapshot-uri`).
+  atomic `KCMP` WAL & `delete.retention.ms`, 64-shard lock-free `HotPartitionTracker` skew
+  detection + Produce micro-batch coalescing + Ops MCP hotspot alerts, zero-spin `BlockHub`
+  long-poll, live Redis Stream & Durable Pub/Sub interop) with immutable chunked `O_DIRECT` NVMe
+  tiering (**4.35M msgs/s Produce** / **5.74M msgs/s Fetch** on 4 cores — **3.08× / 5.74×** vs.
+  official Apache Iggy `v0.10.0`; **10.90M msgs/s Fetch** on 8 cores; **1.63×–2.83×** vs. Dragonfly
+  `v2.1` on NVMe tiered KV) and zero-dependency AWS SigV4 S3 backup/archival (`--s3-snapshot-uri`).
 - **Built-in TSDB v2 & 3-in-1 Observability (Metrics + Logs + Traces).** 32-shard Gorilla-compressed
   TSDB (11.8× compression, 2-level label index, reverse single-chunk instant lookup, cardinality
   limits with HTTP `429`, **Top-K cardinality diagnostics**, idle-series GC) + `hash(trace_id)`
@@ -73,15 +74,18 @@ table on the request path, and no `fork()` for snapshots.
   **Prometheus Remote Write / PromQL**, **Grafana Loki**, **Grafana Tempo**, and single-call
   `/api/v1/correlate`, backed by a **2.25M events/s** binary WAL, **Trace Tail-Based Sampling**
   (100% error/slow retention + tunable healthy rate), TTL GC + async S3 cold-trace offload,
-  **auto-flushed GZIP Apache Parquet v1 cold log tiering** (**21.1×** vs JSON, `parquet-go`
-  verified, 512-bit token Bloom filter + transparent hybrid hot-RAM/cold-Parquet LogQL), Parquet
-  OLAP export (`/api/v1/export/parquet` for DuckDB / ClickHouse), and a one-command Grafana 3-in-1
-  demo stack (`deploy/observability/`).
+  **symmetric auto-flushed GZIP Apache Parquet v1 cold tiering across Logs, Traces & TSDB Metrics**
+  (**21.1×** vs JSON, `parquet-go` verified, 512-bit Bloom filters + transparent hot-RAM/cold-Parquet
+  hybrid LogQL / Tempo / TraceQL / `TS.RANGE` / `TS.MRANGE` / PromQL queries), Parquet OLAP export
+  (`/api/v1/export/parquet` for DuckDB / ClickHouse), and a one-command Grafana 3-in-1 demo stack
+  (`deploy/observability/`).
 - **Native Database CDC (PostgreSQL & MySQL).** Zero-middleware `CDC.*` engine (`src/cdc.rs`)
-  speaking PostgreSQL `pgoutput` v1 (with optional `SNAPSHOT yes`) and MySQL v10 Row-Based Binlog
-  v4 (`mysql_native_password`, `COM_BINLOG_DUMP`, `COLUMNS` mapping) over a shared `CdcChange` IR
-  with transaction-level pipelined loopback apply (**90,840 rows/s** sustained), `MODE hash |
-  invalidate`, `CDC.WAIT` read-your-writes consistency, and atomic LSN checkpoint resume.
+  speaking PostgreSQL `pgoutput` v1 and MySQL v10 Row-Based Binlog v4 (both with **native `rustls`
+  TLS** `sslmode=require|verify-ca|verify-full` + `sslrootcert` and **`SNAPSHOT yes`** initial table
+  snapshots, plus MySQL 8 **`caching_sha2_password`**, `COM_BINLOG_DUMP`, and `COLUMNS` mapping)
+  over a shared `CdcChange` IR with transaction-level pipelined loopback apply (**90,840 rows/s**
+  sustained), `MODE hash | invalidate`, `CDC.WAIT` read-your-writes consistency, and atomic LSN
+  checkpoint resume.
 - **Built-in Ops MCP & Runtime Guards.** Native 7-tool Ops Model Context Protocol server
   (`src/mcp.rs`; [3-Minute Ops MCP Guide](docs/ops-mcp-guide.md)) exposing zero-hop diagnostics and
   allowlisted `dry_run`-by-default remediation via RESP (`MCP.TOOLS`/`MCP.CALL`/`MCP.RPC`),
@@ -96,14 +100,16 @@ table on the request path, and no `fork()` for snapshots.
   and `LH.MATERIALIZE` incremental Redis Hash materialization; opt-in `--features lakehouse-sql`
   (`src/lakehouse_sql.rs`) adds Apache DataFusion 54 on an isolated 2-thread Tokio pool + 256 MiB
   `GreedyMemoryPool` for multi-table `JOIN` / `WITH` CTEs and ZSTD/Snappy/Dictionary Parquet.
-- **Rudis Serverless Mode (`TENANT.*`, Upstash REST, Scale-to-Zero & Shared WAL Failover).**
-  3-phase multi-tenant serverless engine (`src/serverless.rs`; [Serverless Architecture Design](docs/serverless-design.md)):
+- **Rudis Serverless Mode (`TENANT.*`, Upstash REST, Scale-to-Zero & Online Migration).**
+  4-phase multi-tenant serverless engine (`src/serverless.rs`; [Serverless Architecture Design](docs/serverless-design.md)):
   6-byte binary namespace isolation (`[0xFE, tid_be4, 0x00]`), constant-time SHA-256 Bearer auth +
   readonly RBAC, per-tenant QPS/memory quotas & lock-free metering, Upstash-compatible HTTP REST
   `POST /` & `POST /pipeline` (**35,839 cmds/sec**, `p50=2.65ms`), Scale-to-Zero segmented freeze
   with `<100ms` lazy hydration (**7.44 ms** for 500 keys) & Single-Flight cold-start hold queue,
-  and shared group-commit `RWL1`+CRC32 WAL + atomic `lease.json` Fencing Epoch + sub-second
-  `TENANT.TAKEOVER` (**3.00 ms RTO**, **RPO=0**).
+  shared group-commit `RWL1`+CRC32 WAL + atomic `lease.json` Fencing Epoch + sub-second
+  `TENANT.TAKEOVER` (**3.00 ms RTO**, **RPO=0**), and 3-phase online zero-downtime
+  **`TENANT.MIGRATE`** with non-blocking chunked big-key streaming (`43.4 ms` total, **`1.46 ms`
+  cutover**) + HTTP `307 Temporary Redirect` (`X-Rudis-Owner`).
 - **One-command DX & K8s Operator.** Built-in `rudis doctor` / `rudis support-bundle`, one-command
   `docker compose -f docker-compose.dev.yml up` (Rudis + Kafka + MinIO S3 + Prometheus + Grafana),
   Homebrew formula (`deploy/homebrew/rudis.rb`), and a minimalist single-CRD Kubernetes Operator

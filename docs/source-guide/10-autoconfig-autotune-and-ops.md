@@ -16,9 +16,9 @@
 > - `src/autoconfig.rs`（约 850 行）：`/sys`、`/proc` 与 cgroup v1/v2 硬件探测、SMT 物理核去重与 NUMA 紧凑绑核规划、`MPOL_PREFERRED` 本地内存策略与运行期 `sched_setaffinity` 在线迁核
 > - `src/autotune.rs`（约 2,990 行）：1 秒/1 分钟有界环形缓冲区、10+ 类迟滞告警、`off/observe/suggest/auto` 闭环调优、慢查询零热路径根因分类、三类灰故障自愈与 `AUTOTUNE` 命令族 / Prometheus 导出
 > - `src/doctor.rs`（约 360 行）：`rudis doctor` 宿主机与在线实例体检、`rudis support-bundle` 诊断信息收集与敏感字段脱敏
-> - `src/mcp.rs`（约 2,030 行）、`src/telemetry.rs`、`scripts/rudis_mcp_stdio.py`：内置 7 工具 Ops MCP 诊断与白名单自愈套件、Streamable HTTP `POST /mcp` 端点与零依赖 `stdio` 桥接
+> - `src/mcp.rs`（约 2,100 行）、`src/telemetry.rs`、`scripts/rudis_mcp_stdio.py`：内置 7 工具 Ops MCP 诊断与白名单自愈套件、Streamable HTTP `POST /mcp` 端点与零依赖 `stdio` 桥接
 > - `src/server.rs`、`src/connection/mod.rs`、`src/connection/config.rs`、`src/table/flat.rs`：连接风暴无锁秒窗限流（`max-new-conns-per-sec`）与 O(N) `KEYS` 扫描预算护栏（`max-keys-scan-limit`）
-> - `src/serverless.rs`（约 4,160 行）：多租户 Serverless 引擎（Phase 1 6 字节二进制命名空间 / SHA-256 Bearer 认证 / QPS 与内存配额 / Upstash 兼容 HTTP REST、Phase 2 Scale-to-Zero 分段快照 / 懒加载 / Single-Flight 唤醒、Phase 3 `RWL1`+CRC32 组提交 WAL / `lease.json` Fencing Epoch / `TENANT.TAKEOVER` 跨节点故障切换）
+> - `src/serverless.rs`（约 5,520 行）：多租户 Serverless 引擎（Phase 1 6 字节二进制命名空间 / SHA-256 Bearer 认证 / QPS 与内存配额 / Upstash 兼容 HTTP REST、Phase 2 Scale-to-Zero 分段快照 / 懒加载 / Single-Flight 唤醒、Phase 3 `RWL1`+CRC32 组提交 WAL / `lease.json` Fencing Epoch / `TENANT.TAKEOVER` 跨节点故障切换）
 
 ---
 
@@ -109,17 +109,17 @@
 | `src/doctor.rs:L9-L227` | `run_doctor` / `run_support_bundle` | `rudis doctor` 宿主机/实例体检与 `rudis support-bundle` 导出 |
 | `src/doctor.rs:L273-L342` | `send_resp_command` / `redact_config_output` | 极简同步 TCP RESP2 探测与 `CONFIG GET *` 敏感配置脱敏 |
 | `src/mcp.rs:L18-L28` | `SAFE_REMEDIATE_ALLOWLIST` | AI 安全自愈白名单：仅允许 9 个可逆运行时参数，封锁破坏性命令 |
-| `src/mcp.rs:L697-L1228` | `try_execute_ops_tool` | 7 个 Ops MCP 工具进程内零跳执行引擎（全量体检、分域巡检与白名单修复） |
-| `src/mcp.rs:L1347-L1431` | `dispatch_mcp_jsonrpc_http` | Streamable HTTP JSON-RPC 2.0 分发：就地响应协议/Ops 工具，回环转发数据面工具 |
-| `src/mcp.rs:L1570-L1577` | `handle_mcp_jsonrpc_http_async` | 供 `src/telemetry.rs` `POST /mcp` 调用的异步 MCP HTTP 处理入口 |
+| `src/mcp.rs:L697-L1262` | `try_execute_ops_tool` | 7 个 Ops MCP 工具进程内零跳执行引擎（全量体检、分域巡检与白名单修复） |
+| `src/mcp.rs:L1381-L1465` | `dispatch_mcp_jsonrpc_http` | Streamable HTTP JSON-RPC 2.0 分发：就地响应协议/Ops 工具，回环转发数据面工具 |
+| `src/mcp.rs:L1604-L1611` | `handle_mcp_jsonrpc_http_async` | 供 `src/telemetry.rs` `POST /mcp` 调用的异步 MCP HTTP 处理入口 |
 | `src/server.rs:L104-L127` | `try_admit_new_connection_at` | 连接风暴无锁秒窗限流核心：CAS 滚窗、原子计数与限流指标统计 |
 | `src/table/flat.rs:L1295-L1328` | `keys_matching_bounded` / `keys_matching` | 平铺哈希表有界 `KEYS` 扫描与 `KEYS_SCAN_GUARD_TRIPS` 触发统计 |
-| `src/serverless.rs:L421-L440` | `WakeupCoordinator` / `ColdHydrationState` | Single-Flight 冷启动排队队列、按需懒加载 stub 与 `dirty_keys` 写保护 |
-| `src/serverless.rs:L688-L1024` | `TenantRegistry` | 租户注册表、SHA-256 Token 索引与命名空间/配额管理 |
-| `src/serverless.rs:L1682-L1707` | `encode_wal_segment` | 组提交 `RWL1` 二进制 WAL 段编码与 CRC32 校验 |
-| `src/serverless.rs:L1841-L1863` | `check_fencing_lease` | 原子 `lease.json` Fencing Epoch 校验与旧节点自降级 `FENCED` |
-| `src/serverless.rs:L2016-L2197` | `takeover_tenant_async` | `TENANT.TAKEOVER` 跨节点故障接管：CAS 推进 epoch、载入快照并重放 WAL |
-| `src/serverless.rs:L3577-L3851` | `handle_http_rest_async` | Upstash 兼容 HTTP REST `POST /` 与 `POST /pipeline` 异步入口 |
+| `src/serverless.rs:L444-L463` | `WakeupCoordinator` / `ColdHydrationState` | Single-Flight 冷启动排队队列、按需懒加载 stub 与 `dirty_keys` 写保护 |
+| `src/serverless.rs:L729-L1179` | `TenantRegistry` | 租户注册表、SHA-256 Token 索引与命名空间/配额管理 |
+| `src/serverless.rs:L2129-L2154` | `encode_wal_segment` | 组提交 `RWL1` 二进制 WAL 段编码与 CRC32 校验 |
+| `src/serverless.rs:L2288-L2310` | `check_fencing_lease` | 原子 `lease.json` Fencing Epoch 校验与旧节点自降级 `FENCED` |
+| `src/serverless.rs:L2464-L2646` | `takeover_tenant_async` | `TENANT.TAKEOVER` 跨节点故障接管：CAS 推进 epoch、载入快照并重放 WAL |
+| `src/serverless.rs:L4883-L5198` | `handle_http_rest_async` | Upstash 兼容 HTTP REST `POST /` 与 `POST /pipeline` 异步入口 |
 
 ---
 
@@ -539,7 +539,7 @@ fn try_admit_new_connection_at(now_sec: u64, count_throttle: bool) -> bool {
 
 ### 片段 7：`check_fencing_lease` 与 `encode_wal_segment` — Fencing Epoch 防脑裂与 `RWL1` 组提交 WAL
 
-**源码位置**：`src/serverless.rs:L1841-L1888`
+**源码位置**：`src/serverless.rs:L2288-L2335`
 
 ```rust
 pub fn check_fencing_lease(tenant: &TenantEntry) -> Result<(), String> {
@@ -567,7 +567,7 @@ pub fn check_fencing_lease(tenant: &TenantEntry) -> Result<(), String> {
 }
 ```
 
-**源码位置**：`src/serverless.rs:L1682-L1719`
+**源码位置**：`src/serverless.rs:L2129-L2166`
 
 ```rust
 pub fn encode_wal_segment(epoch: u64, records: &[WalRecord]) -> Vec<u8> {
@@ -598,6 +598,97 @@ pub fn encode_wal_segment(epoch: u64, records: &[WalRecord]) -> Vec<u8> {
 }
 ```
 
+### 片段 8：`migrate_tenant_async` 与 `stream_big_key_chunked` — Phase 4 在线零停机租户迁移与大集合分块流式传输
+
+Phase 4 的 `TENANT.MIGRATE <slug> TO <host>:<port> [CHUNK_SIZE <n>]` 把跨节点租户迁移拆成三阶段：先开启 `migration_delta` 捕获并发写入，再用 64 KiB `RESTORE` 批次流水线迁移普通键，对超过 `CHUNK_SIZE` 的大型 Hash/List/Set/ZSet 走 `stream_big_key_chunked`（基于 `HSCAN` / `LRANGE` / `SSCAN` / `ZSCAN` 非阻塞分块推送），最后循环追平增量并完成原子切换（实测 100 Strings + 600 字段 Hash + 500 元素 List 总耗时 **43.4 ms**，原子切换停顿仅 **1.46 ms**；旧节点对后续 HTTP 请求返回 `307 Temporary Redirect` 与 `X-Rudis-Owner` 响应头）。
+
+**源码位置**：`src/serverless.rs:L3012-L3055`
+
+```rust
+async fn migrate_tenant_async(
+    base_port: u16,
+    tenant: &Arc<TenantEntry>,
+    target_addr: &str,
+    custom_dir: Option<&Path>,
+    chunk_size: usize,
+) -> Result<Value, String> {
+    let t0 = Instant::now();
+    let target_port = parse_target_port(target_addr)?;
+
+    // 0. Validate fencing & active state; drain any cold stubs before migrating.
+    check_fencing_lease(tenant)?;
+    if tenant.hydrating_remaining() > 0 {
+        hydrate_all_remaining_blocks(base_port, tenant).await?;
+    }
+    let slug = {
+        let cfg = tenant.config.read();
+        if cfg.state != TenantState::Active {
+            return Err(format!(
+                "cannot migrate tenant '{}' in state {}",
+                cfg.slug,
+                cfg.state.as_str()
+            ));
+        }
+        cfg.slug.clone()
+    };
+
+    // Start recording concurrent writes into `migration_delta` BEFORE Phase 1 SCAN begins.
+    *tenant.migration_delta.lock() = Some(Vec::new());
+
+    let mig_res: Result<Value, String> = async {
+        let src_addr = format!("127.0.0.1:{}", base_port);
+        let mut src_conn = RemoteRespConn::connect(&src_addr).await?;
+        let mut dst_conn = RemoteRespConn::connect(target_addr).await?;
+
+        // ====================================================================
+        // Phase 1: Non-Blocking Chunked Snapshot Streaming
+        // ====================================================================
+        let glob_pat = encode_tenant_glob_pattern(tenant.id, b"*");
+        let scan_count_bytes = MIGRATE_SCAN_COUNT.to_string().into_bytes();
+        let mut scan_cursor = b"0".to_vec();
+        let mut seen_keys: HashSet<Vec<u8>> = HashSet::new();
+        let mut keys_migrated: u64 = 0;
+        let mut big_keys_migrated: u64 = 0;
+```
+
+**源码位置**：`src/serverless.rs:L2680-L2712`
+
+```rust
+async fn stream_big_key_chunked(
+    src_conn: &mut RemoteRespConn,
+    dst_conn: &mut RemoteRespConn,
+    raw_key: &[u8],
+    key_type: &str,
+    cardinality: usize,
+    pttl_ms: i64,
+    chunk_size: usize,
+) -> Result<u64, String> {
+    // Ensure a clean destination key before streaming chunks (critical for RPUSH on lists).
+    let mut del_wire = Vec::with_capacity(raw_key.len() + 32);
+    encode_resp_array(&[b"DEL".to_vec(), raw_key.to_vec()], &mut del_wire);
+    let _ = dst_conn.pipeline(del_wire, 1).await?;
+
+    let mut chunks_streamed: u64 = 0;
+
+    match key_type {
+        "hash" => {
+            let mut cursor = b"0".to_vec();
+            let count_bytes = chunk_size.to_string().into_bytes();
+            loop {
+                let mut wire = Vec::with_capacity(raw_key.len() + 64);
+                encode_resp_array(
+                    &[
+                        b"HSCAN".to_vec(),
+                        raw_key.to_vec(),
+                        cursor,
+                        b"COUNT".to_vec(),
+                        count_bytes.clone(),
+                    ],
+                    &mut wire,
+                );
+                let mut replies = src_conn.pipeline(wire, 1).await?;
+```
+
 ---
 
 ## 三、动手验证
@@ -625,7 +716,7 @@ cargo test --lib mcp::tests
 cargo test --test e2e_ops_mcp
 cargo test --lib test_flat_table_keys_matching_budget_guard
 
-# 6. 运行 Serverless 模式（Phase 1-3 多租户/Scale-to-Zero/WAL/Failover）单测与端到端测试
+# 6. 运行 Serverless 模式（Phase 1-4 多租户/Scale-to-Zero/WAL/Failover/在线迁移）单测与端到端测试
 cargo test --lib serverless::
 cargo test --test e2e_serverless
 ```
