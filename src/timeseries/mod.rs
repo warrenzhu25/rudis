@@ -2876,6 +2876,10 @@ mod tests {
     fn test_cardinality_report_top_k_culprits() {
         let _guard = TEST_LIMIT_LOCK.read().unwrap();
 
+        // Use an isolated TsEngine so parallel observability tests sharing the global
+        // engine cannot inject unrelated spanmetrics series into the Top-K ranking.
+        let eng = TsEngine::new();
+
         // Populate a high-cardinality metric (30 series) with a high-cardinality label (30 distinct values)
         // and a lower-cardinality metric (5 series) with a low-cardinality label (2 distinct values).
         for i in 0..30usize {
@@ -2883,7 +2887,7 @@ mod tests {
             labels.insert("__name__".to_string(), "diag_high_card_metric".to_string());
             labels.insert("diag_high_card_user_id".to_string(), format!("user_{}", i));
             labels.insert("diag_tier".to_string(), "prod".to_string());
-            try_ingest_labeled_sample(
+            eng.upsert_sample(
                 0,
                 &format!("diag:high_card:{}", i),
                 1_700_000_000_000 + i as u64,
@@ -2900,7 +2904,7 @@ mod tests {
                 "diag_tier".to_string(),
                 if i % 2 == 0 { "prod" } else { "staging" }.to_string(),
             );
-            try_ingest_labeled_sample(
+            eng.upsert_sample(
                 0,
                 &format!("diag:low_card:{}", i),
                 1_700_000_001_000 + i as u64,
@@ -2911,8 +2915,8 @@ mod tests {
             .unwrap();
         }
 
-        let report = cardinality_report_for_port(6379, 2);
-        assert!(report.total_series >= 35);
+        let report = eng.cardinality_report(2);
+        assert_eq!(report.total_series, 35);
         assert_eq!(report.max_series, max_series());
         assert_eq!(report.max_labels_per_series, max_labels_per_series());
 
@@ -2932,6 +2936,10 @@ mod tests {
             ("diag_high_card_user_id".to_string(), 30)
         );
         assert!(report.top_labels[0].1 >= report.top_labels[1].1);
+
+        // Smoke-check the global port helper as well.
+        let global_report = cardinality_report_for_port(6379, 2);
+        assert_eq!(global_report.max_series, max_series());
     }
 
     #[test]
