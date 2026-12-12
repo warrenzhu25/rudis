@@ -160,7 +160,7 @@ def build_phases(duration: int) -> list[dict]:
         {
             "id": "mixed_ttl",
             "name": "1. Mixed KV + TTL Churn (1:4, 256B-4KB, P4)",
-            "maxmem_mb": 1024,
+            "maxmem_mb": 2048,
             "memtier_args": [
                 "--ratio=1:4",
                 "--pipeline=4",
@@ -175,7 +175,7 @@ def build_phases(duration: int) -> list[dict]:
         {
             "id": "pipeline16",
             "name": "2. High-Throughput Pipeline 16 (1:1, 512B)",
-            "maxmem_mb": 1024,
+            "maxmem_mb": 2048,
             "memtier_args": [
                 "--ratio=1:1",
                 "--pipeline=16",
@@ -189,7 +189,7 @@ def build_phases(duration: int) -> list[dict]:
         {
             "id": "hotkey_skew",
             "name": "3. Hot-Key Skew (1:9, 100 keys Gaussian, P4)",
-            "maxmem_mb": 1024,
+            "maxmem_mb": 2048,
             "memtier_args": [
                 "--ratio=1:9",
                 "--pipeline=4",
@@ -203,14 +203,14 @@ def build_phases(duration: int) -> list[dict]:
         },
         {
             "id": "bigval_lru",
-            "name": "4. Big-Value Eviction Pressure (4-16KB, 256MB cap)",
-            "maxmem_mb": 256,
+            "name": "4. Big-Value Eviction Pressure (8-16KB, 2GB cap)",
+            "maxmem_mb": 2048,
             "memtier_args": [
-                "--ratio=1:2",
+                "--ratio=1:1",
                 "--pipeline=4",
-                "--data-size-range=4096-16384",
+                "--data-size-range=8192-16384",
                 "--key-minimum=1",
-                "--key-maximum=100000",
+                "--key-maximum=300000",
                 "--key-pattern=R:R",
                 f"--test-time={duration}",
             ],
