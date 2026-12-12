@@ -273,6 +273,8 @@ def worker_tsdb_and_probabilistic(port: int, stop_at: float, stats: ScenarioStat
     ts_base = int(time.time() * 1000)
     step = 0
     try:
+        for sid in range(1, 33):
+            c.cmd("TS.ADD", f"soak:ts:{sid}", str(ts_base), "0.0")
         while time.monotonic() < stop_at:
             step += 1
             sid = rng.randint(1, 32)
@@ -370,6 +372,7 @@ def run_rudis_fullstack_soak(args, out_dir: Path) -> dict:
         "--no-pin",
         "--dir", workdir,
         "--appendonly", "yes",
+        "--enable-experimental-commands", "yes",
         "--maxmemory", "2048mb",
         "--maxmemory-policy", "allkeys-lru",
     ]
